@@ -47,6 +47,8 @@ type installConfig struct {
 	DatabasePort int    `json:"database_port"`
 	RootPassword string `json:"root_password"`
 	AppPassword  string `json:"app_password"`
+	// the managed MariaDB's innodb-buffer-pool-size ("256M"); empty = by RAM
+	MariaDBBufferPool string `json:"mariadb_buffer_pool,omitempty"`
 }
 
 func freePort(preferred int) (int, error) {
@@ -199,7 +201,9 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		return err
 	}
 	defer os.Remove(initSQL)
-	args := []string{"--no-defaults", "--datadir=" + dbData, "--bind-address=127.0.0.1", "--port=" + strconv.Itoa(c.DatabasePort), "--skip-log-bin", "--innodb-buffer-pool-size=64M", "--max-connections=80", "--init-file=" + initSQL}
+	pool, poolSource := resolveMariaDBBufferPool(mariadbBufferPoolFlag, os.Getenv("AC2_MARIADB_BUFFER_POOL"), c.MariaDBBufferPool, defaultMariaDBBufferPool)
+	log.Printf("MariaDB innodb-buffer-pool-size=%s (%s)", pool, poolSource)
+	args := []string{"--no-defaults", "--datadir=" + dbData, "--bind-address=127.0.0.1", "--port=" + strconv.Itoa(c.DatabasePort), "--skip-log-bin", "--innodb-buffer-pool-size=" + pool, "--max-connections=80", "--init-file=" + initSQL}
 	if base != "" {
 		args = append(args, "--basedir="+base, "--console")
 	}

@@ -426,9 +426,9 @@ func turnCalendar(text string) (time.Time, bool) {
 	for _, part := range strings.Split(text, "; ") {
 		_, value, ok := strings.Cut(part, " = ")
 		if !ok {
-			return time.Time{}, false
+			value = part
 		}
-		m := turnDate.FindStringSubmatch(strings.TrimSpace(value))
+		m := turnDate.FindStringSubmatch(memory.CleanDate(value))
 		if m == nil {
 			continue
 		}

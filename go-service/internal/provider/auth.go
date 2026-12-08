@@ -92,11 +92,48 @@ func (v *vertexChat) Chat(ctx context.Context, prompt string) (Result, error) {
 		}
 		base = strings.ReplaceAll(base, "PROJECT_ID", url.PathEscape(sa.ProjectID))
 	}
-	tok, err := v.accessToken(ctx, sa)
-	if err != nil {
-		return Result{}, err
+	call := func() (Result, error) {
+		tok, err := v.accessToken(ctx, sa)
+		if err != nil {
+			return Result{}, err
+		}
+		return geminiChat{c: v.c, endpoint: vertexEndpoint(base, v.c.Model), bearer: tok, vertex: v}.Chat(ctx, prompt)
 	}
-	return geminiChat{c: v.c, endpoint: vertexEndpoint(base, v.c.Model), bearer: tok}.Chat(ctx, prompt)
+	return vertexRetry401(call)
+}
+
+// vertexUnauthorized marks a Vertex model 401 (e.g. ACCESS_TOKEN_EXPIRED);
+// the token it was sent with is already forgotten.
+type vertexUnauthorized struct{ error }
+
+func (e vertexUnauthorized) Unwrap() error { return e.error }
+
+// vertexRetry401 makes the call once more, with a newly bought token, when
+// the model refused the kept one (401): an expired token no longer costs one
+// of the generation's attempts. A second 401 (a fresh token refused too) is
+// returned as it is; there is no further retry.
+func vertexRetry401[T any](call func() (T, error)) (T, error) {
+	out, err := call()
+	var u vertexUnauthorized
+	if !errors.As(err, &u) {
+		return out, err
+	}
+	out, err = call()
+	if errors.As(err, &u) {
+		err = fmt.Errorf("%w (a newly issued token was refused too: check the device clock)", u.error)
+	}
+	return out, err
+}
+
+// forgetToken drops the kept access token after the model answered 401 with
+// it, so the next call buys a new one. A late 401 for an older request does
+// not discard a newer token.
+func (v *vertexChat) forgetToken(token string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if token != "" && v.token == token {
+		v.token, v.until = "", time.Time{}
+	}
 }
 
 // vertexEndpoint completes a Vertex address as AC1 does
@@ -135,7 +172,10 @@ func (v *vertexChat) accessToken(ctx context.Context, sa serviceAccount) (string
 		return "", errors.New("vertex: private_key is not RSA")
 	}
 	enc := func(v any) string { b, _ := json.Marshal(v); return base64.RawURLEncoding.EncodeToString(b) }
-	now := time.Now().Unix()
+	// the token's lifetime counts from before it was asked for, so a slow
+	// answer (an old phone, a weak network) does not keep it past its end
+	asked := time.Now().Round(0)
+	now := asked.Unix()
 	input := enc(map[string]string{"alg": "RS256", "typ": "JWT"}) + "." + enc(map[string]any{
 		"iss": sa.ClientEmail, "scope": "https://www.googleapis.com/auth/cloud-platform",
 		"aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 3600,
@@ -167,6 +207,8 @@ func (v *vertexChat) accessToken(ctx context.Context, sa serviceAccount) (string
 	if out.ExpiresIn <= 0 {
 		out.ExpiresIn = 3600
 	}
-	v.token, v.until = out.AccessToken, time.Now().Add(time.Duration(out.ExpiresIn-120)*time.Second)
+	// wall clock (no monotonic reading): a sleeping PC does not keep an
+	// expired token alive
+	v.token, v.until = out.AccessToken, asked.Add(time.Duration(out.ExpiresIn-120)*time.Second)
 	return v.token, nil
 }

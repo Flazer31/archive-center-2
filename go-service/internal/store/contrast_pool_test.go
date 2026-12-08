@@ -23,7 +23,8 @@ func TestContrastCenteredOnCandidates(t *testing.T) {
 	}
 	vectors := map[int64][]float32{1: {0.8, 0.6}, 2: {0, 1}, 3: {1, 0}, 4: {1, 0}}
 	f := &contrastFixture{memories: mems, vectors: vectors, holds: map[int64]string{3: HoldMute, 4: HoldMute}}
-	got, err := fixtureDB(t, f).Deliver(syntheticScope(), syntheticRequest())
+	scope, req := shownSubjectRequest()
+	got, err := fixtureDB(t, f).Deliver(scope, req)
 	if err != nil {
 		t.Fatal(err)
 	}

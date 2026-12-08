@@ -28,7 +28,8 @@ import (
 //   - AI + JEV (AND): both are asked of the basic delivery; a line both call
 //     unrelated is left out. 19.63%, 17.
 //
-// Any failure delivers the basic delivery as it is (output is never held).
+// JEV alone: any decision error delivers the basic delivery unchanged.
+// AI + JEV can use the available model when the other fails; output is never held.
 
 // prepTimeout bounds the whole preprocessing of one request; the measured
 // slowest AI answer was 62 s (deepseek-v4.1-flash, 236 lines).
@@ -305,8 +306,8 @@ func pickWide(basic, wide store.Delivery, p map[string]float64, chars, secret in
 }
 
 // preprocess runs the request's mode over the basic delivery and returns the
-// delivery to send with what was done. On any failure the basic delivery is
-// returned unchanged.
+// delivery to send with what was done. JEV alone returns the basic delivery
+// unchanged on a decision error; AI + JEV retains its available-model behavior.
 func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.ScopedTurn, dr store.DeliveryRequest, basic store.Delivery, input string) (store.Delivery, *store.PreprocessRecord) {
 	started := time.Now()
 	rec := &store.PreprocessRecord{Mode: p.mode, Ran: "go"}
@@ -388,7 +389,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			return fail("decision_failed", askErr)
 		}
 		if askErr != nil {
-			rec.Error = askErr.Error() // partial: unanswered lines stay as Go chose
+			return fail("decision_failed", askErr)
 		}
 		only, added = pickWide(basic, wide, p0, dr.Chars, dr.Secret)
 		rec.Ran = store.PreprocessJev

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,187 @@ import (
 	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/store"
 )
+
+// Exercise the real injection handler and SQL trace. Only the model HTTP
+// boundary is replaced; packet membership comes from production Deliver.
+func TestPreprocessJevPartialFailure(t *testing.T) {
+	for _, scenario := range []string{"basic_ok_rest_400", "basic_400_rest_ok", "rest_partial_400"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := hudFixture(t, "", 0)
+			scope, _ := injectionSeed(t, h, "P")
+			var ms []string
+			for i := 0; i < 70; i++ {
+				ms = append(ms, fmt.Sprintf(`{"id":"m%d","kind":"fact","about":"n1","slot":"s%d","mode":"상태","body":"리나의 기록 %03d"}`, i+1, i+1, i))
+			}
+			injectionSave(t, h.db, scope[0].Source, `{"entities":[{"id":"n1","name":"리나"}],"memories":[`+strings.Join(ms, ",")+`]}`)
+			srv := observe.NewServer(store.RawSink{DB: h.db})
+			srv.After = h.pipe
+			mode, marker, err := h.db.MemoryPlacement()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.SetMemorySettings(prepWide, 4000, mode, marker); err != nil {
+				t.Fatal(err)
+			}
+			all := injectionRequest(t, srv, h, "P")
+			order := prepIDs(all)
+			if len(order) != len(ms) {
+				t.Fatalf("wide fixture: %d", len(order))
+			}
+			wide, err := h.db.Deliver(scope, r18Request())
+			if err != nil || !slices.Equal(wide.IDs, order) {
+				t.Fatalf("wide questions: %v %v", wide.IDs, err)
+			}
+			lines := wholeLines(wide)
+			trace := lastTrace(t, h, "P")
+			room := 0
+			for _, row := range trace.Trace {
+				if row.ID == order[0] {
+					room = row.Size
+				}
+			}
+			if room == 0 {
+				t.Fatal("missing production size")
+			}
+			if err := h.db.SetMemorySettings(room, 4000, mode, marker); err != nil {
+				t.Fatal(err)
+			}
+			off := injectionRequest(t, srv, h, "P")
+			basic := prepIDs(off)
+			if len(basic) == 0 || len(order)-len(basic) <= 64 {
+				t.Fatalf("fixture basic/wide: %v/%d", basic, len(order))
+			}
+			var rest []string
+			for _, id := range order {
+				if !slices.Contains(basic, id) {
+					rest = append(rest, id)
+				}
+			}
+			packets := [][]string{basic, rest[:64], rest[64:]}
+			failed := map[string]bool{}
+			switch scenario {
+			case "basic_ok_rest_400":
+				for _, id := range rest {
+					failed[id] = true
+				}
+			case "basic_400_rest_ok":
+				for _, id := range basic {
+					failed[id] = true
+				}
+			case "rest_partial_400":
+				for _, id := range rest[:64] {
+					failed[id] = true
+				}
+			}
+			var mu sync.Mutex
+			seen := map[string]int{}
+			calls := 0
+			dec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				var body struct {
+					Model, State string
+					Questions    map[string]struct {
+						Type, Instructions string
+						Criteria           map[string]string
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.Model != "clef:cloud" || !strings.Contains(body.State, "리나의 약속과 생각") {
+					t.Errorf("bad envelope: %+v %v", body, err)
+					http.Error(w, "unexpected", 500)
+					return
+				}
+				var ids []string
+				answers := map[string]any{}
+				for id, q := range body.Questions {
+					ids = append(ids, id)
+					seen[id]++
+					if lines[id] == "" || q.Instructions != prepQuestion+lines[id] || q.Type != "noul" || q.Criteria["true"] != prepUnrelatedYes || q.Criteria["false"] != prepUnrelatedNo {
+						t.Errorf("unexpected question %s: %+v line=%q", id, q, lines[id])
+					}
+					p := 0.1
+					if slices.Contains(basic, id) {
+						p = 0.9
+					}
+					answers[id] = map[string]any{"noul": p}
+				}
+				slices.Sort(ids)
+				matched := false
+				for _, packet := range packets {
+					want := slices.Clone(packet)
+					slices.Sort(want)
+					if slices.Equal(ids, want) {
+						matched = true
+					}
+				}
+				if !matched {
+					t.Errorf("unexpected packet: %v", ids)
+				}
+				if len(ids) > 0 && failed[ids[0]] {
+					http.Error(w, "prohibited_content", 400)
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"answers": answers, "usage": map[string]int{"input_tokens": len(ids)}})
+			}))
+			defer dec.Close()
+			f := newPrepFakes(t)
+			f.dec.Close()
+			f.dec = dec
+			prepSet(t, h, f, store.PreprocessJev)
+			check := func(a memAnswer) {
+				t.Helper()
+				if a.V["block"] != off.V["block"] || !slices.Equal(prepIDs(a), basic) {
+					t.Errorf("partial error changed basic delivery: %v want %v", prepIDs(a), basic)
+				}
+				r := lastTrace(t, h, "P").Summary.Preprocess
+				if r == nil || r.Ran != "go" || r.Fallback != "decision_failed" || !strings.Contains(r.Error, "prohibited_content") || r.DecisionCalls == 0 {
+					t.Errorf("partial failure record: %+v", r)
+				}
+			}
+			check(injectionRequest(t, srv, h, "P"))
+			if calls != len(packets) {
+				t.Errorf("wire calls %d want %d", calls, len(packets))
+			}
+			for _, id := range order {
+				if seen[id] != 1 {
+					t.Errorf("question %s seen %d", id, seen[id])
+				}
+			}
+			// Successful answers survive the fallback; only failed packets retry.
+			before := calls
+			repeat := injectionRequest(t, srv, h, "P")
+			if repeat.V["block"] != off.V["block"] {
+				t.Error("retry changed basic delivery")
+			}
+			r := lastTrace(t, h, "P").Summary.Preprocess
+			if r == nil || r.Ran != "go" || r.Fallback != "decision_failed" || r.Reused != len(order)-len(failed) {
+				t.Errorf("retry cache record: %+v", r)
+			}
+			wantRetry := 0
+			for _, packet := range packets {
+				if failed[packet[0]] {
+					wantRetry++
+				}
+			}
+			if calls-before != wantRetry {
+				t.Errorf("retry calls %d want %d", calls-before, wantRetry)
+			}
+			for _, id := range order {
+				want := 1
+				if failed[id] {
+					want++
+				}
+				if seen[id] != want {
+					t.Errorf("retry question %s seen %d want %d", id, seen[id], want)
+				}
+			}
+			if f.aiCalls != 0 {
+				t.Fatal("JEV called AI")
+			}
+		})
+	}
+}
 
 // prepFakes are the two external boundaries of preprocessing: a System One
 // server (the decision model) and an OpenAI-compatible chat server (the AI).

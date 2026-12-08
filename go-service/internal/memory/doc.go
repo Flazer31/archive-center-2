@@ -17,7 +17,7 @@ var recordID = regexp.MustCompile(`^[MRLS]\d+(\.\d+)?$`)
 // text however it is read.
 func DocText(m KnownMemory, names map[string]string) string {
 	name := func(id string) string {
-		if n, ok := names[id]; ok {
+		if n := ReferenceName(names, id); n != id {
 			return n
 		}
 		if recordID.MatchString(id) {
@@ -68,7 +68,7 @@ func DocText(m KnownMemory, names map[string]string) string {
 		list("listener", r.Listener)
 	}
 	list("seen by", m.SeenBy)
-	for _, v := range [][2]string{{"time", m.Time}, {"setting", m.Setting}, {"scope", m.Scope}, {"terms", m.Terms}, {"outcome", m.Outcome}, {"status", m.Status}} {
+	for _, v := range [][2]string{{"time", CleanDate(m.Time)}, {"setting", m.Setting}, {"scope", m.Scope}, {"terms", m.Terms}, {"outcome", m.Outcome}, {"status", m.Status}} {
 		if v[1] != "" {
 			add(v[0] + " " + v[1])
 		}

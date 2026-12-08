@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -26,7 +27,7 @@ type Config struct {
 	Model     string
 	URL       string // empty: the provider's default address
 	Key       string // Vertex AI: the service account JSON
-	Reasoning string // "" (the provider's default) or one of the provider's Info.Reasoning
+	Reasoning string // "" (default), Info.Reasoning, or "on"/"off" for Gemma 4
 	// NoRedirect: a redirect is not followed, so the key and the text go
 	// only to the address set (preprocessing); a 3xx is a failure. Off
 	// for the critic, as before.
@@ -114,7 +115,7 @@ func (c Config) Check() error {
 		return ErrKeyRequired
 	}
 	if c.Reasoning != "" {
-		found := false
+		found := isGemma4(c.Model) && (c.Reasoning == "on" || c.Reasoning == "off")
 		for _, r := range p.Reasoning {
 			found = found || r == c.Reasoning
 		}
@@ -169,8 +170,11 @@ func newChat(c Config) (Chatter, error) {
 		switch c.Reasoning {
 		case "off":
 			think = false
-		case "low", "medium", "high":
+		case "on", "low", "medium", "high":
 			think = c.Reasoning
+			if isGemma4(c.Model) {
+				think = true
+			}
 		}
 		o := Ollama{URL: base, Model: c.Model, Think: think, Key: c.Key, Options: c.Options}
 		if c.NoRedirect {
@@ -192,6 +196,24 @@ func newChat(c Config) (Chatter, error) {
 		glm := isGLM(c.Model, base, c.Provider)
 		return openAIChat{c: c, endpoint: openAIChatEndpoint(base, c.Provider, glm), glm: glm}, nil
 	}
+}
+
+var gemma4ModelRe = regexp.MustCompile(`(?i)gemma[-_]?4`)
+
+func isGemma4(model string) bool { return gemma4ModelRe.MatchString(model) }
+
+// Gemma 4 has a switch, not effort levels. Keep legacy saved levels enabled
+// and translate the switch to valid OpenAI-compatible effort values.
+func reasoningEffort(model, level string) string {
+	if isGemma4(model) {
+		switch level {
+		case "off":
+			return "none"
+		case "on", "low", "medium", "high":
+			return "high"
+		}
+	}
+	return level
 }
 
 // urlPath is an address's path without a trailing slash, in lower case.
@@ -437,9 +459,9 @@ func (o openAIChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			}
 			body["reasoning_effort"] = glmEffort(o.c.Model, o.c.Reasoning)
 		case o.c.Provider == "openrouter" || o.c.Provider == "vercel":
-			body["reasoning"] = map[string]any{"effort": o.c.Reasoning}
+			body["reasoning"] = map[string]any{"effort": reasoningEffort(o.c.Model, o.c.Reasoning)}
 		default:
-			body["reasoning_effort"] = o.c.Reasoning
+			body["reasoning_effort"] = reasoningEffort(o.c.Model, o.c.Reasoning)
 		}
 	}
 	started := time.Now()
@@ -481,7 +503,7 @@ type responsesChat struct {
 func (o responsesChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	body := map[string]any{"model": o.c.Model, "input": prompt, "stream": false}
 	if o.c.Reasoning != "" {
-		body["reasoning"] = map[string]any{"effort": o.c.Reasoning}
+		body["reasoning"] = map[string]any{"effort": reasoningEffort(o.c.Model, o.c.Reasoning)}
 	}
 	started := time.Now()
 	_, raw, err := requestJSON(ctx, o.c, "responses", o.endpoint, withProvider(ctx, o.c, map[string]string{"Authorization": "Bearer " + o.c.Key}), body, o.c.Key)
@@ -600,17 +622,25 @@ func (o claudeChat) Chat(ctx context.Context, prompt string) (Result, error) {
 type geminiChat struct {
 	c        Config
 	endpoint string
-	bearer   string // Vertex AI: an access token instead of the key header
+	bearer   string      // Vertex AI: an access token instead of the key header
+	vertex   *vertexChat // Vertex AI: the token keeper, told of a 401
 }
 
-// geminiThinking: 2.5 models take a budget, 3.x a level (AC1
+var geminiLevelModelRe = regexp.MustCompile(`(?:^|/)gemini-(?:[3-9]|[1-9]\d+)(?:\D|$)`)
+
+// geminiThinking: 2.5 models take a budget, 3 and later a level (AC1
 // proxyGeminiThinkingMode).
 func geminiThinking(model, level string) map[string]any {
 	m := strings.ToLower(model)
 	switch {
+	case isGemma4(model) && level != "":
+		if level == "off" {
+			return map[string]any{"includeThoughts": false, "thinkingLevel": "minimal"}
+		}
+		return map[string]any{"includeThoughts": false, "thinkingLevel": "high"}
 	case strings.Contains(m, "gemini-2.5"):
 		return map[string]any{"includeThoughts": false, "thinkingBudget": map[string]int{"low": 1024, "medium": 8192, "high": 24576}[level]}
-	case regexp.MustCompile(`gemini-3(?:\D|$)`).MatchString(m):
+	case geminiLevelModelRe.MatchString(m):
 		if level == "medium" && strings.Contains(m, "gemini-3-pro-preview") {
 			level = "high" // that model takes low and high only
 		}
@@ -631,7 +661,13 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 		headers = map[string]string{"Authorization": "Bearer " + o.bearer}
 	}
 	started := time.Now()
-	_, raw, err := requestJSON(ctx, o.c, "gemini", o.endpoint, withProvider(ctx, o.c, headers), body, o.c.Key)
+	status, raw, err := requestJSON(ctx, o.c, "gemini", o.endpoint, withProvider(ctx, o.c, headers), body, o.c.Key)
+	if status == http.StatusUnauthorized && o.vertex != nil {
+		o.vertex.forgetToken(o.bearer)
+		if err != nil {
+			return Result{}, vertexUnauthorized{err} // vertexChat retries once
+		}
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -650,12 +686,39 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Candidates) == 0 {
-		return Result{}, fmt.Errorf("%s: unreadable answer: %s", o.c.Provider, truncate(scrub(string(raw), o.c.Key), 8000))
+		return Result{}, fmt.Errorf("%s: unreadable answer: %s", o.c.Provider, truncate(scrub(string(raw), o.c.Key, o.bearer), 8000))
 	}
 	var text strings.Builder
 	for _, part := range out.Candidates[0].Content.Parts {
 		if !part.Thought {
 			text.WriteString(part.Text)
+		}
+	}
+	// Keep empty received answers distinct from failed calls for generation's
+	// existing retry/storage contract. Log only reasons, never thought text.
+	if strings.TrimSpace(text.String()) == "" {
+		// Diagnostics are best effort and cannot change the answer contract.
+		var diagnostic struct {
+			Candidates []struct {
+				FinishReason json.RawMessage `json:"finishReason"`
+			} `json:"candidates"`
+			PromptFeedback json.RawMessage `json:"promptFeedback"`
+		}
+		if json.Unmarshal(raw, &diagnostic) == nil {
+			var finish, block string
+			if len(diagnostic.Candidates) > 0 {
+				_ = json.Unmarshal(diagnostic.Candidates[0].FinishReason, &finish)
+			}
+			var feedback struct {
+				BlockReason string `json:"blockReason"`
+			}
+			if json.Unmarshal(diagnostic.PromptFeedback, &feedback) == nil {
+				block = feedback.BlockReason
+			}
+			if finish != "" && finish != "STOP" || block != "" {
+				log.Printf("%s: empty answer: finishReason=%q blockReason=%q", o.c.Provider,
+					truncate(scrub(finish, o.c.Key, o.bearer), 200), truncate(scrub(block, o.c.Key, o.bearer), 200))
+			}
 		}
 	}
 	return Result{Content: text.String(), PromptTokens: out.Usage.Prompt, OutputTokens: out.Usage.Candidates, Seconds: time.Since(started).Seconds()}, nil

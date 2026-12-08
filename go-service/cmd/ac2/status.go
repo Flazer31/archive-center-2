@@ -43,7 +43,11 @@ type injection struct {
 	Ranked          string    `json:"ranked"`
 	RecentQueryUsed *bool     `json:"recent_query_used,omitempty"`
 	Warning         string    `json:"warning,omitempty"`
-	TotalMS         int64     `json:"total_ms"`
+	// WindowFrom: how the request's window was found (store.requestWindow);
+	// EmptyReason: why no record went, a normal outcome (emptyReason)
+	WindowFrom  string `json:"window_from,omitempty"`
+	EmptyReason string `json:"empty_reason,omitempty"`
+	TotalMS     int64  `json:"total_ms"`
 	// Stages split TotalMS by step (1.1 A1); none for traces before 1.1
 	Stages []store.DeliveryStage `json:"stages,omitempty"`
 	// Prefix: how much of the request equals the previous one from the
@@ -164,7 +168,13 @@ func (s *status) workerEvent(kind, session string, turn int, err error) {
 
 // injected records a memory request's result.
 func (s *status) injected(chat string, d store.Delivery, warning string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, scope ...memory.ScopedTurn) *injection {
-	in := &injection{At: s.now(), Chat: chat, Items: len(d.IDs), Chars: d.Chars, CharsMax: charsMax, SecretChars: d.SecretChars, SecretMax: secretMax, Ranked: d.Ranked, Warning: warning, TotalMS: ms, Stages: stages}
+	return s.injectedWhy(chat, d, warning, "", charsMax, secretMax, ms, queryErr, queried, stages, scope...)
+}
+
+// injectedWhy is injected with the reason no record went (emptyReason).
+func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, scope ...memory.ScopedTurn) *injection {
+	in := &injection{At: s.now(), Chat: chat, Items: len(d.IDs), Chars: d.Chars, CharsMax: charsMax, SecretChars: d.SecretChars, SecretMax: secretMax, Ranked: d.Ranked, Warning: warning, TotalMS: ms, Stages: stages,
+		WindowFrom: d.WindowFrom, EmptyReason: empty}
 	in.RecentQueryUsed = &d.RecentQueryUsed
 	if d.Preprocess != nil {
 		// the provider's error text may quote the request: status and HUD

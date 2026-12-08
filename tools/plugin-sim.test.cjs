@@ -1776,6 +1776,34 @@ async function u5Screen() {
     models: () => ctx.models(body), budget: () => ctx.budget(body), prep: () => ctx.prep(body), prepView: prep, failGet: (u) => { failGet = u; }, hold: (u) => { holdUrl = u; let rel; gate = new Promise((r) => { rel = r; }); return rel; }, failPost: (u) => { failPost = u; }, fail: (code) => { fail = code; } };
 }
 
+test("Gemma 4 reasoning uses a boolean dropdown in critic, publisher and preprocessing", async () => {
+  for (const role of ["critic", "publisher", "preprocess"]) {
+    const ui = await u5Screen();
+    const critic = role === "critic";
+    const prep = role === "preprocess";
+    const ai = critic ? ui.view.critic : ui.prepView[prep ? "/settings/preprocess" : "/settings/narrative"].ai;
+    const id = critic ? "ac2" : prep ? "ac2-prep-ai" : "ac2-pub-ai";
+    Object.assign(ai, { provider: "openai", model: "google/GEMMA_4-31b-it", reasoning: "low" });
+    ui.view.providers[0].reasoning = ["low", "medium", "high"];
+    if (prep) await ui.prep(); else await ui.models();
+    const model = ui.f(id + "-model"), reason = ui.f(id + "-reason");
+    const choices = () => reason.children.map((o) => o.value);
+    assert.deepStrictEqual(choices(), ["", "off", "on"]);
+    assert.strictEqual(reason.value, "on", role + " migrates legacy low");
+    assert.strictEqual(ui.text(reason.children[2]), "켬");
+    reason.value = "off"; reason.listeners.change();
+    model.value = "gemma4:31b-cloud"; model.listeners.input();
+    assert.strictEqual(reason.value, "off", "typing preserves the chosen switch");
+    const prov = ui.f(critic ? "ac2-cprov" : id + "-prov");
+    prov.value = "custom"; prov.listeners.change();
+    assert.deepStrictEqual(choices(), ["", "off", "on"], "provider changes keep boolean choices");
+    model.value = "gemma-3-27b"; model.listeners.input();
+    assert.deepStrictEqual(choices(), critic ? [""] : ["", "low", "high"]);
+    model.value = "gemma-4-26b-a4b"; model.listeners.change();
+    assert.deepStrictEqual(choices(), ["", "off", "on"]);
+  }
+});
+
 test("settings screens warn when the backend says a saved choice lacks its connection (1.1)", async () => {
   const shown = (ui, part) => ui.all(ui.body).find((e) => ui.text(e).startsWith("지금 저장된 설정으로는 " + part) && !(e.children || []).some((c) => c && c.tag));
   const ui = await u5Screen();
@@ -3262,23 +3290,15 @@ test("memories: stored turns are read only; remaking a turn asks first and names
   uiNoNull(s.body);
 });
 
-test("memories: the turns whose memory could not be made are made again after the backend's preview (C30)", async () => {
+test("memories: failed turns have no separate remake button; the turns screen points to the cold start (1.6 REQ-v2 7.3)", async () => {
   const turns = { total: 1, turns: [{ turn: 1, user: "안녕", reply: "반가워", memories: 0, state: "failed" }] };
-  let failed = [3, 7];
-  const s = uiSim([["/chats/turns", OK(turns)], ["/memory/turn/remake-failed", (b) => { const r = OK({ turns: failed, dry_run: !!b.dry_run }); if (!b.dry_run) failed = []; return r; }]]);
+  const s = uiSim([["/chats/turns", OK(turns)]]);
   s.ctx.setSub("turns");
   await s.ctx.memoriesTab(s.body);
   await tick(5);
-  await s.btn("실패한 턴 다시 만들기").listeners.click();
-  assert.deepStrictEqual(s.posts("/memory/turn/remake-failed"), [{ chat_id: "A", dry_run: true }]);
-  const ask = uiText(s.confirm());
-  assert.ok(ask.includes("2개 턴(3, 7턴)") && ask.includes("비용이 들어요"), ask);
-  await s.btn("다시 만들기", s.confirm()).listeners.click();
-  assert.deepStrictEqual(s.posts("/memory/turn/remake-failed").at(-1), { chat_id: "A" });
-  assert.ok(uiText(s.body).includes("2개 턴을 다시 만들기 시작했어요"), uiText(s.body));
-  await s.btn("실패한 턴 다시 만들기").listeners.click();
-  assert.ok(uiText(s.body).includes("기억을 만들지 못한 턴이 없어요") && !s.confirm(), "nothing to ask when none failed");
-  assert.strictEqual(s.posts("/memory/turn/remake-failed").filter((b) => !b.dry_run).length, 1);
+  assert.ok(!s.btn("실패한 턴 다시 만들기"), "one cold start button only");
+  assert.ok(uiText(s.body).includes("콜드 스타트"), uiText(s.body));
+  assert.strictEqual(s.posts("/memory/turn/remake-failed").length, 0);
   uiNoNull(s.body);
 });
 
@@ -4348,6 +4368,27 @@ test("turn HUD: the memory choice of a preprocessing mode is shown, and a fallba
     assert.ok(u6Text(h2.root).includes("AI 못 함 → Go 기본 · AI 실패"), u6Text(h2.root));
     await h2.close();
   } finally { }
+});
+test("turn HUD (1.6 REQ-v2 7.4): no memory delivered is told with its reason, not as a warning; nothing to choose is a skip", async () => {
+  const view = u6View(false);
+  view.turns[0].stages.splice(1, 0, { key: "injected", state: "done", elapsed_ms: 200, count: 0, reason: "all_in_window", window_from: "payload" });
+  view.turns[0].injection.preprocess = { mode: "jev", ran: "go", fallback: "nothing_to_choose", removed: 0, added: 0, ms: 0 };
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view });
+  try {
+    await tick(20);
+    const t = u6Text(h.root);
+    assert.ok(t.includes("0개 · 지난 턴이 모두 대화 창 안에 있음"), t);
+    assert.ok(t.includes("건너뜀 · 고를 기억 없음") && !t.includes("판정 모델 못 함"), t);
+  } finally { await h.close(); }
+  const un = u6View(false);
+  un.turns[0].stages.splice(1, 0, { key: "injected", state: "done", elapsed_ms: 200, count: 3, window_from: "hash_only_unmatched" });
+  un.settings.compact = false;
+  const h2 = await u6Host({ hud: un });
+  try {
+    await tick(20);
+    assert.ok(u6Text(h2.root).includes("3개 · 원문 없이 지문만 와서 창 0턴"), u6Text(h2.root));
+  } finally { await h2.close(); }
 });
 test("turn HUD: narrative support is told — the guide's level and items, the input's result, a failure as a warning; no text is shown", async () => {
   const view = u6View(false);

@@ -68,6 +68,111 @@ func questions(n int) []Question {
 	return qs
 }
 
+func TestDecisionNonLength400DoesNotSplit(t *testing.T) {
+	qs := questions(4)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body struct {
+			State     string
+			Questions map[string]struct {
+				Type, Instructions string
+				Criteria           map[string]string
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.State != "state" || len(body.Questions) != len(qs) {
+			t.Errorf("unexpected request: %+v %v", body, err)
+		}
+		for _, q := range qs {
+			got, ok := body.Questions[q.ID]
+			if !ok || got.Type != "noul" || got.Instructions != q.Text || got.Criteria["true"] != q.Yes || got.Criteria["false"] != q.No {
+				t.Errorf("question %s: %+v", q.ID, got)
+			}
+		}
+		http.Error(w, "prohibited_content", 400)
+	}))
+	defer srv.Close()
+	d, err := NewDecider(DecisionConfig{Provider: "ollama", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.Ask(context.Background(), "state", qs)
+	if err == nil || !strings.Contains(err.Error(), "prohibited_content") || len(a.Yes) != 0 || calls.Load() != 1 || a.Rejected != 0 || a.Calls != 0 {
+		t.Fatalf("non-length 400: %+v err %v wire %d", a, err, calls.Load())
+	}
+}
+
+// No live Gateway request: exercise the existing generic System One path.
+func TestDecisionVercel(t *testing.T) {
+	p, ok := FindDecision("vercel")
+	if !ok || p.Label != "Vercel AI Gateway (Microsoft Decision, API 키)" || p.DefaultURL != "https://ai-gateway.vercel.sh/typesafe" || p.DefaultModel != "microsoft/decision-1.1" || p.KeyOptional {
+		t.Fatalf("registration: %+v %v", p, ok)
+	}
+	if _, err := NewDecider(DecisionConfig{Provider: "vercel"}); !errors.Is(err, ErrDecisionNoKey) {
+		t.Fatalf("missing key: %v", err)
+	}
+	const key = "fake-vercel-secret"
+	d, err := NewDecider(DecisionConfig{Provider: "vercel", Key: key})
+	if err != nil || d.endpoint != p.DefaultURL+"/v1/systemone" || d.Model() != p.DefaultModel {
+		t.Fatalf("defaults: %+v %v", d, err)
+	}
+	for _, suffix := range []string{"/typesafe", "/typesafe/v1", "/typesafe/v1/systemone"} {
+		t.Run(strings.ReplaceAll(strings.Trim(suffix, "/"), "/", "_"), func(t *testing.T) {
+			var calls atomic.Int32
+			qs := questions(3)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := calls.Add(1)
+				var body struct {
+					Model, State string
+					Questions    map[string]struct {
+						Type, Instructions string
+						Criteria           map[string]string
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/typesafe/v1/systemone" || r.Header.Get("Authorization") != "Bearer "+key || body.Model != p.DefaultModel || body.State != "test state" || len(body.Questions) != len(qs) {
+					t.Errorf("unexpected request: %+v %v", body, err)
+					http.Error(w, "unexpected", 500)
+					return
+				}
+				answers := map[string]any{}
+				for _, q := range qs {
+					got, ok := body.Questions[q.ID]
+					if !ok || got.Type != "noul" || got.Instructions != q.Text || got.Criteria["true"] != q.Yes || got.Criteria["false"] != q.No {
+						t.Errorf("question %s: %+v", q.ID, got)
+					}
+					answers[q.ID] = map[string]any{"type": "noul", "noul": 0.25}
+				}
+				if call == 2 {
+					http.Error(w, "bad key "+key, 401)
+					return
+				}
+				if call != 1 {
+					t.Errorf("unexpected call %d", call)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"model": p.DefaultModel, "answers": answers, "usage": map[string]int{"input_tokens": 37}})
+			}))
+			defer srv.Close()
+			d, err := NewDecider(DecisionConfig{Provider: "vercel", URL: srv.URL + suffix, Key: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := d.Ask(context.Background(), "test state", qs)
+			if err != nil || len(a.Yes) != len(qs) || a.InputTokens != 37 || a.Model != p.DefaultModel || a.Calls != 1 {
+				t.Fatalf("answer: %+v %v", a, err)
+			}
+			for _, q := range qs {
+				if a.Yes[q.ID] != 0.25 {
+					t.Errorf("answer %s: %v", q.ID, a.Yes[q.ID])
+				}
+			}
+			_, err = d.Ask(context.Background(), "test state", qs)
+			if err == nil || strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "bad key") || calls.Load() != 2 {
+				t.Fatalf("masked failure: %v calls %d", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestDecisionAskBatchesAndSplits(t *testing.T) {
 	f := &fakeSystemOne{limit: 40}
 	srv := httptest.NewServer(f)
@@ -290,5 +395,45 @@ func TestDecisionOpenRouter(t *testing.T) {
 			q["type"] != "noul" || q["instructions"] != "관계없는가?" || c["true"] != "관계없다" || c["false"] != "관계있다" || c["true_description"] != nil {
 			t.Fatalf("request %d %s %+v", i, paths[i], b)
 		}
+	}
+}
+
+func TestDecisionSubQ(t *testing.T) {
+	p, ok := FindDecision("subq")
+	if !ok || p.DefaultURL != "https://api.subq.ai" || p.DefaultModel != "subq-snap-1.3" || p.KeyOptional {
+		t.Fatalf("SubQ defaults: %+v", p)
+	}
+	d, err := NewDecider(DecisionConfig{Provider: "subq", Key: "snap-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, endpoint, model := d.Connection()
+	if endpoint != "https://api.subq.ai/v1/systemone" || model != "subq-snap-1.3" {
+		t.Fatal(endpoint, model)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer snap-key" || body["model"] != "subq-snap-1.3" || body["state"] != "scene" {
+			t.Errorf("request: %s %s %+v", r.Method, r.URL.Path, body)
+		}
+		q := body["questions"].(map[string]any)["q1"].(map[string]any)
+		criteria := q["criteria"].(map[string]any)
+		if q["type"] != "noul" || q["instructions"] != "here?" || criteria["true"] != "yes" || criteria["false"] != "no" {
+			t.Errorf("question: %+v", q)
+		}
+		fmt.Fprint(w, `{"answers":{"q1":{"type":"noul","noul":0.9}}}`)
+	}))
+	defer srv.Close()
+	d, err = NewDecider(DecisionConfig{Provider: "subq", URL: srv.URL, Key: "snap-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.Ask(context.Background(), "scene", []Question{{ID: "q1", Text: "here?", Yes: "yes", No: "no"}})
+	if err != nil || a.Yes["q1"] != 0.9 {
+		t.Fatal(a, err)
 	}
 }

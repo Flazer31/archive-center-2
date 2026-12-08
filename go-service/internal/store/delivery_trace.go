@@ -41,6 +41,7 @@ type DeliverySummary struct {
 	IDs             []string         `json:"ids"`
 	SecretIDs       []string         `json:"secret_ids"`
 	Warning         string           `json:"warning,omitempty"`
+	EmptyReason     string           `json:"empty_reason,omitempty"` // why no record went (1.6)
 	QueryError      string           `json:"query_error,omitempty"`
 	TotalMS         int64            `json:"total_ms"`
 	// Stages split TotalMS in the order the request ran them (1.1 A1);

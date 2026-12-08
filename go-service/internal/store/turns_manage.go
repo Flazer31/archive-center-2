@@ -10,7 +10,8 @@ import (
 
 // RemakeGeneration retires the source's job and grants the same turn a new
 // job. Source text and revision identity stay intact. The retired job and
-// its rows remain history, outside CurrentJobs; the new job uses the usual
+// its unbound rows remain history, outside CurrentJobs; anchored IDs carry
+// forward when the new revision is applied. The new job uses the usual
 // generation, received-answer recovery and retry path.
 func (d *DB) RemakeGeneration(src memory.Source) error {
 	tx, err := d.sql.Begin()
@@ -32,11 +33,14 @@ func (d *DB) RemakeGeneration(src memory.Source) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO gen_jobs (session_key,turn_id,source_key,source,state,created_at) VALUES (?,?,?,?,'requested',?)`, src.Session, src.Turn, src.Key(), string(b), time.Now().UTC()); err != nil {
+	if _, err = tx.Exec(`INSERT INTO gen_jobs (session_key,turn_id,source_key,source,state,created_at,parent_job) VALUES (?,?,?,?,'requested',?,?)`, src.Session, src.Turn, src.Key(), string(b), time.Now().UTC(), nullableParent(old)); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO gen_grants (session_key,turn_id,source_key,created_at) VALUES (?,?,?,?)
 		ON DUPLICATE KEY UPDATE source_key=VALUES(source_key), created_at=VALUES(created_at)`, src.Session, src.Turn, src.Key(), time.Now().UTC()); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'retract' FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`, src.Session, src.Turn, src.Key()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -50,4 +54,11 @@ func (d *DB) SourceJobState(src memory.Source) (string, error) {
 		return "", nil
 	}
 	return state, err
+}
+
+func nullableParent(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
 }

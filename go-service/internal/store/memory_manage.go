@@ -205,6 +205,19 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	if err != nil {
 		return nil, err
 	}
+	// Lowercase legacy references resolve only within this chat's visible past.
+	visibleNames := map[string]StoredName{}
+	for _, n := range every.Names {
+		visibleNames[n.ID] = n
+	}
+	for _, ref := range refs {
+		if upper := memory.PersistentCase(ref); upper != ref {
+			if n, ok := visibleNames[upper]; ok {
+				names[ref], names[upper] = n.Name, n.Name
+				types[ref], types[upper] = n.Type, n.Type
+			}
+		}
+	}
 	name := func(id string) string {
 		if n, ok := names[id]; ok {
 			return n
@@ -234,6 +247,8 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 		v.TurnID, v.SourceTurn = localOf[m.Job], sourceOf[m.Job]
 		v.Secret, v.Inherited, v.Aware = secret[m.ID], !own[m.Job], aware[m.ID]
 		v.Date, v.When = dates[m.Job], when[m.ID]
+		v.Date = memory.DateShown(v.Date)
+		v.When.Text = memory.DateShown(memory.CleanDate(v.When.Text))
 		v.Replaced, v.Changed = replaced[m.ID], partly[m.ID]
 		v.Hold = holds[m.ID]
 		// the types of the names the by-name view files it under: its
@@ -249,6 +264,16 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 			}
 		}
 		v.EffectRefs = effectAbouts(m.Memory)
+		// Legacy lowercase references file under the persistent person's tab.
+		if upper := memory.PersistentCase(v.PersonRef); upper != v.PersonRef && visibleNames[upper].ID != "" {
+			v.PersonRef = upper
+		}
+		for i, ref := range v.EffectRefs {
+			if upper := memory.PersistentCase(ref); upper != ref && visibleNames[upper].ID != "" {
+				v.EffectRefs[i] = upper
+				v.NameTypes[upper] = types[upper]
+			}
+		}
 		out = append(out, v)
 	}
 	// Materializing an inherited past issues IDs after the child's later
@@ -325,8 +350,11 @@ func (d *DB) DeleteMemories(chatKey string, ids []string) error {
 }
 
 func deleteMemory(tx *sql.Tx, chatKey, id string) error {
-	n, job, _, err := ownMemory(tx, chatKey, id)
+	n, job, m, err := ownMemory(tx, chatKey, id)
 	if err != nil {
+		return err
+	}
+	if err := markMemory(tx, chatKey, n, m, "deleted", true); err != nil {
 		return err
 	}
 	if err := unlinkVectors(tx, job); err != nil {

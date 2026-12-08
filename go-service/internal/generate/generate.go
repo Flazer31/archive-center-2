@@ -508,6 +508,7 @@ type Worker struct {
 	lastError    string
 	backlog      map[string]bool              // chats whose indexing failed
 	held         map[string]map[int64]*Answer // answers whose stores all failed, by source and job
+	storeFails   map[string]int               // by source: failed stores of the answer in hand since it came
 	indexFailed  int
 	retryAt      map[string]time.Time       // chats with a failed turn waiting for its next call
 	last         map[string]notice          // the notice to run again for them
@@ -523,7 +524,7 @@ type notice struct {
 }
 
 func NewWorker(st Store, p Provider, model string, timeout time.Duration) *Worker {
-	return &Worker{st: st, p: p, model: model, timeout: timeout, pending: map[string]notice{}, inOrder: map[string]bool{}, backlog: map[string]bool{}, held: map[string]map[int64]*Answer{}, wake: make(chan struct{}, 1),
+	return &Worker{st: st, p: p, model: model, timeout: timeout, pending: map[string]notice{}, inOrder: map[string]bool{}, backlog: map[string]bool{}, held: map[string]map[int64]*Answer{}, storeFails: map[string]int{}, wake: make(chan struct{}, 1),
 		running: map[string]context.CancelFunc{}, indexing: map[string]context.CancelFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
 		Retries: 3, now: time.Now, retryAt: map[string]time.Time{}, last: map[string]notice{}, gaveUp: map[string]map[string]bool{}}
 }
@@ -1063,6 +1064,7 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 				w.held[key] = map[int64]*Answer{r.Job: r.Answer}
 			} else {
 				delete(w.held, key) // stored, or recorded as unreadable
+				delete(w.storeFails, key)
 			}
 			w.mu.Unlock()
 			w.record(err == nil && !r.Done, err)
@@ -1073,7 +1075,7 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 				w.event("made", session, src.Turn, nil)
 			}
 			if err != nil {
-				w.afterFailure(session, n, src, r)
+				w.afterFailure(session, n, src, r, err)
 				if r.CallFailed {
 					// the call itself failed (bug report 11-12: after a 429
 					// every later turn was called at once and failed too):
@@ -1142,12 +1144,26 @@ func (w *Worker) takeBacklog(session string) bool {
 }
 
 // afterFailure decides when a failed turn runs again, without a new notice:
-// an answer in hand is stored again after a short wait (it needs no model
-// call, so the call limit does not apply); a failed call waits for the job's
-// next_at while calls remain; with calls used up it is reported as given up.
-func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Report) {
+// an answer in hand is stored again after a wait (it needs no model call, so
+// the call limit does not apply), at most len(RetryDelays) times, and not
+// again when the store refused its values (store.DataError: the same values
+// fail the same way; 12-02 a too-long value failed every 60 seconds and held
+// the chat's later turns for good); then it is given up until a new notice
+// or a restart tries it once more. A failed call waits for the job's next_at
+// while calls remain; with calls used up it is reported as given up.
+func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Report, err error) {
 	if r.Answer != nil {
-		w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+		key := src.Key()
+		w.mu.Lock()
+		w.storeFails[key]++
+		fails := w.storeFails[key]
+		w.mu.Unlock()
+		if store.DataError(err) || fails > len(RetryDelays) {
+			w.giveUp(session, key)
+			w.event("given_up", session, src.Turn, err)
+			return
+		}
+		w.waitRetry(session, n, w.now().Add(RetryDelay(fails)))
 		return
 	}
 	j, err := w.st.JobFor(src)
@@ -1274,6 +1290,72 @@ func (w *Worker) Diagnostics() map[string]any {
 		"generation_running_chats": len(running), "generation_running_sessions": running, "index_running_chats": len(indexing), "index_running_sessions": indexing, "index_retry_waiting_chats": len(w.indexRetry)}
 }
 
+// remaker is the store's remake of one turn (store.DB.RemakeGeneration):
+// the used-up job is retired as history and the turn gets a new job and
+// grant, through the usual generation path.
+type remaker interface {
+	RemakeGeneration(src memory.Source) error
+	SourceJobState(src memory.Source) (string, error)
+}
+
+// exhausted reports whether src's job failed (or came unreadable) with its
+// calls used up and may be called again now. A job whose last call is in
+// flight (StartAttempt cleared its next_at) is not, nor one still waiting
+// to retry or held after a failed call; a turn without a job is read
+// without making one.
+func (w *Worker) exhausted(src memory.Source, retries int) (bool, error) {
+	r, ok := w.st.(remaker)
+	if !ok {
+		return false, nil
+	}
+	state, err := r.SourceJobState(src)
+	if err != nil || (state != "failed" && state != "unreadable") {
+		return false, err
+	}
+	j, err := w.st.JobFor(src)
+	if err != nil {
+		return false, err
+	}
+	if j.Attempts < 1+retries || j.NextAt.IsZero() {
+		return false, nil
+	}
+	// a failed call (a 429, the provider down) still holds the chat's calls
+	// as callable reads it: the turn waits like one retrying, and is not
+	// called again before the hold is over
+	if j.State == "failed" && !brokenAnswer(j.Notes) && w.now().Before(j.NextAt.Add(RetryDelay(1)-RetryDelay(j.Attempts))) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// underway reports whether src, granted and not used up, is already on its
+// way: its job was called (being made, waiting to retry, held after a failed
+// call) or holds an answer still to be stored. A turn never called, or one
+// whose grant was taken back (a cancelled run), is not: the cold start asks
+// it. A job is read without making one. A confirmed turn is made without a
+// grant: it is on its way whenever its job was called.
+func (w *Worker) underway(src memory.Source, granted map[int]bool, confirmed bool) (bool, error) {
+	if !confirmed && !granted[src.Turn] {
+		return false, nil
+	}
+	r, ok := w.st.(remaker)
+	if !ok {
+		return false, nil
+	}
+	state, err := r.SourceJobState(src)
+	if err != nil || state == "" || state == "done" {
+		return state == "done" && err == nil, err
+	}
+	if state == "received" {
+		return true, nil
+	}
+	j, err := w.st.JobFor(src)
+	if err != nil {
+		return false, err
+	}
+	return j.Attempts > 0, nil
+}
+
 // Backfill makes turns of a chat's earlier history (loaded, never confirmed
 // by an output event: a chat opened after install, or rows copied into a
 // branch), as AC1's rebuild of missing turns did: at most max of them (0 =
@@ -1282,6 +1364,16 @@ func (w *Worker) Diagnostics() map[string]any {
 // made on the worker like any other turn. Call it with the observation lock
 // held (pipeline.WithSession), so turns is the chat as last observed and no
 // later notice is replaced by an older one.
+//
+// 1.6 (REQ-v2 7.3): the turns read are the chat's from its first to its
+// last (an attached past is its own chat's); a turn whose calls are used up
+// is asked too and made again from the start (its job retired, as the remake
+// of one turn), so the cold start is the one way back for failed turns. A
+// made turn, a turn being made or waiting to retry, a turn turned off and a
+// parent's turn are not made twice; a granted turn already being made,
+// waiting to retry or held is left out before the order and the limit. A
+// confirmed turn without memories whose job was never called (an edited
+// reply) is asked like a turn of history.
 func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, recentFirst bool) ([]int, error) {
 	done, err := w.st.DoneKeys(session)
 	if err != nil {
@@ -1290,10 +1382,45 @@ func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, re
 	// the read scope the worker uses: a branch's copies of parent turns are
 	// the parent's and are not asked for here
 	scope := memory.On(turns)
+	granted, err := w.st.Grants(session)
+	if err != nil {
+		return nil, err
+	}
 	var asks []memory.Source
+	remake := map[string]bool{} // source keys whose calls are used up: made anew
+	retries := w.retries()
 	for _, t := range scope {
-		if !t.Inherited && !t.Confirmed && t.Source.Readable() && !done[t.Source.Key()] {
+		if t.Inherited || !t.Source.Readable() || done[t.Source.Key()] {
+			continue
+		}
+		used, err := w.exhausted(t.Source, retries)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case used:
+			// a turn whose calls are used up (confirmed or not) is made
+			// again from the start: the cold start is the one way back
+			// for failed turns (1.6: no separate remake button)
+			remake[t.Source.Key()] = true
 			asks = append(asks, t.Source)
+		default:
+			// a turn already granted whose job is being made, waits to
+			// retry or is held after a failed call is left out before the
+			// order and the limit: it is on its way and must not take the
+			// place of a turn never made (Astra 1.6 defect #6). A confirmed
+			// turn needs no grant to be made, so it is on its way once its
+			// job was called; a confirmed turn without memories whose job
+			// was never called (its reply edited after it was made: the
+			// edit gives it a new source, still confirmed) is asked like a
+			// turn of history (bug report 12-07: turn 39 left out).
+			busy, err := w.underway(t.Source, granted, t.Confirmed)
+			if err != nil {
+				return nil, err
+			}
+			if !busy {
+				asks = append(asks, t.Source)
+			}
 		}
 	}
 	if recentFirst {
@@ -1304,8 +1431,31 @@ func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, re
 	if max > 0 && len(asks) > max {
 		asks = asks[:max]
 	}
-	if err := w.st.Grant(session, asks); err != nil {
+	var grant []memory.Source
+	for _, src := range asks {
+		if !remake[src.Key()] {
+			grant = append(grant, src)
+		}
+	}
+	if err := w.st.Grant(session, grant); err != nil {
 		return nil, err
+	}
+	if len(remake) > 0 {
+		r, ok := w.st.(remaker)
+		if !ok {
+			return nil, errors.New("backfill: the store cannot make a turn again")
+		}
+		for _, src := range asks {
+			if !remake[src.Key()] {
+				continue
+			}
+			if err := r.RemakeGeneration(src); err != nil {
+				return nil, err
+			}
+			w.mu.Lock()
+			delete(w.gaveUp[session], src.Key())
+			w.mu.Unlock()
+		}
 	}
 	want := make([]int, len(asks))
 	for i, src := range asks {

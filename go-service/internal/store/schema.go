@@ -107,4 +107,33 @@ var schema = []string{
 	// the mark survives a restart
 	`ALTER TABLE turn_members ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE response_rows ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
+	// the chat list's last observation time and the bare-row scans read
+	// these indexes alone, never the events (issue #1: 1.9 GB of events).
+	// One statement reads the table once; Open runs the schema without the
+	// connection's read timeout, so building them on a large table finishes
+	`ALTER TABLE raw_observations
+		ADD INDEX IF NOT EXISTS by_chat_received (chat_id, received_at),
+		ADD INDEX IF NOT EXISTS by_chat2_received (chat_id2, received_at),
+		ADD INDEX IF NOT EXISTS by_bare_hook (hook, chat_id, chat_id2, id)`,
+	// a dropped reply's text still to be cleared from the raw observations
+	// (scrub_queue.go). stage and last_obs_id say how far it got: 0 the
+	// chat's observations, 1 looking for bare rows holding it, 2 looking
+	// whether another chat's observations hold it, 3 the bare rows
+	`CREATE TABLE IF NOT EXISTS pending_observation_scrubs (
+		id BIGINT AUTO_INCREMENT PRIMARY KEY,
+		chat_id VARCHAR(191) NOT NULL,
+		dropped_text LONGTEXT NOT NULL,
+		held_json LONGTEXT NOT NULL,
+		stage TINYINT NOT NULL DEFAULT 0,
+		last_obs_id BIGINT NOT NULL DEFAULT 0,
+		max_obs_id BIGINT NOT NULL DEFAULT 0,
+		bare_done BOOL NOT NULL DEFAULT FALSE,
+		attempts INT NOT NULL DEFAULT 0,
+		next_try_at DATETIME(6) NOT NULL,
+		last_error TEXT NOT NULL,
+		created_at DATETIME(6) NOT NULL,
+		KEY by_due (next_try_at, id),
+		KEY by_chat (chat_id, id)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	`ALTER TABLE pending_observation_scrubs ADD COLUMN IF NOT EXISTS max_obs_id BIGINT NOT NULL DEFAULT 0`,
 }

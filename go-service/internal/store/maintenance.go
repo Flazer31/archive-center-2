@@ -29,7 +29,7 @@ func (d *DB) ForgetVectors(model string, hashes []string) error {
 // ResetData deletes application data in one transaction. Settings and the
 // schema remain; access tokens and the sealing key are files, never touched.
 func (d *DB) ResetData(ctx context.Context) error {
-	tables := []string{"raw_observations", "logical_turns", "turn_members", "response_rows", "revisions", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events",
+	tables := []string{"memory_user_marks", "memory_revisions", "raw_observations", "pending_observation_scrubs", "logical_turns", "turn_members", "response_rows", "revisions", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events",
 		"name_merges", "name_ref_changes", "gen_jobs", "names", "name_relations", "memories", "memory_was", "effects", "mentions", "awareness", "scenes", "scene_marks", "links", "embedding_models", "gen_grants", "gen_items", "search_words", "search_refs", "chat_labels", "delivery_traces", "body_events", "body_settings"}
 	// Dimension tables are created on first use, rather than in the schema.
 	rows, err := d.sql.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()`)
@@ -43,7 +43,7 @@ func (d *DB) ResetData(ctx context.Context) error {
 			rows.Close()
 			return err
 		}
-		if vectorTable.MatchString(name) {
+		if vectorTable.MatchString(name) || backupName.MatchString(name) {
 			tables = append(tables, name)
 		}
 	}
@@ -58,7 +58,7 @@ func (d *DB) ResetData(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	for _, table := range tables {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM `"+table+"`"); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+quote16(table)); err != nil {
 			return err
 		}
 	}

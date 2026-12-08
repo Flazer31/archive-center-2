@@ -46,7 +46,7 @@ func TestC21SelectionRoundTrip(t *testing.T) {
 {"id":"m2","kind":"fact","about":"n2","at":"m1","body":"봉인은 금빛 열쇠로만 열린다"},
 {"id":"m3","kind":"event","roles":{"actor":["n1"]},"body":"비밀인 만남 근거","hide_from":["n3"]},
 {"id":"m4","kind":"view","owner":"n1","body":"근거에 대한 생각","basis":{"ref":"m3"}},
-{"id":"m5","kind":"fact","about":"n1","slot":"옛 장소","body":"대비에서 제거할 기억"},
+{"id":"m5","kind":"fact","about":"n2","slot":"옛 장소","body":"대비에서 제거할 옛 장소 기억"},
 {"id":"m6","kind":"fact","about":"n1","slot":"현 장소","body":"계속 유지할 기억"}]}`
 	ids := injectionSave(t, h.db, scope[0].Source, raw)
 	hashes := map[string]string{}
@@ -69,7 +69,7 @@ func TestC21SelectionRoundTrip(t *testing.T) {
 	if err := h.db.SaveEmbeddings("c21-synthetic", hs, vectors); err != nil {
 		t.Fatal(err)
 	}
-	req := store.DeliveryRequest{Input: "리나 거대한 사건 비밀인 만남 근거에 대한 생각", Chars: 2000, Secret: 4000, Model: "c21-synthetic", Query: []float32{1, 0}, Payload: []store.TextPrint{{Role: "user"}}}
+	req := store.DeliveryRequest{Input: "리나 거대한 사건 비밀인 만남 근거에 대한 생각 옛 장소", Chars: 2000, Secret: 4000, Model: "c21-synthetic", Query: []float32{1, 0}, Payload: []store.TextPrint{{Role: "user"}}}
 	d, err := h.db.Deliver(scope, req)
 	if err != nil {
 		t.Fatal(err)

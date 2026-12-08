@@ -1,6 +1,6 @@
 # Archive Center 2
 
-**[Archive Center 2 1.5.0](https://github.com/Flazer31/archive-center-2/releases/tag/v1.5.0)**
+**[Archive Center 2 1.6.0](https://github.com/Flazer31/archive-center-2/releases/tag/v1.6.0)**
 
 RisuAI와 PocketRisu에서 쓰는 장기 기억 도구예요. 대화가 길어져 앞부분이 요청에서 빠지기 시작하면, 지난 대화로 만들어 둔 기억 가운데 지금 장면에 필요한 것을 골라 요청에 함께 넣어요.
 
@@ -23,7 +23,7 @@ RisuAI와 PocketRisu에서 쓰는 장기 기억 도구예요. 대화가 길어�
 
 ## 현재 버전
 
-이 저장소의 버전은 **1.5.0**이에요. 1.4에서 바뀐 점과 올리는 방법은 [1.5.0 릴리스](https://github.com/Flazer31/archive-center-2/releases/tag/v1.5.0)에 있어요. 사용 중인 버전은 플러그인 표시와 AC2 설정의 '상태' 탭에서 확인하고, 플러그인과 백엔드는 같은 릴리스의 것을 맞춰 쓰세요.
+이 저장소의 버전은 **1.6.0**이에요. 1.5에서 바뀐 점과 올리는 방법은 [1.6.0 릴리스](https://github.com/Flazer31/archive-center-2/releases/tag/v1.6.0)에 있어요. 사용 중인 버전은 플러그인 표시와 AC2 설정의 '상태' 탭에서 확인하고, 플러그인과 백엔드는 같은 릴리스의 것을 맞춰 쓰세요.
 
 ## 설치
 
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/inst
 기기에 맞는 패키지를 받아 SHA-256을 확인하고 `~/archive-center2/ac2-<버전>`에 풀어 바로 시작해요. 새 설치 전용이고, 같은 버전 폴더가 있으면 아무것도 바꾸지 않고 멈춰요. 다음부터는 그 폴더의 `01_AC2_start.sh`(macOS는 `01_AC2_start.command`)로 시작해요. 버전을 지정하려면 아래처럼 써요.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install.sh | sh -s -- --version 1.5.0
+curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install.sh | sh -s -- --version 1.6.0
 ```
 
 실제 Linux·macOS·Termux 기기에서는 확인하지 못했어요. 시작한 뒤에는 아래 3번부터 이어 가세요.
@@ -54,7 +54,7 @@ irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-win
 Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-center2\ac2-<버전>`에 풀어 바로 시작해요. 새 설치 전용이고, 같은 버전 폴더가 있으면 아무것도 바꾸지 않고 멈춰요. 다음부터는 그 폴더의 `01_AC2_시작.cmd`로 시작해요. 버전을 지정하려면 아래처럼 써요.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-windows.ps1))) -Version 1.5.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-windows.ps1))) -Version 1.6.0
 ```
 
 시작한 뒤에는 아래 3번부터 이어 가세요.
@@ -65,10 +65,10 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 
    | 운영체제 | 파일 | 시작 |
    |---|---|---|
-   | Windows x64 | `ac2-1.5.0-windows-amd64.zip` | `01_AC2_시작.cmd` 두 번 클릭 |
-   | Linux x64 / arm64 | `ac2-1.5.0-linux-amd64.zip` / `-linux-arm64.zip` | `sh 01_AC2_start.sh` |
-   | macOS Intel / Apple Silicon | `ac2-1.5.0-darwin-amd64.zip` / `-darwin-arm64.zip` | `01_AC2_start.command` |
-   | Termux arm64 | `ac2-1.5.0-android-arm64.zip` | `sh 01_AC2_start.sh` (Termux 홈 폴더 안에서) |
+   | Windows x64 | `ac2-1.6.0-windows-amd64.zip` | `01_AC2_시작.cmd` 두 번 클릭 |
+   | Linux x64 / arm64 | `ac2-1.6.0-linux-amd64.zip` / `-linux-arm64.zip` | `sh 01_AC2_start.sh` |
+   | macOS Intel / Apple Silicon | `ac2-1.6.0-darwin-amd64.zip` / `-darwin-arm64.zip` | `01_AC2_start.command` |
+   | Termux arm64 | `ac2-1.6.0-android-arm64.zip` | `sh 01_AC2_start.sh` (Termux 홈 폴더 안에서) |
 
    `bin` 폴더의 실행 파일을 직접 실행하지 마세요. Windows 외에는 해당 OS에서 실제로 실행해 보지 못했어요.
 
@@ -82,7 +82,7 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 
 5. 대화를 진행하면 돼요. 기억은 다음 입력이 들어올 때 앞 턴의 것을 만들고, 대화가 한 번에 보내는 범위(RisuAI 최대 컨텍스트)를 넘어선 뒤부터 요청에 들어가요. 그 전에도 기억은 만들어 두고 있어요. 긴 문맥에 약한 모델이라면 최대 컨텍스트를 AC2 몫(기본 일반 2,000자·비밀 4,000자)만큼 낮춰 두세요.
 
-자세한 순서와 문제 해결은 릴리스에 함께 있는 `AC2-1.5.0-guide-ko.txt`를 보세요.
+자세한 순서와 문제 해결은 릴리스에 함께 있는 `AC2-1.6.0-guide-ko.txt`를 보세요.
 
 ## 데이터와 업데이트
 
@@ -120,7 +120,7 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 - 신체 추적은 이야기 안에서 태어난 딸도 어릴 때부터 주기를 계산해요.
 - 일부 화면과 기능은 실제 RisuAI·PocketRisu 화면에서 확인이 덜 됐어요. 모바일 진행 표시 수정도 실제 휴대폰에서는 아직이에요. 플러그인 업데이트 버튼은 다음 판이 나와야 실제로 확인할 수 있어요.
 
-전체 목록은 `AC2-1.5.0-guide-ko.txt`의 "알려진 제한"에 있어요.
+전체 목록은 `AC2-1.6.0-guide-ko.txt`의 "알려진 제한"에 있어요.
 
 ## 소스에서 빌드
 

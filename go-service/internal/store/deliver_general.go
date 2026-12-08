@@ -2,9 +2,13 @@ package store
 
 import (
 	"math"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -41,21 +45,224 @@ var openModes = map[string]bool{"의무": true, "공동 목표": true, "질문·
 // input or latest turn names but the shown turns do not show, the last run
 // of turns it was seen in.
 type sceneAnchors struct {
-	root      func(string) string
+	resolve   func(string, int) string   // stored reference at its record's turn
 	kind      map[string]string          // entity -> person, place, thing, group
 	inside    map[string]map[string]bool // place -> places named inside it (itself too)
 	called    map[string]bool
-	inputs    []string        // entities the input names, in id order
-	entering  map[string]bool // of those, the ones a shown turn's text does not name
+	inputs    []string            // entities the input names, in id order
+	entering  map[string]bool     // at least one shown turn omits the name (input facts)
+	absent    map[string][]string // no shown turn names the entity (general records)
 	roster    map[string]bool
 	here      map[string]bool
 	returning map[string]bool
 	segment   map[string]map[int]bool // returning entity -> scope places of its last run
 	entities  map[string]map[string]bool
 	said      []string // the input and the latest shown turn's text
+	// saidWords exclude person/group names. Input words and rare words of
+	// the latest shown turn can connect a record beyond a person's name.
+	saidWords map[string]bool
+	lex       *lexicon
 }
 
-func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string) sceneAnchors {
+// lexicon is the chat's sparse word statistics, read once per delivery from
+// the records already in memory (no SQL): how many records hold each word,
+// their average length in words, and the words said (the input's, and the
+// latest shown turn's rarer ones; never a person's or group's name).
+type lexicon struct {
+	df     map[string]int
+	docs   int
+	avgLen float64
+	words  map[string]bool
+	dates  bool // date tokens only affect month/year queries
+}
+
+var lexCalendar = regexp.MustCompile(`\b(\d{4})[-/](\d{2})(?:[-/](\d{2}))?\b`)
+
+func dateQueryWord(w string) bool {
+	w = strings.ToLower(w)
+	if len(w) == 4 {
+		if _, err := strconv.Atoi(w); err == nil {
+			return true
+		}
+	}
+	for m := time.January; m <= time.December; m++ {
+		name := strings.ToLower(m.String())
+		if w == name || w == name[:3] || w == strconv.Itoa(int(m))+"월" {
+			return true
+		}
+	}
+	return false
+}
+
+// documentWords adds each calendar token once, including dates stored on
+// the turn rather than in the memory's prose. Month-only dates keep their precision.
+func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.IndexEntry {
+	ws := memory.MemoryWords(m)
+	if !l.dates {
+		return ws
+	}
+	seen := map[string]bool{}
+	for _, w := range ws {
+		seen[w.Value] = true
+	}
+	for _, text := range append(dates, m.Time) {
+		for _, match := range lexCalendar.FindAllStringSubmatch(text, -1) {
+			y, _ := strconv.Atoi(match[1])
+			mo, _ := strconv.Atoi(match[2])
+			d := 1
+			if match[3] != "" {
+				d, _ = strconv.Atoi(match[3])
+			}
+			day := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
+			if day.Year() != y || int(day.Month()) != mo || day.Day() != d {
+				continue
+			}
+			name := strings.ToLower(day.Month().String())
+			for _, w := range []string{match[1], match[1] + "-" + match[2], name, name[:3], strconv.Itoa(mo) + "월"} {
+				if !seen[w] {
+					ws = append(ws, memory.IndexEntry{Field: "date", Value: w})
+					seen[w] = true
+				}
+			}
+		}
+	}
+	return ws
+}
+
+func newLexicon(k memory.Known, input, last string) *lexicon {
+	l := &lexicon{df: map[string]int{}, docs: len(k.Memories), words: map[string]bool{}}
+	var peopleNames []string
+	for _, nm := range k.Names {
+		if nm.Type == "person" || nm.Type == "group" {
+			peopleNames = append(peopleNames, nm.Name)
+		}
+	}
+	count := func() {
+		// Count records, not field occurrences: repeating a word in one
+		// memory must not make it common across the corpus.
+		l.df = map[string]int{}
+		total := 0
+		for _, m := range k.Memories {
+			ws := l.documentWords(m.Memory, m.Date)
+			total += len(ws)
+			seen := map[string]bool{}
+			for _, w := range ws {
+				if !seen[w.Value] {
+					l.df[w.Value]++
+					seen[w.Value] = true
+				}
+			}
+		}
+		if l.docs > 0 {
+			l.avgLen = float64(total) / float64(l.docs)
+		}
+	}
+	count()
+	for i, text := range []string{input, last} {
+		for _, w := range memory.Words(text) {
+			if !slices.ContainsFunc(peopleNames, func(nm string) bool { return nm != "" && (strings.Contains(w, nm) || strings.Contains(nm, w)) }) &&
+				(i == 0 || l.df[w]*10 <= l.docs*3) {
+				if dateQueryWord(w) {
+					w = strings.ToLower(w)
+				}
+				l.words[w] = true
+			}
+		}
+	}
+	for w := range l.words {
+		if dateQueryWord(w) {
+			l.dates = true
+			count()
+			break
+		}
+	}
+	return l
+}
+
+// bm25 is a record's sparse word score against the said words (BM25, k1 1.2,
+// b 0.75): a word few records hold counts more than a common one.
+func (l *lexicon) bm25(m *memory.Memory, dates ...string) float64 {
+	if l == nil || len(l.words) == 0 || l.avgLen == 0 {
+		return 0
+	}
+	const k1, b = 1.2, 0.75
+	ws := l.documentWords(*m, dates...)
+	tf := map[string]int{}
+	for _, w := range ws {
+		if l.words[w.Value] {
+			tf[w.Value]++
+		}
+	}
+	var s float64
+	norm := k1 * (1 - b + b*float64(len(ws))/l.avgLen)
+	words := make([]string, 0, len(tf))
+	for w := range tf {
+		words = append(words, w)
+	}
+	sort.Strings(words)
+	for _, w := range words {
+		f := tf[w]
+		df := float64(l.df[w])
+		idf := math.Log(1 + (float64(l.docs)-df+0.5)/(df+0.5))
+		s += idf * float64(f) * (k1 + 1) / (float64(f) + norm)
+	}
+	return s
+}
+
+// rrfK is reciprocal rank fusion's usual constant.
+const rrfK = 60
+
+// rrfBaseWeight and rrfLexWeight weigh the lane's own order and the sparse
+// word rank. With equal weights a record with no shared word at rank 1
+// (1/61) fell behind one at rank 60 sharing a word (1/120+1/61); the word
+// rank only breaks near ties (rank 60 plus word rank 1 reaches at most
+// 1/120+0.25/61 < 1/61).
+const (
+	rrfBaseWeight = 1.0
+	rrfLexWeight  = 0.25
+)
+
+// rrfFuse sums weight/(rrfK+rank) over the base order and the sparse word
+// rank (base weighted rrfBaseWeight, lexical rrfLexWeight). A ranking is
+// scores, higher first; equal scores share a rank (1, 1, 3).
+func rrfFuse(base, lexical map[string]float64) map[string]float64 {
+	out := map[string]float64{}
+	for _, w := range []struct {
+		r      map[string]float64
+		weight float64
+	}{{base, rrfBaseWeight}, {lexical, rrfLexWeight}} {
+		r := w.r
+		ids := make([]string, 0, len(r))
+		for id := range r {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(x, y int) bool { return r[ids[x]] > r[ids[y]] })
+		rank := 0
+		for i, id := range ids {
+			if i == 0 || r[id] != r[ids[i-1]] {
+				rank = i + 1
+			}
+			out[id] += w.weight / float64(rrfK+rank)
+		}
+	}
+	return out
+}
+
+// lexical gives the records with a positive sparse word score, or nil.
+func (l *lexicon) lexical(cs []candidate) map[string]float64 {
+	var out map[string]float64
+	for _, c := range cs {
+		if s := l.bm25(&c.mem.Memory, c.mem.Date); s > 0 {
+			if out == nil {
+				out = map[string]float64{}
+			}
+			out[c.id] = s
+		}
+	}
+	return out
+}
+
+func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string, lex *lexicon) sceneAnchors {
 	a := sceneAnchors{kind: map[string]string{}, inside: map[string]map[string]bool{}, called: map[string]bool{},
 		roster: map[string]bool{}, here: map[string]bool{}, returning: map[string]bool{},
 		segment: map[string]map[int]bool{}, entities: map[string]map[string]bool{}}
@@ -64,10 +271,7 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 		same[nm.ID] = nm.ID
 		a.kind[nm.ID] = nm.Type
 	}
-	a.root = func(id string) string {
-		if _, ok := same[id]; !ok {
-			return id
-		}
+	root := func(id string) string {
 		r := id
 		for same[r] != r {
 			r = same[r]
@@ -78,14 +282,41 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 		_, x := same[r.Name]
 		_, y := same[r.SameAs]
 		if x && y {
-			same[a.root(r.Name)] = a.root(r.SameAs)
+			same[root(r.Name)] = root(r.SameAs)
 		}
 	}
 	names := map[string][]string{}
-	for _, nm := range k.Names {
+	byName := map[string][]*memory.KnownName{}
+	for i := range k.Names {
+		nm := &k.Names[i]
 		if nm.Name != "" {
-			names[a.root(nm.ID)] = append(names[a.root(nm.ID)], nm.Name)
+			x := root(nm.ID)
+			names[x] = append(names[x], nm.Name)
+			// Alias endpoints hydrated from outside this scope have no registration turn.
+			if nm.Turn > 0 {
+				byName[nm.Name] = append(byName[nm.Name], nm)
+			}
 		}
+	}
+	a.resolve = func(ref string, turn int) string {
+		if _, ok := same[ref]; ok {
+			return root(ref)
+		}
+		match := ""
+		for _, nm := range byName[ref] {
+			if nm.Turn > turn {
+				continue
+			}
+			x := root(nm.ID)
+			if match != "" && match != x {
+				return ref
+			}
+			match = x
+		}
+		if match != "" {
+			return match
+		}
+		return ref
 	}
 	for p := range names {
 		if a.kind[p] != "place" {
@@ -137,6 +368,11 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 		last = memory.TurnText(scope[n-1].Source)
 	}
 	a.said = []string{input, last}
+	if lex == nil {
+		lex = newLexicon(k, input, last)
+	}
+	a.lex = lex
+	a.saidWords = lex.words
 	for x, ns := range names {
 		for _, nm := range ns {
 			if mentions(input, nm) {
@@ -160,21 +396,25 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 	for p := cut; p < n; p++ {
 		texts = append(texts, memory.TurnText(scope[p].Source))
 	}
-	entering := map[string]bool{}
+	a.entering = map[string]bool{}
+	a.absent = map[string][]string{}
 	for _, x := range a.inputs {
+		seen := false
 		for _, text := range texts {
-			named := false
-			for _, nm := range names[x] {
-				named = named || mentions(text, nm)
+			if slices.ContainsFunc(names[x], func(name string) bool { return mentions(text, name) }) {
+				seen = true
+			} else {
+				a.entering[x] = true
 			}
-			if !named {
-				entering[x] = true
+			if seen && a.entering[x] {
 				break
 			}
 		}
+		if !seen {
+			a.absent[x] = names[x]
+		}
 	}
 	sort.Strings(a.inputs)
-	a.entering = entering
 	for x := range appear {
 		if t := a.kind[x]; t != "person" && t != "group" {
 			continue
@@ -196,7 +436,7 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 			latest, a.here = p, map[string]bool{}
 		}
 		for _, w := range m.Roles.Place {
-			a.here[a.root(w)] = true
+			a.here[a.resolve(w, m.Turn)] = true
 		}
 	}
 	for p := range a.inside {
@@ -240,7 +480,7 @@ func (a sceneAnchors) entitiesOf(m *memory.KnownMemory) map[string]bool {
 	e := map[string]bool{}
 	add := func(id string) {
 		if id != "" {
-			e[a.root(id)] = true
+			e[a.resolve(id, m.Turn)] = true
 		}
 	}
 	add(m.About)
@@ -286,7 +526,133 @@ func (a sceneAnchors) reaches(m *memory.KnownMemory, p int) bool {
 			}
 		}
 	}
-	return m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.root(m.About)]
+	return m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)]
+}
+
+// The end of a connection (UP10). A past event a person's name alone
+// reaches (the input, the latest turn or the shown turns name someone it is
+// about, and nothing else of the scene is in it) is not what the scene is
+// doing: a chat's long history of one person filled the lane with that
+// person's unrelated past events. Such an event is delivered only when it
+// still holds (lasting) or something of the scene leads to it (generalOrder:
+// a record of the scene it is linked to, or its similarity to the input).
+// Facts and views are what holds now (a replaced one is never in the lane),
+// open obligations among them, so a name keeps reaching them.
+
+// byNameOnly says whether only a person's name reaches a record at scope
+// place p: no entity other than a person or group the scene names, no last
+// run of an entity named again (the scene it left, which it now continues),
+// no world rule of the latest place, and no word of the input or the latest
+// turn. A person the shown turns show reaches the whole of their past by
+// name; that is what ends here.
+func (a sceneAnchors) byNameOnly(m *memory.KnownMemory, p int) bool {
+	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)] {
+		return false
+	}
+	e := a.entities[m.ID]
+	for x := range e {
+		if t := a.kind[x]; a.called[x] && t != "person" && t != "group" {
+			return false // a thing, place or other entity the scene names
+		}
+	}
+	if m.Kind != "fact" {
+		for x := range a.returning {
+			if a.segment[x][p] && a.holds(e, x) {
+				return false
+			}
+		}
+	}
+	return !a.sharesWords(m)
+}
+
+// sharesWords says whether a record shares a non-person/group word of the
+// input, or a latest-turn word appearing in at most 30% of all memories.
+func (a sceneAnchors) sharesWords(m *memory.KnownMemory) bool {
+	if len(a.saidWords) == 0 {
+		return false
+	}
+	for _, w := range memory.MemoryWords(m.Memory) {
+		if a.saidWords[w.Value] {
+			return true
+		}
+	}
+	return false
+}
+
+// lasting says whether a past event still holds: a value it set that no
+// later record replaced (its result now).
+func lasting(m *memory.KnownMemory, sup map[string]bool) bool {
+	for i := range m.Effects {
+		if !sup[m.ID+"."+strconv.Itoa(i+1)] {
+			return true
+		}
+	}
+	return false
+}
+
+// related lists the records a record is tied to, both ways: by a stored
+// link (causes, condition_of, fulfills, ...), and by its fields (was, basis,
+// the record it was recorded at, the records its effects name).
+func related(k memory.Known) (links, fields map[string][]string) {
+	links, fields = map[string][]string{}, map[string][]string{}
+	tie := func(out map[string][]string, x, y string) {
+		x, y = strings.SplitN(x, ".", 2)[0], strings.SplitN(y, ".", 2)[0]
+		if x != "" && y != "" && x != y {
+			out[x] = append(out[x], y)
+			out[y] = append(out[y], x)
+		}
+	}
+	for _, l := range k.Links {
+		tie(links, l.From, l.To)
+	}
+	for i := range k.Memories {
+		m := &k.Memories[i]
+		for _, w := range m.Was {
+			tie(fields, m.ID, w)
+		}
+		if m.Basis != nil {
+			tie(fields, m.ID, m.Basis.Ref)
+		}
+		tie(fields, m.ID, m.At)
+		for _, e := range m.Effects {
+			tie(fields, m.ID, e.About)
+			for _, w := range e.Was {
+				tie(fields, m.ID, w)
+			}
+		}
+	}
+	return links, fields
+}
+
+// A reference for event priority and contrast comes from these structured
+// fields. Facts can also name the entity in their scope or conditions.
+func (a sceneAnchors) refersToAbsent(m *memory.KnownMemory) bool {
+	if len(a.absent) == 0 {
+		return false
+	}
+	match := func(ref string) bool { return a.absent[a.resolve(ref, m.Turn)] != nil }
+	switch m.Kind {
+	case "event":
+		r := m.Roles
+		return r != nil && (slices.ContainsFunc(r.Actor, match) || slices.ContainsFunc(r.Target, match) ||
+			slices.ContainsFunc(r.Object, match) || slices.ContainsFunc(r.Place, match))
+	case "view":
+		return match(m.Owner) || match(m.About)
+	case "fact":
+		if match(m.About) || slices.ContainsFunc(m.To, match) {
+			return true
+		}
+		if m.Scope != "" || m.Terms != "" {
+			for _, names := range a.absent {
+				for _, name := range names {
+					if mentions(m.Scope, name) || mentions(m.Terms, name) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func generalLane(m *memory.KnownMemory) int {
@@ -322,20 +688,161 @@ type unitSum struct {
 func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
 	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
 	similar func(ids []string) (map[string]float64, []float64, int, error)) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
-	a := newSceneAnchors(k, place, scope, cut, n, input)
+	return generalOrderNear(k, place, scope, cut, n, input, sup, holds, selected, current, secretLine, similar, generalOptions{})
+}
+
+// generalOptions are generalOrder's optional inputs. nearby gives the
+// similarity to the input of records no anchor reached (this chat's records
+// only; none read gives an empty map); nil leaves vector entry off. lex is
+// the delivery's lexicon when already read.
+type generalOptions struct {
+	nearby func(ids []string) map[string]float64
+	lex    *lexicon
+	parent map[string]string // completing facts cannot enter as vector roots
+}
+
+// substantiveBaseline is UP10's comparison: the average similarity to the
+// input of the pool records the scene reaches by more than a name.
+func substantiveBaseline(pool []candidate, baseline map[string]bool, sim map[string]float64) (float64, int) {
+	var total float64
+	var count int
+	for _, c := range pool {
+		if v, ok := sim[c.id]; ok && baseline[c.id] {
+			total += v
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, 0
+	}
+	return total / float64(count), count
+}
+
+// simBar is the similarity an outside record needs to enter.
+// With a substantive baseline it is that average
+// (reached: v >= avg, avg > 0). With none (a cross-language or paraphrased
+// input shares no word with any record) it is the highest similarity among
+// the records the lane keeps, strictly passed (v > maxKept); no kept record
+// read leaves nothing to compare with. A similarity of 0 or less never
+// passes.
+type simBar struct {
+	value  float64
+	strict bool
+	ok     bool
+}
+
+func (b simBar) passes(v float64) bool {
+	if !b.ok || v <= 0 {
+		return false
+	}
+	if b.strict {
+		return v > b.value
+	}
+	return v >= b.value
+}
+
+// upTenBar gives the bar from the substantive baseline or, with none, the
+// kept records' highest similarity (kept: the pool less the ending events).
+func upTenBar(pool []candidate, ending map[string]bool, sim map[string]float64, avg float64, baseCount int) simBar {
+	if baseCount > 0 {
+		return simBar{value: avg, ok: avg > 0}
+	}
+	bar := simBar{strict: true}
+	for _, c := range pool {
+		if v, read := sim[c.id]; read && !ending[c.id] && (!bar.ok || v > bar.value) {
+			bar.value, bar.ok = v, true
+		}
+	}
+	return bar
+}
+
+func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
+	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
+	similar func(ids []string) (map[string]float64, []float64, int, error), opt generalOptions) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
+	a := newSceneAnchors(k, place, scope, cut, n, input, opt.lex)
 	lane := map[string]int{}
 	var pool []candidate
+	// outside: records the lane may hold but no anchor or Select reached
+	// (vector entry's candidates)
+	var outside []candidate
 	for i := range k.Memories {
 		m := &k.Memories[i]
 		p, ok := place[m.Job]
 		if !ok || p >= cut || sup[m.ID] || holds[m.ID] != "" || m.Kind == "link" || m.Kind == "" {
 			continue
 		}
-		if !selected[m.ID] && (m.Kind == "fact" && !current[m.ID] || !a.reaches(m, p)) || secretLine(m) {
+		stale := m.Kind == "fact" && !current[m.ID]
+		if !selected[m.ID] && (stale || !a.reaches(m, p)) {
+			if !stale && opt.parent[m.ID] == "" && opt.nearby != nil && !secretLine(m) {
+				outside = append(outside, candidate{id: m.ID, pos: p, mem: m})
+			}
+			continue
+		}
+		if secretLine(m) {
 			continue
 		}
 		lane[m.ID] = generalLane(m)
 		pool = append(pool, candidate{id: m.ID, pos: p, mem: m})
+	}
+	// UP10, the end of a connection: an event only a name reaches
+	// (byNameOnly) that no longer holds (lasting) is kept only when the scene
+	// leads to it: a stored link to a record the lane keeps, a field tie to a
+	// record of the scene, or a positive similarity to the input. Vector
+	// ranking and scene contrast select among positively similar events.
+	ending := map[string]bool{}
+	scene := map[string]bool{}
+	baseline := map[string]bool{}
+	for _, c := range pool {
+		byName := a.byNameOnly(c.mem, c.pos)
+		if !byName {
+			baseline[c.id] = true
+		}
+		switch {
+		case byName && !selected[c.id] && c.mem.Kind == "event" && !lasting(c.mem, sup):
+			ending[c.id] = true
+		case !byName || selected[c.id] && c.mem.Kind != "fact" || lane[c.id] == laneOpen:
+			// what the scene reaches by more than a name (Select finds an
+			// event or view by the open scene, rare words or links; a fact
+			// by a name), or an open obligation. A record a name alone
+			// reaches is held for itself and leads to nothing further.
+			scene[c.id] = true
+		}
+	}
+	if len(ending) > 0 {
+		// a stored link to a record the lane holds (the cause of a current
+		// fact, the condition of an open promise) or a field tie to a record
+		// of the scene; a tie to another ending event leads nowhere
+		held := map[string]bool{}
+		for _, c := range pool {
+			held[c.id] = true
+		}
+		links, fields := related(k)
+		var tied []string
+		for id := range ending {
+			if slices.ContainsFunc(links[id], func(x string) bool { return held[x] && !ending[x] }) ||
+				slices.ContainsFunc(fields[id], func(x string) bool { return scene[x] }) {
+				tied = append(tied, id)
+			}
+		}
+		for _, id := range tied {
+			delete(ending, id)
+		}
+	}
+	keep := func(sim map[string]float64) {
+		if len(ending) == 0 {
+			return
+		}
+		// Preserve positive multi-hop matches even below the scene average.
+		// Without vectors, name-only past events still end here.
+		for id := range ending {
+			if len(sim) > 0 && sim[id] > 0 {
+				delete(ending, id)
+			}
+		}
+		pool = slices.DeleteFunc(pool, func(c candidate) bool { return ending[c.id] })
+		for id := range ending {
+			delete(lane, id)
+		}
 	}
 	if len(pool) == 0 {
 		return nil, lane, nil, nil, unitSum{}, a, nil
@@ -348,10 +855,77 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 	if err != nil {
 		return nil, nil, nil, nil, unitSum{}, a, err
 	}
+	before := len(pool)
+	avg, baseCount := substantiveBaseline(pool, baseline, sim)
+	bar := upTenBar(pool, ending, sim, avg, baseCount)
+	keep(sim)
+	// Vector entry: a record no anchor or Select reached that passes the
+	// baseline bar (read before any entry so an
+	// entered record never moves it) joins the lane. An event UP10 ended
+	// stays ended.
+	entered := map[string]bool{}
+	var near map[string]float64
+	if opt.nearby != nil && bar.ok && len(outside) > 0 {
+		ids := make([]string, 0, len(outside))
+		for _, c := range outside {
+			ids = append(ids, c.id)
+		}
+		near = opt.nearby(ids)
+		for _, c := range outside {
+			if v, ok := near[c.id]; ok && bar.passes(v) {
+				entered[c.id] = true
+				lane[c.id] = generalLane(c.mem)
+				pool = append(pool, c)
+			}
+		}
+	}
+	if len(pool) != before || len(entered) > 0 {
+		if len(pool) == 0 {
+			return nil, lane, nil, nil, unitSum{}, a, nil
+		}
+		ids = ids[:0]
+		for _, c := range pool {
+			if !entered[c.id] {
+				ids = append(ids, c.id)
+			}
+		}
+		// the delivered order's center sums the kept records only; an
+		// entered record never moves it (it would pull the center toward
+		// itself and push the records the scene reached to contrast <= 0).
+		// Its similarity is the one nearby read.
+		if count > 0 {
+			if sim, sum, count, err = similar(ids); err != nil {
+				return nil, nil, nil, nil, unitSum{}, a, err
+			}
+		}
+		for id := range entered {
+			if sim == nil {
+				sim = map[string]float64{}
+			}
+			sim[id] = near[id]
+		}
+	}
 	value := func(c candidate) float64 {
 		return 0.6*score(sim, c.id) + 0.15*math.Max(0.2, math.Pow(0.5, float64(n-1-c.pos)/32))
 	}
 	sort.SliceStable(pool, func(x, y int) bool { return value(pool[x]) > value(pool[y]) })
+	// the value rank fused (RRF) with the sparse word rank of the records
+	// sharing a said word; without input similarities recency stays intact.
+	if lexical := a.lex.lexical(pool); len(sim) > 0 && lexical != nil {
+		// Transition matches have their own bundle-aware priority after
+		// contrast. Sparse fusion must not move them before that decision.
+		for _, c := range pool {
+			if a.mentionsTransition(c.mem, input) {
+				delete(lexical, c.id)
+			}
+		}
+		values := make(map[string]float64, len(pool))
+		for _, c := range pool {
+			values[c.id] = value(c)
+		}
+		fused := rrfFuse(values, lexical)
+		sort.SliceStable(pool, func(x, y int) bool { return fused[pool[x].id] > fused[pool[y].id] })
+	}
 	// one fact per entity the input names: an entering entity's first, then
 	// in the pool's order
 	type pick struct {
@@ -366,9 +940,9 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 			if c.mem.Kind != "fact" || taken[c.id] {
 				continue
 			}
-			subject := map[string]bool{a.root(c.mem.About): true}
+			subject := map[string]bool{a.resolve(c.mem.About, c.mem.Turn): true}
 			for _, w := range c.mem.To {
-				subject[a.root(w)] = true
+				subject[a.resolve(w, c.mem.Turn)] = true
 			}
 			if a.holds(subject, x) {
 				picks = append(picks, pick{a.entering[x], i, c})
@@ -386,6 +960,9 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 	why := map[string]string{}
 	for _, c := range pool {
 		why[c.id] = a.why(c.mem, c.pos, selected[c.id])
+		if entered[c.id] {
+			why[c.id] = WhyNear
+		}
 	}
 	var order []candidate
 	for _, p := range picks {
@@ -393,10 +970,19 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 		order = append(order, p.c)
 	}
 	byLane := map[int][]candidate{}
+	first := map[int][]candidate{}
 	for _, c := range pool {
 		if !taken[c.id] {
-			byLane[lane[c.id]] = append(byLane[lane[c.id]], c)
+			l := lane[c.id]
+			if cut < n && a.refersToAbsent(c.mem) {
+				first[l] = append(first[l], c)
+			} else {
+				byLane[l] = append(byLane[l], c)
+			}
 		}
+	}
+	for l, cs := range first {
+		byLane[l] = append(cs, byLane[l]...)
 	}
 	next := map[int]int{}
 	for more := true; more; {
@@ -410,6 +996,74 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 		}
 	}
 	return order, lane, why, sim, unitSum{sum, count}, a, nil
+}
+
+// orderEventTransitions keeps the original positions of pins, input facts,
+// other kinds and bundles containing a contrast removal. Within the remaining
+// event positions of each size, move matching events with all their followers,
+// preserving the old order within each side of the partition.
+func (a sceneAnchors) orderEventTransitions(order []candidate, startsBySize map[int][]int, input string) {
+	for size, starts := range startsBySize {
+		if len(starts) < 2 {
+			continue
+		}
+		var preferred, ordinary []int
+		for _, start := range starts {
+			if a.mentionsTransition(order[start].mem, input) {
+				preferred = append(preferred, start)
+			} else {
+				ordinary = append(ordinary, start)
+			}
+		}
+		if len(preferred) == 0 || len(ordinary) == 0 || preferred[len(preferred)-1] < ordinary[0] {
+			continue
+		}
+		ranked := make([]candidate, 0, len(starts)*size)
+		for _, start := range append(preferred, ordinary...) {
+			ranked = append(ranked, order[start:start+size]...)
+		}
+		for _, start := range starts {
+			copy(order[start:start+size], ranked[:size])
+			ranked = ranked[size:]
+		}
+	}
+}
+
+func (a sceneAnchors) mentionsTransition(m *memory.KnownMemory, input string) bool {
+	for _, effect := range m.Effects {
+		owner := a.resolve(effect.About, m.Turn)
+		if effect.Slot != "" && (a.here[owner] || slices.Contains(a.inputs, owner)) && mentions(input, effect.Slot) {
+			return true
+		}
+		if strings.TrimSpace(effect.Before) != "" {
+			before := effectValueNames(effect.Before)
+			for _, name := range effectValueNames(effect.Value) {
+				if !slices.Contains(before, name) && mentions(input, name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// A comma-separated value may give a name's level in parentheses. A level
+// change doesn't introduce a name, and a number alone isn't a name.
+func effectValueNames(value string) []string {
+	var names []string
+	for part := range strings.SplitSeq(value, ",") {
+		part = strings.TrimSpace(part)
+		if stem, tail, ok := strings.Cut(part, "("); ok && strings.HasSuffix(tail, ")") {
+			level := strings.TrimSpace(strings.TrimSuffix(tail, ")"))
+			if level != "" && strings.IndexFunc(level, func(r rune) bool { return !unicode.IsDigit(r) }) < 0 {
+				part = strings.TrimSpace(stem)
+			}
+		}
+		if strings.IndexFunc(part, unicode.IsLetter) >= 0 {
+			names = append(names, part)
+		}
+	}
+	return names
 }
 
 // aliasLines are the stored name relations (an alias, a true name) whose
@@ -465,6 +1119,7 @@ const (
 	WhyHere      = "here"       // a world rule of the latest shown place
 	WhyRoster    = "roster"     // about a person seen in the shown turns
 	WhySelected  = "selected"   // found by Select (words, the open scene, links)
+	WhyNear      = "near"       // no anchor reached it; as close to the input as the scene's substantive records
 	WhyWithEvent = "with_event" // a current fact recorded at a general event, right after it
 	WhySecret    = "secret"     // the secret lane's single rank
 )
@@ -483,7 +1138,7 @@ func (a sceneAnchors) why(m *memory.KnownMemory, p int, selected bool) string {
 			}
 		}
 	}
-	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.root(m.About)] {
+	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)] {
 		return WhyHere
 	}
 	for x := range e {

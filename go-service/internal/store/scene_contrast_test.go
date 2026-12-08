@@ -149,6 +149,9 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 			for _, who := range m.HideFrom {
 				r.rows = append(r.rows, []driver.Value{int64(1), fmt.Sprintf("M%d", i+1), "hide_from", who, "", "", "", "", "", ""})
 			}
+			for _, k := range m.Knows {
+				r.rows = append(r.rows, []driver.Value{int64(1), fmt.Sprintf("M%d", i+1), "knows", k.Who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q})
+			}
 		}
 	case strings.Contains(q, " FROM scene_marks "):
 		if len(f.memories) > 0 && f.memories[0].Scene != "" {
@@ -218,6 +221,15 @@ func syntheticScope() []memory.ScopedTurn {
 }
 func syntheticRequest() DeliveryRequest {
 	return DeliveryRequest{Input: "대상", Model: "synthetic", Query: []float32{1, 0}, Payload: []TextPrint{{Role: "user"}}, Chars: 2000, Secret: 4000}
+}
+
+// The named subject is visible, so its general records undergo ordinary contrast.
+func shownSubjectRequest() ([]memory.ScopedTurn, DeliveryRequest) {
+	req := syntheticRequest()
+	shown := memory.Source{Session: "synthetic", Turn: 2, Members: []memory.SourceMember{{Data: req.Input + " arrives"}},
+		Responses: []memory.SourceResponse{{Data: "the door opens"}}}
+	req.Payload = printsOf(shown)
+	return append(syntheticScope(), memory.ScopedTurn{Confirmed: true, Source: shown}), req
 }
 
 func TestContrastNoVectorDeliveryIsBaseline(t *testing.T) {
@@ -302,7 +314,7 @@ func TestContrastOversizedRetainedRowContinues(t *testing.T) {
 	}
 	f := &contrastFixture{memories: mems, vectors: map[int64][]float32{1: {0, 1}, 2: {1, 0}, 3: {1, 0}, 4: {0, 1}}}
 	db := fixtureDB(t, f)
-	req := syntheticRequest()
+	scope, req := shownSubjectRequest()
 	// Derive both ceilings from the exact production rendering, not a
 	// fitted budget constant: the general lane from the defining fact and
 	// the final fact, the secret lane from the referring view as the
@@ -315,7 +327,7 @@ func TestContrastOversizedRetainedRowContinues(t *testing.T) {
 	req.Chars = charge(first, `based on B1 "`+mems[3].Body+`"`) + charge(fact, "")
 	baselineReq := req
 	baselineReq.Query = nil
-	wide, err := db.Deliver(syntheticScope(), baselineReq)
+	wide, err := db.Deliver(scope, baselineReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +337,7 @@ func TestContrastOversizedRetainedRowContinues(t *testing.T) {
 		}
 	}
 	baselineReq.Secret = req.Secret
-	baseline, err := db.Deliver(syntheticScope(), baselineReq)
+	baseline, err := db.Deliver(scope, baselineReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +346,7 @@ func TestContrastOversizedRetainedRowContinues(t *testing.T) {
 			t.Fatalf("baseline did not exercise rerender: %+v", baseline)
 		}
 	}
-	got, err := db.Deliver(syntheticScope(), req)
+	got, err := db.Deliver(scope, req)
 	if err != nil {
 		t.Fatal(err)
 	}

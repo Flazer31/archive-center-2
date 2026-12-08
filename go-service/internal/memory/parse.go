@@ -20,6 +20,53 @@ import (
 // a whole, or the response is cut off, it keeps the complete items and
 // notes what was lost. It never fills in missing content.
 func Parse(raw string) (Output, []string) {
+	out, notes := parseResponse(raw)
+	out.StoryDate = CleanDate(out.StoryDate)
+	for i := range out.Memories {
+		m := &out.Memories[i]
+		m.Time = CleanDate(m.Time)
+		if m.Kind != "" {
+			norm, ok := NormalizeMemoryKind(m.Kind)
+			if !ok {
+				notes = append(notes, fmt.Sprintf("memories: invalid kind %q was cleared", m.Kind))
+			}
+			m.Kind = norm
+		}
+	}
+	for i := range out.Scenes {
+		sc := &out.Scenes[i]
+		if sc.Change != "" {
+			norm, ok := NormalizeSceneChange(sc.Change)
+			if !ok {
+				notes = append(notes, fmt.Sprintf("scenes: invalid change %q was cleared", sc.Change))
+			}
+			sc.Change = norm
+		}
+	}
+	return out, notes
+}
+
+// NormalizeMemoryKind accepts only the memory kinds in the generation contract.
+func NormalizeMemoryKind(raw string) (string, bool) {
+	switch norm := strings.ToLower(strings.TrimSpace(raw)); norm {
+	case "event", "fact", "view":
+		return norm, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeSceneChange accepts only the scene changes in the generation contract.
+func NormalizeSceneChange(raw string) (string, bool) {
+	switch norm := strings.ToLower(strings.TrimSpace(raw)); norm {
+	case "open", "continue", "close":
+		return norm, true
+	default:
+		return "", false
+	}
+}
+
+func parseResponse(raw string) (Output, []string) {
 	var notes []string
 	var obj []byte
 	end := 0         // where the last complete response object ended

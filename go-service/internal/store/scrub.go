@@ -22,7 +22,13 @@ import (
 // 1.4, user "앞으로 생기는 것만 지우기"). A text another chat still uses (a
 // branch reading this chat's turn, a chat holding the same row, an
 // attached past) is left in the jobs: they read it.
-func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string) error {
+//
+// With queue set (the backend: SetAsyncObservationScrub) the observations
+// are not searched here: each text is queued (pending_observation_scrubs)
+// in the same transaction and ProcessPendingObservationScrubs clears it in
+// small steps, so a save never waits on scanning every observation. The job
+// sources, which memory generation reads, are still cleared here.
+func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string, queue bool) error {
 	if len(dropped) == 0 {
 		return nil
 	}
@@ -58,7 +64,11 @@ func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string)
 	// such chats: only its job sources are cleared
 	chat, ok := strings.CutPrefix(s.Key, "chat:")
 	for t, turns := range gone {
-		if ok {
+		if ok && queue {
+			if err := enqueueObservationScrub(tx, chat, t, held); err != nil {
+				return err
+			}
+		} else if ok {
 			if err := scrubObservations(tx, chat, t, held); err != nil {
 				return err
 			}
@@ -152,57 +162,80 @@ func scrubObservations(tx *sql.Tx, chat, text string, current map[string]bool) e
 		}
 	}
 	for _, f := range bare {
-		var ev map[string]json.RawMessage
-		if json.Unmarshal([]byte(f.body), &ev) != nil {
-			continue
-		}
-		out, did, err := dropText(ev["content"], text, current)
+		b, did, err := scrubBareEvent(f.body, text, current)
 		if err != nil {
 			return err
 		}
 		if !did {
 			continue
 		}
-		ev["content"] = out
-		b, err := json.Marshal(ev)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE raw_observations SET event=? WHERE id=?`, string(b), f.id); err != nil {
+		if _, err := tx.Exec(`UPDATE raw_observations SET event=? WHERE id=?`, b, f.id); err != nil {
 			return err
 		}
 	}
 	for _, f := range all {
-		var ev map[string]json.RawMessage
-		if json.Unmarshal([]byte(f.body), &ev) != nil {
-			continue
-		}
-		changed := false
-		for _, part := range []string{"stored_chat", "event_chat", "reread_chat"} {
-			raw, ok := ev[part]
-			if !ok {
-				continue
-			}
-			out, did, err := scrubChat(raw, chat, text, current)
-			if err != nil {
-				return err
-			}
-			if did {
-				ev[part], changed = out, true
-			}
-		}
-		if !changed {
-			continue
-		}
-		b, err := json.Marshal(ev)
+		b, did, err := scrubChatEvent(f.body, chat, text, current)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE raw_observations SET event=? WHERE id=?`, string(b), f.id); err != nil {
+		if !did {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE raw_observations SET event=? WHERE id=?`, b, f.id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// scrubBareEvent clears the dropped body from the text field of an
+// observation without chat (input, afterRequest); it says whether it did.
+func scrubBareEvent(body, text string, current map[string]bool) (string, bool, error) {
+	var ev map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &ev) != nil {
+		return body, false, nil
+	}
+	out, did, err := dropText(ev["content"], text, current)
+	if err != nil || !did {
+		return body, false, err
+	}
+	ev["content"] = out
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return body, false, err
+	}
+	return string(b), true, nil
+}
+
+// scrubChatEvent clears the dropped body from the chat's own parts of an
+// observation (stored, event and re-read chat); it says whether it did.
+func scrubChatEvent(body, chat, text string, current map[string]bool) (string, bool, error) {
+	var ev map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &ev) != nil {
+		return body, false, nil
+	}
+	changed := false
+	for _, part := range []string{"stored_chat", "event_chat", "reread_chat"} {
+		raw, ok := ev[part]
+		if !ok {
+			continue
+		}
+		out, did, err := scrubChat(raw, chat, text, current)
+		if err != nil {
+			return body, false, err
+		}
+		if did {
+			ev[part], changed = out, true
+		}
+	}
+	if !changed {
+		return body, false, nil
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return body, false, err
+	}
+	return string(b), true, nil
 }
 
 // dropText removes the text of one stored text field when it holds the
@@ -545,7 +578,7 @@ func scrubJobIndex(tx *sql.Tx, job int64, kept func(string) bool) error {
 			}
 		}
 	}
-	return nil
+	return scrubMarks16(tx, job, kept)
 }
 
 // dropQuotes empties every "q" in a stored item that kept does not keep,

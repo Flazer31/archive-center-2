@@ -27,6 +27,7 @@ func (w *Worker) Forget(session string, sourceKeys []string) {
 	delete(w.gaveUp, session)
 	for _, key := range sourceKeys {
 		delete(w.held, key)
+		delete(w.storeFails, key)
 	}
 	keep := func(in []string) []string {
 		out := in[:0]

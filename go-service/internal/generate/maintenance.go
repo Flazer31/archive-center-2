@@ -49,6 +49,7 @@ func (w *Worker) Clear() {
 	w.done, w.failed, w.indexFailed = 0, 0, 0
 	w.backlog = map[string]bool{}
 	w.held = map[string]map[int64]*Answer{}
+	w.storeFails = map[string]int{}
 	w.retryAt = map[string]time.Time{}
 	w.last = map[string]notice{}
 	w.gaveUp = map[string]map[string]bool{}

@@ -190,7 +190,7 @@ func writeMemoryMirrors(tx *sql.Tx, session string, job, id int64, m memory.Memo
 		}
 	}
 	for i, e := range m.Effects {
-		if _, err = tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, e.Delta, jsonList(e.Was), e.Status); err != nil {
+		if _, err = tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
 			return err
 		}
 	}

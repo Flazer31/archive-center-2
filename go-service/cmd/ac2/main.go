@@ -66,6 +66,7 @@ func runBackend() int {
 	// memory vectors (Voyage AI; key from the VOYAGE_API_KEY environment variable); empty = off
 	embedModel := flag.String("embed-model", "voyage-context-4", "Voyage model for memory vectors: voyage-context-4 (a turn's memories embedded with the turn as context) or another, e.g. voyage-4-large; empty = no vectors")
 	managed := flag.Bool("managed", false, "start the package's own MariaDB and backend together")
+	flag.StringVar(&mariadbBufferPoolFlag, "mariadb-buffer-pool", "", "with -managed: MariaDB innodb-buffer-pool-size, e.g. 256M or 1G; empty = AC2_MARIADB_BUFFER_POOL, install.json, else by RAM")
 	updateRepo := flag.String("update-repo", updateRepoDefault(os.Getenv("AC2_UPDATE_GITHUB_REPO")), "update repository owner/name; off = do not look for updates")
 	updateAPI := flag.String("update-api", os.Getenv("AC2_UPDATE_API_BASE"), "GitHub Releases API base URL")
 	updateAware := flag.Bool("update-managed", false, "internal: update-aware package launcher")
@@ -131,6 +132,12 @@ func runBackend() int {
 	if db != nil {
 		defer db.Close()
 		log.Print("[4/5] DB 초기화·계정·스키마 준비 완료.")
+		// a dropped reply's raw observations are cleared and old ones deleted
+		// in the background, a few at a time, until the backend stops (#1)
+		db.SetAsyncObservationScrub(true)
+		upkeep, stopUpkeep := context.WithCancel(context.Background())
+		defer stopUpkeep()
+		go rawUpkeep(upkeep, db)
 		server = observe.NewServer(store.RawSink{DB: db})
 		pipe := pipeline.New(db)
 		server.After = pipe

@@ -80,7 +80,7 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 			return fmt.Errorf("prune: %w", err)
 		}
 	}
-	if err := scrubDropped(tx, s, pruned.Texts); err != nil {
+	if err := scrubDropped(tx, s, pruned.Texts, d.asyncObservationScrub); err != nil {
 		return fmt.Errorf("prune: %w", err)
 	}
 	if s.BranchOf[0] != "" {
@@ -175,6 +175,11 @@ func (d *DB) LoadSession(key string) (*lifecycle.Session, bool, error) {
 		return nil, false, err
 	}
 	defer tx.Rollback()
+	return loadSessionOn(tx, key)
+}
+
+func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
+	var err error
 	turns := []*lifecycle.Turn{}
 	byID := map[int]*lifecycle.Turn{}
 	err = eachOn(tx, `SELECT turn_id, greeting, confirmed, inactive, off, dates FROM logical_turns WHERE session_key=? ORDER BY greeting DESC, turn_id`,

@@ -173,3 +173,11 @@ func TestMalformedEffectKeepsItsPlace(t *testing.T) {
 		}
 	}
 }
+
+// gemma-style answers: the response object alone inside a ```json fence.
+func TestParseReadsAFencedObject(t *testing.T) {
+	out, notes := Parse("```json\n{\"memories\":[{\"id\":\"m1\",\"kind\":\"fact\",\"body\":\"가\"}]}\n```\n")
+	if len(notes) != 0 || len(out.Memories) != 1 || out.Memories[0].Body != "가" {
+		t.Fatalf("out %+v notes %v", out, notes)
+	}
+}

@@ -341,7 +341,7 @@ var shownDate = regexp.MustCompile(`^(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T
 // alone). Text that is no date ("Day 3") stays as it is.
 func DateShown(text string) string {
 	if text == "" || !strings.Contains(text, " = ") {
-		return text
+		return CleanDate(text)
 	}
 	type pair struct{ name, date string }
 	var pairs []pair
@@ -349,6 +349,10 @@ func DateShown(text string) string {
 	for _, part := range strings.Split(text, "; ") {
 		name, value, ok := strings.Cut(part, " = ")
 		if !ok {
+			return text
+		}
+		value = CleanDate(value)
+		if _, ok := ReadDate(value); !ok {
 			return text
 		}
 		date := value

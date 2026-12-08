@@ -45,7 +45,7 @@ func normal(m []string) (string, bool) {
 // as written, a Korean one is written as numbers (year/mm/dd) so every
 // reader of stored dates reads it. false when the value is no date.
 func ReadDate(v string) (string, bool) {
-	v = strings.TrimSpace(v)
+	v = CleanDate(v)
 	if wholeNumericDate.MatchString(v) {
 		return v, true
 	}
@@ -66,10 +66,111 @@ func KoreanDates(text string) []string {
 	return out
 }
 
+// DaysAgo writes how long before the scene's day a record's day is, for a
+// delivered line: "오늘" the same day, "N일 전" an earlier one. "" for a later
+// day (a branch or a date set back) or a missing one: nothing is guessed.
+func DaysAgo(today, day time.Time) string {
+	if today.IsZero() || day.IsZero() {
+		return ""
+	}
+	// whole days by Unix seconds: a Duration saturates past ~292 years
+	n := int((today.Unix() - day.Unix()) / 86400)
+	switch {
+	case n == 0:
+		return "오늘"
+	case n > 0:
+		return strconv.Itoa(n) + "일 전"
+	}
+	return ""
+}
+
+// maxRelativeDays bounds a counted relative time ("N일 전"): a larger count
+// is left as written.
+const maxRelativeDays = 3660
+
+var (
+	relativeFixed = map[string]int{
+		"yesterday": -1, "last night": -1, "the day before yesterday": -2,
+		"tomorrow": 1, "the day after tomorrow": 2,
+		"어제": -1, "어젯밤": -1, "어제 밤": -1, "어제 저녁": -1, "어제 아침": -1,
+		"그저께": -2, "그제": -2, "내일": 1, "모레": 2,
+		"하루 전": -1, "이틀 전": -2, "사흘 전": -3, "나흘 전": -4,
+		"일주일 전": -7, "a week ago": -7, "a day ago": -1,
+	}
+	relativeCount = regexp.MustCompile(`^(\d{1,4})\s*(?:(일|주)\s*(전|후)|(days?|weeks?)\s+ago)$`)
+	relativeIn    = regexp.MustCompile(`^in\s+(\d{1,4})\s+(days?|weeks?)$`)
+	// The location preserves month precision through RelativeDay's time.Time
+	// result and DayText, without inventing a day in the delivered text.
+	relativeMonth    = time.FixedZone("relative-month", 0)
+	previousWeekdays = map[string]time.Weekday{
+		"last monday": time.Monday, "지난 월요일": time.Monday,
+		"last tuesday": time.Tuesday, "지난 화요일": time.Tuesday,
+		"last wednesday": time.Wednesday, "지난 수요일": time.Wednesday,
+		"last thursday": time.Thursday, "지난 목요일": time.Thursday,
+		"last friday": time.Friday, "지난 금요일": time.Friday,
+		"last saturday": time.Saturday, "지난 토요일": time.Saturday,
+		"last sunday": time.Sunday, "지난 일요일": time.Sunday,
+	}
+)
+
+// RelativeDay reads a record's time that is only a plain relative day
+// ("yesterday", "어제", "3일 전", "last Friday") against its turn's day.
+// A previous weekday is strictly 1..7 days earlier. "last month"/"지난달"
+// returns the previous calendar month with month precision for DayText.
+// Ambiguous times ("last week", "며칠 전", "recently") give false.
+func RelativeDay(text string, base time.Time) (time.Time, bool) {
+	if base.IsZero() {
+		return time.Time{}, false
+	}
+	v := strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), ".!,")))
+	v = strings.Join(strings.Fields(v), " ")
+	if v == "last month" || v == "지난달" {
+		return time.Date(base.Year(), base.Month()-1, 1, 0, 0, 0, 0, relativeMonth), true
+	}
+	if weekday, ok := previousWeekdays[v]; ok {
+		days := (int(base.Weekday()-weekday) + 7) % 7
+		if days == 0 {
+			days = 7
+		}
+		return base.AddDate(0, 0, -days), true
+	}
+	if d, ok := relativeFixed[v]; ok {
+		return base.AddDate(0, 0, d), true
+	}
+	n, unit, sign := 0, "", -1
+	if m := relativeCount.FindStringSubmatch(v); m != nil {
+		n, _ = strconv.Atoi(m[1])
+		unit = m[2] + m[4]
+		if m[3] == "후" {
+			sign = 1
+		}
+	} else if m := relativeIn.FindStringSubmatch(v); m != nil {
+		n, _ = strconv.Atoi(m[1])
+		unit, sign = m[2], 1
+	} else {
+		return time.Time{}, false
+	}
+	if unit == "주" || strings.HasPrefix(unit, "week") {
+		n *= 7
+	}
+	if n == 0 || n > maxRelativeDays {
+		return time.Time{}, false
+	}
+	return base.AddDate(0, 0, sign*n), true
+}
+
+// DayText writes year/mm/dd, or year/mm for a month-only relative date.
+func DayText(t time.Time) string {
+	if t.Location() == relativeMonth {
+		return fmt.Sprintf("%d/%02d", t.Year(), int(t.Month()))
+	}
+	return fmt.Sprintf("%d/%02d/%02d", t.Year(), int(t.Month()), t.Day())
+}
+
 // StoryDateOf reads the date the critic wrote for a turn ("story_date"):
 // one that names a day that exists, written as year/mm/dd; "" otherwise.
 func StoryDateOf(v string) string {
-	v = strings.TrimSpace(v)
+	v = CleanDate(v)
 	m := wholeNumericDate.FindStringSubmatch(v)
 	if m == nil {
 		m = wholeKoreanDate.FindStringSubmatch(v)
@@ -83,3 +184,29 @@ func StoryDateOf(v string) string {
 	}
 	return d
 }
+
+// CleanDate strips accidental field labels only from a whole calendar date.
+// Prose, relative times and conflicting date variables remain unchanged.
+func CleanDate(v string) string {
+	v = strings.TrimSpace(v)
+	rest := v
+	for {
+		m := dateFieldPrefix.FindStringIndex(rest)
+		if m == nil {
+			break
+		}
+		rest = strings.TrimSpace(rest[m[1]:])
+	}
+	m := wholeNumericDate.FindStringSubmatch(rest)
+	if m == nil {
+		m = wholeKoreanDate.FindStringSubmatch(rest)
+	}
+	if m != nil {
+		if _, ok := normal(m); ok {
+			return rest
+		}
+	}
+	return v
+}
+
+var dateFieldPrefix = regexp.MustCompile(`(?i)^(?:body|date|story_date|time|when)\s*[:=]\s*`)

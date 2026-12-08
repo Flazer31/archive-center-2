@@ -421,6 +421,11 @@ func TestMaintenanceResetAndFreshObservation(t *testing.T) {
 		if table == "settings" {
 			continue
 		}
+		// ac2_schema is persistent schema metadata (version and migration
+		// completion), like settings; it is not chat data.
+		if table == "ac2_schema" {
+			continue
+		}
 		var n int
 		if err := raw.QueryRow("SELECT COUNT(*) FROM `" + table + "`").Scan(&n); err != nil || n != 0 {
 			t.Fatalf("reset table %s rows=%d err=%v", table, n, err)

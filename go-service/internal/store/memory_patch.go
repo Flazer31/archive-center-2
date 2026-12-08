@@ -252,6 +252,9 @@ func (d *DB) editMemoryPatch(chat, id string, body *string, imp *float64, patch 
 		return false, err
 	}
 	changed := memory.DocText(memory.KnownMemory{Memory: before}, names) != memory.DocText(memory.KnownMemory{Memory: m}, names)
+	if err := markMemory(tx, chat, n, before, "edited", true); err != nil {
+		return false, err
+	}
 	if err := writeMemoryMirrors(tx, chat, job, n, m); err != nil {
 		return false, err
 	}

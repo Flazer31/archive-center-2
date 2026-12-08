@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.5.0
+//@display-name Archive Center 2 1.6.0
 //@api 3.0
-//@version 1.5.0
+//@version 1.6.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.5.0";
+  const PLUGIN_VERSION = "1.6.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -871,7 +871,8 @@
   function errText(res) {
     if (res.json && res.json.code === "database_not_ready") return String(res.json.message || "");
     if (res.code && ERR_TEXT[res.code]) return ERR_TEXT[res.code];
-    if (res.kind === "connect_failed" || res.kind === "timeout") return "백엔드에 연결할 수 없어요. 주소와 백엔드가 켜져 있는지 확인해 주세요.";
+    if (res.kind === "timeout") return "백엔드 응답 시간이 초과됐어요. DB 작업이 오래 걸리고 있을 수 있으니 잠시 후 다시 시도해 주세요.";
+    if (res.kind === "connect_failed") return "백엔드에 연결할 수 없어요. 주소와 백엔드가 켜져 있는지 확인해 주세요.";
     // a code without a text of its own is shown with what the backend said
     // (errors are not hidden; only credential values are masked)
     const more = res.detail || (res.json && (res.json.detail || res.json.message)) || "";
@@ -1261,7 +1262,15 @@
 
   // Critic (memory generation) and embedding connections. The choices, what
   // each provider needs, and the checks come from the backend's view.
-  const REASONING_TEXT = { "": "기본", off: "끔", low: "낮음", medium: "보통", high: "높음", max: "최대" };
+  const REASONING_TEXT = { "": "기본", off: "끔", on: "켬", low: "낮음", medium: "보통", high: "높음", max: "최대" };
+  function drawReasoning(select, model, provider, chosen) {
+    const gemma4 = /gemma[-_]?4/i.test(model);
+    const choices = gemma4 ? ["", "off", "on"] : [""].concat(provider.reasoning || []);
+    if (gemma4 && ["low", "medium", "high"].includes(chosen)) chosen = "on";
+    select.replaceChildren(...choices.map((r) => el("option", { value: r }, REASONING_TEXT[r] || r)));
+    select.value = choices.includes(chosen) ? chosen : "";
+    return select.value;
+  }
   function u5Error(res) {
     return ({ bad_extra_headers_json: "Extra Headers는 JSON 객체로 넣어 주세요.", bad_extra_body_json: "Extra Body는 JSON 객체로 넣어 주세요." })[res.code] || errText(res);
   }
@@ -1319,6 +1328,7 @@
     const pick = choose("ac2-cprov", "평론가 제공자", providers, "사용 안 함", provider, (id) => {
       provider = id;
       keyIn.value = ""; keyJson.value = ""; // a key typed for another provider never goes to this one
+      chosenReasoning = view.critic.provider === provider ? view.critic.reasoning || "" : "";
       draw();
     });
     const model = el("input", { id: "ac2-model", value: view.critic.model || "", autocomplete: "off", "aria-label": "모델" });
@@ -1358,6 +1368,7 @@
           field("ac2-timeout", "응답 대기 시간(초)", timeout, el("div", { class: "ac2-help" }, "비우면 600초(10분)")), field("ac2-temperature", "Temperature", temperature), field("ac2-max-tokens", "Max Tokens", maxTokens),
           tierField, cacheField),
         field("ac2-extra-headers", "Extra Headers (JSON)", headers), field("ac2-extra-body", "Extra Body (JSON)", extra)));
+    let chosenReasoning = view.critic.reasoning || "";
     const draw = () => {
       const p = info();
       fields.hidden = keyField.hidden = !p;
@@ -1372,13 +1383,11 @@
         : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
       keyIn.hidden = keyLabel.hidden = provider === "vertex";
       keyJson.hidden = keyJsonLabel.hidden = provider !== "vertex";
-      const cur = view.critic.provider === provider ? view.critic.reasoning || "" : "";
-      reasoning.replaceChildren(...[""].concat(p.reasoning || []).map((r) => {
-        const o = el("option", { value: r }, REASONING_TEXT[r] || r);
-        if (r === cur) o.selected = true;
-        return o;
-      }));
+      chosenReasoning = drawReasoning(reasoning, model.value, p, chosenReasoning);
     };
+    reasoning.addEventListener("change", () => { chosenReasoning = reasoning.value; });
+    model.addEventListener("input", draw);
+    model.addEventListener("change", draw);
 
     // Embedding: AC1's providers; the choices, defaults and suggestions come
     // from the backend's view.
@@ -1526,12 +1535,13 @@
       tierField.hidden = !(tiers || []).includes(prov.value);
       cacheField.hidden = prov.value !== "claude";
       const p = (providers || []).find((x) => x.id === prov.value) || {};
-      reasoning.replaceChildren(...[""].concat(p.reasoning || []).map((r) => el("option", { value: r }, REASONING_TEXT[r] || r)));
-      reasoning.value = chosen;
+      chosen = drawReasoning(reasoning, model.value, p, chosen);
       keyHelp.textContent = ai.provider === prov.value && ai.key_set ? "저장된 키 끝 4자리 " + ai.key_last4 + " · 바꿀 때만 새로 넣으세요." : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
     };
     on.addEventListener("change", draw);
     reasoning.addEventListener("change", () => { chosen = reasoning.value; });
+    model.addEventListener("input", draw);
+    model.addEventListener("change", draw);
     prov.addEventListener("change", () => { key.value = ""; chosen = ai.provider === prov.value ? ai.reasoning || "" : ""; draw(); });
     draw();
     return {
@@ -1671,7 +1681,7 @@
     // the backend says what the saved mode lacks (a turn would use Go's choice)
     const prepUnset = unsetNote("전처리", pv);
     const aiBox = el("div", { class: "ac2-box", id: "ac2-prep-ai-box" }, el("div", { class: "ac2-label" }, "AI 설정 · 관계없는 줄을 고르는 AI"), prepAI.node);
-    const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정 · Ollama(clef 등), TypeSafe Jev, Gemini Decision, OpenRouter 중 하나"),
+    const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정 · Ollama(clef 등), TypeSafe Jev, Gemini Decision, OpenRouter, Vercel AI Gateway 중 하나"),
       field("ac2-dec-prov", "서비스", dprov),
       dgrid,
       el("div", { class: "ac2-row" }, sbtn("연결 시험 (저장된 설정으로 1회 호출)", test)), dtest.node);
@@ -1690,7 +1700,7 @@
     body.append(
       el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "기억 고르기 · Go가 고른 기억을 모델이 한 번 더 고릅니다"),
         field("ac2-prep-mode", "방식", mode,
-          help("판정 모델: 관계없는 기억을 빼고 이어진 기억을 더해요(턴마다 판정 요청 평균 3~4개). 판정 모델은 Ollama(clef 등), TypeSafe Jev, Gemini Decision(Google AI Studio 키), OpenRouter(Gemini Decision 등) 중 고를 수 있어요. AI: AI가 관계없는 줄을 빼요(턴마다 1회). AI + 판정 모델: 둘 다 관계없다고 한 줄만 빼요."),
+          help("판정 모델: 관계없는 기억을 빼고 이어진 기억을 더해요(턴마다 판정 요청 평균 3~4개). 판정 모델은 Ollama(clef 등), TypeSafe Jev, Gemini Decision(Google AI Studio 키), OpenRouter(Gemini Decision 등), Vercel AI Gateway(Microsoft Decision, 실제 호환 미확인) 중 고를 수 있어요. AI: AI가 관계없는 줄을 빼요(턴마다 1회). AI + 판정 모델: 둘 다 관계없다고 한 줄만 빼요."),
           help("판정 모델은 지금 입력과 최근 대화 2턴을, AI는 요청에 든 최근 대화 전체를 읽고 판단해요."),
           help("넣는 기억은 저장된 원문 그대로예요. 실패하면 Go가 고른 그대로 넣고 응답은 막지 않아요.")),
         warn, prepUnset),
@@ -1709,7 +1719,7 @@
   // texts below only name its codes.
   const CHIP_TEXT = {
     done: "기억 정리 완료", generating: "기억 만드는 중", retrying: "실패한 기억 다시 시도 대기 중",
-    embedding_failed: "임베딩 실패 · 최근 순서로만 고르는 중", given_up: "다시 시도를 다 쓴 턴이 있어요",
+    embedding_failed: "임베딩 실패 · 최근 순서로만 고르는 중", given_up: "다시 시도를 다 쓴 턴이 있어요 · 기억 → 지난 대화로 만들기에서 다시 만들어요",
     no_critic: "평론가가 설정되지 않았어요", offline: "백엔드에 연결할 수 없어요",
   };
   const CHIP_COLOR = { done: "#2F8F5B", generating: "#0E6B63", retrying: "#B7791F", embedding_failed: "#C53030", given_up: "#C53030", no_critic: "#7A776E", offline: "#7A776E" };
@@ -1719,7 +1729,7 @@
     memory_edited: "기억을 고침", memory_deleted: "기억을 지움", memory_held: "기억 고정·억제를 바꿈",
   };
   const VECTOR_TEXT = { off: "꺼짐 (키 없음)", ok: "정상", failing: "실패 중", unknown: "아직 호출 없음" };
-  const WARNING_TEXT = { query_vector_off: "임베딩 꺼짐 · 최근 순서", query_vector_failed: "임베딩 실패 · 최근 순서", recent_query_vector_failed: "직전 턴 질의 실패 · 입력 유사도와 최근 순서", no_input_text: "입력 없음 · 최근 순서" };
+  const WARNING_TEXT = { query_vector_off: "임베딩 꺼짐 · 최근 순서", query_vector_failed: "임베딩 실패 · 최근 순서", recent_query_vector_failed: "직전 턴 질의 실패 · 입력 유사도와 최근 순서", no_input_text: "입력 없음 · 최근 순서", observe_timeout: "관찰 저장 시간 초과 · 최근 순서" };
   const RECENT_QUERY_TEXT = { true: "사용", false: "사용 안 함" };
   // a memory request's steps as the backend measured them (1.1 A1); a step
   // under 0.1 s is left out, the order is the backend's
@@ -1965,6 +1975,7 @@
           el("div", { class: "ac2-stat" }, "남음", el("b", {}, String(p.waiting))), p.cancelled ? el("div", { class: "ac2-stat" }, "취소됨", el("b", {}, String(p.cancelled))) : null),
         ...fails.slice(0, 3).map((f) => el("div", { class: "ac2-warn" }, f.turn + "턴 실패" + (f.error ? ": " + f.error : ""))),
         fails.length > 3 ? el("div", { class: "ac2-help" }, "실패한 턴 " + (fails.length - 3) + "개 더") : null,
+        fails.length && !left ? el("div", { class: "ac2-help" }, "콜드 스타트를 다시 실행하면 실패한 턴을 처음부터 다시 만들어요.") : null,
         left ? el("div", { class: "ac2-help" }, "이 화면을 닫아도 백엔드에서 계속 진행돼요. 만들어진 기억부터 바로 쓰여요.") : null,
         el("div", { class: "ac2-acts" }, sbtn("새로고침", show), left ? sbtn("작업 취소", stop, "ac2-danger") : null)));
       // while turns are left, asked again as long as the panel is shown
@@ -1978,7 +1989,7 @@
     };
     const ask = () => {
       out.clear();
-      const how = n.value.trim() ? "최근 " + n.value.trim() + "턴" : "아직 기억이 없는 지난 턴 전체";
+      const how = n.value.trim() ? "최근 " + n.value.trim() + "턴" : "기억이 없거나 만들기에 실패한 지난 턴 전체";
       askHere(slot, "대상 채팅: " + (name || chat.slice(0, 8)) + " · " + how + "의 기억을 만듭니다. 턴마다 평론가를 한 번씩 부르므로 그만큼 비용이 들어요.", "실행", async () => {
         const max = Number(n.value.trim() || 0);
         const ask = async (fresh) => bridge("/memory/backfill", { method: "POST", body: JSON.stringify({ chat_id: chat, max_turns: max, order: max ? "recent" : "oldest", observation: fresh }) });
@@ -1989,13 +2000,13 @@
         if (res.ok && res.json && res.json.resend_text) res = await ask(await coldSnapshot(chat, true));
         if (!res.ok) return res;
         const turns = (res.json && res.json.turns) || [];
-        if (!turns.length) out.show("만들 지난 턴이 없어요. 이미 기억을 만들었거나 대화 중에 만들어진 턴이에요.", true);
+        if (!turns.length) out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true);
         else { out.show(turns.length + "개 턴의 기억을 만들기 시작했어요.", true); refreshChip(); await refreshShown(); }
         return { ok: true };
       }, true);
     };
     panel.append(el("h2", { class: "ac2-h2" }, "지난 대화로 기억 만들기"),
-      el("div", { class: "ac2-help" }, "플러그인을 넣기 전에 진행한 대화처럼, 이 채팅에서 기억이 없는 지난 턴의 기억을 만들어요. 몇 턴만 하려면 수를 넣으세요(최근 턴부터). 비우면 전체를 오래된 순으로 만들어요."),
+      el("div", { class: "ac2-help" }, "플러그인을 넣기 전에 진행한 대화처럼, 이 채팅에서 기억이 없는 지난 턴의 기억을 만들어요. 다시 시도를 다 써서 기억을 만들지 못한 턴도 처음부터 끝까지 찾아 다시 만들어요. 몇 턴만 하려면 수를 넣으세요(최근 턴부터). 비우면 전체를 오래된 순으로 만들어요."),
       el("div", { class: "ac2-acts" }, el("label", { class: "ac2-help", for: "ac2-coldn" }, "최근 몇 턴"), n, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: ask } }, "콜드 스타트 실행")),
       slot, out.node, progress);
     show();
@@ -2661,27 +2672,9 @@
       } finally { if (mine === reads) more.disabled = false; }
     };
     more.addEventListener("click", () => load(false));
-    // C30: every turn whose memory could not be made, as the backend finds
-    // them (retries used up included), made again after a preview
-    const failSlot = el("div");
-    const remakeFailed = async () => {
-      if (busyHere(failSlot)) return;
-      note.clear();
-      const p = await bridge("/memory/turn/remake-failed", { method: "POST", body: JSON.stringify({ chat_id: chatId, dry_run: true }) });
-      if (!p.ok) return note.show(errText(p), false);
-      const turns = p.json.turns || [];
-      if (!turns.length) return note.show("기억을 만들지 못한 턴이 없어요.", true);
-      askHere(failSlot, "기억을 만들지 못한 " + turns.length + "개 턴(" + turns.slice(0, 10).join(", ") + (turns.length > 10 ? " …" : "") + "턴)을 다시 만들까요? 턴마다 평론가를 한 번씩 불러 비용이 들어요.", "다시 만들기", async () => {
-        const r = await bridge("/memory/turn/remake-failed", { method: "POST", body: JSON.stringify({ chat_id: chatId }) });
-        if (!r.ok) return r;
-        await refreshShown();
-        note.show((r.json.turns || []).length + "개 턴을 다시 만들기 시작했어요.", true);
-        return { ok: true, keep: false };
-      }, true);
-    };
     box.append(el("div", { class: "ac2-top" }, el("div", { class: "ac2-main" }, el("h1", { class: "ac2-h1" }, "대화 원문"),
-      el("span", { class: "ac2-help" }, "백엔드에 저장된 원문이에요. 읽기만 하고, 턴마다 기억을 지우거나 다시 만들 수 있어요.")), sbtn("실패한 턴 다시 만들기", remakeFailed), sbtn("새로고침", () => load(true))),
-      note.node, failSlot, list, more);
+      el("span", { class: "ac2-help" }, "백엔드에 저장된 원문이에요. 읽기만 하고, 턴마다 기억을 지우거나 다시 만들 수 있어요. 실패한 턴은 지난 대화로 만들기(콜드 스타트)에서 한 번에 다시 만들어요.")), sbtn("새로고침", () => load(true))),
+      note.node, list, more);
     load(true);
     liveView(box, () => load(true));
     return box;
@@ -3427,6 +3420,11 @@
   const HUD_TONE = { run: ["rgba(37,99,235,.14)", "#2563EB"], acc: ["rgba(20,137,126,.16)", "#14897E"], bad: ["rgba(197,48,48,.16)", "#C53030"], gray: ["rgba(128,128,128,.18)", "#7A776E"] };
   const HUD_PREP = { jev: "판정 모델", ai: "AI", ai_jev: "AI + 판정 모델", go: "Go 기본" };
   const HUD_PREP_FALLBACK = { decision_off: "전처리 설정 안 됨 (판정 모델 없음)", ai_off: "전처리 설정 안 됨 (AI 연결 없음)", decision_failed: "판정 모델 실패", ai_failed: "AI 실패", ai_and_decision_failed: "AI·판정 모델 실패", store_failed: "설정 읽기 실패", wide_list_failed: "넓은 목록 실패", final_delivery_failed: "최종 전달 실패", nothing_to_choose: "고를 기억 없음" };
+  // why no memory went (the backend's empty_reason; a normal result, not a
+  // warning) and a window not found by the turns' texts (window_from)
+  const HUD_REASON = { none_selected: "후보 중 고른 기억 없음", no_history: "아직 지난 턴 없음", all_in_window: "지난 턴이 모두 대화 창 안에 있음", no_candidates: "이번 장면에 맞는 기억 없음",
+    generation_pending: "기억 만드는 중", generation_failed: "기억 만들기 실패한 턴만 있음", no_stored_memory: "저장된 기억 없음", reason_read_failed: "0개 이유를 읽지 못함",
+    history_unmatched: "지난 턴 원문을 찾지 못해 창 0턴", hash_only_unmatched: "원문 없이 지문만 와서 창 0턴" };
   const HUD_LINK = { timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
   const secs = (ms) => (ms / 1000).toFixed(1) + "초";
   // the chip of a view: the earlier turn's generation (made at the next
@@ -3487,11 +3485,13 @@
       const calls = [p.decision_calls ? "판정 " + p.decision_calls + "번" : "", p.ai_calls ? "AI " + p.ai_calls + "번" : ""].filter(Boolean).join(" · ");
       const detail = p.ran === "go" ? (HUD_PREP[p.mode] || p.mode) + " 못 함 → Go 기본 · " + (HUD_PREP_FALLBACK[p.fallback] || p.fallback || "")
         : [HUD_PREP[p.ran] || p.ran, p.ran !== p.mode ? "(" + (HUD_PREP_FALLBACK[p.fallback] || p.fallback || "") + ")" : "", calls, "뺌 " + p.removed + " · 더함 " + p.added].filter(Boolean).join(" · ");
-      out.push([p.ran === "go" ? "!" : "✓", "기억 고르기 " + secs(p.ms || 0), detail, p.ran === "go" ? "warn" : ""]);
+      // nothing to choose is a normal skip, not a failure
+      const skip = p.ran === "go" && p.fallback === "nothing_to_choose";
+      out.push([skip ? "–" : p.ran === "go" ? "!" : "✓", "기억 고르기 " + secs(p.ms || 0), skip ? "건너뜀 · " + HUD_PREP_FALLBACK.nothing_to_choose : detail, p.ran === "go" && !skip ? "warn" : ""]);
     }
     const n = t.injection && t.injection.narrative;
     if (n) out.push(narrLine(n));
-    if (inj.state === "done") out.push(["✓", "기억 넣음" + (inj.elapsed_ms != null ? " " + secs(inj.elapsed_ms) : ""), (inj.count || 0) + "개" + (inj.detail ? " · " + (WARNING_TEXT[inj.detail] || inj.detail) : ""), ""]);
+    if (inj.state === "done") out.push(["✓", "기억 넣음" + (inj.elapsed_ms != null ? " " + secs(inj.elapsed_ms) : ""), (inj.count || 0) + "개" + [inj.reason && HUD_REASON[inj.reason] ? HUD_REASON[inj.reason] : inj.reason, /_unmatched$/.test(inj.window_from || "") && HUD_REASON[inj.window_from], inj.detail ? WARNING_TEXT[inj.detail] || inj.detail : ""].filter(Boolean).map((x) => " · " + x).join(""), ""]);
     const rs = st.response_saved || {};
     if (rs.state === "done") out.push(["✓", "응답 저장", "", ""]);
     else if (inj.state === "done") out.push(["…", "응답 기다리는 중" + (rs.elapsed_ms != null ? " " + secs(rs.elapsed_ms) : ""), "", ""]);

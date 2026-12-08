@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -152,11 +153,19 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 			}
 			base = strings.ReplaceAll(base, "PROJECT_ID", url.PathEscape(sa.ProjectID))
 		}
-		tok, err := e.vertex.accessToken(ctx, sa)
-		if err != nil {
-			return nil, 0, err
+		type embedded struct {
+			v      []float32
+			tokens int
 		}
-		return e.gemini(ctx, vertexEmbedEndpoint(base, e.c.Model), map[string]string{"Authorization": "Bearer " + tok}, text)
+		got, err := vertexRetry401(func() (embedded, error) {
+			tok, err := e.vertex.accessToken(ctx, sa)
+			if err != nil {
+				return embedded{}, err
+			}
+			v, n, err := e.gemini(ctx, vertexEmbedEndpoint(base, e.c.Model), map[string]string{"Authorization": "Bearer " + tok}, text)
+			return embedded{v, n}, err
+		})
+		return got.v, got.tokens, err
 	case "ollama":
 		if strings.HasSuffix(urlPath(e.base), "/embeddings") {
 			break // an OpenAI-style address typed in is called as it is
@@ -213,7 +222,13 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 
 // gemini posts Gemini's embedContent request (Gemini and Vertex).
 func (e *Embedder) gemini(ctx context.Context, endpoint string, headers map[string]string, text string) ([]float32, int, error) {
-	_, raw, err := doJSON(ctx, endpoint, headers, map[string]any{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}, e.c.Key)
+	status, raw, err := doJSON(ctx, endpoint, headers, map[string]any{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}, e.c.Key)
+	if status == http.StatusUnauthorized && e.vertex != nil {
+		e.vertex.forgetToken(strings.TrimPrefix(headers["Authorization"], "Bearer "))
+		if err != nil {
+			return nil, 0, vertexUnauthorized{err} // the vertex case retries once
+		}
+	}
 	if err != nil {
 		return nil, 0, err
 	}

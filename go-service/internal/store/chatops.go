@@ -238,7 +238,7 @@ func (d *DB) chatReadSource(t memory.ScopedTurn) (memory.Source, error) {
 
 // These are all session-owned tables in schema.go, memory_schema.go,
 // search_index.go and chats.go. Child rows without session_key go first.
-var chatSessionTables = []string{"name_merges", "name_ref_changes", "search_words", "search_refs", "names", "name_relations", "memories", "mentions", "awareness", "scenes", "scene_marks", "links", "gen_grants", "gen_jobs", "turn_members", "response_rows", "revisions", "logical_turns", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events", "chat_labels", "delivery_traces", "body_events", "body_settings"}
+var chatSessionTables = []string{"memory_user_marks", "name_merges", "name_ref_changes", "search_words", "search_refs", "names", "name_relations", "memories", "mentions", "awareness", "scenes", "scene_marks", "links", "gen_grants", "gen_jobs", "turn_members", "response_rows", "revisions", "logical_turns", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events", "chat_labels", "delivery_traces", "body_events", "body_settings"}
 
 func deleteChatRows(tx *sql.Tx, key string) error {
 	var hashes []string
@@ -257,6 +257,9 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 			return err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM memory_revisions WHERE job_id IN (SELECT job_id FROM gen_jobs WHERE session_key=?)`, key); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM gen_items WHERE job_id IN (SELECT job_id FROM gen_jobs WHERE session_key=?)`, key); err != nil {
 		return err
 	}
@@ -268,6 +271,12 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 	// chat_id2 alone is another chat's observation, retained byte-for-byte.
 	if _, err := tx.Exec(`DELETE FROM raw_observations WHERE chat_id=?`, strings.TrimPrefix(key, "chat:")); err != nil {
 		return err
+	}
+	// the clearing still queued for its observations goes with them
+	if strings.HasPrefix(key, "chat:") {
+		if _, err := tx.Exec(`DELETE FROM pending_observation_scrubs WHERE chat_id=?`, strings.TrimPrefix(key, "chat:")); err != nil {
+			return err
+		}
 	}
 	var dims []int
 	if err := eachOn(tx, `SELECT DISTINCT dim FROM embedding_models`, nil, func(r *sql.Rows) error {
@@ -424,11 +433,53 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		jobs[old] = id
 		sourceJobs = append(sourceJobs, old)
 		destination = p.to.Session
+		// Copy retired ancestry as destination-owned jobs, not foreign parent IDs.
+		ancestor := rowInt(row["parent_job"])
+		for ancestor != 0 && jobs[ancestor] == 0 {
+			anc, err := chatRows(tx, "gen_jobs", `job_id=?`, ancestor)
+			if err != nil {
+				return 0, 0, nil, err
+			}
+			if len(anc) == 0 {
+				break
+			}
+			a := anc[0]
+			previous := rowInt(a["parent_job"])
+			a["session_key"], a["turn_id"], a["source"] = p.to.Session, p.to.Turn, string(b)
+			a["source_key"] = fmt.Sprintf("remade:copy:%d:%d", id, ancestor)
+			copied, err := insertChatRow(tx, "gen_jobs", a, "job_id")
+			if err != nil {
+				return 0, 0, nil, err
+			}
+			jobs[ancestor] = copied
+			sourceJobs = append(sourceJobs, ancestor)
+			ancestor = previous
+		}
 	}
 	if dry || len(sourceJobs) == 0 {
 		return turns, mems, nil, nil
 	}
 	in, args := inJobs(sourceJobs)
+	for old, id := range jobs {
+		var parent sql.NullInt64
+		if err := tx.QueryRow(`SELECT parent_job FROM gen_jobs WHERE job_id=?`, old).Scan(&parent); err != nil {
+			return 0, 0, nil, err
+		}
+		if _, err := tx.Exec(`UPDATE gen_jobs SET parent_job=? WHERE job_id=?`, nullableParent(jobs[parent.Int64]), id); err != nil {
+			return 0, 0, nil, err
+		}
+	}
+	revisions, err := chatRows(tx, "memory_revisions", `job_id IN `+in+` ORDER BY write_seq`, args...)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	for _, row := range revisions {
+		row["job_id"] = jobs[rowInt(row["job_id"])]
+		row["parent_job"] = nullableParent(jobs[rowInt(row["parent_job"])])
+		if _, err := insertChatRow(tx, "memory_revisions", row, "write_seq"); err != nil {
+			return 0, 0, nil, err
+		}
+	}
 	// Allocate every ID first, across every copied turn, before rewriting
 	// cross-turn references. Same-named source entities stay distinct.
 	rowsByTable := map[string][]chatRow{}
@@ -444,6 +495,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		}
 		for _, row := range rows {
 			row["job_id"] = jobs[rowInt(row["job_id"])]
+			if origin := rowInt(row["origin_job"]); origin != 0 {
+				row["origin_job"] = nullableParent(jobs[origin])
+			}
 			if _, ok := row["session_key"]; ok {
 				row["session_key"] = destination
 			}
@@ -464,6 +518,59 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	// Names referenced from an unpaired source turn still need their own
 	// distinct destination IDs. Do not copy that turn's unrelated memories.
 	needed := map[string]bool{}
+	var marks []chatRow
+	markSeen := map[int64]bool{}
+	for _, p := range pairs {
+		// Only turns actually copied can contribute marks.
+		var old int64
+		if err := tx.QueryRow(`SELECT job_id FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`, p.from.Session, p.from.Turn, p.from.Key()).Scan(&old); err == sql.ErrNoRows {
+			continue
+		} else if err != nil {
+			return 0, 0, nil, err
+		}
+		if jobs[old] == 0 {
+			continue
+		}
+		rows, err := chatRows(tx, "memory_user_marks", `session_key=? AND turn_id=?`, p.from.Session, p.from.Turn)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		for _, row := range rows {
+			oldID := rowInt(row["memory_id"])
+			if markSeen[oldID] {
+				continue
+			}
+			markSeen[oldID] = true
+			row["session_key"], row["turn_id"] = p.to.Session, p.to.Turn
+			var m memory.Memory
+			if err = json.Unmarshal([]byte(rowString(row["origin"])), &m); err != nil {
+				return 0, 0, nil, err
+			}
+			for _, ref := range memory.NameRefs(m) {
+				if strings.HasPrefix(ref, "N") {
+					needed[ref] = true
+				}
+			}
+			key := fmt.Sprintf("M%d", oldID)
+			if ids[key] == "" {
+				// Reserve a new memory ID for a tombstone without creating a live row.
+				res, err := tx.Exec(`INSERT INTO memories(session_key,job_id,kind,body,q,detail) VALUES (?,?,'fact','','','{}')`, destination, jobs[old])
+				if err != nil {
+					return 0, 0, nil, err
+				}
+				id, err := res.LastInsertId()
+				if err != nil {
+					return 0, 0, nil, err
+				}
+				if _, err = tx.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
+					return 0, 0, nil, err
+				}
+				ids[key] = fmt.Sprintf("M%d", id)
+			}
+			row["memory_id"] = strings.TrimPrefix(ids[key], "M")
+			marks = append(marks, row)
+		}
+	}
 	journal, err := chatRows(tx, "name_ref_changes", `job_id IN `+in+` ORDER BY id`, args...)
 	if err != nil {
 		return 0, 0, nil, err
@@ -570,6 +677,36 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		effects[m.ID] = len(m.Effects)
 	}
 	r := resolver{ids: ids, effects: effects}
+	for _, row := range marks {
+		var m memory.Memory
+		json.Unmarshal([]byte(rowString(row["origin"])), &m)
+		// Same rule as carryRevision: a stored key that no longer derives from
+		// the stored origin (its quotation was scrubbed) is opaque and kept.
+		stored := rowString(row["origin_key"])
+		derived := stored == ""
+		if !derived {
+			key, err := originKeyOn(tx, m)
+			if err != nil {
+				return 0, 0, nil, err
+			}
+			derived = key == stored
+		}
+		m = r.memory(m)
+		m.ID = r.ref(m.ID)
+		b, _ := json.Marshal(m)
+		row["origin"] = string(b)
+		// Preserve opaque keys after source purging, otherwise use canonical names.
+		if derived && (m.Q != "" || m.Body != "") {
+			key, err := originKeyOn(tx, m)
+			if err != nil {
+				return 0, 0, nil, err
+			}
+			row["origin_key"] = key
+		}
+		if _, err := insertChatRow(tx, "memory_user_marks", row, ""); err != nil {
+			return 0, 0, nil, err
+		}
+	}
 	for _, spec := range chatItemTables {
 		for _, row := range rowsByTable[spec.name] {
 			for _, col := range spec.refs {
@@ -737,7 +874,7 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 			}
 		}
 		for i, e := range m.Effects {
-			if _, err := tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, e.Delta, jsonList(e.Was), e.Status); err != nil {
+			if _, err := tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
 				return err
 			}
 		}

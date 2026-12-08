@@ -40,6 +40,10 @@ var DecisionProviders = []DecisionProvider{
 	{ID: "typesafe", Label: "TypeSafe Jev", DefaultURL: "https://api.typesafe.ai", DefaultModel: "jev-1.13.0"},
 	{ID: "gemini", Label: "Gemini Decision (Google AI Studio, API 키)", DefaultURL: "https://generativelanguage.googleapis.com/v1beta", DefaultModel: "gemini-decision-1"},
 	{ID: "openrouter", Label: "OpenRouter (Gemini Decision 등, API 키)", DefaultURL: "https://openrouter.ai/api/alpha", DefaultModel: "google/gemini-decision-1"},
+	// Vercel 실제 호환 미확인: noul criteria 키 이름, 길이 초과 문구,
+	// 배치 상한, 안전 차단 형식. 기존 일반 System One 경로를 사용한다.
+	{ID: "vercel", Label: "Vercel AI Gateway (Microsoft Decision, API 키)", DefaultURL: "https://ai-gateway.vercel.sh/typesafe", DefaultModel: "microsoft/decision-1.1"},
+	{ID: "subq", Label: "SubQ (Snap Decision, API 키)", DefaultURL: "https://api.subq.ai", DefaultModel: "subq-snap-1.3"},
 }
 
 // FindDecision is the offered service by id.

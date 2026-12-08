@@ -22,6 +22,10 @@ type hudStage struct {
 	ElapsedMS *int64     `json:"elapsed_ms"`
 	Detail    string     `json:"detail,omitempty"`
 	Count     int        `json:"count"`
+	// the injected stage: why no record went (a normal outcome, not a
+	// warning) and how the request's window was found
+	Reason     string `json:"reason,omitempty"`
+	WindowFrom string `json:"window_from,omitempty"`
 }
 
 type hudTurn struct {
@@ -345,6 +349,7 @@ func (h *hud) view(chat string) (map[string]any, error) {
 			in := hudStage{Key: "injected", State: "waiting"}
 			if v.injection != nil {
 				in.State, in.At, in.ElapsedMS, in.Count, in.Detail = "done", &v.injection.At, &v.injection.TotalMS, v.injection.Items, v.injection.Warning
+				in.Reason, in.WindowFrom = v.injection.EmptyReason, v.injection.WindowFrom
 			}
 			reply := hudStage{Key: "response_saved", State: "waiting", At: v.response}
 			if v.injection != nil && !src.Readable() {

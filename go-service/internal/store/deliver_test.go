@@ -71,8 +71,8 @@ func has(ids []string, id string) bool {
 }
 
 // The request's latest turns are found by their rows in the payload and
-// their memory is not delivered; with none found the default window holds
-// every turn of this short chat, so nothing is delivered.
+// their memory is not delivered; with none found the window is 0 and says
+// why (1.6: no default window guessed), so the earlier turns' memory goes.
 func TestDeliverWindowFromPayload(t *testing.T) {
 	db, s, ids := deliverChat(t)
 	scope := memory.ScopeOf(s)
@@ -101,7 +101,7 @@ func TestDeliverWindowFromPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.WindowFrom != "default" || d.Window != 4 || len(d.IDs) != 0 || d.Block != "" {
+	if d.WindowFrom != "history_unmatched" || d.Window != 0 || !has(d.IDs, ids["recent"]) {
 		t.Fatalf("no rows in the payload: window %d from %s, delivered %v", d.Window, d.WindowFrom, d.IDs)
 	}
 }
@@ -346,9 +346,11 @@ func TestDeliverBranchStateOrder(t *testing.T) {
 	}
 }
 
-// When the host changed the texts so no row is found, the request's own
-// user messages before the latest one tell how many earlier turns it holds.
-func TestDeliverWindowCountedFromRoles(t *testing.T) {
+// When the host changed the texts so no turn is found, the request's own
+// user messages are not counted as turns (1.6, REQ-v2 7.4: a preset's user
+// fragments are not turns): the window is 0; sent as fingerprints only,
+// the reason says so (hash_only_unmatched).
+func TestDeliverWindowNotCountedFromRoles(t *testing.T) {
 	db, s, ids := deliverChat(t)
 	other := func(role, txt string) TextPrint { p := textPrint(txt); p.Role = role; return p }
 	payload := []TextPrint{other("system", "card"), other("user", "변형된 3"), other("assistant", "변형된 답3"), other("user", "변형된 4"), other("assistant", "변형된 답4"), other("user", "리나에게 묻는다")}
@@ -356,7 +358,7 @@ func TestDeliverWindowCountedFromRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Window != 2 || d.WindowFrom != "count" || has(d.IDs, ids["recent"]) || !has(d.IDs, ids["long"]) {
+	if d.Window != 0 || d.WindowFrom != "hash_only_unmatched" || !has(d.IDs, ids["recent"]) || !has(d.IDs, ids["long"]) {
 		t.Fatalf("window %d from %s, delivered %v", d.Window, d.WindowFrom, d.IDs)
 	}
 }
@@ -552,15 +554,15 @@ func TestDeliverCompletionAfterParentOverCeiling(t *testing.T) {
 	}
 	f := &contrastFixture{memories: mem, vectors: map[int64][]float32{1: {0, 1}, 2: {1, 0}, 3: {1, 0}, 4: {1, 0}}}
 	db := fixtureDB(t, f)
-	req := syntheticRequest()
+	scope, req := shownSubjectRequest()
 	base := req
 	base.Query = nil
-	first, err := db.Deliver(syntheticScope(), base)
+	first, err := db.Deliver(scope, base)
 	if err != nil || len(first.IDs) != len(mem) {
 		t.Fatalf("first delivery: %v, %v", first.Trace, err)
 	}
 	req.Secret = first.SecretChars
-	got, err := db.Deliver(syntheticScope(), req)
+	got, err := db.Deliver(scope, req)
 	if err != nil {
 		t.Fatal(err)
 	}

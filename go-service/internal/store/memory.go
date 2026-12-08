@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -269,6 +270,14 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return res.LastInsertId()
 	}
 	out := g.Output
+	priorNames, persistent, err := generationIdentities(tx, j)
+	if err != nil {
+		return nil, err
+	}
+	originKeys, err := revisionOriginKeys(tx, out)
+	if err != nil {
+		return nil, err
+	}
 	// each new item's issued id, by array and place (gen_items)
 	issued := func(arr string, pos int, temp, item string) error {
 		_, err := tx.Exec(`INSERT INTO gen_items (job_id, arr, pos, temp_id, item_id) VALUES (?,?,?,?,?)`, j.ID, arr, pos, temp, item)
@@ -276,9 +285,45 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	}
 
 	// 1. names, identity relations, scenes, links and new memories get ids first
+	claims := revisionClaims{}
+	// Reserve exact matches from both pools before any name-only fallback.
+	exact := make([]int64, len(out.Entities))
+	for i, e := range out.Entities {
+		if exact[i] = matchEntity(e, priorNames, claims, true); exact[i] != 0 {
+			claims.claim("names", exact[i])
+			continue
+		}
+		// Empty evidence cannot distinguish a remake-owned namesake from a
+		// reused prior entity. Leave it for the prior-first fallback below.
+		if e.Q == "" {
+			continue
+		}
+		if exact[i], err = revisionRow(tx, j, claims, "names", `name=? AND type=? AND q=?`, e.Name, e.Type, e.Q); err != nil {
+			return nil, fmt.Errorf("name: %w", err)
+		}
+	}
+	// Reuse prior identities before falling back to remake-owned namesakes.
+	for i, e := range out.Entities {
+		if exact[i] == 0 {
+			exact[i] = matchingEntity(e, priorNames, claims)
+			if exact[i] != 0 {
+				claims.claim("names", exact[i])
+			}
+		}
+	}
 	var nameIDs []string
 	for i, e := range out.Entities {
-		id, err := insert(`INSERT INTO names (session_key, job_id, name, type, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, e.Name, e.Type, e.Q)
+		id := exact[i]
+		var err error
+		if id == 0 {
+			id, err = revisionRow(tx, j, claims, "names", `name=? AND type=?`, e.Name, e.Type)
+		}
+		if err == nil && id == 0 {
+			id, err = insert(`INSERT INTO names (session_key, job_id, name, type, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, e.Name, e.Type, e.Q)
+		}
+		if err == nil {
+			claims.claim("names", id)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("name: %w", err)
 		}
@@ -289,8 +334,22 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 	}
 	for i, sc := range out.Scenes {
+		if sc.Change != "" {
+			change, ok := memory.NormalizeSceneChange(sc.Change)
+			if !ok {
+				notes = append(notes, fmt.Sprintf("scene mark: invalid change %q was cleared", sc.Change))
+			}
+			sc.Change = change
+			out.Scenes[i].Change = change
+		}
 		if sc.ID != "" && sc.Ref == "" {
-			id, err := insert(`INSERT INTO scenes (session_key, job_id) VALUES (?,?)`, j.Session, j.ID)
+			id, err := revisionRow(tx, j, claims, "scenes", `EXISTS(SELECT 1 FROM scene_marks sm WHERE sm.scene=CONCAT('S',scenes.id) AND sm.change_kind=? AND sm.q=?)`, sc.Change, sc.Q)
+			if err == nil && id == 0 {
+				id, err = insert(`INSERT INTO scenes (session_key, job_id) VALUES (?,?)`, j.Session, j.ID)
+			}
+			if err == nil {
+				claims.claim("scenes", id)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("scene: %w", err)
 			}
@@ -300,10 +359,49 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			}
 		}
 	}
+	carried, err := carryRevision(tx, j)
+	if err != nil {
+		return nil, err
+	}
+	retained := map[int]bool{}
+	refreshed := map[int]bool{}
+	suppressed := map[int]bool{}
+	originCounts := map[string]int{}
+	for i, m := range out.Memories {
+		if !mention(m) {
+			originCounts[originKeys[i]]++
+		}
+	}
 	memIDs := make([]int64, len(out.Memories))
 	for i, m := range out.Memories {
 		if mention(m) {
 			continue // a re-mention or an awareness update of a stored item
+		}
+		if m.Kind != "" {
+			kind, ok := memory.NormalizeMemoryKind(m.Kind)
+			if !ok {
+				notes = append(notes, fmt.Sprintf("memory: invalid kind %q was cleared", m.Kind))
+			}
+			m.Kind = kind
+			out.Memories[i].Kind = kind
+		}
+		if old, ok := carried[originKeys[i]]; ok && old.deleted {
+			suppressed[i] = true
+			continue
+		}
+		if old, ok := carried[originKeys[i]]; ok && originCounts[originKeys[i]] == 1 {
+			retained[i] = old.preserve
+			refreshed[i] = !old.preserve
+			memIDs[i] = old.id
+			pid := fmt.Sprintf("M%d", old.id)
+			setID(m.ID, pid)
+			if seen[m.ID] == 1 {
+				effects[m.ID] = len(m.Effects)
+			}
+			if err := issued("memories", i, m.ID, pid); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		id, err := insert(`INSERT INTO memories (session_key, job_id, kind, body, q, detail) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, m.Kind, m.Body, m.Q, "{}")
 		if err != nil {
@@ -318,9 +416,29 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			effects[m.ID] = len(m.Effects)
 		}
 	}
+	r := resolver{ids: ids, effects: effects, persistent: persistent}
+	for i, m := range out.Memories {
+		if refreshed[i] || retained[i] {
+			m.Effects = append([]memory.Effect(nil), m.Effects...)
+			for k := range m.Effects {
+				m.Effects[k].About = r.ref(m.Effects[k].About)
+			}
+			m, err = stableRevisionEffects(tx, memIDs[i], m, m.ID, &r, retained[i])
+			if err != nil {
+				return nil, err
+			}
+			out.Memories[i] = m
+		}
+	}
 	linkIDs := make([]int64, len(out.Links))
 	for i, l := range out.Links {
-		id, err := insert(`INSERT INTO links (session_key, job_id, from_ref, rel, to_ref, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, "", l.Rel, "", l.Q)
+		id, err := revisionRow(tx, j, claims, "links", `from_ref=? AND rel=? AND to_ref=? AND q=?`, r.ref(l.From), l.Rel, r.ref(l.To), l.Q)
+		if err == nil && id == 0 {
+			id, err = insert(`INSERT INTO links (session_key, job_id, from_ref, rel, to_ref, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, "", l.Rel, "", l.Q)
+		}
+		if err == nil {
+			claims.claim("links", id)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("link: %w", err)
 		}
@@ -336,8 +454,13 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if e.SameAs == "" {
 			continue
 		}
-		id, err := insert(`INSERT INTO name_relations (session_key, job_id, name_ref, same_as, how, q) VALUES (?,?,?,?,?,?)`,
-			j.Session, j.ID, nameIDs[i], "", e.How, e.Q)
+		id, err := revisionRow(tx, j, claims, "name_relations", `name_ref=? AND same_as=? AND how=? AND q=?`, nameIDs[i], r.ref(e.SameAs), e.How, e.Q)
+		if err == nil && id == 0 {
+			id, err = insert(`INSERT INTO name_relations (session_key, job_id, name_ref, same_as, how, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, nameIDs[i], "", e.How, e.Q)
+		}
+		if err == nil {
+			claims.claim("name_relations", id)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("relation: %w", err)
 		}
@@ -349,7 +472,6 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	}
 
 	// 2. resolve references now that every new item has its id
-	r := resolver{ids: ids, effects: effects}
 	for i, e := range out.Entities {
 		target := nameIDs[i]
 		if e.SameAs != "" {
@@ -363,6 +485,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 	}
 	for i, m := range out.Memories {
+		if suppressed[i] {
+			continue
+		}
 		if m.ID == "" && m.Ref == "" && !mention(m) {
 			notes = append(notes, "a memory without id was given a new id")
 		}
@@ -386,8 +511,23 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			}
 			continue
 		}
+		if retained[i] {
+			continue
+		}
 		pid := fmt.Sprintf("M%d", memIDs[i])
 		m.ID = pid
+		if refreshed[i] {
+			if err := writeMemoryMirrors(tx, j.Session, j.ID, memIDs[i], m); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`UPDATE memories SET q=?,doc_hash='' WHERE id=?`, m.Q, memIDs[i]); err != nil {
+				return nil, err
+			}
+			if err := d.saveAwareness(tx, j, pid, m.Awareness); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		detail, _ := json.Marshal(m)
 		if _, err := tx.Exec(`UPDATE memories SET body=?, q=?, imp=?, about=?, slot=?, mode=?, status=?, owner=?, aspect=?, scene=?, detail=? WHERE id=?`,
 			m.Body, m.Q, m.Imp, m.About, m.Slot, m.Mode, m.Status, m.Owner, m.Aspect, m.Scene, string(detail), memIDs[i]); err != nil {
@@ -403,7 +543,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		for k, e := range m.Effects {
 			if _, err := tx.Exec(`INSERT INTO effects (memory_id, k, about, slot, before_value, value, delta, was, status) VALUES (?,?,?,?,?,?,?,?,?)`,
-				memIDs[i], k+1, e.About, e.Slot, e.Before, e.Value, e.Delta, jsonList(e.Was), e.Status); err != nil {
+				memIDs[i], k+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
 				return nil, err
 			}
 		}
@@ -420,11 +560,12 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 	}
 	for _, sc := range out.Scenes {
+		// Change was normalized before scene creation and revision matching.
 		target := sc.Ref
 		if target == "" {
 			target = sc.ID
 		}
-		if _, err := tx.Exec(`INSERT INTO scene_marks (session_key, job_id, scene, change_kind, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, r.ref(target), sc.Change, sc.Q); err != nil {
+		if _, err := tx.Exec(`INSERT INTO scene_marks (session_key, job_id, scene, change_kind, q) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM scene_marks WHERE job_id=? AND scene=? AND change_kind=? AND q=?)`, j.Session, j.ID, r.ref(target), sc.Change, sc.Q, j.ID, r.ref(target), sc.Change, sc.Q); err != nil {
 			return nil, err
 		}
 	}
@@ -465,6 +606,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			return nil, err
 		}
 	}
+	if _, err := tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'apply' FROM gen_jobs WHERE job_id=?`, j.ID); err != nil {
+		return nil, err
+	}
 	return notes, tx.Commit()
 }
 
@@ -494,12 +638,13 @@ func (d *DB) saveAwareness(tx *sql.Tx, j Job, target string, a memory.Awareness)
 }
 
 // resolver replaces temporary ids written in this output with persistent
-// ids. Anything else (a persistent id shown to the model, a plain name) is
-// kept as written; a temporary-looking id nobody issued is noted.
+// ids first, then recognizes lowercase persistent IDs visible in this chat.
+// Other references stay as written; an unissued temporary-looking ID is noted.
 type resolver struct {
-	ids     map[string]string // "" for an ambiguous temporary id
-	effects map[string]int    // effects of each new memory
-	notes   []string
+	persistent map[string]bool   // persistent IDs visible in this chat
+	ids        map[string]string // "" for an ambiguous temporary id
+	effects    map[string]int    // effects of each new memory
+	notes      []string
 }
 
 func jsonList(l []string) string {
@@ -523,13 +668,22 @@ func (r *resolver) ref(s string) string {
 	}
 	// an effect of a new memory: m3.2 -> M41.2, only for an effect it has
 	if i := strings.IndexByte(s, '.'); i > 0 {
-		if p, ok := r.ids[s[:i]]; ok && p != "" {
-			if k, err := strconv.Atoi(s[i+1:]); err == nil && k >= 1 && k <= r.effects[s[:i]] {
+		if p, ok := r.ids[s[:i]]; ok {
+			if k, err := strconv.Atoi(s[i+1:]); err == nil && p != "" && k >= 1 && k <= r.effects[s[:i]] {
 				return p + s[i:]
 			}
 			r.notes = append(r.notes, "unresolved reference "+s+" (no such effect)")
 			return s
 		}
+		base := memory.PersistentCase(s[:i])
+		if base != s[:i] && strings.HasPrefix(base, "M") {
+			if k, err := strconv.Atoi(s[i+1:]); err == nil && k >= 1 && (r.persistent[base] || r.persistent[base+s[i:]]) {
+				return base + s[i:]
+			}
+		}
+	}
+	if upper := memory.PersistentCase(s); upper != s && r.persistent[upper] {
+		return upper
 	}
 	if tempID.MatchString(s) {
 		r.notes = append(r.notes, "unresolved reference "+s)
@@ -558,6 +712,7 @@ func (r *resolver) awareness(a memory.Awareness) memory.Awareness {
 }
 
 func (r *resolver) memory(m memory.Memory) memory.Memory {
+	m.Time = memory.CleanDate(m.Time)
 	m.Ref, m.At, m.Scene = r.ref(m.Ref), r.ref(m.At), r.ref(m.Scene)
 	m.About, m.Owner = r.ref(m.About), r.ref(m.Owner)
 	m.To = r.list(m.To)
@@ -584,4 +739,14 @@ func (r *resolver) memory(m memory.Memory) memory.Memory {
 	}
 	m.Awareness = r.awareness(m.Awareness)
 	return m
+}
+
+const effectDeltaRunes = 191
+
+// fitRunes fits a derived column without changing the full detail or response.
+func fitRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max])
 }

@@ -218,25 +218,20 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		var queryErr error
 		embedMS := int64(0)
 		q := query()
+		asked := askQuery(within, q, input, previousTurnText(scope), queryVectors)
+		warning, queryErr, embedMS = asked.warning, asked.err, asked.ms
 		switch {
-		case q == nil:
-			warning = "query_vector_off"
-		case strings.TrimSpace(input) == "":
-			warning = "no_input_text"
-		default:
-			t := time.Now()
-			v, recent, err, recentErr := queryVectors(within, q, input, previousTurnText(scope))
-			embedMS = time.Since(t).Milliseconds()
-			if err != nil {
-				warning, queryErr = "query_vector_failed", err
-				log.Printf("memory delivery: query vector: %v", err)
-			} else {
-				dr.Query, dr.Model = v, q.VectorModel()
-				dr.RecentQuery = recent
-				if recentErr != nil {
-					warning = "recent_query_vector_failed"
-					log.Printf("memory delivery: recent turn vector: %v", recentErr)
-				}
+		case asked.warning == "observe_timeout":
+			// the deadline ended while the observation was stored or the
+			// session read: no embedding was asked, so this is no key problem
+			log.Printf("memory delivery: chat %s: time ran out before the query vector (%s); embedding not asked", req.ChatID, stageText(stages))
+		case asked.err != nil:
+			log.Printf("memory delivery: query vector: %v", asked.err)
+		case asked.called:
+			dr.Query, dr.Model = asked.vector, q.VectorModel()
+			dr.RecentQuery = asked.recent
+			if asked.recentErr != nil {
+				log.Printf("memory delivery: recent turn vector: %v", asked.recentErr)
 			}
 		}
 		step("embed")
@@ -316,15 +311,18 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		placement := memory.ResolvePlacement(req.PlacementMessages, mode, marker)
 		d.Preprocess = prep
 		d.Narrative = narr
+		// no record delivered is a normal outcome with a reason (1.6, REQ-v2
+		// 7.4), told apart from a failure (which answers 500 above)
+		empty := emptyReason(db, scope, d)
 		var in *injection
 		if st != nil {
-			in = st.injected(req.ChatID, d, warning, chars, secret, total, queryErr, dr.Query != nil, stages, scope...)
+			in = st.injectedWhy(req.ChatID, d, warning, empty, chars, secret, total, queryErr, dr.Query != nil, stages, scope...)
 		}
 		// the delivery is kept in the database too, with every candidate
 		// considered, so it can be checked after a restart (10-29); a failed
 		// write is logged and never fails the delivery
 		sum := store.DeliverySummary{Locator: locator, Input: input, Window: d.Window, WindowFrom: d.WindowFrom, Ranked: d.Ranked, RecentQueryUsed: &d.RecentQueryUsed, Candidates: d.Candidates,
-			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
+			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, EmptyReason: empty, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
 		for _, id := range d.IDs {
 			if d.SecretIDs[id] {
 				sum.SecretIDs = append(sum.SecretIDs, id)
@@ -353,7 +351,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			}
 			st.mu.Unlock()
 		}
-		ans := injectAnswer{d, deliveryID, warning, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite}
+		ans := injectAnswer{d, deliveryID, warning, empty, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite}
 		body, err := json.Marshal(ans)
 		if err != nil {
 			storeFailed(w, 500, err)
@@ -383,6 +381,7 @@ type injectAnswer struct {
 	store.Delivery
 	DeliveryID  int64                   `json:"delivery_id,omitempty"`
 	Warning     string                  `json:"warning,omitempty"`
+	EmptyReason string                  `json:"empty_reason,omitempty"` // why no record went (emptyReason)
 	Observation string                  `json:"observation,omitempty"`
 	ResendText  bool                    `json:"resend_text,omitempty"` // as /observe: texts sent as fingerprints only are not known
 	EmbedMS     int64                   `json:"embed_ms"`
@@ -525,6 +524,43 @@ func previousTurnText(scope []memory.ScopedTurn) string {
 		}
 	}
 	return ""
+}
+
+// queryAsk is what asking for the query vectors gave.
+type queryAsk struct {
+	called         bool // the embedding was asked
+	vector, recent []float32
+	err, recentErr error
+	warning        string
+	ms             int64
+}
+
+// askQuery asks for the query vectors unless there is nothing to ask with
+// (no embedder, no input) or the request's time already ran out while its
+// observation was stored or its session read: then no embedding is asked
+// and the warning says the observation step was slow ("observe_timeout"),
+// not that the embedding failed.
+func askQuery(within context.Context, q *provider.Embedder, input, recent string, vectors func(context.Context, *provider.Embedder, string, string) ([]float32, []float32, error, error)) queryAsk {
+	var a queryAsk
+	switch {
+	case q == nil:
+		a.warning = "query_vector_off"
+	case strings.TrimSpace(input) == "":
+		a.warning = "no_input_text"
+	case errors.Is(within.Err(), context.DeadlineExceeded):
+		a.warning = "observe_timeout"
+	default:
+		t := time.Now()
+		a.called = true
+		a.vector, a.recent, a.err, a.recentErr = vectors(within, q, input, recent)
+		a.ms = time.Since(t).Milliseconds()
+		if a.err != nil {
+			a.warning = "query_vector_failed"
+		} else if a.recentErr != nil {
+			a.warning = "recent_query_vector_failed"
+		}
+	}
+	return a
 }
 
 // Queries remain separate texts (separate singleton groups for contextual

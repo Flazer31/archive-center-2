@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -9,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +18,227 @@ import (
 	"sync"
 	"testing"
 )
+
+func TestGeminiLevelModels(t *testing.T) {
+	for _, model := range []string{"gemini-3", "gemini-4-hydrogen", "gemini-4.5-pro", "gemini-9-pro", "gemini-10-pro", "gemini-30x", "gemini-100", "GEMINI-4-HYDROGEN", "google/gemini-4-pro"} {
+		t.Run(model, func(t *testing.T) {
+			tc := geminiThinking(model, "medium")
+			if tc["thinkingLevel"] != "medium" || tc["includeThoughts"] != false || tc["thinkingBudget"] != nil {
+				t.Fatalf("thinking config: %#v", tc)
+			}
+		})
+	}
+	for _, model := range []string{"gemini-1-pro", "gemini-2-pro", "gemini-02", "notgemini-4"} {
+		if geminiThinking(model, "low") != nil {
+			t.Fatalf("unexpected thinking config for %s", model)
+		}
+	}
+}
+
+func TestGemini4ThinkingRequests(t *testing.T) {
+	s, got := fake(t)
+	old := vertexTokenURL
+	vertexTokenURL = s.URL + "/oauth-token"
+	t.Cleanup(func() { vertexTokenURL = old })
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, _ := json.Marshal(map[string]string{"client_email": "bot@p.iam", "project_id": "proj-1", "private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
+	for _, id := range []string{"gemini", "vertex", "opencode", "opencode-go"} {
+		for _, level := range []string{"low", "medium", "high", ""} {
+			t.Run(id+"/"+level, func(t *testing.T) {
+				key := "g-key"
+				base := s.URL + "/v1beta"
+				if id == "vertex" {
+					key = string(sa)
+					base = s.URL + "/v1/projects/PROJECT_ID/locations/global/publishers/google/models"
+				}
+				max := 10000
+				cfg := Config{Provider: id, Model: "gemini-4-hydrogen", URL: base, Key: key, Reasoning: level, Options: Options{MaxTokens: &max}}
+				chat(t, cfg)
+				requests := got()
+				req := requests[len(requests)-1]
+				gc := req.body["generationConfig"].(map[string]any)
+				if gc["maxOutputTokens"] != float64(max) {
+					t.Fatalf("max tokens lost: %#v", gc)
+				}
+				if level == "" {
+					if gc["thinkingConfig"] != nil {
+						t.Fatalf("default reasoning changed: %#v", gc)
+					}
+				} else {
+					tc, _ := gc["thinkingConfig"].(map[string]any)
+					if tc["thinkingLevel"] != level || tc["includeThoughts"] != false || tc["thinkingBudget"] != nil {
+						t.Fatalf("thinking config: %#v", tc)
+					}
+				}
+				if id == "vertex" && (req.header.Get("Authorization") != "Bearer vertex-access" || req.header.Get("x-goog-api-key") != "") {
+					t.Fatalf("vertex headers: %#v", req.header)
+				}
+				cfg.Reasoning = "off"
+				if err := cfg.Check(); !errors.Is(err, ErrBadReasoning) {
+					t.Fatalf("off must remain unsupported: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiThinkingLegacyAndExtraBody(t *testing.T) {
+	s, got := fake(t)
+	for _, tt := range []struct {
+		model, level, extra string
+		wantLevel           string
+		wantBudget          float64
+	}{
+		{model: "gemini-2.5-pro", level: "low", wantBudget: 1024},
+		{model: "gemini-2.5-pro", level: "medium", wantBudget: 8192},
+		{model: "gemini-2.5-pro", level: "high", wantBudget: 24576},
+		{model: "gemini-3-pro-preview", level: "medium", wantLevel: "high"},
+		{model: "gemini-4-hydrogen", level: "low", extra: `{"generationConfig":{"temperature":0.2,"thinkingConfig":{"custom":true}}}`, wantLevel: "low"},
+		{model: "gemini-4-hydrogen", level: "low", extra: `{"generationConfig":{"maxOutputTokens":1234,"thinkingConfig":{"thinkingLevel":"high"}}}`, wantLevel: "high"},
+	} {
+		t.Run(tt.model+"/"+tt.level+"/"+tt.extra, func(t *testing.T) {
+			max := 10000
+			chat(t, Config{Provider: "gemini", Model: tt.model, URL: s.URL, Key: "g-key", Reasoning: tt.level, Options: Options{MaxTokens: &max, ExtraBodyJSON: tt.extra}})
+			requests := got()
+			gc := requests[len(requests)-1].body["generationConfig"].(map[string]any)
+			tc := gc["thinkingConfig"].(map[string]any)
+			if tc["includeThoughts"] != false {
+				t.Fatalf("thoughts enabled: %#v", tc)
+			}
+			if tt.wantLevel != "" {
+				if tc["thinkingLevel"] != tt.wantLevel || tc["thinkingBudget"] != nil {
+					t.Fatalf("level: %#v", tc)
+				}
+			} else if tc["thinkingBudget"] != tt.wantBudget || tc["thinkingLevel"] != nil {
+				t.Fatalf("budget: %#v", tc)
+			}
+			if strings.Contains(tt.extra, "1234") {
+				if gc["maxOutputTokens"] != float64(1234) {
+					t.Fatalf("explicit extra override lost: %#v", gc)
+				}
+			} else if gc["maxOutputTokens"] != float64(max) {
+				t.Fatalf("max tokens lost: %#v", gc)
+			}
+			if strings.Contains(tt.extra, "custom") && (tc["custom"] != true || gc["temperature"] != 0.2) {
+				t.Fatalf("recursive merge lost: %#v", gc)
+			}
+		})
+	}
+}
+
+func TestGeminiEmptyAnswerDiagnostics(t *testing.T) {
+	for _, tt := range []struct {
+		name, finish, block, text string
+		candidates, wantLog       bool
+	}{
+		{name: "max tokens", finish: "MAX_TOKENS", candidates: true, wantLog: true},
+		{name: "safety", finish: "SAFETY", candidates: true, wantLog: true},
+		{name: "blocked", finish: "STOP", block: "SAFETY", candidates: true, wantLog: true},
+		{name: "prompt blocked without candidate", block: "SAFETY"},
+		{name: "stop", finish: "STOP", candidates: true},
+		{name: "no reason", candidates: true},
+		{name: "partial answer", finish: "MAX_TOKENS", text: "partial JSON", candidates: true},
+		{name: "whitespace", finish: "MAX_TOKENS", text: " \n", candidates: true, wantLog: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{"promptFeedback": map[string]string{"blockReason": tt.block}, "usageMetadata": map[string]int{"promptTokenCount": 9, "candidatesTokenCount": 10}}
+			if tt.candidates {
+				body["candidates"] = []any{map[string]any{"finishReason": tt.finish, "content": map[string]any{"parts": []any{map[string]any{"thought": true, "text": "private thought"}, map[string]string{"text": tt.text}}}}}
+			}
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(body) }))
+			defer s.Close()
+			var logs bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(old)
+			ch, err := New(Config{Provider: "gemini", Model: "gemini-4-hydrogen", URL: s.URL, Key: "g-key"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := ch.Chat(context.Background(), "prompt")
+			if !tt.candidates {
+				if err == nil || !strings.Contains(err.Error(), `"blockReason":"SAFETY"`) {
+					t.Fatalf("missing existing error diagnostic: %v", err)
+				}
+				return
+			}
+			if err != nil || r.Content != tt.text || r.Thinking != "" || r.PromptTokens != 9 || r.OutputTokens != 10 {
+				t.Fatalf("received-answer contract changed: %+v, %v", r, err)
+			}
+			if tt.wantLog {
+				if !strings.Contains(logs.String(), `finishReason="`+tt.finish+`"`) || !strings.Contains(logs.String(), `blockReason="`+tt.block+`"`) {
+					t.Fatalf("missing reasons: %s", logs.String())
+				}
+			} else if logs.Len() != 0 {
+				t.Fatalf("unexpected diagnostic: %s", logs.String())
+			}
+			if strings.Contains(logs.String(), "private thought") {
+				t.Fatal("thought text logged")
+			}
+		})
+	}
+
+	const key, bearer = "g-key-secret-123", "vertex-bearer-secret-456"
+	serve := func(t *testing.T, raw string) geminiChat {
+		t.Helper()
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, raw) }))
+		t.Cleanup(s.Close)
+		return geminiChat{c: Config{Provider: "vertex", Model: "gemini-4-hydrogen", URL: s.URL, Key: key}, endpoint: s.URL, bearer: bearer}
+	}
+	capture := func(t *testing.T) *bytes.Buffer {
+		t.Helper()
+		var logs bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(old) })
+		return &logs
+	}
+
+	t.Run("secrets masked in reasons", func(t *testing.T) {
+		logs := capture(t)
+		raw := `{"candidates":[{"finishReason":"MAX ` + key + ` ` + bearer + `","content":{"parts":[{"text":""}]}}],"promptFeedback":{"blockReason":"B ` + bearer + ` ` + key + `"}}`
+		r, err := serve(t, raw).Chat(context.Background(), "prompt")
+		if err != nil || r.Content != "" {
+			t.Fatalf("received-answer contract changed: %+v, %v", r, err)
+		}
+		got := logs.String()
+		if strings.Contains(got, key) || strings.Contains(got, bearer) {
+			t.Fatalf("secret logged: %s", got)
+		}
+		if !strings.Contains(got, `finishReason="MAX *** ***"`) || !strings.Contains(got, `blockReason="B *** ***"`) {
+			t.Fatalf("missing masked reasons: %s", got)
+		}
+	})
+
+	t.Run("bearer masked in empty candidates error", func(t *testing.T) {
+		_, err := serve(t, `{"candidates":[],"promptFeedback":{"blockReason":"SAFETY `+bearer+`"}}`).Chat(context.Background(), "prompt")
+		if err == nil || strings.Contains(err.Error(), bearer) || !strings.Contains(err.Error(), "SAFETY ***") {
+			t.Fatalf("bearer not masked: %v", err)
+		}
+	})
+
+	t.Run("odd diagnostic field types", func(t *testing.T) {
+		logs := capture(t)
+		r, err := serve(t, `{"candidates":[{"finishReason":123,"content":{"parts":[{"text":"ok"}]}}],"promptFeedback":123}`).Chat(context.Background(), "prompt")
+		if err != nil || r.Content != "ok" {
+			t.Fatalf("odd diagnostic types broke the answer: %+v, %v", r, err)
+		}
+		r, err = serve(t, `{"candidates":[{"finishReason":123,"content":{"parts":[{"text":""}]}}],"promptFeedback":123}`).Chat(context.Background(), "prompt")
+		if err != nil || r.Content != "" {
+			t.Fatalf("odd diagnostic types broke the empty answer: %+v, %v", r, err)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected diagnostic: %s", logs.String())
+		}
+	})
+}
 
 // seen is one request the fake provider received.
 type seen struct {

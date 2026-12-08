@@ -17,7 +17,9 @@ import (
 )
 
 // The cold start (AC1's session normalize): a chat's earlier turns without
-// memories are made on the backend, in the background.
+// memories, and those whose calls were used up (1.6: no separate remake
+// button; POST /memory/turn/remake-failed is kept for API callers), are made
+// on the backend, in the background.
 //
 //	POST /memory/backfill {"chat_id", "max_turns" (0 = all), "order":
 //	  "oldest" | "recent"} asks for the turns and answers them.

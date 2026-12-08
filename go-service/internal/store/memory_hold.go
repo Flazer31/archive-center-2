@@ -8,7 +8,7 @@ import (
 
 // C18 pin and suppress: a
 // flag on a memory row. An edit keeps it (the row stays); a remade turn
-// writes new rows, so its flags are gone; a copy carries the column.
+// carries the original bindings to its new revision; a copy carries the column.
 //   - pin: delivered first, without Select, ranking or scene contrast, within
 //     its own lane's ceiling (secret or general); a value a later record
 //     replaced, or a memory of the turns the request holds, is not delivered
@@ -51,8 +51,11 @@ func (d *DB) SetMemoryHold(chatKey, id, hold string) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	n, _, _, err := ownMemory(tx, chatKey, id)
+	n, _, m, err := ownMemory(tx, chatKey, id)
 	if err != nil {
+		return false, err
+	}
+	if err := markMemory(tx, chatKey, n, m, "hold", hold); err != nil {
 		return false, err
 	}
 	res, err := tx.Exec(`UPDATE memories SET hold=? WHERE id=? AND hold<>?`, hold, n, hold)

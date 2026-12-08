@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -16,11 +18,6 @@ import (
 	"archivecenter2/goservice/internal/ingest"
 	"archivecenter2/goservice/internal/memory"
 )
-
-// DefaultWindow is how many latest turns a request is taken to hold when
-// none of their rows are found in it and it does not say the roles of its
-// messages (an older plugin); their memory is not delivered.
-const DefaultWindow = 5
 
 // BlockTitle opens the memory text's first line (not counted in the
 // ceilings). The line ends with the fingerprint of the text after it, so the
@@ -94,7 +91,7 @@ type Delivery struct {
 	BlockChars       int      `json:"block_chars"`          // length of the delivered text
 	BodyChars        int      `json:"body_chars,omitempty"` // of the body sections (facts and tendencies, each its own ceiling)
 	Window           int      `json:"window"`               // the latest turns the request holds
-	WindowFrom       string   `json:"window_from"`          // "payload" (their rows found in it), "count" (its chat messages counted) or "default"
+	WindowFrom       string   `json:"window_from"`          // "payload" (their texts found in it) or why none was: see requestWindow
 	Ranked           string   `json:"ranked"`               // "similarity+recency" or "recency"
 	Candidates       int      `json:"candidates"`           // ranked records plus facts considered to complete delivered events
 	RecentQueryUsed  bool     `json:"recent_query_used"`
@@ -169,6 +166,7 @@ type renderedRecord struct {
 	basis   string
 	aware   []memory.KnownAwareness
 	carried []memory.KnownAwareness // before display deduplication, including each boundary's target
+	today   time.Time               // the scene's day the line was written against (deliveryLineOn)
 }
 
 // Deliver chooses the memory for a request (step 7). Generation's Select
@@ -193,17 +191,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for past < n && scope[past].Past {
 		past++
 	}
-	own := n - past
-	out.Window = heldTurns(scope[past:n], req.Payload[:priorEnd(req.Payload, req.Input)])
-	out.WindowFrom = "payload"
-	if out.Window == 0 {
-		// no row found (the host changed the texts): the request's own chat
-		// messages tell how many earlier turns it holds
-		out.Window, out.WindowFrom = min(chatTurns(req.Payload), own), "count"
-		if out.Window < 0 {
-			out.Window, out.WindowFrom = min(DefaultWindow, own), "default"
-		}
-	}
+	// the window by the turns' own texts, never by counting messages
+	// (1.6, window.go)
+	out.Window, out.WindowFrom = requestWindow(scope[past:n], req.Payload, req.Input)
 	cut := n - out.Window // scope places from here on are in the request
 	text := req.Input
 	var earlier []string
@@ -218,6 +208,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	if err != nil {
 		return out, err
 	}
+	today := sceneDay(scope, past, k)
 	sel := memory.Select(k, text, earlier)
 	sup := memory.Superseded(k)
 	kept := memory.KeptEvents(k)
@@ -372,6 +363,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	order := append([]candidate(nil), cands...)
 	order = append(order, completion...)
 	sort.SliceStable(order, func(a, b int) bool { return rank[order[a].id] < rank[order[b].id] })
+	last := ""
+	if n > 0 && n-1 >= cut {
+		last = memory.TurnText(scope[n-1].Source)
+	}
+	lex := newLexicon(k, req.Input, last)
+	if hasSimilarity {
+		fuseSingleRank(order, rank, lex, parent)
+	}
 	order = enteringFirst(order, k, scope[cut:n], req.Input, parent)
 	order = append(pinned, order...)
 	aware := map[string][]memory.KnownAwareness{}
@@ -422,8 +421,8 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// same basis point to the mark instead of repeating the text
 	marks := map[string]string{}
 	lastSize, lastSecret := 0, false
-	// a completing fact delivered without its event (the event was not
-	// chosen) keeps that event's protection on its own line
+	// A completing fact shown before or without its event carries that
+	// event's protection on its own line.
 	alone := map[string]string{}
 	// what a record was recorded at (an event, or one value it set): its
 	// text shown away from that line (a basis quote, a pinned fact taken
@@ -504,14 +503,28 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for i := range facts {
 		current[facts[i].ID] = true
 	}
-	general, lanes, generalWhy, generalSim, generalSum, anchors, err := generalOrder(k, place, scope, cut, n, req.Input, sup, holds, selected, current,
+	opt := generalOptions{lex: lex, parent: parent}
+	if len(req.Query) > 0 {
+		// this chat's records only (k is its read scope); no stored vector
+		// table or another size reads as none
+		opt.nearby = func(ids []string) map[string]float64 {
+			ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return parent[id] != "" })
+			near, err := d.similarities(req.Model, req.Query, ids)
+			if err != nil {
+				log.Printf("memory delivery: vector entry skipped: %v", err)
+				return map[string]float64{}
+			}
+			return near
+		}
+	}
+	general, lanes, generalWhy, generalSim, generalSum, anchors, err := generalOrderNear(k, place, scope, cut, n, req.Input, sup, holds, selected, current,
 		func(m *memory.KnownMemory) bool { return secretAsShown(m, "") },
 		func(ids []string) (map[string]float64, []float64, int, error) {
 			if len(req.Query) == 0 {
 				return map[string]float64{}, nil, 0, nil
 			}
 			return d.similaritiesWithSum(req.Model, req.Query, ids)
-		})
+		}, opt)
 	if err != nil {
 		return out, err
 	}
@@ -522,10 +535,10 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// A general event brings, right after it, the current facts recorded at
 	// it that the general order does not hold (as the single rank does for
 	// its events); one shown as a secret stays with the secret lane.
-	inGeneral := map[string]bool{}
+	inGeneral := map[string]*memory.KnownMemory{}
 	generalEvent := map[string]bool{}
 	for _, c := range general {
-		inGeneral[c.id] = true
+		inGeneral[c.id] = c.mem
 		if c.mem.Kind == "event" {
 			generalEvent[c.id] = true
 		}
@@ -534,40 +547,95 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for i := range facts {
 		m := &facts[i]
 		at := strings.SplitN(m.At, ".", 2)[0]
-		if !generalEvent[at] || inGeneral[m.ID] || isPinned[m.ID] || holds[m.ID] != "" || place[m.Job] >= cut || secretAsShown(m, at) {
+		if !generalEvent[at] || inGeneral[m.ID] != nil || isPinned[m.ID] || holds[m.ID] != "" || place[m.Job] >= cut || secretAsShown(m, at) {
 			continue
 		}
 		completes[at] = append(completes[at], candidate{id: m.ID, pos: place[m.Job], mem: m})
 	}
-	placed := map[string]bool{}
-	order = append([]candidate(nil), pinned...)
+	// Index the general facts recorded at each event in ordinary order.
+	atEvent := map[string]string{}
+	siblings := map[string][]candidate{}
 	for i, c := range general {
 		if isPinned[c.id] {
 			continue
 		}
-		order = append(order, c)
-		placed[c.id] = true
-		delete(parent, c.id) // an independent general record completes nothing
+		delete(parent, c.id)
 		rank[c.id] = lanes[c.id]*10000 + i
 		if _, ok := sim[c.id]; !ok {
 			if v, ok := generalSim[c.id]; ok {
 				sim[c.id] = v
 			}
 		}
-		if c.mem.Kind != "event" {
-			continue
-		}
-		for _, f := range completes[c.id] {
-			if placed[f.id] {
-				continue
+		if c.mem.Kind == "fact" {
+			at := strings.SplitN(c.mem.At, ".", 2)[0]
+			if idx, ok := position[at]; ok && k.Memories[idx].Kind == "event" {
+				atEvent[c.id] = at
+				siblings[at] = append(siblings[at], c)
 			}
-			order = append(order, f)
-			placed[f.id] = true
-			parent[f.id] = c.id
-			rank[f.id] = rank[c.id]
-			generalWhy[f.id] = WhyWithEvent
 		}
 	}
+	placed := map[string]bool{}
+	var contrast map[string]float64
+	removed := func(id string) bool {
+		value, present := contrast[id]
+		return present && value <= 0 && holds[id] != HoldPin &&
+			(inGeneral[id] == nil || (!anchors.refersToAbsent(inGeneral[id]) &&
+				!(cut < n && current[id] && generalLane(inGeneral[id]) == laneOpen)))
+	}
+	order = nil
+	eventStarts := map[int][]int{} // bundle length -> positions in the general order
+	placeBundles := func() {
+		clear(eventStarts)
+		clear(placed)
+		clear(alone)
+		order = append(order[:0], pinned...)
+		placeGeneral := func(c candidate) {
+			order = append(order, c)
+			placed[c.id] = true
+		}
+		for _, c := range general {
+			if placed[c.id] || isPinned[c.id] {
+				continue
+			}
+			start := len(order)
+			placeGeneral(c)
+			event := c.id
+			if at := atEvent[c.id]; at != "" && !removed(c.id) {
+				event = at
+				for _, sibling := range siblings[at] {
+					if sibling.mem.Slot == c.mem.Slot && !placed[sibling.id] && !removed(sibling.id) {
+						placeGeneral(sibling)
+					}
+				}
+			}
+			// An event keeps its completions. A fact can bring matching
+			// completions forward after its ordinary siblings, before the event.
+			for _, f := range completes[event] {
+				if placed[f.id] {
+					continue
+				}
+				if event != c.id {
+					if f.mem.Slot != c.mem.Slot || removed(f.id) {
+						continue
+					}
+					alone[f.id] = event
+				}
+				placeGeneral(f)
+				parent[f.id] = event
+				rank[f.id] = rank[c.id]
+				generalWhy[f.id] = WhyWithEvent
+			}
+			// An ordinary event leads only its own completing facts. Its
+			// length therefore identifies the sequence of lanes it occupies.
+			if c.mem.Kind == "event" && !slices.ContainsFunc(order[start:], func(row candidate) bool { return removed(row.id) }) {
+				size := len(order) - start
+				eventStarts[size] = append(eventStarts[size], start)
+			}
+		}
+	}
+	// Preserve the original vector pages and their floating-point summation order.
+	placeBundles()
+	generalEnd := len(order)
 	// then the secret lane's records in the single rank (after the general
 	// ones, so a completing secret fact comes after a general event it
 	// completes, and a basis source delivered in the general lane is defined
@@ -585,6 +653,74 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		bodyOnly(&out, req.Body) // no record to deliver; the body section still goes
 		return out, nil
 	}
+
+	// The contrast is centered on the records this request can deliver (the
+	// candidates, outside the recent window), not every memory of the chat
+	// (1.1 B2): centered on the whole chat, right
+	// after the recent window its memories pulled the mean toward the scene
+	// and every baseline pick scored <=0, so the request got no memory.
+	// The single rank's records keep a contrast centered on that rank's
+	// population (1.2: the secret lane chooses as before); records only the
+	// general order reached take theirs from the delivered order's population.
+	pool := memory.Known{Memories: make([]memory.KnownMemory, 0, len(singleRank))}
+	for _, c := range singleRank {
+		pool.Memories = append(pool.Memories, *c.mem)
+	}
+	contrast, err = d.sceneContrast(pool, req)
+	if err == nil && len(req.Query) > 0 && len(order) > 1 {
+		// the delivered order's center: the general records' unit vectors
+		// were summed when their similarities were read; the rest of the
+		// order (pinned, completing facts, the secret lane) is read here
+		inPool := map[string]bool{}
+		for _, c := range general {
+			inPool[c.id] = true
+		}
+		var rest, scored []string
+		for _, c := range order {
+			if !inPool[c.id] {
+				rest = append(rest, c.id)
+			}
+			if _, scoredAlready := contrast[c.id]; !scoredAlready {
+				scored = append(scored, c.id)
+			}
+		}
+		sum, count := make([]float64, len(req.Query)), generalSum.count
+		copy(sum, generalSum.sum)
+		moreErr := d.unitVectors(req.Model, len(req.Query), rest, func(_ string, v []float64) {
+			count++
+			for i := range sum {
+				sum[i] += v[i]
+			}
+		})
+		var more map[string]float64
+		if moreErr == nil {
+			more, moreErr = d.contrastAgainst(req, sum, count, scored)
+		}
+		if moreErr != nil {
+			log.Printf("scene contrast of the general order skipped: %v", moreErr)
+		} else {
+			if contrast == nil {
+				contrast = map[string]float64{}
+			}
+			for id, v := range more {
+				if _, ok := contrast[id]; !ok {
+					contrast[id] = v
+				}
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("scene contrast skipped: %v", err)
+		contrast = nil // Discard partial scores and render the frozen baseline.
+	}
+	if len(contrast) > 0 {
+		// The candidate set and prefix length are identical in both permutations.
+		// Reuse the prefix storage and leave the secret suffix in place.
+		secretOrder := order[generalEnd:]
+		placeBundles()
+		order = append(order, secretOrder...)
+	}
+	anchors.orderEventTransitions(order[:generalEnd], eventStarts, req.Input)
 
 	// a secret view whose basis is a record already shown on a general line
 	// refers to that line's text (1.2): the definition goes on the source
@@ -648,7 +784,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		if isClosed {
 			shown.Status = closedBy.Status
 		}
-		line := deliveryLine(shown, names, basis, own)
+		line := deliveryLineOn(today, shown, names, basis, own)
 		full := memory.RenderKnown(memory.Selection{Memories: []memory.KnownMemory{shown}, Awareness: own}, sup)
 		size := lineSize(line) // the general lane counts the line sent
 		if isSecret {
@@ -660,7 +796,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			// is quoted on this line as before
 			basis = "based on " + newMark + " \"" + bodies[c.mem.Basis.Ref] + "\""
 			sourceAdded = 0
-			line = deliveryLine(shown, names, basis, own)
+			line = deliveryLineOn(today, shown, names, basis, own)
 			full = memory.RenderKnown(memory.Selection{Memories: []memory.KnownMemory{shown}, Awareness: own}, sup)
 			size = lineSize(line)
 		}
@@ -691,7 +827,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			secretCounted[c.id] = true
 		}
 		lines = append(lines, line)
-		rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness})
+		rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness, today: today})
 		out.IDs = append(out.IDs, c.id)
 		if shownSecret {
 			if out.SecretIDs == nil {
@@ -714,12 +850,12 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			// with a chosen set, an event left out only because it was not
 			// chosen (the wide list showed its fact alone after scene
 			// contrast took the event) does not hold back its chosen fact
-			if !delivered[at] && !notChosen[at] {
-				row.Result = "parent_not_taken"
-				out.Trace = append(out.Trace, row)
-				continue
-			}
 			if !delivered[at] {
+				if alone[c.id] == "" && !notChosen[at] {
+					row.Result = "parent_not_taken"
+					out.Trace = append(out.Trace, row)
+					continue
+				}
 				alone[c.id] = at
 			}
 			out.Candidates++
@@ -737,65 +873,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 		out.Trace = append(out.Trace, row)
 	}
-	// Freeze the baseline selection; removal never fills freed capacity.
-	// The contrast is centered on the records this request can deliver (the
-	// candidates, outside the recent window), not every memory of the chat
-	// (1.1 B2): centered on the whole chat, right
-	// after the recent window its memories pulled the mean toward the scene
-	// and every baseline pick scored <=0, so the request got no memory.
-	// The single rank's records keep a contrast centered on that rank's
-	// population (1.2: the secret lane chooses as before); records only the
-	// general order reached take theirs from the delivered order's population.
-	pool := memory.Known{Memories: make([]memory.KnownMemory, 0, len(singleRank))}
-	for _, c := range singleRank {
-		pool.Memories = append(pool.Memories, *c.mem)
-	}
-	contrast, err := d.sceneContrast(pool, req)
-	if err == nil && len(contrast) > 0 && len(order) > 1 && len(generalSum.sum) == len(req.Query) {
-		// the delivered order's center: the general records' unit vectors
-		// were summed when their similarities were read; the rest of the
-		// order (pinned, completing facts, the secret lane) is read here
-		inPool, inRank := map[string]bool{}, map[string]bool{}
-		for _, c := range general {
-			inPool[c.id] = true
-		}
-		for _, c := range singleRank {
-			inRank[c.id] = true
-		}
-		var rest, scored []string
-		for _, c := range order {
-			if !inPool[c.id] {
-				rest = append(rest, c.id)
-			}
-			if !inRank[c.id] {
-				scored = append(scored, c.id)
-			}
-		}
-		sum, count := append([]float64(nil), generalSum.sum...), generalSum.count
-		moreErr := d.unitVectors(req.Model, len(req.Query), rest, func(_ string, v []float64) {
-			count++
-			for i := range sum {
-				sum[i] += v[i]
-			}
-		})
-		var more map[string]float64
-		if moreErr == nil {
-			more, moreErr = d.contrastAgainst(req, sum, count, scored)
-		}
-		if moreErr != nil {
-			log.Printf("scene contrast of the general order skipped: %v", moreErr)
-		} else {
-			for id, v := range more {
-				if _, ok := contrast[id]; !ok {
-					contrast[id] = v
-				}
-			}
-		}
-	}
-	if err != nil {
-		log.Printf("scene contrast skipped: %v", err)
-		contrast = nil // Discard partial scores and render the frozen baseline.
-	}
+	// Removal never fills freed capacity.
 	if len(contrast) > 0 {
 		originalRendered, originalIDs := rendered, out.IDs
 		lines, rendered, out.IDs = nil, nil, nil
@@ -806,10 +884,6 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		traceIndex := map[string]int{}
 		for i, row := range out.Trace {
 			traceIndex[row.ID] = i
-		}
-		removed := func(id string) bool {
-			value, present := contrast[id]
-			return present && value <= 0 && holds[id] != HoldPin
 		}
 		for i, r := range originalRendered {
 			id := originalIDs[i]
@@ -875,6 +949,51 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			labels[i] = label
 			out.SecretChars += extra
 		}
+	}
+	// 12-02 formerly (deliver_formerly.go): a delivered fact that replaced an
+	// earlier fact by was shows that earlier value after its body. Added last,
+	// in the room each counted lane has left after records, names and
+	// boundary labels: it never moves, drops or shortens anything chosen
+	// above, and a lane without the room keeps the line as it is.
+	byID := make(map[string]*memory.KnownMemory, len(k.Memories))
+	for i := range k.Memories {
+		byID[k.Memories[i].ID] = &k.Memories[i]
+	}
+	// the protection a line showing a record's text carries
+	protection := func(id string) ([]memory.KnownAwareness, bool) {
+		own, s := protect(carried[id], nil, false)
+		if by, ok := closed[id]; ok {
+			own, s = protect(carried[by.Ref], own, s)
+		}
+		own, up := protectAt(id, own, false)
+		return own, s || up
+	}
+	for i, r := range rendered {
+		suffix := formerlyText(*r.memory, r.aware, byID, sup, holds, protection)
+		if suffix == "" {
+			continue
+		}
+		doc := memory.DocText(*r.memory, names)
+		if !strings.Contains(lines[i], doc) {
+			continue // its body is shared by a mark: left as it is
+		}
+		m := *r.memory
+		m.Body += suffix
+		with := memory.DocText(m, names)
+		extra := utf8.RuneCountInString(with) - utf8.RuneCountInString(doc)
+		if secretCounted[out.IDs[i]] {
+			if extra > req.Secret-out.SecretChars {
+				continue
+			}
+			out.SecretChars += extra
+		} else {
+			if extra > req.Chars-out.Chars {
+				continue
+			}
+			out.Chars += extra
+		}
+		lines[i] = strings.Replace(lines[i], doc, with, 1)
+		out.Whole[i] = strings.Replace(out.Whole[i], doc, with, 1)
 	}
 	out.Lines = append([]string(nil), lines...)
 	var bodyLines []string
@@ -949,7 +1068,7 @@ func shareDeliveryBasis(lines []string, ids []string, rendered []renderedRecord,
 			r := rendered[i]
 			m := *r.memory
 			m.Body = "[text " + mark + "]"
-			line := deliveryLine(m, names, r.basis, r.aware)
+			line := deliveryLineOn(r.today, m, names, r.basis, r.aware)
 			if len([]rune(line)) < len([]rune(lines[i])) {
 				bodies[i] = m.Body
 				// moved only within one counted lane: each lane's counted
@@ -975,7 +1094,7 @@ func shareDeliveryBasis(lines []string, ids []string, rendered []renderedRecord,
 		if !rebase {
 			basis = r.basis
 		}
-		lines[i] = deliveryLine(m, names, basis, r.aware)
+		lines[i] = deliveryLineOn(r.today, m, names, basis, r.aware)
 	}
 }
 
@@ -1034,77 +1153,6 @@ func recordSize(full, line string) int {
 	return max(len([]rune(full)), len([]rune(line))+1)
 }
 
-// heldTurns counts the latest finished turns the request holds: from the
-// end, each turn's rows are looked for before the place where the next
-// turn was found, so one repeated text ("네") stands for one turn only.
-// priorEnd is where the request's messages before this input end: the
-// latest user message (with roles), else the latest message with the
-// input's text; the earlier turns are looked for before it only.
-func priorEnd(payload []TextPrint, input string) int {
-	for i := len(payload) - 1; i >= 0; i-- {
-		if payload[i].Role == "user" {
-			return i
-		}
-	}
-	in := textPrint(input)
-	for i := len(payload) - 1; i >= 0; i-- {
-		if payload[i].Len == in.Len && payload[i].H == in.H {
-			return i
-		}
-	}
-	return len(payload)
-}
-
-// chatTurns counts the earlier turns a request's messages hold: its user
-// messages before the latest one. -1 when the request does not say roles.
-func chatTurns(payload []TextPrint) int {
-	users, roles := 0, false
-	for _, m := range payload {
-		if m.Role != "" {
-			roles = true
-		}
-		if m.Role == "user" {
-			users++
-		}
-	}
-	if !roles {
-		return -1
-	}
-	return max(users-1, 0)
-}
-
-func heldTurns(done []memory.ScopedTurn, payload []TextPrint) int {
-	p := len(payload)
-	held := 0
-	for i := len(done) - 1; i >= 0; i-- {
-		// each of the turn's rows stands for one payload message
-		rows := map[TextPrint]int{}
-		for _, m := range done[i].Source.Members {
-			rows[textPrint(m.Data)]++
-		}
-		for _, r := range done[i].Source.Responses {
-			rows[textPrint(r.Data)]++
-		}
-		at := func(j int) TextPrint { return TextPrint{Len: payload[j].Len, H: payload[j].H} }
-		j := p - 1
-		for j >= 0 && rows[at(j)] == 0 {
-			j--
-		}
-		if j < 0 {
-			break
-		}
-		rows[at(j)]--
-		// the turn's other rows next to the one found are its own
-		for j > 0 && rows[at(j-1)] > 0 {
-			j--
-			rows[at(j)]--
-		}
-		p = j
-		held++
-	}
-	return held
-}
-
 // turnJobs gives the current jobs a read scope's turn reads, and their
 // source: the parent's memory of a branch's copy; the branch's own when the
 // parent has not made it (the worker made it as the branch's).
@@ -1117,6 +1165,29 @@ func (d *DB) turnJobs(t memory.ScopedTurn) ([]int64, memory.Source, error) {
 	src = t.OwnSource()
 	ids, err = d.CurrentJobs([]memory.Source{src})
 	return ids, src, err
+}
+
+// fuseSingleRank reorders the single rank (the secret lane's order, sorted
+// by rank) by reciprocal rank fusion with the sparse word rank of the
+// records sharing a said word. A completing fact (parent) still never comes
+// before its event: its fused score is capped at the event's, and a tie keeps
+// the earlier order. With no record sharing a said word nothing moves.
+func fuseSingleRank(order []candidate, rank map[string]int, lex *lexicon, parent map[string]string) {
+	lexical := lex.lexical(order)
+	if lexical == nil {
+		return
+	}
+	ranks := make(map[string]float64, len(order))
+	for _, c := range order {
+		ranks[c.id] = -float64(rank[c.id])
+	}
+	fused := rrfFuse(ranks, lexical)
+	for _, c := range order {
+		if v, ok := fused[parent[c.id]]; ok && v < fused[c.id] {
+			fused[c.id] = v
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool { return fused[order[a].id] > fused[order[b].id] })
 }
 
 // enteringFirst puts first, in rank order, the current facts (not a
@@ -1372,17 +1443,58 @@ func currentValues(m memory.KnownMemory, kept, sup map[string]bool) memory.Known
 	return m
 }
 
-func deliveryLine(m memory.KnownMemory, names map[string]string, basis string, aware []memory.KnownAwareness) string {
-	name := func(id string) string {
-		if n, ok := names[id]; ok {
-			return n
+// sceneDay is the calendar day of the scene a request is in: the date of the
+// latest turn of the chat's own scope (past turns of an attached chat never
+// count) that names one day, read from the turn's date variables or, when a
+// later turn has a recorded date (carried over, or read by the critic), from
+// that. Only turn dates are read, never a record's own time, so a private
+// record's day does not become the scene's clock. Zero when none names one.
+func sceneDay(scope []memory.ScopedTurn, past int, k memory.Known) time.Time {
+	var day time.Time
+	at := -1
+	for i := len(scope) - 1; i >= past; i-- {
+		if d, ok := turnCalendar(memory.DateText(scope[i].Source.Dates)); ok {
+			day, at = d, i
+			break
 		}
-		return id
+	}
+	for _, m := range k.Memories {
+		if p := m.Turn - 1; p >= past && p > at {
+			if d, ok := turnCalendar(m.Date); ok {
+				day, at = d, p
+			}
+		}
+	}
+	return day
+}
+
+func deliveryLine(m memory.KnownMemory, names map[string]string, basis string, aware []memory.KnownAwareness) string {
+	return deliveryLineOn(time.Time{}, m, names, basis, aware)
+}
+
+// deliveryLineOn is a record's delivered line against the scene's day
+// (zero: none). With both that day and the record's turn day known, the turn
+// day says how long ago it was ("12일 전", "오늘"); a time that is a plain
+// relative day ("yesterday", "3일 전") is given its calendar day, read
+// against the record's own turn day (the day it was said on), on the
+// record's own line only. Without a known turn day the line is as before.
+func deliveryLineOn(today time.Time, m memory.KnownMemory, names map[string]string, basis string, aware []memory.KnownAwareness) string {
+	name := func(id string) string {
+		return memory.ReferenceName(names, id)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "- (T%d", m.Turn)
 	if m.Date != "" {
-		fmt.Fprintf(&b, ", %s", memory.DateShown(m.Date))
+		shown := memory.DateShown(m.Date)
+		if day, ok := turnCalendar(m.Date); ok {
+			if ago := memory.DaysAgo(today, day); ago != "" {
+				shown = memory.DayText(day) + ", " + ago
+			}
+			if d, ok := memory.RelativeDay(m.Time, day); ok {
+				m.Time += " (" + memory.DayText(d) + ")"
+			}
+		}
+		fmt.Fprintf(&b, ", %s", shown)
 	}
 	b.WriteString(") " + memory.DocText(m, names))
 	if bs := m.Basis; bs != nil {

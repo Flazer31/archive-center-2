@@ -1,10 +1,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +18,17 @@ import (
 	"archivecenter2/goservice/internal/observe"
 )
 
-type DB struct{ sql *sql.DB }
+type DB struct {
+	sql sqlBackend
+	// a dropped reply's observations are cleared later, in small steps
+	// (ProcessPendingObservationScrubs), not inside SaveSession
+	asyncObservationScrub bool
+}
+
+// SetAsyncObservationScrub sets whether SaveSession queues the clearing of
+// dropped replies from the raw observations (on) or does it in its own
+// transaction (off, the default). Set it before the DB is used.
+func (d *DB) SetAsyncObservationScrub(on bool) { d.asyncObservationScrub = on }
 
 // Open connects and applies the schema. Every connection reads with
 // snapshot isolation (innodb_snapshot_isolation, ON by default from
@@ -56,11 +69,33 @@ func Open(dsn string) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
+	release, err := prepare16(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	defer release()
+	// the schema may build an index on a large table (raw_observations): it
+	// runs on its own connection without the DSN's read and write timeouts
+	ddlCfg := cfg.Clone()
+	ddlCfg.ReadTimeout, ddlCfg.WriteTimeout = 0, 0
+	ddl, err := sql.Open("mysql", ddlCfg.FormatDSN())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	ddl.SetMaxOpenConns(1)
 	for _, stmt := range schema {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := ddl.Exec(stmt); err != nil {
+			ddl.Close()
 			db.Close()
 			return nil, fmt.Errorf("schema: %w", err)
 		}
+	}
+	ddl.Close()
+	if err := finish16(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &DB{sql: db}, nil
 }
@@ -214,4 +249,208 @@ func (d *DB) RawAfter(after int64, limit int) ([]RawEvent, error) {
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// Raw observation retention (issue #1): the newest of each chat and of the
+// observations without chat are kept, older ones deleted a few at a time.
+const (
+	DefaultKeepPerChat = 50
+	DefaultKeepBare    = 200
+	DefaultPruneLimit  = 200
+)
+
+// PruneRawObservations deletes at most deleteLimit raw observations older
+// than the newest keepPerChat of their chat and than the newest keepBare
+// observations without chat. A chat's observations are those naming it as
+// chat_id or chat_id2 (as RawTextsOf reads them); a row naming two chats
+// goes only when it is older than the newest of both. Each statement reads
+// the indexes and deletes by id, so none waits long on a large table.
+func (d *DB) PruneRawObservations(ctx context.Context, keepPerChat, keepBare, deleteLimit int) (int64, error) {
+	if keepPerChat < 1 {
+		keepPerChat = DefaultKeepPerChat
+	}
+	if keepBare < 1 {
+		keepBare = DefaultKeepBare
+	}
+	if deleteLimit < 1 {
+		deleteLimit = DefaultPruneLimit
+	}
+	var deleted int64
+	// the observations without chat first
+	cut, err := d.rawIDs(ctx, `SELECT id FROM raw_observations WHERE chat_id IS NULL AND chat_id2 IS NULL ORDER BY id DESC LIMIT 1 OFFSET ?`, keepBare-1)
+	if err != nil {
+		return 0, err
+	}
+	if len(cut) == 1 {
+		ids, err := d.rawIDs(ctx, `SELECT id FROM raw_observations WHERE chat_id IS NULL AND chat_id2 IS NULL AND id<? ORDER BY id LIMIT ?`, cut[0], deleteLimit)
+		if err != nil {
+			return 0, err
+		}
+		n, err := d.deleteRaw(ctx, ids)
+		deleted += n
+		if err != nil {
+			return deleted, err
+		}
+	}
+	if deleted >= int64(deleteLimit) {
+		return deleted, nil
+	}
+	chats, err := d.rawChats(ctx)
+	if err != nil {
+		return deleted, err
+	}
+	cuts := map[string]int64{}
+	cutOf := func(chat string) (int64, error) {
+		if c, ok := cuts[chat]; ok {
+			return c, nil
+		}
+		c, err := d.rawChatCut(ctx, chat, keepPerChat)
+		cuts[chat] = c
+		return c, err
+	}
+	for _, chat := range chats {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		left := int64(deleteLimit) - deleted
+		if left <= 0 {
+			break
+		}
+		cut, err := cutOf(chat)
+		if err != nil {
+			return deleted, err
+		}
+		if cut == 0 {
+			continue
+		}
+		type cand struct {
+			id    int64
+			other sql.NullString
+		}
+
+		var ids []int64
+		var cursor int64
+		for int64(len(ids)) < left {
+			var cands []cand
+			err = d.eachRawContext(ctx, `SELECT id, chat_id2 FROM raw_observations WHERE chat_id=? AND id>? AND id<? ORDER BY id LIMIT ?`, []any{chat, cursor, cut, left - int64(len(ids))}, func(r *sql.Rows) error {
+				var c cand
+				if err := r.Scan(&c.id, &c.other); err != nil {
+					return err
+				}
+				cands = append(cands, c)
+				return nil
+			})
+			if err != nil {
+				return deleted, err
+			}
+			if len(cands) == 0 {
+				break
+			}
+			for _, c := range cands {
+				cursor = c.id
+				if c.other.Valid && c.other.String != chat {
+					oc, err := cutOf(c.other.String)
+					if err != nil {
+						return deleted, err
+					}
+					if c.id >= oc {
+						continue // among the other chat's newest (oc 0: all of them)
+					}
+				}
+				ids = append(ids, c.id)
+			}
+		}
+		n, err := d.deleteRaw(ctx, ids)
+		deleted += n
+		if err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
+}
+
+// rawChatCut is the id of a chat's keep-th newest observation (chat_id or
+// chat_id2): older ones may go. 0 when it has no more than keep.
+func (d *DB) rawChatCut(ctx context.Context, chat string, keep int) (int64, error) {
+	var newest []int64
+	for _, col := range []string{"chat_id", "chat_id2"} {
+		ids, err := d.rawIDs(ctx, `SELECT id FROM raw_observations WHERE `+col+`=? ORDER BY id DESC LIMIT ?`, chat, keep)
+		if err != nil {
+			return 0, err
+		}
+		newest = append(newest, ids...)
+	}
+	sort.Slice(newest, func(i, j int) bool { return newest[i] > newest[j] })
+	newest = slices.Compact(newest)
+	if len(newest) < keep {
+		return 0, nil
+	}
+	return newest[keep-1], nil
+}
+
+// rawChats are the chats observations name as their first chat.
+func (d *DB) rawChats(ctx context.Context) ([]string, error) {
+	var out []string
+	err := d.eachRawContext(ctx, `SELECT DISTINCT chat_id FROM raw_observations WHERE chat_id IS NOT NULL`, nil, func(r *sql.Rows) error {
+		var c string
+		if err := r.Scan(&c); err != nil {
+			return err
+		}
+		out = append(out, c)
+		return nil
+	})
+	return out, err
+}
+
+func (d *DB) rawIDs(ctx context.Context, q string, args ...any) ([]int64, error) {
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// deleteRaw deletes the observations with these ids in one short transaction.
+func (d *DB) deleteRaw(ctx context.Context, ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM raw_observations WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, tx.Commit()
+}
+
+func (d *DB) eachRawContext(ctx context.Context, q string, args []any, fn func(*sql.Rows) error) error {
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
