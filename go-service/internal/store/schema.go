@@ -16,7 +16,13 @@ var schema = []string{
 		event LONGTEXT NOT NULL,
 		UNIQUE KEY plugin_order (boot_id, seq),
 		KEY by_chat (chat_id, id),
-		KEY by_chat2 (chat_id2, id)
+		KEY by_chat2 (chat_id2, id),
+		-- the chat list's last observation time and the bare-row scans read
+		-- these indexes alone, never the events (issue #1); an older table
+		-- gets them after start (EnsureRawObservationIndexes)
+		KEY by_chat_received (chat_id, received_at),
+		KEY by_chat2_received (chat_id2, received_at),
+		KEY by_bare_hook (hook, chat_id, chat_id2, id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS logical_turns (
 		session_key VARCHAR(191) NOT NULL,
@@ -107,14 +113,9 @@ var schema = []string{
 	// the mark survives a restart
 	`ALTER TABLE turn_members ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE response_rows ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
-	// the chat list's last observation time and the bare-row scans read
-	// these indexes alone, never the events (issue #1: 1.9 GB of events).
-	// One statement reads the table once; Open runs the schema without the
-	// connection's read timeout, so building them on a large table finishes
-	`ALTER TABLE raw_observations
-		ADD INDEX IF NOT EXISTS by_chat_received (chat_id, received_at),
-		ADD INDEX IF NOT EXISTS by_chat2_received (chat_id2, received_at),
-		ADD INDEX IF NOT EXISTS by_bare_hook (hook, chat_id, chat_id2, id)`,
+	// the raw_observations indexes an older table lacks are built after the
+	// backend is ready (EnsureRawObservationIndexes): on a large table
+	// (issue #1: 1.9 GB of events) they take longer than the start may wait
 	// a dropped reply's text still to be cleared from the raw observations
 	// (scrub_queue.go). stage and last_obs_id say how far it got: 0 the
 	// chat's observations, 1 looking for bare rows holding it, 2 looking

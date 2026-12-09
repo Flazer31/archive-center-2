@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +21,10 @@ import (
 
 type DB struct {
 	sql sqlBackend
+	// ddlDSN is the DSN without read and write timeouts, for long index
+	// builds (EnsureRawObservationIndexes). It holds credentials: never
+	// logged or shown.
+	ddlDSN string
 	// a dropped reply's observations are cleared later, in small steps
 	// (ProcessPendingObservationScrubs), not inside SaveSession
 	asyncObservationScrub bool
@@ -69,35 +74,91 @@ func Open(dsn string) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
-	release, err := prepare16(db)
-	if err != nil {
+	// The migration (backup, schema, 1.6 columns and marks) waits on single
+	// statements longer than the DSN's read and write timeouts (the schema
+	// lock waits up to 60 s, a copy or ALTER on a large table longer): it runs
+	// on its own pool without them. The backup holds the lock connection and
+	// its transaction at once, so the pool allows more than one connection.
+	// The runtime pool keeps the DSN's timeouts.
+	migCfg := cfg.Clone()
+	migCfg.ReadTimeout, migCfg.WriteTimeout = 0, 0
+	migDSN := migCfg.FormatDSN()
+	if err := migrate(migDSN); err != nil {
 		db.Close()
 		return nil, err
+	}
+	return &DB{sql: db, ddlDSN: migDSN}, nil
+}
+
+// migrate brings the database to the current schema on a timeout-free pool.
+func migrate(migDSN string) error {
+	migDB, err := sql.Open("mysql", migDSN)
+	if err != nil {
+		return err
+	}
+	defer migDB.Close()
+	migDB.SetMaxOpenConns(4)
+	start := time.Now()
+	log.Print("[시작] DB 스키마 1.6 확인")
+	release, err := prepare16(migDB)
+	if err != nil {
+		return err
 	}
 	defer release()
-	// the schema may build an index on a large table (raw_observations): it
-	// runs on its own connection without the DSN's read and write timeouts
-	ddlCfg := cfg.Clone()
-	ddlCfg.ReadTimeout, ddlCfg.WriteTimeout = 0, 0
-	ddl, err := sql.Open("mysql", ddlCfg.FormatDSN())
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	ddl.SetMaxOpenConns(1)
+	log.Printf("[시작] DB 백업 확인 완료 (%d ms)", time.Since(start).Milliseconds())
 	for _, stmt := range schema {
-		if _, err := ddl.Exec(stmt); err != nil {
-			ddl.Close()
-			db.Close()
-			return nil, fmt.Errorf("schema: %w", err)
+		if _, err := migDB.Exec(stmt); err != nil {
+			return fmt.Errorf("schema: %w", err)
 		}
 	}
-	ddl.Close()
-	if err := finish16(db); err != nil {
-		db.Close()
-		return nil, err
+	log.Printf("[시작] DB 스키마 적용 완료 (%d ms)", time.Since(start).Milliseconds())
+	if err := finish16(migDB); err != nil {
+		return err
 	}
-	return &DB{sql: db}, nil
+	log.Printf("[시작] DB 스키마 1.6 완료 (%d ms)", time.Since(start).Milliseconds())
+	return nil
+}
+
+// rawObservationIndexes are the raw_observations indexes 1.6 reads (the chat
+// list's last observation time and the bare-row scans, issue #1). A new table
+// is created with them; an older table gets them in the background
+// (EnsureRawObservationIndexes), after the backend is ready.
+var rawObservationIndexes = []string{"by_chat_received", "by_chat2_received", "by_bare_hook"}
+
+// EnsureRawObservationIndexes adds the raw_observations indexes an older
+// table lacks. Building them on a large table (1.9 GB in issue #1) takes
+// long, so it runs on its own connection without the DSN's read and write
+// timeouts; with all of them present it only reads the catalog.
+func (d *DB) EnsureRawObservationIndexes(ctx context.Context) error {
+	in := "(?" + strings.Repeat(",?", len(rawObservationIndexes)-1) + ")"
+	args := []any{}
+	for _, n := range rawObservationIndexes {
+		args = append(args, n)
+	}
+	have, err := d.rawIDs(ctx, `SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics
+		WHERE table_schema=DATABASE() AND table_name='raw_observations' AND index_name IN `+in, args...)
+	if err != nil {
+		return err
+	}
+	if len(have) == 1 && have[0] == int64(len(rawObservationIndexes)) {
+		return nil
+	}
+	dsn := d.ddlDSN
+	if dsn == "" {
+		return errors.New("raw observation indexes: no connection settings")
+	}
+	ddl, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return err
+	}
+	defer ddl.Close()
+	ddl.SetMaxOpenConns(1)
+	// One statement reads the table once.
+	_, err = ddl.ExecContext(ctx, `ALTER TABLE raw_observations
+		ADD INDEX IF NOT EXISTS by_chat_received (chat_id, received_at),
+		ADD INDEX IF NOT EXISTS by_chat2_received (chat_id2, received_at),
+		ADD INDEX IF NOT EXISTS by_bare_hook (hook, chat_id, chat_id2, id)`)
+	return err
 }
 
 // connConfig is the connection every backend connection is made with:

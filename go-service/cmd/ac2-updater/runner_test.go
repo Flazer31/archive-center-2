@@ -277,3 +277,16 @@ func TestNormalizedArgumentsPreserveMalformedDataFlag(t *testing.T) {
 		t.Fatal("normalized a missing data value into valid arguments")
 	}
 }
+
+// The readiness failure names the last probe's reason, so the start log
+// shows why the new version was rolled back.
+func TestWaitReadyTimeoutNamesLastProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	// no token.txt in the data folder: every probe fails for that reason
+	err := waitReady(ctx, t.TempDir(), nil, "expected", done)
+	if err == nil || !strings.Contains(err.Error(), "readiness token unavailable") || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("timeout error without the probe reason: %v", err)
+	}
+}

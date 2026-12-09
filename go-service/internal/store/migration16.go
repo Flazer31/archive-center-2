@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 
@@ -54,7 +55,11 @@ func prepare16(db *sql.DB) (func(), error) {
 			rows.Close()
 			return fail(err)
 		}
-		if n != "ac2_schema" && !backupName.MatchString(n) {
+		// raw_observations is not copied: the 1.6 schema never changes its
+		// rows, it is the largest table (issue #1), and a permanent copy
+		// would keep the dropped replies the raw observation scrub and
+		// pruning clear from it.
+		if n != "ac2_schema" && n != "raw_observations" && !backupName.MatchString(n) {
 			tables = append(tables, n)
 		}
 	}
@@ -73,22 +78,22 @@ func prepare16(db *sql.DB) (func(), error) {
 		return fail(err)
 	}
 	defer tx.Rollback()
-	reader, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		return fail(err)
-	}
-	defer reader.Rollback()
+	// roll back while the schema lock is still held, then release it
+	failTx := func(e error) (func(), error) { _ = tx.Rollback(); return fail(e) }
+	log.Printf("[시작] DB 1.6 이전 백업: 테이블 %d개", len(tables))
+	// The server copies each table (same column types, VECTOR included) in
+	// this one transaction; the marker commits with the copies.
 	for _, n := range tables {
-		if err = copyBackup16(reader, tx, n); err != nil {
-			return fail(err)
+		if _, err = tx.Exec("INSERT INTO " + quote16("ac16bak_"+n) + " SELECT * FROM " + quote16(n)); err != nil {
+			return failTx(err)
 		}
 	}
 
 	if _, err = tx.Exec(`UPDATE ac2_schema SET backup_done=TRUE WHERE version=16`); err != nil {
-		return fail(err)
+		return failTx(err)
 	}
 	if err = tx.Commit(); err != nil {
-		return fail(err)
+		return failTx(err)
 	}
 	return unlock, nil
 }
@@ -275,43 +280,3 @@ func (d *DB) liveMemoryHashes16() (map[string]int, error) {
 var vector16 = regexp.MustCompile(`^embedding_vectors_[0-9]+$`)
 
 func quote16(n string) string { return "\x60" + strings.ReplaceAll(n, "\x60", "\x60\x60") + "\x60" }
-func copyBackup16(reader, writer *sql.Tx, n string) error {
-	rows, err := reader.Query("SELECT * FROM " + quote16(n))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return err
-	}
-	valuesSQL := make([]string, len(cols))
-	for i, col := range cols {
-		valuesSQL[i] = "?"
-		// Legacy VECTOR columns validate raw float32 bytes. Match the
-		// binary transport used by SaveEmbeddings, independent of charset.
-		if vector16.MatchString(n) && col == "vector" {
-			valuesSQL[i] = "CAST(? AS BINARY)"
-		}
-	}
-	query := "INSERT INTO " + quote16("ac16bak_"+n) + " VALUES (" + strings.Join(valuesSQL, ",") + ")"
-	stmt, err := writer.Prepare(query)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for rows.Next() {
-		values := make([]any, len(cols))
-		dest := make([]any, len(cols))
-		for i := range values {
-			dest[i] = &values[i]
-		}
-		if err = rows.Scan(dest...); err != nil {
-			return err
-		}
-		if _, err = stmt.Exec(values...); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
-}

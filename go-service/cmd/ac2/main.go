@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"archivecenter2/goservice/internal/datapath"
 	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/embed"
@@ -48,6 +50,23 @@ func updateRepoDefault(env string) string {
 
 func main() {
 	os.Exit(runBackend())
+}
+
+// databaseOpenErrorLine is the log line for a failed store.Open. DSNs and
+// connection errors can contain credentials: the cause is logged with the
+// DSN and password hidden, and a DSN that does not parse (its pieces may
+// appear in the driver error in forms the full DSN does not match) logs no
+// driver error at all.
+func databaseOpenErrorLine(dsn string, err error) string {
+	cfg, perr := mysql.ParseDSN(dsn)
+	if perr != nil {
+		return "DB 열기 실패 원인: DB 접속 문자열(DSN) 형식이 올바르지 않습니다 (비밀번호 보호를 위해 상세 오류는 기록하지 않음)"
+	}
+	secrets := []string{dsn}
+	if cfg.Passwd != "" {
+		secrets = append(secrets, cfg.Passwd)
+	}
+	return "DB 열기 실패 원인: " + diagnostics.ErrorSummary(diagnostics.Redact(err.Error(), secrets...))
 }
 
 func runBackend() int {
@@ -122,22 +141,24 @@ func runBackend() int {
 		log.Print("[시작] DB 연결·스키마 준비")
 		db, err = store.Open(*dsn)
 		if err != nil {
-			// DSNs and connection errors can contain credentials. The plugin
-			// gets the same actionable, credential-free readiness message.
+			log.Print(databaseOpenErrorLine(*dsn, err))
 			for _, line := range databaseOpenHelp(err) {
 				log.Print(line)
 			}
 		}
 	}
+	var startUpkeep func()
 	if db != nil {
 		defer db.Close()
 		log.Print("[4/5] DB 초기화·계정·스키마 준비 완료.")
 		// a dropped reply's raw observations are cleared and old ones deleted
-		// in the background, a few at a time, until the backend stops (#1)
+		// in the background, a few at a time, until the backend stops (#1);
+		// it starts once the backend listens (its first step may build
+		// indexes on a large table)
 		db.SetAsyncObservationScrub(true)
 		upkeep, stopUpkeep := context.WithCancel(context.Background())
 		defer stopUpkeep()
-		go rawUpkeep(upkeep, db)
+		startUpkeep = func() { go rawUpkeep(upkeep, db) }
 		server = observe.NewServer(store.RawSink{DB: db})
 		pipe := pipeline.New(db)
 		server.After = pipe
@@ -335,6 +356,9 @@ func runBackend() int {
 		log.Print("Windows에서 처음 시작할 때 방화벽 허용 창이 뜰 수 있어요. 다른 기기에서 연결하려면 허용해 주세요.")
 	}
 	log.Print("[준비 완료] 백엔드가 실행 중입니다. 위 주소로 플러그인에서 연결 시험을 해 주세요.")
+	if startUpkeep != nil {
+		startUpkeep()
+	}
 	select {
 	case code := <-shutdown:
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

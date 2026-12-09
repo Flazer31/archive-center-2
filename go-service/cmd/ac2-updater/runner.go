@@ -83,7 +83,7 @@ func supervise(root string, args []string, book *startupLog) error {
 				if _, err := packageupdate.Rollback(root); err != nil {
 					return fmt.Errorf("update failed (%v); rollback: %w", startErr, err)
 				}
-				log.Printf("새 버전 시작 실패. 이전 프로그램 복원: %s", applied.CurrentVersion)
+				log.Printf("새 버전 시작 실패 (%v). 이전 프로그램 복원: %s", startErr, applied.CurrentVersion)
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -214,15 +214,17 @@ func waitReady(ctx context.Context, data string, args []string, expected string,
 		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}
 	}
 	for {
-		if err := probeReady(ctx, client, data, args, expected); err == nil {
+		// the last probe's reason goes into the log with the failure
+		lastErr := probeReady(ctx, client, data, args, expected)
+		if lastErr == nil {
 			return nil
 		}
 		select {
 		case err := <-done:
 			done <- err
-			return errors.New("managed process exited before readiness")
+			return fmt.Errorf("managed process exited before readiness (last probe: %v)", lastErr)
 		case <-ctx.Done():
-			return errors.New("backend readiness timeout or launcher stopped")
+			return fmt.Errorf("backend readiness timeout or launcher stopped (last probe: %v)", lastErr)
 		case <-time.After(time.Second):
 		}
 	}
