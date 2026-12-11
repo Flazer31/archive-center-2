@@ -133,6 +133,15 @@ func Lines(states []State, name func(string) string) []string {
 			case p.Paternity == "candidates":
 				line += "; parent candidates: " + names(p.Candidates, name) + unawareOf(p.Unaware, name)
 			}
+			if p.Observed {
+				// who knows of the pregnancy itself, as delivery writes a boundary
+				if len(p.KnownBy) > 0 {
+					line += " | knows: " + names(p.KnownBy, name)
+				}
+				if len(p.HiddenFrom) > 0 {
+					line += " | unaware, hide from: " + names(p.HiddenFrom, name)
+				}
+			}
 			if !add(line) {
 				return out
 			}

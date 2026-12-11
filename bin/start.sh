@@ -151,6 +151,18 @@ if [ -n "${PREFIX:-}" ] && command -v pkg >/dev/null 2>&1; then
     fi
     export AC2_DNS_SERVERS
     log_line "[준비] 외부 API DNS: $AC2_DNS_SERVERS"
+    if [ -z "${SSL_CERT_FILE:-}" ] && [ -z "${SSL_CERT_DIR:-}" ]; then
+        if [ ! -r "$PREFIX/etc/tls/cert.pem" ]; then
+            stage='CA 인증서 설치'
+            log_line '[준비] Termux CA 인증서(ca-certificates)를 설치합니다.'
+            run_logged pkg install -y ca-certificates || log_line '[안내] ca-certificates 설치에 실패해 내장 폴백 인증서로 계속합니다.'
+        fi
+        if [ -r "$PREFIX/etc/tls/cert.pem" ]; then
+            SSL_CERT_FILE="$PREFIX/etc/tls/cert.pem"
+            export SSL_CERT_FILE
+            log_line "[준비] 외부 API 인증서: $SSL_CERT_FILE"
+        fi
+    fi
     if ! command -v mariadbd >/dev/null 2>&1; then
         stage='MariaDB 설치'
         log_line '[준비] Termux에 MariaDB 서버·클라이언트를 설치합니다.'

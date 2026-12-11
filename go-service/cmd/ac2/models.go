@@ -41,6 +41,7 @@ type models struct {
 	flagEmbed   string          // -embed-model (a Voyage model)
 	envKey      string          // VOYAGE_API_KEY (Voyage only)
 
+	gate     *provider.LLMGate
 	save     sync.Mutex // one change at a time: read, store, put to use
 	mu       sync.RWMutex
 	saved    store.ModelSettings
@@ -108,6 +109,8 @@ func (m *models) embedding(s store.ModelSettings) (provider.EmbedConfig, string)
 // another embedding connection the missing vectors of every chat are
 // filled.
 func (m *models) apply(s store.ModelSettings, saved bool) {
+	s.RequestConcurrency = concurrencyMode(s.RequestConcurrency)
+	gate := m.llmGate()
 	cfg, source := m.critic(s)
 	var chat provider.Chatter
 	problem := ""
@@ -118,6 +121,9 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 			log.Printf("critic: %s (%s)", problem, cfg.Provider)
 		} else {
 			chat = c
+			if serializeChat(s.RequestConcurrency, cfg) {
+				chat = provider.WrapChat(chat, gate, provider.PriorityBackground)
+			}
 		}
 	}
 	ec, _ := m.embedding(s)
@@ -204,6 +210,7 @@ func (m *models) view() map[string]any {
 			"provider": ec.Provider, "model": ec.Model, "url": ec.URL, "key_set": ec.Key != "", "key_last4": last4(ec.Key), "key_source": esource,
 			"ready": emb != nil, "vector_model": vectorModel, "suggestions": embedSuggestions,
 		},
+		"request_concurrency":    concurrencyMode(s.RequestConcurrency),
 		"providers":              provider.Providers,
 		"embed_providers":        provider.EmbedProviders,
 		"service_tier_providers": tierProviders(),
@@ -224,7 +231,8 @@ func (m *models) handler() http.HandlerFunc {
 		case http.MethodGet:
 		case http.MethodPost:
 			var req struct {
-				Critic *struct {
+				RequestConcurrency *string `json:"request_concurrency"`
+				Critic             *struct {
 					provider.Options
 					Provider   string `json:"provider"`
 					Model      string `json:"model"`
@@ -247,11 +255,20 @@ func (m *models) handler() http.HandlerFunc {
 				modelsError(w, http.StatusBadRequest, "bad_request")
 				return
 			}
+			if req.RequestConcurrency != nil {
+				if _, ok := provider.NormalizeConcurrency(*req.RequestConcurrency); !ok {
+					modelsError(w, http.StatusBadRequest, "bad_request_concurrency")
+					return
+				}
+			}
 			m.save.Lock()
 			defer m.save.Unlock()
 			m.mu.RLock()
 			s := m.saved
 			m.mu.RUnlock()
+			if req.RequestConcurrency != nil {
+				s.RequestConcurrency = concurrencyMode(*req.RequestConcurrency)
+			}
 			if c := req.Critic; c != nil {
 				// a key belongs to its provider: another provider starts
 				// without one
@@ -332,4 +349,48 @@ func (m *models) handler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(m.view())
 	}
+}
+
+func concurrencyMode(raw string) string {
+	mode, _ := provider.NormalizeConcurrency(raw)
+	if mode == "" {
+		return provider.ConcurrencyAuto
+	}
+	return mode
+}
+func (m *models) llmGate() *provider.LLMGate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gate == nil {
+		m.gate = provider.NewLLMGate()
+	}
+	return m.gate
+}
+func serializeChat(mode string, cfg provider.Config) bool {
+	endpoint := strings.TrimSpace(cfg.URL)
+	if endpoint == "" {
+		if p, ok := provider.Find(cfg.Provider); ok {
+			endpoint = p.DefaultURL
+		}
+	}
+	return provider.ShouldSerialize(mode, endpoint, cfg.Model)
+}
+func (m *models) interactiveChat(base provider.Chatter, cfg provider.Config) provider.Chatter {
+	m.mu.RLock()
+	mode := m.saved.RequestConcurrency
+	m.mu.RUnlock()
+	if serializeChat(mode, cfg) {
+		return provider.WrapChat(base, m.llmGate(), provider.PriorityInteractive)
+	}
+	return base
+}
+func (m *models) interactiveDecision(base provider.DecisionClient) provider.DecisionClient {
+	m.mu.RLock()
+	mode := m.saved.RequestConcurrency
+	m.mu.RUnlock()
+	_, endpoint, model := base.Connection()
+	if provider.ShouldSerialize(mode, endpoint, model) {
+		return provider.WrapDecision(base, m.llmGate(), provider.PriorityInteractive)
+	}
+	return base
 }

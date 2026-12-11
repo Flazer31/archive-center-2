@@ -15,6 +15,7 @@ import (
 // database and plain only in memory.
 type ModelSettings struct {
 	provider.Options
+	RequestConcurrency string
 	// CriticSet: the settings screen saved a critic choice ("사용 안 함"
 	// included); until then the -gen-* flags serve
 	CriticSet bool
@@ -46,11 +47,11 @@ const DefaultRetries = 3
 // earlier is kept.
 const DefaultKnownChars = 50000
 
-var modelSettingNames = []string{"critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "embed_provider", "embed_model", "embed_url", "embed_key"}
+var modelSettingNames = []string{"request_concurrency", "critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "embed_provider", "embed_model", "embed_url", "embed_key"}
 
 // ModelSettings reads the saved connections; keys are opened with box.
 func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
-	m := ModelSettings{Retries: DefaultRetries, KnownChars: DefaultKnownChars}
+	m := ModelSettings{RequestConcurrency: provider.ConcurrencyAuto, Retries: DefaultRetries, KnownChars: DefaultKnownChars}
 	args := make([]any, len(modelSettingNames))
 	for i, n := range modelSettingNames {
 		args[i] = n
@@ -66,6 +67,10 @@ func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
 			return m, err
 		}
 		switch name {
+		case "request_concurrency":
+			if mode, ok := provider.NormalizeConcurrency(value); ok {
+				m.RequestConcurrency = mode
+			}
 		case "critic_options":
 			if err := json.Unmarshal([]byte(value), &m.Options); err != nil {
 				return m, err
@@ -119,6 +124,10 @@ var ErrBadKnownChars = errors.New("known chars must not be negative")
 // SetModelSettings saves the connections at once (all or none); keys are
 // sealed with box.
 func (d *DB) SetModelSettings(box *secret.Box, m ModelSettings) error {
+	mode, ok := provider.NormalizeConcurrency(m.RequestConcurrency)
+	if !ok {
+		return errors.New("bad_request_concurrency")
+	}
 	if err := m.Options.Check(); err != nil {
 		return err
 	}
@@ -147,8 +156,9 @@ func (d *DB) SetModelSettings(box *secret.Box, m ModelSettings) error {
 		return err
 	}
 	values := map[string]string{
-		"critic_options":  string(options),
-		"critic_provider": m.Provider, "critic_model": strings.TrimSpace(m.Model), "critic_url": strings.TrimSpace(m.URL),
+		"request_concurrency": mode,
+		"critic_options":      string(options),
+		"critic_provider":     m.Provider, "critic_model": strings.TrimSpace(m.Model), "critic_url": strings.TrimSpace(m.URL),
 		"critic_reasoning": m.Reasoning, "critic_retries": strconv.Itoa(m.Retries), "critic_known_chars": strconv.Itoa(m.KnownChars), "critic_key": ck,
 		"embed_provider": m.EmbedProvider, "embed_model": m.EmbedModel, "embed_url": strings.TrimSpace(m.EmbedURL), "embed_key": ek,
 	}

@@ -59,8 +59,8 @@ const prepAIHead = `너는 롤플레이 기억 편집자다. [대화]는 다음 
 // prepDeps are the connections of one request's preprocessing.
 type prepDeps struct {
 	mode    string
-	decider *provider.Decider // nil: none set or it lacks something
-	ai      provider.Chatter  // nil: none set or it lacks something
+	decider provider.DecisionClient // nil: none set or it lacks something
+	ai      provider.Chatter        // nil: none set or it lacks something
 	// why a needed connection is missing ("decision_off", "ai_off", ...)
 	decisionProblem, aiProblem string
 }
@@ -88,8 +88,10 @@ func (m *models) prepFor() (*prepDeps, string) {
 		case ds.Provider == "":
 			p.decisionProblem = "decision_off"
 		default:
-			if p.decider, err = provider.NewDecider(provider.DecisionConfig{Provider: ds.Provider, URL: ds.URL, Model: ds.Model, Key: ds.Key}); err != nil {
+			if dec, err := provider.NewDecider(provider.DecisionConfig{Provider: ds.Provider, URL: ds.URL, Model: ds.Model, Key: ds.Key}); err != nil {
 				p.decisionProblem = err.Error()
+			} else {
+				p.decider = m.interactiveDecision(dec)
 			}
 		}
 	}
@@ -108,7 +110,7 @@ func (m *models) prepFor() (*prepDeps, string) {
 		} else if c, err := provider.New(cfg); err != nil {
 			p.aiProblem = err.Error()
 		} else {
-			p.ai = c
+			p.ai = m.interactiveChat(c, cfg)
 		}
 	}
 	return p, ""
@@ -163,8 +165,9 @@ func wholeLines(d store.Delivery) map[string]string {
 // askUnrelated asks the decision model of uncached lines (by id, in order) and
 // returns P(unrelated) by id; requests of 64 go at most prepParallel at once.
 // A failed request leaves its lines unanswered; err is the first failure.
-func askUnrelated(ctx context.Context, dec *provider.Decider, state string, ids []string, lines map[string]string, rec *store.PreprocessRecord) (map[string]float64, error) {
-	scene := decisionStateKey(dec, state)
+func askUnrelated(ctx context.Context, dec provider.DecisionClient, state string, ids []string, lines map[string]string, rec *store.PreprocessRecord) (map[string]float64, error) {
+	service, endpoint, model := dec.Connection()
+	scene := decisionHash(service, endpoint, model, state)
 	out := map[string]float64{}
 	keys := make(map[string]decisionDigest, len(ids))
 	var qs []provider.Question

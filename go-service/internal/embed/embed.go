@@ -5,6 +5,8 @@ package embed
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 
 	"archivecenter2/goservice/internal/memory"
@@ -257,18 +259,19 @@ func prepareGroups(st Store, k memory.Known, names map[string]string, jobs []int
 	return order, groups, docHashes, hashes, nil
 }
 
-// documentLimit is the size, in characters, of a turn's memories over which
-// they are sent in several requests when Voyage refuses the turn (its limit
-// is 32,000 tokens a document; a character is at most about a token).
+// documentLimit is the rune-size heuristic for splitting a refused turn's
+// memories. A provider's explicit size refusal also permits splitting below it:
+// rune counts do not guarantee that a document fits the provider's token limit.
 var documentLimit = 32000
 
 // embedGroup embeds a turn's memories with the turn as their context and
 // returns a vector for each memory, in order. A turn Voyage refuses as sent
 // (a document over its 32,000-token limit, 1.3 user report) is sent again
 // with the context (the turn's input and response) cut to half its length,
-// at most three times, then with none; memories that alone are longer than documentLimit are then
-// sent in halves. A refusal of a short request (no context, memories within
-// the limit), or any other error, is returned as before.
+// at most three times, then with none. Multiple memories are then sent in halves
+// if their combined size exceeds documentLimit or the refusal indicates a size
+// limit. A single memory, a non-size refusal of a short request, or any other
+// error is returned as before.
 func embedGroup(ctx context.Context, e Embedder, g *documentGroup, r *Report) ([][]float32, error) {
 	ctxChunks := g.chunks[:g.context]
 	mems := g.chunks[g.context:]
@@ -290,13 +293,28 @@ func embedFitted(ctx context.Context, e Embedder, ctxChunks []string, keep int, 
 			r.Tokens += res.Tokens
 			return res.Vectors[0][n:], nil
 		}
-		if !provider.Rejected(err) {
+		var rejected *provider.RejectedError
+		if !errors.As(err, &rejected) || rejected.Status == http.StatusUnauthorized || rejected.Status == http.StatusForbidden {
+			return nil, err
+		}
+		sizeRefusal := rejected.Status == http.StatusRequestEntityTooLarge
+		body := strings.ToLower(rejected.Body)
+		for _, term := range []string{"too large", "too long", "exceed", "maximum", "max tokens", "max_tokens", "token limit", "tokens limit", "context length", "input length", "input limit", "size limit", "length limit", "payload", "content length"} {
+			if strings.Contains(body, term) {
+				sizeRefusal = true
+				break
+			}
+		}
+		totalRunes := 0
+		for _, c := range chunks {
+			totalRunes += len([]rune(c))
+		}
+		if !sizeRefusal && totalRunes <= documentLimit {
 			return nil, err
 		}
 		if keep > 0 {
-			// halved at most three times, then sent without context: a
-			// refusal that is not about the size (a bad key) stops within
-			// five requests
+			// Halved at most three times, then sent without context:
+			// only size refusals or oversized requests reach this branch.
 			r.Shortened++
 			if cuts++; cuts > 3 {
 				keep = 0
@@ -305,11 +323,7 @@ func embedFitted(ctx context.Context, e Embedder, ctxChunks []string, keep int, 
 			}
 			continue
 		}
-		memSize := 0
-		for _, m := range mems {
-			memSize += len([]rune(m))
-		}
-		if len(mems) < 2 || memSize <= documentLimit {
+		if len(mems) < 2 {
 			return nil, err
 		}
 		half := len(mems) / 2

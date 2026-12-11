@@ -31,6 +31,7 @@ import (
 	"archivecenter2/goservice/internal/secret"
 	"archivecenter2/goservice/internal/serve"
 	"archivecenter2/goservice/internal/store"
+	"archivecenter2/goservice/internal/tlsroots"
 	"archivecenter2/goservice/internal/updateapi"
 )
 
@@ -107,6 +108,7 @@ func runBackend() int {
 		return 1
 	}
 	log.Printf("데이터 폴더: %s", *dataDir)
+	tlsroots.ConfigureTermuxCertFile()
 	outbounddns.ConfigureOutboundDNSServers(os.Getenv("AC2_DNS_SERVERS"))
 	if *managed {
 		if err := runManaged(*dataDir, *port, *listen, *tlsCert, *tlsKey, *updateRepo, *updateAPI, *updateAware); err != nil {
@@ -170,8 +172,8 @@ func runBackend() int {
 		}
 		// the generation worker always runs; it waits while no critic is set
 		worker := generate.NewWorker(db, nil, "", 10*time.Minute)
-		decision := decisionHandler(db, box) // one save lock for both paths
 		mods := &models{db: db, box: box, worker: worker, flagEmbed: *embedModel, envKey: os.Getenv("VOYAGE_API_KEY"), flagRetries: *genRetries}
+		decision := decisionHandler(db, box, mods) // one save lock for both paths
 		if *genModel != "" {
 			reasoning := *genThink
 			switch reasoning {
@@ -223,6 +225,7 @@ func runBackend() int {
 			"/settings/publisher-prompt": publisherPromptHandler(db),
 			"/memory/backfill":           cold,
 			"/memory/backfill/cancel":    cold,
+			"/memory/backfill/preview":   cold,
 			"/memory/hypa":               hypaHandler(pipe, worker, db, server),
 			"/memory/list":               memoriesHandler(pipe, db, worker, st),
 			"/memory/detail":             memoriesHandler(pipe, db, worker, st),

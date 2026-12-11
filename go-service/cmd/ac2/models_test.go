@@ -391,3 +391,111 @@ func TestEmbeddingProviderSettings(t *testing.T) {
 		t.Fatalf("voyage %d %s", code, raw)
 	}
 }
+
+func TestModelSettingsRequestConcurrencyValidation(t *testing.T) {
+	m := &models{}
+	if code, v, _ := callModels(t, m.handler(), "GET", ""); code != 200 || v["request_concurrency"] != "auto" {
+		t.Fatalf("default: %d %v", code, v)
+	}
+	for _, body := range []string{`{"request_concurrency":"bad"}`, `{"request_concurrency":"SERIAL"}`, `{"request_concurrency":12}`} {
+		if code, _, raw := callModels(t, m.handler(), "POST", body); code != 400 {
+			t.Fatalf("%s: %d %s", body, code, raw)
+		}
+	}
+}
+
+func TestModelSettingsRequestConcurrencyRoundTrip(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	initial, err := db.ModelSettings(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.apply(initial, false)
+	if initial.RequestConcurrency != "auto" {
+		t.Fatalf("initial %q", initial.RequestConcurrency)
+	}
+	for _, mode := range []string{"serial", "parallel", "auto", ""} {
+		want := mode
+		if want == "" {
+			want = "auto"
+		}
+		body := fmt.Sprintf(`{"request_concurrency":%q}`, mode)
+		if code, v, raw := callModels(t, m.handler(), "POST", body); code != 200 || v["request_concurrency"] != want {
+			t.Fatalf("POST: %d %s", code, raw)
+		}
+		loaded, err := db.ModelSettings(box)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.RequestConcurrency != want {
+			t.Fatalf("stored: %q", loaded.RequestConcurrency)
+		}
+		restarted := &models{db: db, box: box}
+		restarted.apply(loaded, false)
+		if code, v, _ := callModels(t, restarted.handler(), "GET", ""); code != 200 || v["request_concurrency"] != want {
+			t.Fatalf("GET: %d %v", code, v)
+		}
+		if code, v, raw := callModels(t, m.handler(), "POST", `{}`); code != 200 || v["request_concurrency"] != want {
+			t.Fatalf("omitted: %d %s", code, raw)
+		}
+	}
+	if code, _, _ := callModels(t, m.handler(), "POST", `{"request_concurrency":"bad"}`); code != 400 {
+		t.Fatal(code)
+	}
+	loaded, err := db.ModelSettings(box)
+	if err != nil || loaded.RequestConcurrency != "auto" {
+		t.Fatalf("invalid mutated settings: %q %v", loaded.RequestConcurrency, err)
+	}
+}
+
+func TestModelSettingsConcurrencyWrapping(t *testing.T) {
+	for _, tc := range []struct {
+		mode, url, model             string
+		chatWrapped, decisionWrapped bool
+	}{
+		// Chat defaults to ollama.com; the decision provider defaults to local Ollama.
+		{"auto", "", "gemma", false, true},
+		{"auto", "http://127.0.0.1:11434", "gemma", true, true},
+		{"auto", "http://192.168.1.2", "gemma", true, true},
+		{"auto", "http://localhost", "gemma:cloud", false, false},
+		{"auto", "http://localhost", "gemma4:31b-cloud", false, false},
+		{"auto", "https://my-ddns.example.com", "gemma", false, false},
+		{"serial", "https://my-ddns.example.com", "gemma", true, true},
+		{"parallel", "http://localhost", "gemma", false, false},
+	} {
+		m := &models{}
+		m.apply(store.ModelSettings{RequestConcurrency: tc.mode}, false)
+		cfg := provider.Config{Provider: "ollama", URL: tc.url, Model: tc.model}
+		base, err := provider.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chat := m.interactiveChat(base, cfg)
+		if got := chat != base; got != tc.chatWrapped {
+			t.Fatalf("%+v: chat wrapped=%v", tc, got)
+		}
+		decision, err := provider.NewDecider(provider.DecisionConfig{Provider: "ollama", URL: tc.url, Model: tc.model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped := m.interactiveDecision(decision)
+		if got := wrapped != decision; got != tc.decisionWrapped {
+			t.Fatalf("%+v: decision wrapped=%v", tc, got)
+		}
+		a, b, c := wrapped.Connection()
+		x, y, z := decision.Connection()
+		if a != x || b != y || c != z {
+			t.Fatal("connection identity changed")
+		}
+		gate := m.llmGate()
+		m.apply(store.ModelSettings{RequestConcurrency: tc.mode}, true)
+		if gate != m.llmGate() {
+			t.Fatal("gate replaced on apply")
+		}
+	}
+}

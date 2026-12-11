@@ -22,6 +22,7 @@ Steps:
 3. Do not leave out conditions, negation, who was involved, when, who told whom, and who knows or must not know.
    Look for what the text shows someone hides, does not know or is wrong about (a hidden thing or origin, a false identity, a lie or excuse told, a mistaken belief) and the reasons the text gives.
    When the text explains a plan, item, ability or rule, keep its stated conditions, limits, exceptions and what they allow in the record that describes it, even before anyone uses it. For a proposal, keep who proposed it.
+   Keep the concrete details the text gives that tell an item, document, rule or secret apart (material, color, numbers and amounts, seals or marks, exact passwords or codes) in its body, not only a general summary.
    In the record of an instruction, keep where or when it applies and what it expressly requires or forbids. If the speaker forbids one choice and gives another, name both.
 4. Check the lists: fact mode is one of 정체, 상태, 성향, 말투, 습관, 관계, 경계, 세계 규칙, 의무, 질문·위험, 공동 목표.
    view aspect is one of belief, memory, interpretation, emotion, motive, goal, intent.
@@ -49,7 +50,7 @@ Rules:
   - 경계 (fact): a limit someone sets on their own body, things or privacy, or a rule on what others may do; it holds without the other's agreement. A request to come or to do something is not a limit.
   - One person's own plan or decision: a view of that person (aspect goal or intent). A plan several people agree on: a fact (mode 공동 목표).
 - An obligation done or broken: write it in "closed" (below). Do it once. A repeating obligation stays open after one round.
-- Names: one entity per new name. "A의 B", "A에 있는 B", a building in a place, or a grade of a thing is not the same identity. Write location and kind as facts. Do not put quantities or states in a name.
+- Names: one entity per new name. "B of A", "B in A", a building in a place, or a grade of a thing is not the same identity. Write location and kind as facts. Do not put quantities or states in a name.
   - When the text first identifies a person or group, use its description to write who they are as 정체 (their stated role, affiliation or lasting identifying features). What someone is wearing or holding just now follows the state and event rules.
 - Scenes: KNOWN shows the current scene. If this turn goes on in it or ends it, write {"ref": "<current scene id>", "change": "continue"} or "close". Write {"id": "s1", "change": "open"} only when a new scene starts.
 - same_as only when the text says two names are the same one (alias, disguise, true name).
@@ -63,6 +64,7 @@ Rules:
 - A personal goal is a view (aspect goal); a goal several people agreed on is a fact (mode 공동 목표).
 - Every view has an owner: the one person whose thought, belief or feeling it is (not the person it is about).
 - about, owner, to and each role entry hold ONE id or name. For several, write several items or list them in roles; a feeling or change the text gives to several people is one view for each of them.
+- When the text or KNOWN gives the user's character a name, write that name or its id, never "USER".
 
 JSON shape (all arrays optional, fields optional unless needed):
 {"elapsed_days":0,"story_date":"","entities":[{"id":"n1","name":"","type":"person|place|thing|group","q":"","same_as":"","how":"alias|disguise|true_name"}],
@@ -82,11 +84,12 @@ Inside any item (not beside the arrays) you may also write how someone came to k
 const StructureRules = `
 Structure (these come after the rules above and decide where they differ):
 - 정체 (fact mode): what someone or something is and stays: true nature or species, the group or side they belong to, a title or role, a cover name or disguise and whose it is, what someone usually wears or keeps with them, what a thing is for and who holds it. One fact for each point. A change of state never replaces it; change it only by naming it in "was".
-- Where a place is (정체, "slot":"위치"): for each place THIS TURN shows inside or part of another place (a room in a building, a building or quarter in a town, a floor of a tomb, a village in a region) or gives its direction and distance from another place, write one fact: "about" the place, "to" the place it is in or measured from, the body saying how they are joined ("푸른 언덕 마을에서 남쪽으로 반나절 거리"). Write it once; a place that moves or is renamed is changed by naming the fact in "was". What happens at a place now (a fight, a fire, who is there) is its 상태, not this.
+- Where a place is (정체, "slot":"위치"): for each place THIS TURN shows inside or part of another place (a room in a building, a building or quarter in a town, a floor of a tomb, a village in a region) or gives its direction and distance from another place, write one fact: "about" the place, "to" the place it is in or measured from, the body saying how they are joined (direction and distance, in the REPLY's language). Write it once; a place that moves or is renamed is changed by naming the fact in "was". What happens at a place now (a fight, a fire, who is there) is its 상태, not this.
 - 상태 (fact mode): the current state of a person, place or thing, one fact for each aspect, with "slot" "지금/위치" (where they are now and what they are doing), "지금/몸" (body and condition now) or "지금/차림·소지" (what they have on or in hand right now). Write an aspect when THIS TURN shows it or changes it; an aspect not written stays as KNOWN shows it. Never put identity, group or names in it. Never put in it what stays beyond this moment (usual clothes, a mask or disguise worn as a role, things kept or owned, what a thing is for, a standing role or purpose) or what happened in THIS TURN: the first is a 정체 fact of its own, one for each point; the second belongs in the event's body. Do not write "was" for the earlier state of the same aspect; it is replaced for you. Counted values (money, numbers) stay in effects as before.
 - "boundaries" (top-level array): one entry for each SECRET, not for each item. After writing the memories ask once: does THIS TURN show something someone hides, lies about, pretends, or does not know or is wrong about, that matters later (a true identity or nature, a disguise or false name, a cover story, a hidden plan or aim, a hidden act, a mistaken belief about these)? For each such secret that BOUNDARIES in KNOWN does not show yet, add one entry:
   {"on":"<id of the ONE item or name that states the secret: m1, n1, M12, N3, R2>","what":"","whose":"","knows":[],"unaware":[],"hide_from":[],"q":""}
   - Put it on the one item that says the secret itself, never on the other events, views or states that happen under it. Things said where only some people are present are not a secret by that alone: write an entry only when the text shows someone is kept from it, deceived about it, or does not know it.
+  - When other items of THIS TURN state the same secret again (where a hidden thing is kept, as in 차림·소지; a password or rule that opens it, as in 세계 규칙; a duty not to tell someone, as in 의무; a hidden state), add an entry with the same unaware and hide_from for each of them as well, not only for one.
   - No item states it: leave "on" empty, write "what" (the secret, one sentence) and "whose" (the id of whom it is about).
   - A secret BOUNDARIES in KNOWN already shows: write nothing, unless THIS TURN shows someone new kept from it or deceived about it, or someone learning it; then add an entry for that KNOWN item ("on":"M12") naming only those people (unaware, hide_from or knows).
   - knows: only the people the text shows knowing it when that matters (who was told, an accomplice); do not list everyone else.
@@ -318,6 +321,20 @@ func PromptWithText(src Source, known, instructions, text string) string {
 	return instructions + "\n\nKNOWN:\n" + known + date + "\nTHIS TURN (T" + fmt.Sprint(src.Turn) + "):\n" + text
 }
 
+// PromptWithReminder is PromptWithText with a language reminder
+// (ReplyLanguageReminder) after THIS TURN, outside the text Select reads;
+// an empty reminder leaves the request as PromptWithText writes it.
+func PromptWithReminder(src Source, known, instructions, text, reminder string) string {
+	p := PromptWithText(src, known, instructions, text)
+	if reminder == "" {
+		return p
+	}
+	if !strings.HasSuffix(p, "\n") {
+		p += "\n"
+	}
+	return p + "\n" + reminder + "\n"
+}
+
 // DateText writes date variables as "name = value; ..." in name order.
 func DateText(dates map[string]string) string {
 	names := make([]string, 0, len(dates))
@@ -392,7 +409,7 @@ At the top level you may add "body_events":[{"kind":"","who":"","when":"","scope
 - conception_exposure: an act that could cause pregnancy happens in the text. partners are the other people's name ids. exposure.classification is potentially_conceiving, not_potentially_conceiving or unknown; partner_compatibility is compatible, incompatible or unknown — write unknown when the text does not say; contraception is present only when the text says it is used, else none; with present, exposure.method is condom, pill, withdrawal, iud, implant, injection, patch (a patch or a vaginal ring), magic (a spell, potion or other magical or supernatural way the story has) or other, empty when the text does not say which.
 - emergency_contraception: the person takes emergency contraception (a morning-after pill) in the text.
 - pregnancy_ended gives outcome: birth when the text tells a birth, loss when it tells a miscarriage, stillbirth or other loss, unknown when it does not say. With a birth, child is the child's name id when the text names the child, and paternity as below when the text says who the father is at the birth.
-- pregnancy_confirmed gives paternity whenever the text says or shows who the father is or may be (a memory item about the father does not replace it; write it here too): candidates the father's name id (or the possible fathers' ids); status confirmed only when the story establishes the parent (not marriage, suspicion or closeness), candidates otherwise; unknown when none is named. paternity.unaware: the people the text shows not knowing who the father is (the mother too, when she does not know or believes another man is); leave it empty otherwise.
+- pregnancy_confirmed gives paternity whenever the text says or shows who the father is or may be (a memory item about the father does not replace it; write it here too): candidates the father's name id (or the possible fathers' ids); status confirmed only when the story establishes the parent (not marriage, suspicion or closeness), candidates otherwise; unknown when none is named. paternity.unaware: the people the text shows not knowing who the father is (the mother too, when she does not know or believes another man is); leave it empty otherwise. It may also give knows, unaware and hide_from (as on a memory) for who knows of the pregnancy itself.
 - child_named: a child she bore earlier is named in the text: who is the mother, child the child's name id, when the day that child was born (as KNOWN or the text gives it).
 - paternity_learned: someone learns who the father of her pregnancy or child is (also long after the birth; write it as well as any memory item about it): who is the mother, child the child when it is a child already born, paternity.learns the people who learn it, paternity.status and candidates when the text says who the father is, and paternity.unaware the people the text shows still not knowing.
 - when: only a calendar date (YYYY/MM/DD) the text gives, or how many days before or after this turn it happens ("3 days before", "2 days after"); leave it empty when it happens in this turn or the text gives neither. Never copy a day number the story uses ("day 100"). scope: flashback, planned or hypothetical when it is not happening now; leave it empty otherwise.

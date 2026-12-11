@@ -466,6 +466,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 		return own, isSecret
 	}
+	byID := make(map[string]*memory.KnownMemory, len(k.Memories))
+	for i := range k.Memories {
+		byID[k.Memories[i].ID] = &k.Memories[i]
+	}
+	protectWas := func(id string, own []memory.KnownAwareness, isSecret bool) ([]memory.KnownAwareness, bool) {
+		return inheritWasProtection(id, own, isSecret, byID, aware)
+	}
+	protectObject := secretObjectProtection(k, aware)
 	// 1.2: the general lane takes generalOrder (deliver_general.go); the
 	// secret lane keeps the single rank. Both read whether a line is a
 	// secret with take's own rule below (secretAsShown), so a record is
@@ -478,7 +486,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// itself: it is shown with that protection but counted in the general
 	// lane (take below).
 	secretAsShown := func(m *memory.KnownMemory, completes string) bool {
-		_, s := protect(carried[m.ID], nil, false)
+		own, s := protect(carried[m.ID], nil, false)
+		own, s = protectObject(m, own, s)
+		_, s = protectWas(m.ID, own, s)
 		if by, ok := closed[m.ID]; ok {
 			_, s = protect(carried[by.Ref], nil, s)
 		}
@@ -489,7 +499,8 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			_, s = protectAt(completes, nil, s)
 		}
 		if bs := m.Basis; bs != nil && bodies[bs.Ref] != "" {
-			_, s = protect(carried[bs.Ref], nil, s)
+			basisOwn, basisSecret := protect(carried[bs.Ref], nil, s)
+			_, s = protectWas(bs.Ref, basisOwn, basisSecret)
 			_, s = protectAt(strings.SplitN(bs.Ref, ".", 2)[0], nil, s)
 			_, s = protectBelow(strings.SplitN(bs.Ref, ".", 2)[0], nil, s)
 		}
@@ -731,11 +742,17 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// the records counted in the secret lane (a line shown as a secret may
 	// be counted in the general lane: a record only recorded at a secret)
 	secretCounted := map[string]bool{}
+	// A was boundary protects the replacement, but does not itself grant
+	// permission to quote the earlier value in a formerly suffix.
+	formerlyAware := map[string][]memory.KnownAwareness{}
 	take := func(c candidate) bool {
 		// a line carries the awareness of every record whose text it shows
 		// (its own effects, the record its basis points to), and is a
 		// secret when one of them is
 		own, isSecret := protect(carried[c.id], nil, false)
+		own, isSecret = protectObject(c.mem, own, isSecret)
+		wasAware, wasSecret := protectWas(c.id, slices.Clone(own), isSecret)
+		wasAware = wasAware[len(own):]
 		inherited := false
 		if at := alone[c.id]; at != "" {
 			own, isSecret = protect(carried[at], own, isSecret)
@@ -764,6 +781,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		basis, newMark, sourceAdded := "", "", 0
 		if bs := c.mem.Basis; bs != nil && bodies[bs.Ref] != "" {
 			own, isSecret = protect(carried[bs.Ref], own, isSecret)
+			own, isSecret = protectWas(bs.Ref, own, isSecret)
 			own, isSecret = protectAt(strings.SplitN(bs.Ref, ".", 2)[0], own, isSecret)
 			own, isSecret = protectBelow(strings.SplitN(bs.Ref, ".", 2)[0], own, isSecret)
 			if mk, ok := marks[bs.Ref]; ok {
@@ -778,6 +796,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 				}
 			}
 		}
+		formerlyAware[c.id] = slices.Clone(own)
+		own = append(own, wasAware...)
+		isSecret = isSecret || wasSecret
 		carriedAwareness := own
 		own = distinctAwareness(own)
 		shown := withoutRepeatedRoles(currentValues(*c.mem, kept, sup), names)
@@ -955,10 +976,6 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// in the room each counted lane has left after records, names and
 	// boundary labels: it never moves, drops or shortens anything chosen
 	// above, and a lane without the room keeps the line as it is.
-	byID := make(map[string]*memory.KnownMemory, len(k.Memories))
-	for i := range k.Memories {
-		byID[k.Memories[i].ID] = &k.Memories[i]
-	}
 	// the protection a line showing a record's text carries
 	protection := func(id string) ([]memory.KnownAwareness, bool) {
 		own, s := protect(carried[id], nil, false)
@@ -966,10 +983,10 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			own, s = protect(carried[by.Ref], own, s)
 		}
 		own, up := protectAt(id, own, false)
-		return own, s || up
+		return protectWas(id, own, s || up)
 	}
 	for i, r := range rendered {
-		suffix := formerlyText(*r.memory, r.aware, byID, sup, holds, protection)
+		suffix := formerlyText(*r.memory, distinctAwareness(formerlyAware[r.memory.ID]), byID, sup, holds, protection)
 		if suffix == "" {
 			continue
 		}
@@ -1375,6 +1392,137 @@ func score(sim map[string]float64, id string) float64 {
 func textPrint(s string) TextPrint {
 	n, h := ingest.Fingerprint(s)
 	return TextPrint{Len: n, H: h}
+}
+
+// secretObjectProtection carries unresolved audience boundaries between facts
+// about a known non-person entity and records from the same job that mention it.
+func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAwareness) func(*memory.KnownMemory, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool) {
+	entities := map[string]memory.KnownName{}
+	whoNames := map[string]string{}
+	idsByName := map[string]string{}
+	for _, e := range k.Names {
+		name := strings.TrimSpace(e.Name)
+		whoNames[e.ID] = name
+		if id, ok := idsByName[name]; ok && id != e.ID {
+			idsByName[name] = "" // A literal name must identify a single entity.
+		} else {
+			idsByName[name] = e.ID
+		}
+		if e.Type != "" && e.Type != "person" && e.Type != "인물" && utf8.RuneCountInString(name) >= 2 {
+			entities[e.ID] = e
+		}
+	}
+	whoKey := func(w string) string {
+		if name, ok := whoNames[w]; ok {
+			return name
+		}
+		return strings.TrimSpace(w)
+	}
+	type boundary struct {
+		id     string
+		entity memory.KnownName
+		body   string
+		rows   []memory.KnownAwareness
+	}
+	jobs := map[int64][]boundary{}
+	resolved := func(rows []memory.KnownAwareness, target string, hidden memory.KnownAwareness) bool {
+		for _, a := range rows {
+			if a.Target == target && whoKey(a.Who) == whoKey(hidden.Who) && a.Kind == "knows" && a.Via != "추측" && a.Extent != "부분" && a.Turn >= hidden.Turn {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sec := range k.Memories {
+		if sec.Kind != "fact" {
+			continue
+		}
+		var rows []memory.KnownAwareness
+		for _, a := range aware[sec.ID] {
+			if (a.Kind == "hide_from" || a.Kind == "unaware") && !resolved(aware[sec.ID], sec.ID, a) {
+				rows = append(rows, a)
+			}
+		}
+		if len(rows) > 0 {
+			jobs[sec.Job] = append(jobs[sec.Job], boundary{sec.ID, entities[sec.About], sec.Body, rows})
+		}
+	}
+	return func(m *memory.KnownMemory, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+		aboutID := strings.TrimSpace(m.About)
+		if _, ok := whoNames[aboutID]; !ok {
+			aboutID = idsByName[aboutID]
+		}
+		object, isObject := entities[aboutID]
+		for _, b := range jobs[m.Job] {
+			if m.ID == b.id {
+				continue
+			}
+			forward := b.entity.ID != "" && (m.About == b.entity.ID || strings.Contains(m.Body, b.entity.Name))
+			reverse := m.Kind == "fact" && isObject && mentions(b.body, strings.TrimSpace(object.Name))
+			if !forward && !reverse {
+				continue
+			}
+			for _, a := range b.rows {
+				if resolved(aware[m.ID], m.ID, a) {
+					continue
+				}
+				a.Target = m.ID
+				own = append(own, a)
+				secret = true
+			}
+		}
+		return own, secret
+	}
+}
+
+// inheritWasProtection carries unresolved secrecy through replacement chains.
+// Only full knowledge of the replacement resolves an inherited boundary;
+// knowing an earlier value does not imply knowing the replacement.
+func inheritWasProtection(id string, own []memory.KnownAwareness, isSecret bool, byID map[string]*memory.KnownMemory, aware map[string][]memory.KnownAwareness) ([]memory.KnownAwareness, bool) {
+	seen := map[string]bool{id: true}
+	var prior []memory.KnownAwareness
+	var walk func(string)
+	walk = func(ref string) {
+		base := strings.SplitN(ref, ".", 2)[0]
+		if seen[base] {
+			return
+		}
+		seen[base] = true
+		m := byID[base]
+		if m == nil {
+			return
+		}
+		prior = append(prior, aware[base]...)
+		for i := range m.Effects {
+			prior = append(prior, aware[base+"."+strconv.Itoa(i+1)]...)
+		}
+		for _, w := range m.Was {
+			walk(w)
+		}
+	}
+	if m := byID[id]; m != nil {
+		for _, w := range m.Was {
+			walk(w)
+		}
+	}
+	knows := map[string]memory.KnownAwareness{}
+	for _, a := range own {
+		if old, ok := knows[a.Who]; a.Target == id && a.Kind == "knows" && a.Via != "추측" && a.Extent != "부분" && (!ok || a.Turn > old.Turn) {
+			knows[a.Who] = a
+		}
+	}
+	for _, a := range prior {
+		if a.Kind != "hide_from" && a.Kind != "unaware" {
+			continue
+		}
+		if k, ok := knows[a.Who]; ok && k.Turn >= a.Turn {
+			continue
+		}
+		a.Target = id
+		own = append(own, a)
+		isSecret = true
+	}
+	return own, isSecret
 }
 
 // deliveryLine is one record as the request reads it: when it was recorded

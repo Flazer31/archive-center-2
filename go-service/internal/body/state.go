@@ -21,8 +21,19 @@ type Record struct {
 	Unaware []string
 	Child   string
 	Learns  []string // the people who learn who the father is (1.1)
-	Day     Day
-	Result  *Exposure // the pregnancy model's frozen result
+	// Aware is who the story shows knowing, not knowing or to be kept from
+	// the pregnancy itself (1.7; not the father: that is Unaware), read on
+	// a pregnancy_confirmed or a paternity_learned of the pregnancy under way
+	Aware  []Aware
+	Day    Day
+	Result *Exposure // the pregnancy model's frozen result
+}
+
+// Aware is one awareness row about a pregnancy: kind knows | unaware |
+// hide_from, the person, and the turn that recorded it (0 when unknown).
+type Aware struct {
+	Kind, Who string
+	Turn      int
 }
 
 // current reports an event that happens now in the story (AC1: a flashback,
@@ -55,6 +66,12 @@ type Pregnancy struct {
 	// Unaware are the people the story shows not knowing who the father is
 	// (1.1): the father is their secret
 	Unaware []string
+	// KnownBy and HiddenFrom are who the story shows knowing of the
+	// pregnancy and who does not know it or must not be told (1.7), each
+	// person by their latest row: a later knows moves one out of HiddenFrom
+	KnownBy    []string
+	HiddenFrom []string
+	aware      []Aware // the rows read so far, in story order
 	// the model's ovulation day and whether an exposure of it named no
 	// partner (AC1 unidentified_partner), for partners in the same cycle
 	ovulation    int
@@ -300,8 +317,9 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 				if r.Visibility != "" {
 					latest.Visibility = r.Visibility
 				}
+				latest.aware = append(latest.aware, r.Aware...)
 			} else {
-				pg := &Pregnancy{Observed: true, Stage: "observed", Since: r.Day, Paternity: r.Paternity, Candidates: r.Candidates, Visibility: r.Visibility, Unaware: r.Unaware}
+				pg := &Pregnancy{Observed: true, Stage: "observed", Since: r.Day, Paternity: r.Paternity, Candidates: r.Candidates, Visibility: r.Visibility, Unaware: r.Unaware, aware: r.Aware}
 				if modelX != nil && latest != nil && !latest.Observed && r.Day.Same(latest.Since) &&
 					(modelX.Stage(r.Day.N) == "modeled_pre_implantation" || modelX.Stage(r.Day.N) == "modeled_implanted_pregnancy") {
 					// the model's pregnancy under way: its dates, and its link
@@ -403,6 +421,7 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 				case r.Child != "" && (latest == nil || !slices.Contains(named[min(len(st.Births), len(named)):], r.Child)):
 					// a child no birth comes to have: nothing to change
 				case latest != nil:
+					latest.aware = append(latest.aware, r.Aware...)
 					latest.Unaware = unawareAfter(latest.Unaware, latest.Candidates, r)
 					if r.Paternity != "" {
 						latest.Paternity, latest.Candidates, latest.ModeledParent = r.Paternity, r.Candidates, false
@@ -514,6 +533,7 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 	switch {
 	case latest == nil:
 	case latest.Observed:
+		latest.KnownBy, latest.HiddenFrom = awareOf(latest.aware)
 		if elapsed(latest, now) {
 			latest.Stage = "modeled_birth_completed"
 		}
@@ -579,11 +599,16 @@ func (st State) Refs() []string {
 	if p := st.Pregnancy; p != nil {
 		refs = append(refs, p.Candidates...)
 		refs = append(refs, p.Unaware...)
+		refs = append(refs, p.KnownBy...)
+		refs = append(refs, p.HiddenFrom...)
 	}
 	for _, f := range st.Facts {
 		refs = append(refs, f.Partners...)
 		refs = append(refs, f.Candidates...)
 		refs = append(refs, f.Unaware...)
+		for _, a := range f.Aware {
+			refs = append(refs, a.Who)
+		}
 		if f.Child != "" {
 			refs = append(refs, f.Child)
 		}
@@ -611,6 +636,42 @@ func unawareAfter(before, fathers []string, r Record) []string {
 		}
 	}
 	return kept
+}
+
+// awareOf is who knows of a pregnancy and who does not or must not be
+// told, each person by their latest row (by turn, then story order, as
+// delivery dates a boundary): a knows at a turn after their unaware or
+// hide_from puts them among those who know; on one turn the unaware or
+// hide_from stands (a secret is kept when a turn says both).
+func awareOf(rows []Aware) (known, hidden []string) {
+	type last struct {
+		turn  int
+		knows bool
+	}
+	latest := map[string]last{}
+	var order []string
+	for _, a := range rows {
+		if a.Who == "" || (a.Kind != "knows" && a.Kind != "unaware" && a.Kind != "hide_from") {
+			continue
+		}
+		l, ok := latest[a.Who]
+		if !ok {
+			order = append(order, a.Who)
+		}
+		// a later turn decides; on one turn an unaware or hide_from stands
+		// against a knows of that turn
+		if !ok || a.Turn > l.turn || (a.Turn == l.turn && a.Kind != "knows") {
+			latest[a.Who] = last{a.Turn, a.Kind == "knows"}
+		}
+	}
+	for _, who := range order {
+		if latest[who].knows {
+			known = append(known, who)
+		} else {
+			hidden = append(hidden, who)
+		}
+	}
+	return known, hidden
 }
 
 func sameNames(a, b []string) bool {

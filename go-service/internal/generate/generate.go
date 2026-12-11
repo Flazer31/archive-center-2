@@ -174,6 +174,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		}
 		text := memory.TurnText(read)
 		instructions := memory.Instructions
+		customPrompt := false
 		if ps, ok := st.(interface{ CriticPrompt() (string, error) }); ok {
 			text, err := ps.CriticPrompt()
 			if err != nil {
@@ -181,6 +182,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			}
 			if text != "" {
 				instructions = text
+				customPrompt = true
 			}
 		}
 		// body tracking (1.0 E09/E10): its rules only while it is on, after
@@ -200,6 +202,14 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		if Structure {
 			instructions += "\n" + memory.StructureRules
 		}
+		// a reminder of the REPLY's language after THIS TURN, only when the
+		// USER lines or the stored prose are in another script, and only
+		// under the default instructions (an edited prompt keeps its own
+		// language rule); the same for every part of a long reply
+		reminder := ""
+		if !customPrompt {
+			reminder = memory.ReplyLanguageReminder(read, memory.KnownProse(known))
+		}
 		// the ceiling is on the whole request: what the stored memory may
 		// take is what the instructions, the turn's text and its date
 		// leave; a long reply leaves less (a record that always stays is
@@ -209,7 +219,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		build := func(text string) (memory.Selection, string, string) {
 			known1 := 0
 			if knownMax > 0 {
-				bare := len([]rune(memory.PromptWithText(read, "x", instructions, text))) - 1
+				bare := len([]rune(memory.PromptWithReminder(read, "x", instructions, text, reminder))) - 1
 				known1 = max(knownMax-bare, 1)
 			}
 			sel, left := memory.SelectWithin(known, text, texts, known1)
@@ -217,7 +227,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			if left > 0 {
 				keepNote = append(keepNote, fmt.Sprintf("request over its ceiling (%d chars, %d for stored memory): %d records not shown", knownMax, known1, left))
 			}
-			return sel, shown, memory.PromptWithText(read, shown, instructions, text)
+			return sel, shown, memory.PromptWithReminder(read, shown, instructions, text, reminder)
 		}
 		fail := func(prompt, shown string, err error) (Report, error) {
 			if ferr := st.FailJob(job, model, prompt, shown, err.Error(), time.Now().Add(RetryDelay(job.Attempts+1))); ferr != nil {
@@ -1298,6 +1308,24 @@ type remaker interface {
 	SourceJobState(src memory.Source) (string, error)
 }
 
+// jobReader reads a source's active job without creating one (store.DB.
+// ActiveJob: SELECT only), so the cold start's choice and its preview write
+// nothing (Astra 1.7 라 BLOCK #2: JobFor's INSERT IGNORE).
+type jobReader interface {
+	ActiveJob(src memory.Source) (store.Job, bool, error)
+}
+
+// readJob is the job the cold start's choice reads for a source known to
+// have one (SourceJobState answered a state). A store without ActiveJob (a
+// test double) is read through JobFor, which finds the job already there.
+func (w *Worker) readJob(src memory.Source) (store.Job, error) {
+	if r, ok := w.st.(jobReader); ok {
+		j, _, err := r.ActiveJob(src)
+		return j, err
+	}
+	return w.st.JobFor(src)
+}
+
 // exhausted reports whether src's job failed (or came unreadable) with its
 // calls used up and may be called again now. A job whose last call is in
 // flight (StartAttempt cleared its next_at) is not, nor one still waiting
@@ -1312,7 +1340,7 @@ func (w *Worker) exhausted(src memory.Source, retries int) (bool, error) {
 	if err != nil || (state != "failed" && state != "unreadable") {
 		return false, err
 	}
-	j, err := w.st.JobFor(src)
+	j, err := w.readJob(src)
 	if err != nil {
 		return false, err
 	}
@@ -1349,7 +1377,7 @@ func (w *Worker) underway(src memory.Source, granted map[int]bool, confirmed boo
 	if state == "received" {
 		return true, nil
 	}
-	j, err := w.st.JobFor(src)
+	j, err := w.readJob(src)
 	if err != nil {
 		return false, err
 	}
@@ -1375,62 +1403,11 @@ func (w *Worker) underway(src memory.Source, granted map[int]bool, confirmed boo
 // confirmed turn without memories whose job was never called (an edited
 // reply) is asked like a turn of history.
 func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, recentFirst bool) ([]int, error) {
-	done, err := w.st.DoneKeys(session)
+	sel, err := w.backfillSelect(session, turns)
 	if err != nil {
 		return nil, err
 	}
-	// the read scope the worker uses: a branch's copies of parent turns are
-	// the parent's and are not asked for here
-	scope := memory.On(turns)
-	granted, err := w.st.Grants(session)
-	if err != nil {
-		return nil, err
-	}
-	var asks []memory.Source
-	remake := map[string]bool{} // source keys whose calls are used up: made anew
-	retries := w.retries()
-	for _, t := range scope {
-		if t.Inherited || !t.Source.Readable() || done[t.Source.Key()] {
-			continue
-		}
-		used, err := w.exhausted(t.Source, retries)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case used:
-			// a turn whose calls are used up (confirmed or not) is made
-			// again from the start: the cold start is the one way back
-			// for failed turns (1.6: no separate remake button)
-			remake[t.Source.Key()] = true
-			asks = append(asks, t.Source)
-		default:
-			// a turn already granted whose job is being made, waits to
-			// retry or is held after a failed call is left out before the
-			// order and the limit: it is on its way and must not take the
-			// place of a turn never made (Astra 1.6 defect #6). A confirmed
-			// turn needs no grant to be made, so it is on its way once its
-			// job was called; a confirmed turn without memories whose job
-			// was never called (its reply edited after it was made: the
-			// edit gives it a new source, still confirmed) is asked like a
-			// turn of history (bug report 12-07: turn 39 left out).
-			busy, err := w.underway(t.Source, granted, t.Confirmed)
-			if err != nil {
-				return nil, err
-			}
-			if !busy {
-				asks = append(asks, t.Source)
-			}
-		}
-	}
-	if recentFirst {
-		for i, j := 0, len(asks)-1; i < j; i, j = i+1, j-1 {
-			asks[i], asks[j] = asks[j], asks[i]
-		}
-	}
-	if max > 0 && len(asks) > max {
-		asks = asks[:max]
-	}
+	asks, remake := backfillOrder(sel.eligible, max, recentFirst), sel.remake
 	var grant []memory.Source
 	for _, src := range asks {
 		if !remake[src.Key()] {
@@ -1475,4 +1452,253 @@ func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, re
 	}
 	w.Notify(session, turns)
 	return want, nil
+}
+
+// backfillSelection is what the cold start reads of a chat before it asks
+// anything: the turns it would ask (in story order, before the order and the
+// limit) and how the rest of the chat's own turns stand. It is read only.
+type backfillSelection struct {
+	eligible   []memory.Source
+	remake     map[string]bool // source keys whose calls are used up: made anew
+	own        int             // the chat's own turns in its read scope
+	made       int             // own turns with done memories
+	busy       int             // own turns already on their way (being made, waiting to retry)
+	unreadable int             // own turns whose source cannot be read yet
+	inherited  int             // read scope turns that are another chat's (branch parent, attached past)
+	past       int             // of inherited: an attached past (C22)
+	doneSrc    []memory.Source // own made sources and inherited ones: what KNOWN reads
+}
+
+// backfillOrder applies the cold start's order and limit to the eligible
+// turns (in story order); it never changes eligible.
+func backfillOrder(eligible []memory.Source, max int, recentFirst bool) []memory.Source {
+	asks := append([]memory.Source(nil), eligible...)
+	if recentFirst {
+		for i, j := 0, len(asks)-1; i < j; i, j = i+1, j-1 {
+			asks[i], asks[j] = asks[j], asks[i]
+		}
+	}
+	if max > 0 && len(asks) > max {
+		asks = asks[:max]
+	}
+	return asks
+}
+
+// backfillSelect is the cold start's choice of turns, shared by Backfill and
+// BackfillPreview so the preview shows exactly what Start would ask. It
+// makes no write and no call.
+func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (backfillSelection, error) {
+	var out backfillSelection
+	done, err := w.st.DoneKeys(session)
+	if err != nil {
+		return out, err
+	}
+	// the read scope the worker uses: a branch's copies of parent turns are
+	// the parent's and are not asked for here
+	scope := memory.On(turns)
+	granted, err := w.st.Grants(session)
+	if err != nil {
+		return out, err
+	}
+	var asks []memory.Source
+	remake := map[string]bool{} // source keys whose calls are used up: made anew
+	retries := w.retries()
+	for _, t := range scope {
+		if t.Inherited {
+			out.inherited++
+			if t.Past {
+				out.past++
+			}
+			out.doneSrc = append(out.doneSrc, t.Source)
+			continue
+		}
+		out.own++
+		if !t.Source.Readable() {
+			out.unreadable++
+			continue
+		}
+		if done[t.Source.Key()] {
+			out.made++
+			out.doneSrc = append(out.doneSrc, t.Source)
+			continue
+		}
+		used, err := w.exhausted(t.Source, retries)
+		if err != nil {
+			return out, err
+		}
+		switch {
+		case used:
+			// a turn whose calls are used up (confirmed or not) is made
+			// again from the start: the cold start is the one way back
+			// for failed turns (1.6: no separate remake button)
+			remake[t.Source.Key()] = true
+			asks = append(asks, t.Source)
+		default:
+			// a turn already granted whose job is being made, waits to
+			// retry or is held after a failed call is left out before the
+			// order and the limit: it is on its way and must not take the
+			// place of a turn never made (Astra 1.6 defect #6). A confirmed
+			// turn needs no grant to be made, so it is on its way once its
+			// job was called; a confirmed turn without memories whose job
+			// was never called (its reply edited after it was made: the
+			// edit gives it a new source, still confirmed) is asked like a
+			// turn of history (bug report 12-07: turn 39 left out).
+			busy, err := w.underway(t.Source, granted, t.Confirmed)
+			if err != nil {
+				return out, err
+			}
+			if busy {
+				out.busy++
+			} else {
+				asks = append(asks, t.Source)
+			}
+		}
+	}
+	out.eligible, out.remake = asks, remake
+	return out, nil
+}
+
+// BackfillPlan is what Start of the cold start would ask now (1.7 라): read
+// with the same choice as Backfill, with no write and no model call. Turns
+// left out (made, on their way, inherited) are counted, never called
+// "did not happen".
+type BackfillPlan struct {
+	TotalTurns     int   `json:"total_turns"`     // the chat's own turns in its read scope
+	AlreadyMade    int   `json:"already_made"`    // own turns with done memories
+	InProgress     int   `json:"in_progress"`     // own turns already being made or waiting to retry
+	Unreadable     int   `json:"unreadable"`      // own turns whose text is not known yet
+	TotalEligible  int   `json:"total_eligible"`  // turns Start may ask: never made, and calls used up
+	Remake         int   `json:"remake"`          // of the selected turns: calls used up, made anew
+	Turns          []int `json:"turns"`           // the turns Start would ask (after order and limit), in ask order
+	FirstTurn      int   `json:"first_turn"`      // lowest selected turn (0 when none)
+	LastTurn       int   `json:"last_turn"`       // highest selected turn (0 when none)
+	RemainingAfter int   `json:"remaining_after"` // TotalEligible - len(Turns): left for a later run
+	// InheritedPastTurns are read scope turns that are another chat's (a
+	// branch's parent turns, an attached past): read, never made here.
+	InheritedPastTurns int `json:"inherited_past_turns"`
+	AttachedPastTurns  int `json:"attached_past_turns"` // of the inherited: an attached past (C22)
+	// The estimate (참고치): selected turns' text with the instructions and a
+	// growing KNOWN block, within the reading ceiling; tokens counted as one
+	// per non-ASCII rune and one per four ASCII runes (over, not under, for
+	// Korean). A long reply's extra parts are counted with the instructions
+	// once more each.
+	EstimatedInputChars  int  `json:"estimated_input_chars"`
+	EstimatedInputTokens int  `json:"estimated_input_tokens"`
+	Estimate             bool `json:"estimate"` // always true: an estimate, not a count
+}
+
+// knownGrowthChars is the KNOWN chars a made turn is assumed to add when the
+// chat has no made turn to measure from (estimate only; never a limit).
+const knownGrowthChars = 1200
+
+// BackfillPreview reads what Backfill(session, turns, max, recentFirst)
+// would ask now, without granting, remaking, notifying or calling: it runs
+// SELECTs only. turns is a snapshot of the chat (memory.WithPast taken under
+// the observation lock); the reads here need not hold that lock.
+func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxTurns int, recentFirst bool) (BackfillPlan, error) {
+	var plan BackfillPlan
+	sel, err := w.backfillSelect(session, turns)
+	if err != nil {
+		return plan, err
+	}
+	asks := backfillOrder(sel.eligible, maxTurns, recentFirst)
+	plan = BackfillPlan{TotalTurns: sel.own, AlreadyMade: sel.made, InProgress: sel.busy, Unreadable: sel.unreadable,
+		TotalEligible: len(sel.eligible), Turns: make([]int, len(asks)), RemainingAfter: len(sel.eligible) - len(asks),
+		InheritedPastTurns: sel.inherited, AttachedPastTurns: sel.past, Estimate: true}
+	for i, src := range asks {
+		plan.Turns[i] = src.Turn
+		if sel.remake[src.Key()] {
+			plan.Remake++
+		}
+		if i == 0 || src.Turn < plan.FirstTurn {
+			plan.FirstTurn = src.Turn
+		}
+		if i == 0 || src.Turn > plan.LastTurn {
+			plan.LastTurn = src.Turn
+		}
+	}
+	if len(asks) == 0 {
+		return plan, nil
+	}
+	// KNOWN now: every stored record the made turns hold, unfiltered (an
+	// upper side of what a selection shows); it grows by the average a made
+	// turn holds for each turn made before the next in this run
+	base, growth := 0, knownGrowthChars
+	knownProse := ""
+	if len(sel.doneSrc) > 0 {
+		k, err := w.st.KnownFor(sel.doneSrc)
+		if err != nil {
+			return plan, err
+		}
+		all := memory.Selection{Names: k.Names, Relations: k.Relations, Memories: k.Memories, Awareness: k.Awareness, Links: k.Links}
+		base = len([]rune(memory.RenderKnown(all, memory.Superseded(k))))
+		knownProse = memory.KnownProse(k)
+		if base > 0 {
+			growth = max(base/len(sel.doneSrc), 1)
+		}
+	}
+	instructions := memory.Instructions
+	customPrompt := false
+	if ps, ok := w.st.(interface{ CriticPrompt() (string, error) }); ok {
+		if text, err := ps.CriticPrompt(); err == nil && text != "" {
+			instructions = text
+			customPrompt = true
+		}
+	}
+	if bt, ok := w.st.(interface {
+		BodyTracking() (body.Toggles, error)
+	}); ok {
+		if on, err := bt.BodyTracking(); err == nil && on.Any() {
+			instructions += "\n" + memory.BodyRules
+		}
+	}
+	if Structure {
+		instructions += "\n" + memory.StructureRules
+	}
+	ceiling := w.readMax()
+	instrTokens, instrChars := estimateTokens(instructions), len([]rune(instructions))
+	story := append([]memory.Source(nil), asks...)
+	sort.Slice(story, func(i, j int) bool { return story[i].Turn < story[j].Turn })
+	for k, src := range story {
+		read := memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(src))
+		reminder := ""
+		if !customPrompt {
+			reminder = memory.ReplyLanguageReminder(read, knownProse)
+		}
+		bare := memory.PromptWithReminder(read, "", instructions, memory.TurnText(read), reminder)
+		bareChars := len([]rune(bare))
+		remChars, remTokens := 0, 0
+		if reminder != "" {
+			remChars, remTokens = len([]rune(reminder))+2, estimateTokens(reminder)+1
+		}
+		known := base + growth*k
+		if ceiling > 0 {
+			known = min(known, ceiling-bareChars)
+		}
+		known = max(known, 0)
+		// KNOWN is counted as non-ASCII (one token a rune): over, not under
+		plan.EstimatedInputChars += bareChars + known
+		plan.EstimatedInputTokens += estimateTokens(bare) + known
+		// a long reply is sent in parts: each further part repeats the
+		// instructions and KNOWN
+		for p := len(memory.ReplyParts(read)); p > 1; p-- {
+			plan.EstimatedInputChars += instrChars + known + remChars
+			plan.EstimatedInputTokens += instrTokens + known + remTokens
+		}
+	}
+	return plan, nil
+}
+
+// estimateTokens counts one token per non-ASCII rune and one per four ASCII
+// runes (rounded up): over, not under, for Korean text.
+func estimateTokens(s string) int {
+	ascii, other := 0, 0
+	for _, r := range s {
+		if r < 128 {
+			ascii++
+		} else {
+			other++
+		}
+	}
+	return other + (ascii+3)/4
 }

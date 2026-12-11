@@ -263,6 +263,9 @@ func saveBodyEvents(tx *sql.Tx, j Job, events []memory.BodyEvent, r *resolver) (
 			p.Candidates, p.Unaware, p.Learns = r.list(p.Candidates), r.list(p.Unaware), r.list(p.Learns)
 			e.Paternity = &p
 		}
+		// who knows of the pregnancy itself, as a memory's awareness is kept
+		a := r.awareness(memory.Awareness{Knows: e.Knows, Unaware: e.Unaware, HideFrom: e.HideFrom})
+		e.Knows, e.Unaware, e.HideFrom = a.Knows, a.Unaware, a.HideFrom
 		b, _ := json.Marshal(e)
 		if _, err := tx.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, i, e.Kind, e.Who, string(b)); err != nil {
 			return notes, err
@@ -490,6 +493,19 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		profile *bodyProfile // a profile: no body event, the person's sex and species
 	}
 	var rows []row
+	// story order: the turns' order in the read scope (job ids are not:
+	// a remade turn or an attached past gets later ids); an awareness row is
+	// dated by its job's place (1.7), a fact recorded here by none (0)
+	place := map[int64]int{}
+	for i, j := range jobs {
+		place[j] = i
+	}
+	turnOf := func(job int64) int {
+		if p, ok := place[job]; ok && job != 0 {
+			return p + 1
+		}
+		return 0
+	}
 	// a row of another chat (an attached past) is read, never written: its
 	// results are that chat's to keep
 	foreign := map[int64]bool{}
@@ -516,6 +532,7 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 				rec.Paternity, rec.Candidates, rec.Unaware, rec.Learns = p.Status, p.Candidates, p.Unaware, p.Learns
 			}
 			rec.Outcome, rec.Child = e.Outcome, e.Child
+			rec.Aware = eventAwareness(e, turnOf(job))
 			// the critic's time is read against the turn's stored day; a
 			// fact recorded here is on its own day
 			rec.Day = body.EventDay(e.When, dayOf(job, dayText))
@@ -550,13 +567,20 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 			return nil, err
 		}
 	}
-	// story order: the turns' order in the read scope (job ids are not:
-	// a remade turn or an attached past gets later ids)
-	place := map[int64]int{}
-	for i, j := range jobs {
-		place[j] = i
-	}
 	sort.SliceStable(rows, func(a, b int) bool { return place[rows[a].job] < place[rows[b].job] })
+	// a pregnancy confirmed in a turn also takes the awareness the turns
+	// record on that turn's memories of the pregnancy (1.7 RP2: the critic
+	// may write who knows on the memory, not the body event; a later turn's
+	// knows on the same memory tells it)
+	if err := d.pregnancyAwareness(jobs, turnOf, func(job int64, who string, add []body.Aware) {
+		for i := range rows {
+			if rows[i].job == job && rows[i].rec.Kind == "pregnancy_confirmed" && rows[i].profile == nil && (who == "" || strings.TrimSpace(rows[i].who) == who) {
+				rows[i].rec.Aware = addAware(rows[i].rec.Aware, add)
+			}
+		}
+	}); err != nil {
+		return nil, err
+	}
 	turnRows := len(rows)
 	if err := read(`SELECT id, session_key, job_id, detail, day_text, result FROM body_events WHERE session_key=? AND job_id=0 ORDER BY id`, []any{chatKey},
 		func(_ int64, dayText string) body.Day { return body.DayOf(dayText) }); err != nil {
@@ -623,6 +647,14 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		rows[i].rec.Candidates = canonList(rows[i].rec.Candidates)
 		rows[i].rec.Unaware = canonList(rows[i].rec.Unaware)
 		rows[i].rec.Learns = canonList(rows[i].rec.Learns)
+		if aw := rows[i].rec.Aware; len(aw) > 0 {
+			joined := make([]body.Aware, len(aw))
+			for k, a := range aw {
+				a.Who = canon(a.Who)
+				joined[k] = a
+			}
+			rows[i].rec.Aware = addAware(nil, joined)
+		}
 		if rows[i].rec.Child != "" {
 			rows[i].rec.Child = canon(rows[i].rec.Child)
 		}
@@ -742,6 +774,180 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// eventAwareness is who a body event shows knowing, not knowing or to be
+// kept from the pregnancy itself, dated on the event's turn (1.7).
+func eventAwareness(e memory.BodyEvent, turn int) []body.Aware {
+	var out []body.Aware
+	for _, k := range e.Knows {
+		out = append(out, body.Aware{Kind: "knows", Who: strings.TrimSpace(k.Who), Turn: turn})
+	}
+	for _, w := range e.Unaware {
+		out = append(out, body.Aware{Kind: "unaware", Who: strings.TrimSpace(w), Turn: turn})
+	}
+	for _, w := range e.HideFrom {
+		out = append(out, body.Aware{Kind: "hide_from", Who: strings.TrimSpace(w), Turn: turn})
+	}
+	return addAware(nil, out)
+}
+
+// addAware appends the rows of add not already in to (the same kind, person
+// and turn read once); a row without a person is left out.
+func addAware(to, add []body.Aware) []body.Aware {
+	for _, a := range add {
+		if a.Who != "" && !slices.Contains(to, a) {
+			to = append(to, a)
+		}
+	}
+	return to
+}
+
+// pregnancyTerms mark a memory about a pregnancy (case-insensitive).
+var pregnancyTerms = []string{"임신", "회임", "태아", "pregnan"}
+
+// pregnancyAwareness finds, for each of the jobs that confirm a pregnancy,
+// the memories that job made about a pregnancy (a pregnancy term in the
+// body) and gives the awareness rows any of the jobs record on them (or on
+// the event they are at): knows, unaware and hide_from, each dated on its
+// job's turn, in story order. A later turn's row on the same memory is
+// given too, so telling someone later reaches the pregnancy it was kept
+// about (1.7 RP2-P1/P2). A job that confirms the pregnancies of more than
+// one person gives each of them only the memories about her (about is her,
+// or the body names her), with who set; a job that confirms one gives all
+// its pregnancy memories with who empty, as before.
+func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(job int64, who string, rows []body.Aware)) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	in, args := inJobs(jobs)
+	var confirming []int64
+	whos := map[int64][]string{} // a confirming job -> the persons it confirms
+	if err := d.each(`SELECT job_id, who FROM body_events WHERE kind='pregnancy_confirmed' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
+		var j int64
+		var who string
+		if err := r.Scan(&j, &who); err != nil {
+			return err
+		}
+		if _, ok := whos[j]; !ok {
+			confirming = append(confirming, j)
+			whos[j] = nil
+		}
+		if who = strings.TrimSpace(who); who != "" && !slices.Contains(whos[j], who) {
+			whos[j] = append(whos[j], who)
+		}
+		return nil
+	}); err != nil || len(confirming) == 0 {
+		return err
+	}
+	// the stored names of the persons a job confirms with others
+	named := map[string]string{}
+	for _, j := range confirming {
+		if len(whos[j]) < 2 {
+			continue
+		}
+		for _, who := range whos[j] {
+			if _, ok := named[who]; ok || !strings.HasPrefix(who, "N") {
+				continue
+			}
+			id, err := strconv.ParseInt(who[1:], 10, 64)
+			if err != nil {
+				continue
+			}
+			var n string
+			if err := d.sql.QueryRow(`SELECT name FROM names WHERE id=?`, id).Scan(&n); err != nil && err != sql.ErrNoRows {
+				return err
+			}
+			named[who] = strings.ToLower(strings.TrimSpace(n))
+		}
+	}
+	type key struct {
+		job int64  // the confirming job
+		who string // the person, when the job confirms more than one
+	}
+	cin, cargs := inJobs(confirming)
+	owner := map[string][]key{} // a memory (or the event it is at) -> its pregnancies
+	if err := d.each(`SELECT id, job_id, about, body, detail FROM memories WHERE job_id IN `+cin+` ORDER BY id`, cargs, func(r *sql.Rows) error {
+		var id, job int64
+		var about, text, detail string
+		if err := r.Scan(&id, &job, &about, &text, &detail); err != nil {
+			return err
+		}
+		low := strings.ToLower(text)
+		if !slices.ContainsFunc(pregnancyTerms, func(t string) bool { return strings.Contains(low, t) }) {
+			return nil
+		}
+		var keys []key
+		if len(whos[job]) < 2 {
+			keys = []key{{job, ""}}
+		} else {
+			about = strings.TrimSpace(about)
+			for _, who := range whos[job] {
+				if about == who || (named[who] != "" && strings.Contains(low, named[who])) {
+					keys = append(keys, key{job, who})
+				}
+			}
+			if len(keys) == 0 {
+				return nil // about none of them by name: given to no one
+			}
+		}
+		owner["M"+strconv.FormatInt(id, 10)] = keys
+		var m struct {
+			At string `json:"at"`
+		}
+		if json.Unmarshal([]byte(detail), &m) == nil {
+			if at := strings.TrimSpace(m.At); at != "" {
+				if _, ok := owner[at]; !ok {
+					owner[at] = keys
+				}
+			}
+		}
+		return nil
+	}); err != nil || len(owner) == 0 {
+		return err
+	}
+	targets := make([]any, 0, len(owner))
+	marks := make([]string, 0, len(owner))
+	for t := range owner {
+		targets = append(targets, t)
+		marks = append(marks, "?")
+	}
+	type found struct {
+		k key
+		a body.Aware
+	}
+	var all []found
+	q := `SELECT job_id, target, kind, who FROM awareness WHERE kind IN ('knows','unaware','hide_from') AND job_id IN ` + in +
+		` AND target IN (` + strings.Join(marks, ",") + `) ORDER BY id`
+	if err := d.each(q, append(append([]any(nil), args...), targets...), func(r *sql.Rows) error {
+		var job int64
+		var target, kind, who string
+		if err := r.Scan(&job, &target, &kind, &who); err != nil {
+			return err
+		}
+		for _, k := range owner[target] {
+			all = append(all, found{k, body.Aware{Kind: kind, Who: strings.TrimSpace(who), Turn: turnOf(job)}})
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	sort.SliceStable(all, func(a, b int) bool { return all[a].a.Turn < all[b].a.Turn })
+	byKey := map[key][]body.Aware{}
+	for _, f := range all {
+		byKey[f.k] = append(byKey[f.k], f.a)
+	}
+	for _, j := range confirming {
+		if rows := byKey[key{j, ""}]; len(rows) > 0 {
+			give(j, "", rows)
+		}
+		for _, who := range whos[j] {
+			if rows := byKey[key{j, who}]; len(rows) > 0 {
+				give(j, who, rows)
+			}
+		}
+	}
+	return nil
 }
 
 // bodyLink is an identity relation between two names: name is the same

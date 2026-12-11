@@ -13,6 +13,7 @@ import (
 
 	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/packageupdate"
+	"archivecenter2/goservice/internal/tlsroots"
 )
 
 type errorResult struct {
@@ -28,6 +29,7 @@ func main() {
 }
 
 func run(args []string) int {
+	tlsroots.ConfigureTermuxCertFile()
 	var book *startupLog
 	stderr := io.Writer(os.Stderr)
 	if name := os.Getenv("AC2_START_LOG"); name != "" && (len(args) == 0 || args[0] != "diagnostics") {

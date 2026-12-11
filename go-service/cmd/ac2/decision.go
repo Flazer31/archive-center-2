@@ -26,7 +26,7 @@ import (
 //
 // The connection is not used by delivery yet (preprocessing modes, plan
 // step 3).
-func decisionHandler(db *store.DB, box *secret.Box) http.HandlerFunc {
+func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFunc {
 	var save sync.Mutex
 	view := func(s store.DecisionSettings) map[string]any {
 		url, model := s.URL, s.Model
@@ -69,7 +69,7 @@ func decisionHandler(db *store.DB, box *secret.Box) http.HandlerFunc {
 				settingsError(w, http.StatusBadRequest, "decision_off")
 				return
 			}
-			d, err := provider.NewDecider(provider.DecisionConfig{Provider: s.Provider, URL: s.URL, Model: s.Model, Key: s.Key})
+			base, err := provider.NewDecider(provider.DecisionConfig{Provider: s.Provider, URL: s.URL, Model: s.Model, Key: s.Key})
 			if err != nil {
 				code := "bad_request"
 				switch {
@@ -80,6 +80,10 @@ func decisionHandler(db *store.DB, box *secret.Box) http.HandlerFunc {
 				}
 				settingsError(w, http.StatusBadRequest, code)
 				return
+			}
+			var d provider.DecisionClient = base
+			if mods != nil {
+				d = mods.interactiveDecision(d)
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 			defer cancel()

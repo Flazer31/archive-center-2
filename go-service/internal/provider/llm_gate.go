@@ -1,0 +1,194 @@
+package provider
+
+import (
+	"context"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	ConcurrencyAuto     = "auto"
+	ConcurrencySerial   = "serial"
+	ConcurrencyParallel = "parallel"
+	PriorityInteractive = 1
+	PriorityBackground  = 0
+)
+
+func NormalizeConcurrency(raw string) (string, bool) {
+	switch raw {
+	case "", ConcurrencyAuto:
+		return ConcurrencyAuto, true
+	case ConcurrencySerial, ConcurrencyParallel:
+		return raw, true
+	default:
+		return "", false
+	}
+}
+
+func IsLocalEndpoint(rawURL, model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasSuffix(m, ":cloud") || (strings.Contains(m, ":") && strings.HasSuffix(m, "-cloud")) {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".ts.net") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+}
+
+func ShouldSerialize(mode, rawURL, model string) bool {
+	switch mode {
+	case ConcurrencySerial:
+		return true
+	case ConcurrencyParallel:
+		return false
+	default:
+		return IsLocalEndpoint(rawURL, model)
+	}
+}
+
+type gateWaiter struct {
+	ready    chan struct{}
+	priority int
+	granted  bool
+}
+
+// LLMGate is a one-slot gate. Each priority's waiters are served FIFO.
+// Its zero value is ready for use.
+type LLMGate struct {
+	mu      sync.Mutex
+	held    bool
+	waiters []*gateWaiter
+}
+
+func NewLLMGate() *LLMGate { return &LLMGate{} }
+
+func (g *LLMGate) Acquire(ctx context.Context, priority int) (func(), error) {
+	g.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		g.mu.Unlock()
+		return nil, err
+	}
+	if !g.held {
+		g.held = true
+		g.mu.Unlock()
+		return g.releaseFunc(), nil
+	}
+	w := &gateWaiter{ready: make(chan struct{}), priority: priority}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+	select {
+	case <-w.ready:
+		if err := ctx.Err(); err != nil {
+			g.release()
+			return nil, err
+		}
+		return g.releaseFunc(), nil
+	case <-ctx.Done():
+		g.mu.Lock()
+		granted := w.granted
+		if !granted {
+			for i, queued := range g.waiters {
+				if queued == w {
+					g.waiters = append(g.waiters[:i], g.waiters[i+1:]...)
+					break
+				}
+			}
+		}
+		g.mu.Unlock()
+		if granted {
+			g.release()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (g *LLMGate) releaseFunc() func() {
+	var once sync.Once
+	return func() { once.Do(g.release) }
+}
+
+func (g *LLMGate) release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.waiters) == 0 {
+		g.held = false
+		return
+	}
+	next := 0
+	for i, w := range g.waiters {
+		if w.priority == PriorityInteractive {
+			next = i
+			break
+		}
+	}
+	w := g.waiters[next]
+	g.waiters = append(g.waiters[:next], g.waiters[next+1:]...)
+	w.granted = true
+	close(w.ready)
+}
+
+type gatedChat struct {
+	Chatter
+	gate     *LLMGate
+	priority int
+}
+
+func WrapChat(base Chatter, gate *LLMGate, priority int) Chatter {
+	return gatedChat{base, gate, priority}
+}
+
+func (c gatedChat) CallTimeout() time.Duration {
+	if t, ok := c.Chatter.(interface{ CallTimeout() time.Duration }); ok {
+		return t.CallTimeout()
+	}
+	return 0
+}
+
+func (c gatedChat) Chat(ctx context.Context, prompt string) (Result, error) {
+	release, err := c.gate.Acquire(ctx, c.priority)
+	if err != nil {
+		return Result{}, err
+	}
+	defer release()
+	return c.Chatter.Chat(ctx, prompt)
+}
+
+// DecisionClient preserves the connection identity used by preprocessing's cache.
+type DecisionClient interface {
+	Ask(context.Context, string, []Question) (Answers, error)
+	Model() string
+	Connection() (service, endpoint, model string)
+}
+
+type gatedDecision struct {
+	DecisionClient
+	gate     *LLMGate
+	priority int
+}
+
+func WrapDecision(base DecisionClient, gate *LLMGate, priority int) DecisionClient {
+	return gatedDecision{base, gate, priority}
+}
+
+func (d gatedDecision) Ask(ctx context.Context, state string, qs []Question) (Answers, error) {
+	release, err := d.gate.Acquire(ctx, d.priority)
+	if err != nil {
+		return Answers{}, err
+	}
+	defer release()
+	return d.DecisionClient.Ask(ctx, state, qs)
+}

@@ -1,0 +1,3 @@
+# CMD label jumps require the tested UTF-8/CRLF bytes, including in archives.
+bin/start.cmd -text whitespace=cr-at-eol
+03_AC2_진단.cmd -text whitespace=cr-at-eol

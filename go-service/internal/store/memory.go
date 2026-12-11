@@ -55,7 +55,30 @@ func (d *DB) JobFor(src memory.Source) (Job, error) {
 	return j, err
 }
 
-var bodyDatePattern = regexp.MustCompile(`\b[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b`)
+// ActiveJob reads the active job of a source without creating one (unlike
+// JobFor): SELECT only. ok is false when the source has no job.
+func (d *DB) ActiveJob(src memory.Source) (j Job, ok bool, err error) {
+	key := src.Key()
+	j = Job{Session: src.Session, Turn: src.Turn, SourceKey: key}
+	var next sql.NullTime
+	err = d.sql.QueryRow(`SELECT job_id, state, attempts, next_at, model, COALESCE(request,''), COALESCE(read_items,''), COALESCE(response,''), COALESCE(notes,'') FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`,
+		src.Session, src.Turn, key).Scan(&j.ID, &j.State, &j.Attempts, &next, &j.Model, &j.Request, &j.ReadItems, &j.Response, &j.Notes)
+	if err == sql.ErrNoRows {
+		return Job{Session: src.Session, Turn: src.Turn, SourceKey: key}, false, nil
+	}
+	if err != nil {
+		return j, false, err
+	}
+	if next.Valid {
+		j.NextAt = next.Time
+	}
+	if j.State != "received" && j.State != "unreadable" {
+		j.Model, j.Request, j.ReadItems, j.Response = "", "", "", ""
+	}
+	return j, true, nil
+}
+
+var bodyDatePattern =regexp.MustCompile(`\b[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b`)
 
 // sourceWithBodyDate records the last explicit calendar date in this turn
 // when no observed variable supplied one. It only enriches a job's source

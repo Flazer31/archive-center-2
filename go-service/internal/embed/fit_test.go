@@ -20,6 +20,7 @@ type limitedContext struct {
 	mu     sync.Mutex
 	limit  int
 	status int
+	body   string
 	sizes  []int // the size of each group sent, in order
 }
 
@@ -39,7 +40,11 @@ func (f *limitedContext) server(t *testing.T) *httptest.Server {
 		f.mu.Unlock()
 		if f.status != 0 {
 			w.WriteHeader(f.status)
-			w.Write([]byte(`{"detail":"refused"}`))
+			body := f.body
+			if body == "" {
+				body = "refused"
+			}
+			json.NewEncoder(w).Encode(map[string]string{"detail": body})
 			return
 		}
 		if size > f.limit {
@@ -107,9 +112,8 @@ func TestManyMemoriesAreSentInParts(t *testing.T) {
 	}
 }
 
-// A refusal that cutting cannot help (a bad key: every request refused)
-// stops after the turn's context is gone, and reads as a refusal; a server
-// error is returned at once, not sent again cut.
+// Authentication refusals and server errors stop on the first request.
+// Authentication remains a rejection for the status screen.
 func TestRefusalAndServerErrorStop(t *testing.T) {
 	db := testDB(t)
 	f := &limitedContext{status: http.StatusUnauthorized}
@@ -118,14 +122,19 @@ func TestRefusalAndServerErrorStop(t *testing.T) {
 	v := provider.Voyage{URL: srv.URL + "/v1/embeddings", Model: "voyage-context-4", Key: "test-key", HTTP: srv.Client()}
 	a := saveTurn(t, db, `{"pad":"`+strings.Repeat("가", 100)+`","memories":[{"id":"m1","kind":"event","body":"주막에 갔다"}]}`)
 	b := saveTurn(t, db, `{"memories":[{"id":"m1","kind":"event","body":"장터에 갔다"}]}`)
-	r, err := Index(context.Background(), db, v, "voyage-context-4", []int64{a, b}, 64)
-	if err == nil || !provider.Rejected(err) || r.Embedded != 0 || r.Requests != 5 {
-		t.Fatalf("bad key: %+v %v", r, err)
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		f.mu.Lock()
+		f.status, f.sizes = code, nil
+		f.mu.Unlock()
+		r, err := Index(context.Background(), db, v, "voyage-context-4", []int64{a, b}, 64)
+		if err == nil || !provider.Rejected(err) || r.Embedded != 0 || r.Requests != 1 || r.Shortened != 0 {
+			t.Fatalf("auth %d: %+v %v", code, r, err)
+		}
 	}
 	f.mu.Lock()
 	f.status, f.sizes = http.StatusInternalServerError, nil
 	f.mu.Unlock()
-	r, err = Index(context.Background(), db, v, "voyage-context-4", []int64{a, b}, 64)
+	r, err := Index(context.Background(), db, v, "voyage-context-4", []int64{a, b}, 64)
 	if err == nil || provider.Rejected(err) || r.Requests != 1 || r.Shortened != 0 {
 		t.Fatalf("server error: %+v %v", r, err)
 	}

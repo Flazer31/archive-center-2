@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,9 +10,67 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/secret"
+	"archivecenter2/goservice/internal/store"
 )
+
+func TestDecisionTestUsesSharedGate(t *testing.T) {
+	for _, mode := range []string{"serial", "auto", "parallel"} {
+		t.Run(mode, func(t *testing.T) {
+			db := modelsDB(t)
+			box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/v1/systemone" {
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+				fmt.Fprint(w, `{"answers":{"test":{"type":"noul","noul":0.97}}}`)
+			}))
+			defer srv.Close()
+			if err := db.SetDecisionSettings(box, store.DecisionSettings{Provider: "ollama", URL: srv.URL, Model: "clef"}); err != nil {
+				t.Fatal(err)
+			}
+			mods := &models{}
+			mods.apply(store.ModelSettings{RequestConcurrency: mode}, false)
+			release, err := mods.llmGate().Acquire(context.Background(), provider.PriorityBackground)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			h := decisionHandler(db, box, mods)
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			r := httptest.NewRequest("POST", "/settings/decision/test", nil).WithContext(ctx)
+			w := httptest.NewRecorder()
+			h(w, r)
+			var out map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "parallel" {
+				if calls.Load() != 1 || out["ok"] != true {
+					t.Fatalf("parallel request blocked: %s calls=%d", w.Body, calls.Load())
+				}
+			} else {
+				if calls.Load() != 0 || out["ok"] != false || out["error"] == nil {
+					t.Fatalf("request bypassed held gate: %s calls=%d", w.Body, calls.Load())
+				}
+			}
+			release()
+			before := calls.Load()
+			if a := callMem(t, h, "POST", "/settings/decision/test", ""); a.V["ok"] != true || calls.Load() != before+1 {
+				t.Fatalf("released gate did not call provider: %s", a.Raw)
+			}
+		})
+	}
+}
 
 // The decision-model connection (1.0 E02): saved and shown with the key's
 // end only, the key sealed in the store and dropped when the provider
@@ -38,7 +97,7 @@ func TestDecisionSettings(t *testing.T) {
 		fmt.Fprintf(w, `{"model":%q,"answers":{"test":{"type":"noul","noul":0.97}},"usage":{"input_tokens":120}}`, body["model"])
 	}))
 	defer srv.Close()
-	h := decisionHandler(db, box)
+	h := decisionHandler(db, box, nil)
 	call := func(method, path, body string) memAnswer {
 		t.Helper()
 		return callMem(t, h, method, path, body)

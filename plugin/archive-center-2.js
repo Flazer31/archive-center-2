@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.6.2
+//@display-name Archive Center 2 1.7.0
 //@api 3.0
-//@version 1.6.2
+//@version 1.7.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.6.2";
+  const PLUGIN_VERSION = "1.7.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -1437,6 +1437,11 @@
       ekeyJson.hidden = ekeyJsonLabel.hidden = eprovider !== "vertex";
     };
 
+    // how the backend sends model requests: one at a time or side by side
+    const concurrency = el("select", { id: "ac2-concurrency", "aria-label": "요청 동시 실행" },
+      ...[["auto", "자동 (로컬·사설망·Tailscale 1개씩)"], ["serial", "항상 1개씩 (개인 GPU · DDNS)"], ["parallel", "병렬 (클라우드 API)"]].map(([value, label]) => el("option", { value }, label)));
+    concurrency.value = ["auto", "serial", "parallel"].includes(view.request_concurrency) ? view.request_concurrency : "auto";
+
     const save = async () => {
       status.clear();
       const n = retries.value.trim();
@@ -1455,7 +1460,7 @@
       const embedding = { provider: eprovider, model: emodel.value.trim(), url: eurl.value.trim() };
       const ek = eprovider === "vertex" ? ekeyJson.value.trim() : ekey.value.trim();
       if (ek) embedding.key = ek;
-      const r = await bridge("/settings/models", { method: "POST", body: JSON.stringify({ critic, embedding }) });
+      const r = await bridge("/settings/models", { method: "POST", body: JSON.stringify({ critic, embedding, request_concurrency: concurrency.value || "auto" }) });
       if (!r.ok) return status.show(u5Error(r), false);
       keyIn.value = ""; keyJson.value = ""; ekey.value = ""; ekeyJson.value = "";
       refreshChip(); // a new critic or embedding may start work
@@ -1476,6 +1481,8 @@
         field("ac2-eurl", "주소", eurl, eurlHelp),
         el("div", { class: "ac2-field" }, ekeyLabel, ekey, ekeyJsonLabel, ekeyJson, ekeyHelp),
         el("div", { class: "ac2-help" }, "임베딩을 바꾸면 그 모델의 벡터를 새로 만들어요. 그동안 기억은 단어와 연결로 골라요.")),
+      el("div", { class: "ac2-box" }, field("ac2-concurrency", "요청 동시 실행", concurrency,
+        el("div", { class: "ac2-help" }, "로컬 GPU에서 여러 요청이 한꺼번에 들어와 느려지거나 끊길 때 1개씩 차례대로 보냅니다. 외부 개인 주소(DDNS 등)로 집 PC에 연결할 때는 「항상 1개씩」을 고르세요."))),
       status.node,
       el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn ac2-primary", on: { click: save } }, "평론가·임베딩 저장")));
     draw();
@@ -1933,6 +1940,7 @@
   // backend, in the background; which turns is the backend's choice. The
   // panel shows the run's progress and can cancel it.
   const COLD_POLL_MS = 5000;
+  const COLD_PREVIEW_DEBOUNCE_MS = 300; // the turn count's preview waits for typing to pause
   // A fresh snapshot of the open chat for the cold start, as an observation
   // batch (null for a chat not open: the host is read by coordinates). With
   // again, the texts the plugin marked sent go once more.
@@ -1946,8 +1954,44 @@
     const ev = await record("load", { coords: c, reason: "cold_start", stored_chat: await snapshotFromChat(cur, pending, await captureText(), c.character_index) }, pending);
     return unsentThrough(ev);
   }
+  // 1.7 라: what Start would ask now, as the backend counts it (range,
+  // turns left, estimated input); the plugin only writes it out. Turns not
+  // asked are told as made, under way, inherited or left for later, never as
+  // turns that did not happen.
+  function coldPlanText(p) {
+    const turns = p.turns || [];
+    if (!p.total_turns && !p.inherited_past_turns) return ["백엔드가 이 채팅의 원문을 아직 읽지 않았어요. 실행하면 지금 채팅을 함께 보내 처리 대상을 다시 정해요."];
+    const lines = [];
+    if (turns.length) {
+      lines.push("처리 대상: 대상 " + turns.length + "턴 (T" + p.first_turn + "~T" + p.last_turn + ") / 전체 미처리 " + (p.total_eligible || 0) + "턴" +
+        (p.remaining_after > 0 ? " · 이번에 하지 않는 " + p.remaining_after + "턴은 다음 실행 때 그대로 남아요" : ""));
+      lines.push("예상 입력 약 " + Number(p.estimated_input_tokens || 0).toLocaleString("en-US") + " 토큰 (참고치)");
+    } else lines.push("처리 대상: 만들 턴 없음");
+    const state = ["이 채팅 " + (p.total_turns || 0) + "턴 중 기억 있음 " + (p.already_made || 0) + "턴"];
+    if (p.in_progress) state.push("만드는 중·다시 시도 대기 " + p.in_progress + "턴");
+    if (p.unreadable) state.push("원문을 아직 못 읽은 " + p.unreadable + "턴");
+    if (p.inherited_past_turns) state.push("이어받은 이전 기록 " + p.inherited_past_turns + "턴은 원래 채팅의 기억을 읽어요(여기서 새로 만들지 않음)");
+    lines.push(state.join(" · "));
+    return lines;
+  }
   function coldStart(chat, name) {
-    const n = el("input", { id: "ac2-coldn", type: "number", min: "1", step: "1", placeholder: "전체", "aria-label": "최근 몇 턴", style: "width:120px" });
+    const plan = el("div", { class: "ac2-field" });
+    let plans = 0; // only the latest preview draws
+    const coldMax = () => Math.max(0, Math.floor(Number(n.value.trim()) || 0));
+    // read only: nothing is asked or made until Start is confirmed
+    const preview = async () => {
+      const mine = ++plans;
+      const max = coldMax();
+      let res = null;
+      try { res = await bridge("/memory/backfill/preview?chat_id=" + encodeURIComponent(chat) + "&max_turns=" + max + "&order=" + (max ? "recent" : "oldest"), { method: "GET" }); } catch (_) { res = null; }
+      if (mine !== plans) return;
+      const p = res && res.ok && res.json && res.json.preview;
+      plan.replaceChildren(...(p ? coldPlanText(p).map((t) => el("div", { class: "ac2-help" }, t)) : []));
+    };
+    // typing reads the preview once it pauses (fast typing sends one read)
+    let previewTimer = null;
+    const previewSoon = () => { clearTimeout(previewTimer); previewTimer = setTimeout(preview, COLD_PREVIEW_DEBOUNCE_MS); };
+    const n = el("input", { id: "ac2-coldn", type: "number", min: "1", step: "1", placeholder: "전체", "aria-label": "최근 몇 턴", style: "width:120px", on: { input: previewSoon } });
     const out = msgBox();
     const slot = el("div");
     const progress = el("div", { class: "ac2-field" });
@@ -1985,13 +2029,15 @@
       const res = await bridge("/memory/backfill/cancel", { method: "POST", body: JSON.stringify({ chat_id: chat }) });
       if (!res.ok) return out.show(errText(res), false);
       out.show("남은 턴을 취소했어요. 지금 만드는 턴은 끝까지 만들어요.", true);
+      preview();
       await show();
     };
     const ask = () => {
       out.clear();
-      const how = n.value.trim() ? "최근 " + n.value.trim() + "턴" : "기억이 없거나 만들기에 실패한 지난 턴 전체";
+      // the same reading of the turn count as the preview ("2.5" → 2, "-1" → all)
+      const max = coldMax();
+      const how = max ? "최근 " + max + "턴" : "기억이 없거나 만들기에 실패한 지난 턴 전체";
       askHere(slot, "대상 채팅: " + (name || chat.slice(0, 8)) + " · " + how + "의 기억을 만듭니다. 턴마다 평론가를 한 번씩 부르므로 그만큼 비용이 들어요.", "실행", async () => {
-        const max = Number(n.value.trim() || 0);
         const ask = async (fresh) => bridge("/memory/backfill", { method: "POST", body: JSON.stringify({ chat_id: chat, max_turns: max, order: max ? "recent" : "oldest", observation: fresh }) });
         // the open chat goes along as the host has it now, texts included,
         // so a chat the backend lost (a reset) or never saw is read first;
@@ -2000,17 +2046,18 @@
         if (res.ok && res.json && res.json.resend_text) res = await ask(await coldSnapshot(chat, true));
         if (!res.ok) return res;
         const turns = (res.json && res.json.turns) || [];
-        if (!turns.length) out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true);
-        else { out.show(turns.length + "개 턴의 기억을 만들기 시작했어요.", true); refreshChip(); await refreshShown(); }
+        if (!turns.length) { out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true); preview(); }
+        else { out.show(turns.length + "개 턴의 기억을 만들기 시작했어요.", true); refreshChip(); await refreshShown(); } // refreshShown reads the preview again too
         return { ok: true };
       }, true);
     };
     panel.append(el("h2", { class: "ac2-h2" }, "지난 대화로 기억 만들기"),
       el("div", { class: "ac2-help" }, "플러그인을 넣기 전에 진행한 대화처럼, 이 채팅에서 기억이 없는 지난 턴의 기억을 만들어요. 다시 시도를 다 써서 기억을 만들지 못한 턴도 처음부터 끝까지 찾아 다시 만들어요. 몇 턴만 하려면 수를 넣으세요(최근 턴부터). 비우면 전체를 오래된 순으로 만들어요."),
       el("div", { class: "ac2-acts" }, el("label", { class: "ac2-help", for: "ac2-coldn" }, "최근 몇 턴"), n, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: ask } }, "콜드 스타트 실행")),
-      slot, out.node, progress);
+      plan, slot, out.node, progress);
+    preview();
     show();
-    liveView(panel, show);
+    liveView(panel, () => { preview(); return show(); });
     return panel;
   }
 

@@ -1680,7 +1680,8 @@ test("cold start runs for the open chat after naming it and the cost, shows the 
   vm.runInContext(code + "\ncoldSnapshot = __snap; this.run = coldStart;", ctx);
   const box = ctx.run("chat-1", "수요일의 모험");
   await tick(5);
-  assert.deepStrictEqual(gets, ["/memory/backfill?chat_id=chat-1"], "the run of this chat is asked for");
+  assert.deepStrictEqual(gets.filter((u) => !u.startsWith("/memory/backfill/preview")), ["/memory/backfill?chat_id=chat-1"], "the run of this chat is asked for");
+  assert.deepStrictEqual(gets.filter((u) => u.startsWith("/memory/backfill/preview")), ["/memory/backfill/preview?chat_id=chat-1&max_turns=0&order=oldest"], "what Start would ask is read before it (1.7 라)");
   const btn = (label) => all(box).find((e) => e.tag === "button" && text(e) === label);
   const msg = () => all(box).find((e) => e.role === "status");
   // the first press names the chat and the cost; cancel sends nothing
@@ -1728,6 +1729,89 @@ test("cold start runs for the open chat after naming it and the cost, shows the 
   assert.deepStrictEqual(snaps.slice(1), [["chat-1", false], ["chat-1", true]], "texts sent again when asked");
   assert.strictEqual(JSON.stringify(posts.pop()), JSON.stringify(["/memory/backfill", { chat_id: "chat-1", max_turns: 5, order: "recent", observation: { contract: "observation.v1", events: [{ hook: "load", n: 3 }] } }]));
   assert.ok(text(msg()).includes("만들 지난 턴이 없어요"), text(msg()));
+  // Start reads the turn count as the preview does (coldMax): "2.5" is 2, "-1" is all
+  for (const [value, max, how] of [["2.5", 2, "최근 2턴"], ["-1", 0, "지난 턴 전체"]]) {
+    all(box).find((e) => e.id === "ac2-coldn").value = value;
+    btn("콜드 스타트 실행").listeners.click();
+    assert.ok(text(box).includes(how), value + ": " + text(box));
+    await btn("실행").listeners.click();
+    const sent = posts.pop();
+    assert.strictEqual(sent[0], "/memory/backfill");
+    assert.strictEqual(sent[1].max_turns, max, value);
+    assert.strictEqual(sent[1].order, max ? "recent" : "oldest", value);
+  }
+});
+
+test("cold start preview (1.7 라): the range and estimated input the backend counts are shown before Start, follow the turn count, and never start a run", async () => {
+  class E {
+    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.isConnected = true; }
+    setAttribute(k, v) { if (k === "value") this.value = v; else this[k] = String(v); }
+    addEventListener(k, v) { this.listeners[k] = v; }
+    append(...v) { this.children.push(...v.filter((x) => x != null)); }
+    replaceChildren(...v) { this.children = v.filter((x) => x != null); }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); }
+  }
+  const all = (e) => [e, ...e.children.filter((c) => c instanceof E).flatMap(all)];
+  const text = (e) => (typeof e === "string" ? e : (e.textContent || "") + e.children.map(text).join(""));
+  const posts = [];
+  const previews = [];
+  let plan = (max) => (max === 12
+    ? { total_turns: 25, already_made: 5, in_progress: 0, total_eligible: 20, turns: [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1], first_turn: 1, last_turn: 12, remaining_after: 8, inherited_past_turns: 0, estimated_input_tokens: 18400, estimate: true }
+    : { total_turns: 25, already_made: 5, in_progress: 0, total_eligible: 20, turns: Array.from({ length: 20 }, (_, i) => i + 6), first_turn: 6, last_turn: 25, remaining_after: 0, inherited_past_turns: 0, estimated_input_tokens: 30650, estimate: true });
+  // timers are the test's: the turn count's debounce fires when flushed
+  const timers = [];
+  const flush = () => { for (const h of timers.splice(0)) if (!h.cleared && h.ms === 300) h.fn(); };
+  const ctx = vm.createContext({ document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
+    setTimeout: (fn, ms) => { const h = { fn, ms }; timers.push(h); return h; }, clearTimeout: (h) => { if (h) h.cleared = true; },
+    bridge: async (u, i) => {
+      if (i.method === "GET" && u.startsWith("/memory/backfill/preview?")) {
+        previews.push(u);
+        const q = new URLSearchParams(u.slice(u.indexOf("?") + 1));
+        return { ok: true, json: { chat: "chat:chat-1", preview: plan(Number(q.get("max_turns"))) } };
+      }
+      if (i.method === "GET") return { ok: true, json: { total: 0 } };
+      posts.push([u, JSON.parse(i.body)]);
+      return { ok: true, json: { turns: [] } };
+    } });
+  vm.runInContext(SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\nthis.run = coldStart; this.planText = coldPlanText;", ctx);
+  const box = ctx.run("chat-1", "수요일의 모험");
+  await tick(5);
+  // shown on opening, for every earlier turn oldest first
+  assert.deepStrictEqual(previews, ["/memory/backfill/preview?chat_id=chat-1&max_turns=0&order=oldest"]);
+  assert.ok(text(box).includes("대상 20턴 (T6~T25) / 전체 미처리 20턴") && text(box).includes("예상 입력 약 30,650 토큰 (참고치)"), text(box));
+  assert.ok(text(box).includes("이 채팅 25턴 중 기억 있음 5턴") && !text(box).includes("남아요"), text(box));
+  // a turn count reads the preview again for the most recent turns; partial: the turns left are told as left
+  // fast typing ("1" then "12") sends one read, after the pause
+  const input = all(box).find((e) => e.id === "ac2-coldn");
+  input.value = "1";
+  input.listeners.input();
+  input.value = "12";
+  input.listeners.input();
+  await tick(5);
+  assert.strictEqual(previews.length, 1, "no read before typing pauses: " + JSON.stringify(previews));
+  flush();
+  await tick(5);
+  assert.strictEqual(previews.length, 2, "one read for the typing: " + JSON.stringify(previews));
+  assert.strictEqual(previews.pop(), "/memory/backfill/preview?chat_id=chat-1&max_turns=12&order=recent");
+  assert.ok(text(box).includes("대상 12턴 (T1~T12) / 전체 미처리 20턴") && text(box).includes("이번에 하지 않는 8턴은 다음 실행 때 그대로 남아요") && text(box).includes("예상 입력 약 18,400 토큰 (참고치)"), text(box));
+  assert.ok(!text(box).includes("T6~T25"), "the older preview is not kept: " + text(box));
+  // the preview never starts a run
+  assert.strictEqual(posts.length, 0, "nothing was asked: " + JSON.stringify(posts));
+  // empty load, a chat never read, inherited past: nothing is told as "did not happen"
+  const empty = ctx.planText({ total_turns: 4, already_made: 3, in_progress: 1, total_eligible: 0, turns: [], first_turn: 0, last_turn: 0, remaining_after: 0, inherited_past_turns: 0, estimated_input_tokens: 0 }).join("\n");
+  assert.ok(empty.includes("처리 대상: 만들 턴 없음") && empty.includes("기억 있음 3턴") && empty.includes("만드는 중·다시 시도 대기 1턴") && !empty.includes("토큰"), empty);
+  const unseen = ctx.planText({ total_turns: 0, already_made: 0, total_eligible: 0, turns: [], inherited_past_turns: 0 }).join("\n");
+  assert.ok(unseen.includes("아직 읽지 않았어요") && !unseen.includes("만들 턴 없음"), unseen);
+  const inherited = ctx.planText({ total_turns: 3, already_made: 0, total_eligible: 3, turns: [1, 2], first_turn: 1, last_turn: 2, remaining_after: 1, inherited_past_turns: 4, estimated_input_tokens: 1234 }).join("\n");
+  assert.ok(inherited.includes("대상 2턴 (T1~T2) / 전체 미처리 3턴") && inherited.includes("이어받은 이전 기록 4턴은 원래 채팅의 기억을 읽어요") && inherited.includes("1턴은 다음 실행 때 그대로 남아요"), inherited);
+  for (const t of [empty, unseen, inherited, text(box)]) assert.ok(!/없었|일어나지 않/.test(t), "a turn not made is told as not having happened: " + t);
+  // a failed preview shows nothing, and Start still works as before
+  plan = () => { throw new Error("backend down"); };
+  all(box).find((e) => e.id === "ac2-coldn").listeners.input();
+  flush();
+  await tick(5);
+  assert.ok(!text(box).includes("처리 대상"), text(box));
 });
 
 // U1: run the real chatsTab with only the host, transport and U2 boundaries replaced.
@@ -1766,7 +1850,7 @@ async function u5Screen() {
     if (!b && url === failGet) return { ok: false, code: "store_failed" };
     if (!b && url === holdUrl) { holdUrl = ""; await gate; } // the first read of it waits
     if (prep[url]) { if (b) Object.assign(prep[url], b); return { ok: true, json: JSON.parse(JSON.stringify(prep[url])) }; }
-    if (b) Object.assign(view.critic, b.critic);
+    if (b) { Object.assign(view.critic, b.critic); if (b.request_concurrency) view.request_concurrency = b.request_concurrency; }
     return { ok: true, json: JSON.parse(JSON.stringify(view)) };
   } });
   vm.runInContext(SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)")) + "\nthis.models = modelsTab; this.budget = budgetTab; this.prep = prepTab;", ctx);
@@ -2026,6 +2110,25 @@ test("U5 model controls save optional values, show provider fields, and render J
   await ui.click("평론가·임베딩 저장"); c = ui.posts.filter((p) => p.url === "/settings/models").at(-1).body.critic;
   assert.deepStrictEqual([c.timeout_ms, c.temperature, c.max_tokens], [null, null, null]);
   for (const code of ["bad_extra_headers_json", "bad_extra_body_json"]) { ui.fail(code); await ui.click("평론가·임베딩 저장"); assert.ok(ui.text(ui.body).includes(code.includes("headers") ? "Extra Headers는 JSON 객체" : "Extra Body는 JSON 객체")); }
+});
+
+test("models tab: request concurrency defaults to auto and saves the chosen mode", async () => {
+  const ui = await u5Screen(); await ui.models();
+  const pick = ui.f("ac2-concurrency");
+  assert.ok(pick && pick.tag === "select", "the concurrency drop-down is drawn");
+  assert.deepStrictEqual(pick.children.map((o) => o.value), ["auto", "serial", "parallel"]);
+  assert.strictEqual(pick.value, "auto", "no saved value shows auto");
+  assert.ok(ui.text(ui.body).includes("요청 동시 실행") && ui.text(ui.body).includes("「항상 1개씩」을 고르세요"));
+  await ui.click("평론가·임베딩 저장");
+  assert.strictEqual(ui.posts.at(-1).body.request_concurrency, "auto");
+  ui.f("ac2-concurrency").value = "serial";
+  await ui.click("평론가·임베딩 저장");
+  const sent = ui.posts.filter((p) => p.url === "/settings/models").at(-1).body;
+  assert.strictEqual(sent.request_concurrency, "serial");
+  assert.ok(sent.critic && sent.embedding, "the critic and embedding are still sent");
+  assert.strictEqual(ui.f("ac2-concurrency").value, "serial", "the redraw shows the saved mode");
+  const back = await u5Screen(); back.view.request_concurrency = "parallel"; await back.models();
+  assert.strictEqual(back.f("ac2-concurrency").value, "parallel", "a saved mode is shown");
 });
 
 test("U5 timeout displays saved milliseconds as seconds and sends seconds as milliseconds", async () => {

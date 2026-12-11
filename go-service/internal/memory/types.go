@@ -82,7 +82,13 @@ type BodyEvent struct {
 	// Sex (female | male | other) and Species of a profile
 	Sex     string `json:"sex,omitempty"`
 	Species string `json:"species,omitempty"`
-	Q       string `json:"q,omitempty"`
+	// Knows, Unaware and HideFrom are who the text shows knowing, not
+	// knowing or to be kept from a pregnancy itself (1.7; not the father:
+	// that is Paternity.Unaware), as a memory's awareness is written
+	Knows    []Knows `json:"knows,omitempty"`
+	Unaware  Who     `json:"unaware,omitempty"`
+	HideFrom Who     `json:"hide_from,omitempty"`
+	Q        string  `json:"q,omitempty"`
 }
 
 // BodyExposure is how the text describes a conception exposure.

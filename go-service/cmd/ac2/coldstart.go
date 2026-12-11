@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,12 @@ import (
 //	  turn made, waiting (or retrying) or failed (its calls used up).
 //	POST /memory/backfill/cancel {"chat_id"} drops the turns not made yet;
 //	  a turn being made now finishes.
+//	GET  /memory/backfill/preview?chat_id=&max_turns=&order= and
+//	POST /memory/backfill/preview (the same fields as a JSON body) answer
+//	  what Start would ask now and its estimated input (1.7 라). Strictly
+//	  read-only: an "observation" sent with it is ignored (not applied, no
+//	  worker notice), and nothing is asked, granted, remade or called; the
+//	  chat is read as last observed. resend_text is always false.
 //
 // The turns of a run are kept in memory; after a restart the turns still
 // asked for (stored) are the run.
@@ -49,6 +57,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 	runs := map[string]*coldRun{}
 	return func(w http.ResponseWriter, r *http.Request) {
 		cancel := strings.HasSuffix(r.URL.Path, "/cancel")
+		preview := strings.HasSuffix(r.URL.Path, "/preview")
 		var req struct {
 			ChatID      string         `json:"chat_id"`
 			MaxTurns    int            `json:"max_turns"`
@@ -57,7 +66,10 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 		}
 		switch {
 		case r.Method == http.MethodGet && !cancel:
-			req.ChatID = r.URL.Query().Get("chat_id")
+			q := r.URL.Query()
+			req.ChatID = q.Get("chat_id")
+			req.MaxTurns, _ = strconv.Atoi(q.Get("max_turns"))
+			req.Order = q.Get("order")
 		case r.Method == http.MethodPost:
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				req.ChatID = ""
@@ -83,6 +95,34 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 				return
 			}
 			answer(map[string]any{"chat": key, "cancelled": n})
+		case preview:
+			// 1.7 라: what Start would ask now and its estimated input, read
+			// with the cold start's own choice. Strictly read-only (Astra
+			// BLOCK #1·#2): a POST's observation is NOT applied (no write, no
+			// worker notice; the chat is read as last observed), and nothing
+			// is granted, remade or called (the start stays the user's). Only
+			// the chat's scope is copied under the observation lock; the
+			// reads and the estimate run after it is released (Fable note #2).
+			var scope []memory.ScopedTurn
+			if err := pipe.WithSession(key, func(s *lifecycle.Session) {
+				scope = memory.WithPast(s)
+				for i := range scope {
+					scope[i].Source.Dates = maps.Clone(scope[i].Source.Dates)
+				}
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			plan, err := worker.BackfillPreview(key, scope, req.MaxTurns, req.Order == "recent")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			order := "oldest"
+			if req.Order == "recent" {
+				order = "recent"
+			}
+			answer(map[string]any{"chat": key, "order": order, "max_turns": req.MaxTurns, "preview": plan, "resend_text": false})
 		case r.Method == http.MethodPost:
 			resend := false
 			if b := req.Observation; server != nil && b != nil && len(b.Events) > 0 {

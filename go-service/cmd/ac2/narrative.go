@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
@@ -84,7 +85,7 @@ func (m *models) narrativeFor() (*narrDeps, string) {
 	} else if c, err := provider.New(cfg); err != nil {
 		n.problem = err.Error()
 	} else {
-		n.ai = c
+		n.ai = m.interactiveChat(c, cfg)
 	}
 	return n, ""
 }
@@ -114,7 +115,7 @@ Rules:
 - Keep to what each character knows and to their relationships, and do not present anything that has not happened yet as a past fact.
 - Write only what helps this reply. Do not retell memories at length or repeat the same content across fields.
 - Put the memory line numbers that support each item (e.g. "L3") or the conversation mark "D" in that item's "refs" list, never inside its "text". "D" means the item rests on what is actually in the conversation; it is not a mark that turns a guess into fact. Do not write items without a basis.
-- Write in the language of the story, not the language of these instructions: follow a language the user explicitly asks for; otherwise use the language of the user input, or of the recent conversation when the input is empty or too short to tell. One or two short sentences per item.`
+- Write in the language the user explicitly asks for. Otherwise, use the language of the recent [assistant] replies in [Conversation], even if [Current user input] or [user] messages use another language. If there are no earlier [assistant] replies or they are too short to tell, use the language of [Current user input]. One or two short sentences per item.`
 
 // narrFields are each level's items, in the order they are explained.
 var narrFields = map[string][]string{
@@ -129,9 +130,10 @@ var narrFieldText = map[string]string{
 	"beats":       `beats: directions for the order in which this reply unfolds. They are plans for the reply still to be written, not past events. Start from the reaction to the current input, develop as far as needed, then end this reply. part is whichever of "opening", "development" and "closing" applies; not every part is needed. "closing" does not mean resolving the event or moving on to the next day. Do not decide choices that are left to the user. Format {"part":"opening","text":"…","refs":["D"]}`,
 }
 
-func narrGuidePrompt(head, level, state, lines, input string) string {
+func narrGuidePrompt(head, level, state, lines, input string, scope []memory.ScopedTurn, window int) string {
 	var b strings.Builder
-	if strings.TrimSpace(head) == "" {
+	useDefault := strings.TrimSpace(head) == ""
+	if useDefault {
 		head = narrGuideHead
 	}
 	b.WriteString(strings.TrimRight(head, "\n") + "\n\n")
@@ -147,7 +149,87 @@ func narrGuidePrompt(head, level, state, lines, input string) string {
 		lines = "(none)"
 	}
 	b.WriteString("Output exactly one JSON object, with no code block and no commentary. Use only the keys below, each exactly once, each value a list; give a key [] when it has nothing useful, and add no other keys.\n" + string(out) + "\n\n[Conversation]\n" + state + "\n\n[Memory lines]\n" + lines + "\n\n[Current user input]\n" + input + "\n\nWrite the guide for the reply that follows this input, in the JSON above.")
+	if useDefault {
+		if note := narrReplyLanguageNote(input, scope, window); note != "" {
+			b.WriteString("\n" + note)
+		}
+	}
 	return b.String()
+}
+
+type narrScript int
+
+const (
+	narrScriptUnknown narrScript = iota
+	narrScriptHangul
+	narrScriptLatin
+	narrScriptJapanese
+	narrScriptHan
+	narrScriptCyrillic
+	narrScriptOther
+)
+
+func narrDominantScript(prose string) narrScript {
+	var counts [narrScriptOther + 1]int
+	total := 0
+	for _, r := range prose {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		script := narrScriptOther
+		switch {
+		case unicode.Is(unicode.Hangul, r):
+			script = narrScriptHangul
+		case unicode.Is(unicode.Latin, r):
+			script = narrScriptLatin
+		case unicode.In(r, unicode.Hiragana, unicode.Katakana):
+			script = narrScriptJapanese
+		case unicode.Is(unicode.Han, r):
+			script = narrScriptHan
+		case unicode.Is(unicode.Cyrillic, r):
+			script = narrScriptCyrillic
+		}
+		counts[script]++
+		total++
+	}
+	// Kana lets kanji count with Japanese. Han alone cannot identify a language.
+	if counts[narrScriptJapanese] > 0 {
+		counts[narrScriptJapanese] += counts[narrScriptHan]
+		counts[narrScriptHan] = 0
+	}
+	for script, count := range counts {
+		if count > total/2 {
+			return narrScript(script)
+		}
+	}
+	return narrScriptUnknown
+}
+
+func narrReplyLanguageNote(input string, scope []memory.ScopedTurn, window int) string {
+	// Use the same completed-turn window as prepState.
+	n := len(scope)
+	for n > 0 && len(scope[n-1].Source.Responses) == 0 {
+		n--
+	}
+	var replies strings.Builder
+	for _, t := range scope[max(0, n-window):n] {
+		src := memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(t.Source))
+		for _, reply := range src.Responses {
+			replies.WriteString(reply.Data)
+		}
+	}
+	// Delivered memory lines contain schema labels regardless of prose language.
+	replyScript, inputScript := narrDominantScript(replies.String()), narrDominantScript(input)
+	switch {
+	case replyScript == narrScriptUnknown || inputScript == narrScriptUnknown || replyScript == inputScript:
+		return ""
+	case inputScript == narrScriptHangul:
+		return "LANGUAGE: The recent [assistant] replies are not Korean. Follow any language explicitly requested in [Current user input]; otherwise write every guide item in the language of the recent [assistant] replies (or of [Current user input] if those replies are too short to tell), even though [Current user input] is Korean."
+	case replyScript == narrScriptHangul:
+		return "LANGUAGE: The recent [assistant] replies are Korean. Follow any language explicitly requested in [Current user input]; otherwise write every guide item in Korean (or in the language of [Current user input] if those replies are too short to tell), even though [Current user input] uses another language."
+	default:
+		return "LANGUAGE: Follow any language explicitly requested in [Current user input]; otherwise write every guide item in the language of the recent [assistant] replies (or of [Current user input] if those replies are too short to tell), even when [Current user input] uses another language."
+	}
 }
 
 const narrClarifyHead = `You are an editor who polishes the wording of a roleplay user's input. [Conversation] is context for understanding the meaning and includes the current input. Polish only the text in the final [User input]. Do not write the next part of the story or anyone's answer.
@@ -373,7 +455,8 @@ func narrative(ctx context.Context, n *narrDeps, d store.Delivery, scope []memor
 	var g narrGuide
 	var rw *inputRewrite
 	lines, shown := narrLines(d)
-	state := prepState(input, scope, min(d.Window, publisherTurns))
+	window := min(d.Window, publisherTurns)
+	state := prepState(input, scope, window)
 	wantGuide := n.s.Level != store.GuideOff
 	wantInput := n.s.Input != store.InputOff
 	switch {
@@ -421,7 +504,7 @@ func narrative(ctx context.Context, n *narrDeps, d store.Delivery, scope []memor
 		go func() {
 			defer wg.Done()
 			t := time.Now()
-			r, err := n.ai.Chat(ctx, narrGuidePrompt(n.head, n.s.Level, state, lines, input))
+			r, err := n.ai.Chat(ctx, narrGuidePrompt(n.head, n.s.Level, state, lines, input, scope, window))
 			mu.Lock()
 			rec.GuideMS = time.Since(t).Milliseconds()
 			defer mu.Unlock()
