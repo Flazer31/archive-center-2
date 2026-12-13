@@ -6,25 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/serve"
 )
 
 const (
 	ServiceName     = "ac2-go"
 	ContractVersion = "observation.v1"
-	maxBodyBytes    = 256 << 20 // the plugin batches up to 8 MiB; one large chat snapshot may be bigger
+	MaxBodyBytes    = 256 << 20 // the plugin batches up to 8 MiB; one large chat snapshot may be bigger
 )
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "1.8.0"
-var MachineVersion = "1.8.0"
+var ServiceVersion = "1.8.1"
+var MachineVersion = "1.8.1"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""
@@ -125,11 +127,55 @@ type Server struct {
 	ReportSecrets      func() []string
 	startedAt          time.Time
 
-	mu        sync.Mutex
-	seq       uint64
-	received  uint64
-	failures  uint64
-	lastError string
+	mu                  sync.Mutex
+	seq                 uint64
+	received            uint64
+	failures            uint64
+	lastError           string
+	consecutiveFailures uint64
+	lastFailureAt       time.Time
+	lastLoggedErr       string
+	lastLoggedAt        time.Time
+	suppressedLogs      uint64
+}
+
+// ObservationState describes the current observation failure streak and lifetime failure count.
+type ObservationState struct {
+	Failing             bool      `json:"failing"`
+	ConsecutiveFailures uint64    `json:"consecutive_failures"`
+	WriteFailures       uint64    `json:"write_failures"`
+	LastError           string    `json:"last_error,omitempty"`
+	LastErrorAt         time.Time `json:"last_error_at,omitempty"`
+	PacketTooLarge      bool      `json:"packet_too_large,omitempty"`
+}
+
+// ObservationState returns the active failure, if any, and the cumulative count.
+func (s *Server) ObservationState() ObservationState {
+	if s == nil {
+		return ObservationState{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := ObservationState{
+		Failing:             s.consecutiveFailures > 0,
+		ConsecutiveFailures: s.consecutiveFailures,
+		WriteFailures:       s.failures,
+	}
+	if out.Failing {
+		out.LastError = diagnostics.ErrorSummary(s.lastError)
+		out.LastErrorAt = s.lastFailureAt
+		out.PacketTooLarge = IsPacketTooLargeError(out.LastError)
+	}
+	return out
+}
+
+// IsPacketTooLargeError recognizes packet limit errors from the driver and MariaDB.
+func IsPacketTooLargeError(text string) bool {
+	text = strings.ToLower(text)
+	return strings.Contains(text, "max_allowed_packet") ||
+		strings.Contains(text, "packet for query is too large") ||
+		strings.Contains(text, "error 1153") ||
+		strings.Contains(text, "er_net_packet_too_large")
 }
 
 func NewServer(sink Sink) *Server {
@@ -237,8 +283,8 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "POST only")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(body) > maxBodyBytes {
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))
+	if err != nil || len(body) > MaxBodyBytes {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "body unreadable or too large")
 		return
 	}
@@ -253,7 +299,12 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 	}
 	stored, resend, code, err := s.Apply(batch)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, code, err.Error())
+		message := diagnostics.ErrorSummary(err.Error())
+		out := map[string]any{"status": "error", "code": code, "message": message, "detail": message}
+		if IsPacketTooLargeError(err.Error()) {
+			out["packet_too_large"] = true
+		}
+		writeJSON(w, http.StatusInternalServerError, out)
 		return
 	}
 	out := map[string]any{"status": "ok", "stored": stored}
@@ -285,6 +336,11 @@ func (s *Server) Apply(batch Batch) (int, bool, string, error) {
 			return len(stored), false, CodeApplyFailed, err
 		}
 	}
+	s.mu.Lock()
+	s.consecutiveFailures = 0
+	s.lastLoggedErr = ""
+	s.suppressedLogs = 0
+	s.mu.Unlock()
 	return len(stored), resend, "", nil
 }
 
@@ -322,9 +378,21 @@ func (s *Server) stamp(batch Batch) []Record {
 
 func (s *Server) noteFailure(err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.failures++
+	s.consecutiveFailures++
 	s.lastError = err.Error()
+	now := s.now()
+	s.lastFailureAt = now
+	summary := diagnostics.ErrorSummary(s.lastError)
+	if s.consecutiveFailures > 1 && summary == s.lastLoggedErr && now.Sub(s.lastLoggedAt) < 60*time.Second {
+		s.suppressedLogs++
+		s.mu.Unlock()
+		return
+	}
+	suppressed := s.suppressedLogs
+	s.lastLoggedErr, s.lastLoggedAt, s.suppressedLogs = summary, now, 0
+	s.mu.Unlock()
+	log.Printf("observation failed (suppressed=%d): %s", suppressed, summary)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

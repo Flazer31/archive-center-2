@@ -12,10 +12,41 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
+
+func TestManagedMariaDBPacketConfiguration(t *testing.T) {
+	want := []string{
+		"--no-defaults", "--datadir=db", "--bind-address=127.0.0.1", "--port=3307",
+		"--skip-log-bin", "--innodb-buffer-pool-size=128M", "--max-connections=80",
+		"--max-allowed-packet=256M", "--init-file=init.sql",
+	}
+	for _, tc := range []struct {
+		name, base, socket string
+		extra              []string
+	}{
+		{name: "bundled", base: "mariadb", extra: []string{"--basedir=mariadb", "--console"}},
+		{name: "system", socket: "ac2.sock", extra: []string{"--socket=ac2.sock"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := managedMariaDBArgs(3307, "db", "128M", "init.sql", tc.base, tc.socket)
+			if !slices.Equal(args, append(slices.Clone(want), tc.extra...)) {
+				t.Fatalf("MariaDB args = %q", args)
+			}
+		})
+	}
+	dsn := (installConfig{DatabasePort: 3307}).connection("ac2", "synthetic", "ac2")
+	cfg, err := mysql.ParseDSN(dsn)
+	_, params, _ := strings.Cut(dsn, "?")
+	if err != nil || cfg.MaxAllowedPacket != 0 || !slices.Contains(strings.Split(params, "&"), "maxAllowedPacket=0") {
+		t.Fatalf("managed DSN did not explicitly enable packet discovery: %v", err)
+	}
+}
 
 func TestDownloadProgressText(t *testing.T) {
 	for _, c := range []struct {

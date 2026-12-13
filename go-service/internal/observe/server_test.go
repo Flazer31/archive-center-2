@@ -1,13 +1,17 @@
 package observe
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/serve"
 )
 
@@ -92,6 +96,97 @@ func TestObserveStableErrorCodes(t *testing.T) {
 	diag := do(t, h, "GET", "/diagnostics", "")
 	if !strings.Contains(diag.Body.String(), "disk full") {
 		t.Fatalf("diagnostics lost failure: %s", diag.Body.String())
+	}
+}
+
+func TestObservationFailureLoggingAndRecovery(t *testing.T) {
+	const packetError = "Error 1153: max_allowed_packet exceeded; password=private-example"
+	var logs bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
+	sink := &memSink{failErr: errors.New(packetError)}
+	processor := &fakeProcessor{}
+	s := NewServer(sink)
+	s.After = processor
+	now := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	if state := (*Server)(nil).ObservationState(); state != (ObservationState{}) {
+		t.Fatalf("nil server state = %+v", state)
+	}
+	batch := Batch{Events: []json.RawMessage{json.RawMessage(`{"hook":"load","text":"private-snapshot"}`)}}
+	applyFailure := func(wantCode string) {
+		t.Helper()
+		if _, _, code, err := s.Apply(batch); code != wantCode || err == nil {
+			t.Fatalf("Apply = %q, %v", code, err)
+		}
+	}
+	applyFailure(CodeStoreWriteFailed)
+	now = now.Add(59 * time.Second)
+	// A different credential produces the same sanitized summary.
+	sink.failErr = errors.New(strings.ReplaceAll(packetError, "private-example", "private-other"))
+	applyFailure(CodeStoreWriteFailed)
+	if strings.Count(logs.String(), "observation failed") != 1 {
+		t.Fatalf("retries should share a log entry: %s", &logs)
+	}
+	want := ObservationState{Failing: true, ConsecutiveFailures: 2, WriteFailures: 2,
+		LastError: diagnostics.ErrorSummary(packetError), LastErrorAt: now, PacketTooLarge: true}
+	if got := s.ObservationState(); got != want {
+		t.Fatalf("failure state = %+v, want %+v", got, want)
+	}
+	now = now.Add(time.Second)
+	applyFailure(CodeStoreWriteFailed)
+	if strings.Count(logs.String(), "observation failed") != 2 || !strings.Contains(logs.String(), "suppressed=1") {
+		t.Fatalf("expected one retry log after 60 seconds: %s", &logs)
+	}
+	sink.failErr = nil
+	processor.err = errors.New("save failed")
+	applyFailure(CodeApplyFailed)
+	if got := s.ObservationState(); got.ConsecutiveFailures != 4 || got.PacketTooLarge || got.LastError != "save failed" {
+		t.Fatalf("processor failure state = %+v", got)
+	}
+	if strings.Count(logs.String(), "observation failed") != 3 || !strings.Contains(logs.String(), "save failed") {
+		t.Fatalf("changed summary should log immediately: %s", &logs)
+	}
+	applyFailure(CodeApplyFailed)
+	processor.err = nil
+	if _, _, _, err := s.Apply(batch); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ObservationState(); got != (ObservationState{WriteFailures: 5}) {
+		t.Fatalf("recovered state = %+v", got)
+	}
+	rec := do(t, s.Handler(), http.MethodGet, "/diagnostics", "")
+	var diag map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &diag); rec.Code != http.StatusOK || err != nil ||
+		diag["write_failures"] != float64(5) || diag["last_error"] != "save failed" {
+		t.Fatalf("diagnostics lost failure history: %s", rec.Body.String())
+	}
+	processor.err = errors.New("save failed")
+	applyFailure(CodeApplyFailed)
+	if strings.Count(logs.String(), "observation failed") != 4 || strings.Count(logs.String(), "suppressed=1") != 1 ||
+		strings.Contains(logs.String(), "private-") {
+		t.Fatalf("expected immediate, sanitized logging for a new streak: %s", &logs)
+	}
+}
+
+func TestObservePacketErrorResponse(t *testing.T) {
+	for _, text := range []string{"MAX_ALLOWED_PACKET exceeded", "Packet for query is too large", "Error 1153 (08S01)", "ER_NET_PACKET_TOO_LARGE"} {
+		if !IsPacketTooLargeError(text) {
+			t.Errorf("unrecognized packet error %q", text)
+		}
+	}
+	if IsPacketTooLargeError("connection reset by peer") {
+		t.Fatal("connection reset alone does not identify a packet error")
+	}
+	s := NewServer(&memSink{failErr: errors.New("Error 1153: packet too large; password=private-example")})
+	rec := do(t, s.Handler(), http.MethodPost, "/observe", `{"contract":"observation.v1","events":[{}]}`)
+	var response map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); rec.Code != http.StatusInternalServerError || err != nil ||
+		response["packet_too_large"] != true || response["code"] != CodeStoreWriteFailed ||
+		response["message"] != response["detail"] || !strings.Contains(rec.Body.String(), "Error 1153") ||
+		strings.Contains(rec.Body.String(), "private-example") {
+		t.Fatalf("packet failure response = %d %s", rec.Code, rec.Body.String())
 	}
 }
 

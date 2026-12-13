@@ -62,8 +62,11 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
-	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.8.0" {
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.8.1" {
 		t.Fatalf("status build metadata: %v", v)
+	}
+	if obs := v["observation"].(map[string]any); db.MaxAllowedPacket() <= 0 || obs["db_max_allowed_packet"] != float64(db.MaxAllowedPacket()) {
+		t.Fatalf("status observation database limit = %v, want %d", obs, db.MaxAllowedPacket())
 	}
 	emb := v["embedding"].(map[string]any)
 	if v["chip"] != "no_critic" || emb["state"] != "off" || v["injection"] != nil || len(v["activity"].([]any)) != 0 || v["version"] != observe.ServiceVersion {

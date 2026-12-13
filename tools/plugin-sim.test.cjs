@@ -74,6 +74,8 @@ function makeHost(state) {
       state.calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null, token: init && init.headers ? init.headers["X-AC2-Token"] : undefined });
       if (state.gate) await state.gate;
       if (!state.backendUp) throw new Error("connect refused");
+      // the backend failing to write observations (Issue 7): its 500 answer
+      if (state.observeFail && url.endsWith("/observe")) return { ok: false, status: 500, text: async () => JSON.stringify(state.observeFail) };
       const reply = state.resendNext ? '{"status":"ok","resend_text":true}' : '{"status":"ok"}';
       state.resendNext = false;
       return { ok: true, status: 200, text: async () => reply };
@@ -91,7 +93,7 @@ async function loadPlugin(state) {
     // the status chip's poll (15 s) is held for the test to fire
     if (ms === 15000) { const h = { captured: true, fn }; (state.chipTimers = state.chipTimers || []).push(h); return h; }
     if (state.fetchTimers && ms >= 8000 && ms < 10000) { const h = { captured: true, fn }; state.fetchTimers.push(h); return h; }
-    if (state.longTimers && ms >= 10000) { state.longTimers.push(fn); return { captured: true }; }
+    if (state.longTimers && ms >= 10000) { state.longTimers.push(fn); (state.longTimerMs = state.longTimerMs || []).push(ms); return { captured: true }; }
     return setTimeout(fn, ms);
   };
   const ct = (h) => { if (h && h.captured) { h.cleared = true; return; } clearTimeout(h); };
@@ -114,6 +116,12 @@ function memoryBlock(body) {
 }
 
 const chat = (rows) => ({ id: "chat-1", message: rows, scriptstate: { "$__yumi_tr.ab": '{"model":"orig"}', other: "secret-ish" } });
+
+// The observation-failure helpers (Issue 7) and the outbox state they read,
+// for tests that run a slice of the plugin (a test sets the state on ctx).
+const OBS_REGION = SRC.slice(SRC.indexOf("  // Observation send failures (Issue 7)"), SRC.indexOf("  // ---- hooks ----"));
+const obsGlobals = () => ({ FETCH_TIMEOUT_MS: 8000, BATCH_BYTES: 8 << 20, RETRY_MS: 10000, queue: [], observeFailCount: 0, observeLastError: "", observePacketTooLarge: false, observeFailBytes: 0, observeBackoffStep: 0,
+  retryTimer: null, utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), ...(() => { const flushed = []; return { flushed, flush: async () => { flushed.push(1); } }; })() });
 
 test("E11 OpenAI-compatible PDF (llm_gateway_pdf): the block leaves the messages and the PDF goes on the last user message as a file part; other routes keep the text", async () => {
   const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
@@ -1666,7 +1674,7 @@ test("cold start runs for the open chat after naming it and the cost, shows the 
   let chips = 0;
   const timers = [];
   const code = SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip"));
-  const ctx = vm.createContext({ document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() { chips++; },
+  const ctx = vm.createContext({ ...obsGlobals(), document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() { chips++; },
     setTimeout: (fn, ms) => { const h = { fn, ms }; timers.push(h); return h; }, clearTimeout: (h) => { if (h) h.cleared = true; },
     bridge: async (u, i) => {
       if (i.method === "GET") { gets.push(u); return { ok: true, json: progress }; }
@@ -1677,7 +1685,7 @@ test("cold start runs for the open chat after naming it and the cost, shows the 
   // the texts were to go again
   const snaps = [];
   ctx.__snap = async (chat, again) => { snaps.push([chat, again]); return { contract: "observation.v1", events: [{ hook: "load", n: snaps.length }] }; };
-  vm.runInContext(code + "\ncoldSnapshot = __snap; this.run = coldStart;", ctx);
+  vm.runInContext(OBS_REGION + code + "\ncoldSnapshot = __snap; this.run = coldStart;", ctx);
   const box = ctx.run("chat-1", "수요일의 모험");
   await tick(5);
   assert.deepStrictEqual(gets.filter((u) => !u.startsWith("/memory/backfill/preview")), ["/memory/backfill?chat_id=chat-1"], "the run of this chat is asked for");
@@ -1762,7 +1770,7 @@ test("cold start preview (1.7 라): the range and estimated input the backend co
   // timers are the test's: the turn count's debounce fires when flushed
   const timers = [];
   const flush = () => { for (const h of timers.splice(0)) if (!h.cleared && h.ms === 300) h.fn(); };
-  const ctx = vm.createContext({ document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
+  const ctx = vm.createContext({ ...obsGlobals(), document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
     setTimeout: (fn, ms) => { const h = { fn, ms }; timers.push(h); return h; }, clearTimeout: (h) => { if (h) h.cleared = true; },
     bridge: async (u, i) => {
       if (i.method === "GET" && u.startsWith("/memory/backfill/preview?")) {
@@ -1774,7 +1782,7 @@ test("cold start preview (1.7 라): the range and estimated input the backend co
       posts.push([u, JSON.parse(i.body)]);
       return { ok: true, json: { turns: [] } };
     } });
-  vm.runInContext(SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\nthis.run = coldStart; this.planText = coldPlanText;", ctx);
+  vm.runInContext(OBS_REGION + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\nthis.run = coldStart; this.planText = coldPlanText;", ctx);
   const box = ctx.run("chat-1", "수요일의 모험");
   await tick(5);
   // shown on opening, for every earlier turn oldest first
@@ -2491,6 +2499,7 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
   }
   let hudChanges = 0;
   const ctx = vm.createContext({
+    ...obsGlobals(),
     document: { createElement: (t) => {
       const e = new UiEl(t);
       if (t === "a") e.click = () => {
@@ -2515,7 +2524,7 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
       throw new Error("unexpected request " + path);
     },
   });
-  vm.runInContext(SRC.slice(SRC.indexOf("  const pluginErrors"), SRC.indexOf("  // Each plugin load")) +
+  vm.runInContext(SRC.slice(SRC.indexOf("  const pluginErrors"), SRC.indexOf("  // Each plugin load")) + OBS_REGION +
     SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf('  await register("settings"')) +
     // the host reads and the HUD are the test's (the slice defines its own)
     "\nchatInView = __stub.chatInView; currentChat = __stub.currentChat; currentChatId = __stub.currentChatId; showChat = __stub.showChat; refreshChip = __stub.refreshChip; hudSettingsChanged = __stub.hudSettingsChanged;" +
@@ -4774,4 +4783,316 @@ test("plugin header lets RisuAI offer updates from the public repository", () =>
   assert.ok(version, "//@version is not in the first 512 bytes");
   assert.match(version[1], /^\d+\.\d+\.\d+/);
   assert.match(SRC, /^\/\/@name archive_center_2$/m);
+});
+
+// ---- Issue 7: large chats whose raw text the backend cannot save ----
+
+test("Issue 7: up to 1 MiB a request keeps 8 s; larger ones get 20 s + 2 s per MiB (at most 120 s), never the chip poll's 15 s", () => {
+  const ctx = vm.createContext(obsGlobals());
+  vm.runInContext(OBS_REGION, ctx);
+  const MiB = 1 << 20;
+  assert.strictEqual(ctx.uploadTimeoutMs(0), 8000);
+  assert.strictEqual(ctx.uploadTimeoutMs(MiB), 8000);
+  assert.strictEqual(ctx.uploadTimeoutMs(MiB + 1), 24000);
+  assert.strictEqual(ctx.uploadTimeoutMs(8 * MiB), 36000);
+  assert.strictEqual(ctx.uploadTimeoutMs(17 * MiB), 54000);
+  assert.strictEqual(ctx.uploadTimeoutMs(256 * MiB), 120000);
+  for (let b = 0; b <= 64 * MiB; b += 397 * 1024) {
+    const t = ctx.uploadTimeoutMs(b);
+    assert.ok(t !== 15000 && (b <= MiB ? t === 8000 : t >= 20000 && t <= 120000), b + ": " + t);
+  }
+});
+
+test("Issue 7: a multi-MB observation request is sent with the longer request time", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: { id: "big", message: [{ role: "user", chatId: "u", data: "y".repeat(3 << 20) }], scriptstate: {} }, longTimers: [] };
+  const h = await loadPlugin(state);
+  await h.beforeRequest[0]([], "m");
+  await tick(100);
+  assert.ok(state.calls.some((c) => c.url.endsWith("/observe")), "nothing was sent");
+  assert.ok((state.longTimerMs || []).some((ms) => ms >= 26000 && ms <= 120000), "no longer request time: " + JSON.stringify(state.longTimerMs));
+  assert.ok(!(state.longTimerMs || []).includes(15000));
+  await state.unload();
+});
+
+test("Issue 7: /observe failing again and again waits 10 s, 20 s, 40 s, then 60 s; a sent batch starts again from 10 s", async () => {
+  const fail = { code: "store_write_failed", message: "Error 1153 (08S01): Got a packet bigger than 'max_allowed_packet' bytes", packet_too_large: true };
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), longTimers: [], observeFail: fail };
+  const h = await loadPlugin(state);
+  await tick(50); // the load observation fails once
+  for (let i = 0; i < 4; i++) { state.longTimers.shift()(); await tick(50); }
+  assert.deepStrictEqual(state.longTimerMs, [10000, 20000, 40000, 60000, 60000]);
+  // the backend saves again: the waiting events go and the count is reset
+  state.observeFail = null;
+  state.longTimers.shift()();
+  await tick(50);
+  assert.deepStrictEqual(state.storeData.ac2_outbox_v1.queue, [], "events left unsent");
+  state.observeFail = fail;
+  await h.input[0]("after");
+  await tick(50);
+  assert.strictEqual(state.longTimerMs.at(-1), 10000, "the wait did not start again: " + JSON.stringify(state.longTimerMs));
+  state.observeFail = null;
+  await state.unload();
+});
+
+test("Issue 7: the status tab tells a failing raw observation save, with the max_allowed_packet remedy, and sends now on request", async () => {
+  const base = { chip: "done", version: "fixture", chat: "A",
+    generation: { critic: {}, chat: { given_up: 0 }, waiting_chats: 0, retry_waiting_chats: 0, given_up_turns: 0, made: 0, failures: 0 },
+    embedding: { state: "idle", waiting_vectors: 0, backlog_chats: 0 }, activity: [] };
+  const healthy = uiSim([["/status", OK(base)], ["/settings/hud", OK({ enabled: false })]]);
+  await healthy.ctx.statusTab(healthy.body);
+  assert.ok(!uiText(healthy.body).includes("원문 관찰 저장"), uiText(healthy.body));
+  // the backend's own failure (its /status observation)
+  const s = uiSim([["/status", OK({ ...base, observation: { failing: true, consecutive_failures: 5, write_failures: 5, last_error: "Error 1153 (08S01): Got a packet bigger than 'max_allowed_packet' bytes", last_error_at: "2026-12-13T10:27:39Z", packet_too_large: true, db_max_allowed_packet: 16777216 } })], ["/settings/hud", OK({ enabled: false })]]);
+  await s.ctx.statusTab(s.body);
+  const t = uiText(s.body);
+  assert.ok(t.includes("원문 관찰 저장이 반복해서 실패하고 있어요 (5회)") && t.includes("Got a packet bigger than 'max_allowed_packet' bytes"), t);
+  assert.ok(t.includes("max_allowed_packet을 256M 이상으로") && t.includes("AC2를 최신 버전으로 다시 시작"), t);
+  assert.ok(!s.btn("지금 다시 보내기"), "nothing waits on this device");
+  uiNoNull(s.body);
+  // this device's own sending failing (an older backend without the field)
+  const d = uiSim([["/status", OK(base)], ["/settings/hud", OK({ enabled: false })]]);
+  Object.assign(d.ctx, { observeFailCount: 3, observeLastError: "timeout · Error: timeout", observeFailBytes: (8 << 20) + 5 });
+  d.ctx.queue.push({ hook: "load" });
+  await d.ctx.statusTab(d.body);
+  const dt = uiText(d.body);
+  assert.ok(dt.includes("(3회)") && dt.includes("마지막 오류: timeout") && dt.includes("max_allowed_packet"), dt);
+  uiNoNull(d.body);
+  // statusTab's own read is "/status?chat_id=..."; maintenanceBox's bare "/status" is not counted
+  const asked = d.calls.filter((c) => c.path.startsWith("/status?")).length;
+  assert.strictEqual(asked, 1, "statusTab read its status once");
+  await d.btn("지금 다시 보내기").listeners.click();
+  assert.strictEqual(d.ctx.flushed.length, 1, "not sent now");
+  assert.strictEqual(d.calls.filter((c) => c.path.startsWith("/status?")).length, asked + 1, "the tab was not read again");
+});
+
+test("Issue 7: cold start tells a raw chat that is not saved or still on its way, never that there is nothing to make", async () => {
+  class E {
+    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.isConnected = true; }
+    setAttribute(k, v) { if (k === "value") this.value = v; else this[k] = String(v); }
+    addEventListener(k, v) { this.listeners[k] = v; }
+    append(...v) { this.children.push(...v.filter((x) => x != null)); }
+    replaceChildren(...v) { this.children = v.filter((x) => x != null); }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); }
+  }
+  const all = (e) => [e, ...e.children.filter((c) => c instanceof E).flatMap(all)];
+  const text = (e) => (typeof e === "string" ? e : (e.textContent || "") + e.children.map(text).join(""));
+  const failing = { observation_failing: true, observation_failures: 5, observation_error: "Error 1153: Got a packet bigger than 'max_allowed_packet' bytes", observation_packet_too_large: true };
+  let previewExtra = {}, reply = { turns: [] }, snap = null;
+  const posts = [];
+  const ctx = vm.createContext({ ...obsGlobals(), document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
+    setTimeout: (fn, ms) => ({ fn, ms }), clearTimeout: (h) => { if (h) h.cleared = true; },
+    bridge: async (u, i) => {
+      if (i.method === "GET" && u.startsWith("/memory/backfill/preview?")) return { ok: true, json: { preview: { total_turns: 0, turns: [] }, ...previewExtra } };
+      if (i.method === "GET") return { ok: true, json: { total: 0 } };
+      posts.push({ u, body: JSON.parse(i.body), timeoutMs: i.timeoutMs });
+      return { ok: true, json: reply };
+    } });
+  ctx.__snap = async () => snap;
+  vm.runInContext(OBS_REGION + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\ncoldSnapshot = __snap; this.run = coldStart;", ctx);
+  // the preview: the backend cannot save this chat's raw text
+  previewExtra = failing;
+  const box = ctx.run("chat-1", "큰 채팅");
+  await tick(5);
+  assert.ok(text(box).includes("채팅 원문을 백엔드에 저장하지 못하고 있어요 (5회 실패)") && text(box).includes("max_allowed_packet을 256M 이상으로"), text(box));
+  const btn = (label) => all(box).find((e) => e.tag === "button" && text(e) === label);
+  const msg = () => all(box).find((e) => e.role === "status" && / ac2-(ok|err)$/.test(e.className) && !e.hidden);
+  const start = async () => { btn("콜드 스타트 실행").listeners.click(); await btn("실행").listeners.click(); await tick(5); };
+  // Start: the backend answers no turns while its raw saving fails
+  snap = { contract: "observation.v1", events: [{ hook: "load" }] };
+  reply = { turns: [], ...failing };
+  await start();
+  assert.ok(text(msg()).includes("채팅 원문을 백엔드에 저장하지 못해 콜드 스타트를 시작할 수 없어요") && text(msg()).includes("Got a packet bigger") && /ac2-err/.test(msg().className), text(msg()));
+  assert.ok(!text(msg()).includes("만들 지난 턴이 없어요"));
+  assert.strictEqual(posts.at(-1).timeoutMs, 8000, "a small snapshot keeps the usual request time");
+  // the snapshot too large to go along is still on its way in the outbox
+  previewExtra = {};
+  snap = null;
+  reply = { turns: [] };
+  // another chat's snapshot or another event waiting is not this chat's raw chat
+  ctx.queue.push({ hook: "load", stored_chat: { chat_id: "chat-2" } }, { hook: "input" });
+  await start();
+  assert.ok(text(msg()).includes("만들 지난 턴이 없어요") && !text(msg()).includes("보내는 중"), text(msg()));
+  ctx.queue.push({ hook: "load", stored_chat: { chat_id: "chat-1" } });
+  // the backend still holds an older version of this chat and would start
+  // paid turns on it: nothing is asked while the snapshot waits (B2)
+  reply = { turns: [1, 2, 3] };
+  const postsBefore = posts.length;
+  await start();
+  assert.strictEqual(posts.length, postsBefore, "POST /memory/backfill was sent while this chat's snapshot waits in the outbox");
+  assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요") && /ac2-err/.test(msg().className) && !text(msg()).includes("기억을 만들기 시작했어요"), text(msg()));
+  // Astra R2-B2: the load sent, only a beforeRequest (event_chat) or an
+  // output (reread_chat) snapshot of this chat still waits: Start is held too
+  const loadEv = ctx.queue.pop();
+  for (const ev of [{ hook: "beforeRequest", event_chat: { chat_id: "chat-1" } }, { hook: "output", event_chat: { chat_id: "chat-1" }, reread_chat: { chat_id: "chat-1" } }, { hook: "output", reread_chat: { chat_id: "chat-1" } }]) {
+    ctx.queue.push(ev);
+    assert.strictEqual(ctx.outboxPendingForChat("chat-1"), true, ev.hook);
+    await start();
+    assert.strictEqual(posts.length, postsBefore, "POST /memory/backfill was sent while a " + ev.hook + " snapshot of this chat waits");
+    assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요"), text(msg()));
+    ctx.queue.pop();
+  }
+  assert.strictEqual(ctx.outboxPendingForChat("chat-1"), false);
+  ctx.queue.push(loadEv);
+  // this device's own sending failing (an older backend): told as not saved, still nothing asked
+  Object.assign(ctx, { observeFailCount: 2, observeLastError: "timeout", observeFailBytes: (8 << 20) + 1 });
+  await start();
+  assert.strictEqual(posts.length, postsBefore, "POST /memory/backfill was sent while this chat's snapshot fails to send");
+  assert.ok(text(msg()).includes("저장하지 못해 콜드 스타트를 시작할 수 없어요. (timeout)") && text(msg()).includes("max_allowed_packet"), text(msg()));
+  // texts asked again (resend_text): a resent snapshot that waits in the outbox stops it too
+  Object.assign(ctx, { observeFailCount: 0, observeLastError: "", observeFailBytes: 0 });
+  ctx.queue.length = 0;
+  let snaps = 0;
+  ctx.__snap = async () => {
+    if (++snaps === 1) return { contract: "observation.v1", events: [{ hook: "load" }] };
+    ctx.queue.push({ hook: "load", stored_chat: { chat_id: "chat-1" } });
+    return null;
+  };
+  vm.runInContext("coldSnapshot = __snap;", ctx);
+  reply = { resend_text: true, turns: [] };
+  const postsResend = posts.length;
+  await start();
+  assert.strictEqual(posts.length, postsResend + 1, "only the first ask went out");
+  assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요"), text(msg()));
+  // Astra R3-B1: texts asked again but the chat cannot be read again and
+  // nothing waits in the outbox: no second ask without the texts (observation: null)
+  ctx.queue.length = 0;
+  snaps = 0;
+  ctx.__snap = async () => (++snaps === 1 ? { contract: "observation.v1", events: [{ hook: "load" }] } : null);
+  vm.runInContext("coldSnapshot = __snap;", ctx);
+  reply = { resend_text: true, turns: [] };
+  const postsB1 = posts.length;
+  await start();
+  assert.strictEqual(snaps, 2, "the chat was read again");
+  assert.deepStrictEqual(posts.slice(postsB1).map((p) => p.u), ["/memory/backfill"], "a second /memory/backfill went out without the texts");
+  assert.ok(posts.slice(postsB1).every((p) => p.body.observation !== null), "observation: null was sent");
+  assert.ok(text(msg()).includes("채팅 원문을 다시 읽지 못해 콜드 스타트를 시작할 수 없어요") && /ac2-err/.test(msg().className), text(msg()));
+  assert.ok(!text(msg()).includes("만들 지난 턴이 없어요") && !/ac2-ok/.test(msg().className), text(msg()));
+  // Astra R3-B2: the texts went again and the backend still asks for them:
+  // told as an error, never as nothing to make
+  snaps = 0;
+  ctx.__snap = async () => { snaps++; return { contract: "observation.v1", events: [{ hook: "load" }] }; };
+  vm.runInContext("coldSnapshot = __snap;", ctx);
+  const postsB2 = posts.length;
+  await start();
+  assert.strictEqual(snaps, 2, "the chat was read again");
+  assert.strictEqual(posts.length, postsB2 + 2, "the texts went once more");
+  assert.ok(posts.at(-1).body.observation && posts.at(-1).body.observation.contract === "observation.v1", "the second ask carried the texts");
+  assert.ok(text(msg()).includes("재전송을 계속 요청") && /ac2-err/.test(msg().className), text(msg()));
+  assert.ok(!text(msg()).includes("만들 지난 턴이 없어요") && !/ac2-ok/.test(msg().className), text(msg()));
+  ctx.__snap = async () => snap;
+  vm.runInContext("coldSnapshot = __snap;", ctx);
+  reply = { turns: [] };
+  // nothing failing and nothing waiting: as before
+  Object.assign(ctx, { observeFailCount: 0, observeLastError: "", observeFailBytes: 0 });
+  ctx.queue.length = 0;
+  snap = { contract: "observation.v1", events: [{ hook: "load" }] };
+  await start();
+  assert.ok(text(msg()).includes("만들 지난 턴이 없어요") && /ac2-ok/.test(msg().className), text(msg()));
+});
+
+test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start again sends the queued one instead of another copy", async () => {
+  const queue = [];
+  const flushed = [];
+  let seq = 0;
+  const cur = { id: "chat-1", text: "small" };
+  const ctx = vm.createContext({ queue, BATCH_BYTES: 8 << 20, BATCH_EVENTS: 200, CONTRACT: "observation.v1", PLUGIN_VERSION: "test", flushing: false, retryTimer: null,
+    utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), flush: async () => { flushed.push(1); }, lastSent: new Map([["chat-1|c:a", {}]]),
+    coords: async () => ({ character_index: 0, chat_index: 0 }), api: { getChatFromIndex: async () => cur }, captureText: async () => true,
+    // a text the backend acknowledged goes as its fingerprint, as chatText does
+    snapshotFromChat: async (c) => ({ chat_id: c.id, rows: [{ data: ctx.lastSent.has(c.id + "|c:a") && ctx.lastSent.get(c.id + "|c:a").raw === c.text ? { h: "hash", len: c.text.length } : { text: c.text } }] }),
+    eventId: (e) => e.boot_id + ":" + e.seq,
+    record: async (hook, extra) => { const ev = { boot_id: "b", seq: ++seq, hook, ...extra }; queue.push(ev); return ev; } });
+  vm.runInContext(SRC.slice(SRC.indexOf("  async function coldSnapshot(chat, again) {"), SRC.indexOf("  // 1.7 라: what Start")) +
+    SRC.slice(SRC.indexOf("  function eventSnapshotsForChat(e, chat) {"), SRC.indexOf("  // whether a raw snapshot of this chat")) +
+    SRC.slice(SRC.indexOf("  function unsentThrough(ev) {"), SRC.indexOf("  // The anchor marker")) + "\nthis.snap = coldSnapshot;", ctx);
+  // a small chat goes along each time, as before
+  const small = await ctx.snap("chat-1", false);
+  assert.ok(small && small.events.length === 1);
+  queue.length = 0;
+  // a chat over 8 MiB: queued, not carried
+  cur.text = "y".repeat(9 << 20);
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 1);
+  // Start again: no second copy; the queued one is sent
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 1, "a duplicate multi-MB snapshot was queued");
+  assert.strictEqual(flushed.length, 1);
+  // while a retry waits, it is left to the retry
+  ctx.retryTimer = { captured: true };
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 1);
+  assert.strictEqual(flushed.length, 1);
+  // another chat is not held by this one's snapshot
+  cur.id = "chat-2"; cur.text = "other";
+  await ctx.snap("chat-2", false);
+  assert.strictEqual(queue.length, 2);
+  // the same content with again (resend_text): still no duplicate
+  cur.id = "chat-1"; cur.text = "y".repeat(9 << 20);
+  ctx.retryTimer = null;
+  assert.strictEqual(await ctx.snap("chat-1", true), null);
+  assert.strictEqual(queue.length, 2, "again=true queued a duplicate of an identical snapshot");
+  assert.ok(!ctx.lastSent.has("chat-1|c:a"));
+  // the chat edited (A → B, both over 8 MiB): B is queued after A, never dropped
+  const A = queue[0];
+  cur.text = "z".repeat(9 << 20);
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 3, "the edited chat B was dropped while A waits");
+  assert.strictEqual(queue[0], A);
+  assert.strictEqual(queue[2].stored_chat.rows[0].data.text, cur.text);
+  // B pressed again: the newest (B) is the same, no copy
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 3);
+  // B again with again=true: identical full text, no duplicate
+  assert.strictEqual(await ctx.snap("chat-1", true), null);
+  assert.strictEqual(queue.length, 3);
+  // a hash-only queued snapshot differs from the full text again=true sends: the full text is queued
+  queue.length = 0;
+  ctx.lastSent.set("chat-1|c:a", { raw: cur.text });
+  await ctx.snap("chat-1", false); // fingerprint only (small, carried)
+  assert.strictEqual(queue.length, 1);
+  queue[0].pad = "p".repeat(9 << 20); // as if too large
+  ctx.lastSent.set("chat-1|c:a", { raw: cur.text });
+  assert.strictEqual(await ctx.snap("chat-1", true), null);
+  assert.strictEqual(queue.length, 2, "the full-text snapshot asked again was not queued");
+  assert.strictEqual(queue[1].stored_chat.rows[0].data.text, cur.text);
+  // Astra R2-B2: [load(A), beforeRequest(B)] waiting, the chat reverted to A:
+  // A is compared with the newest (B), not the older load, and queued after B
+  queue.length = 0;
+  ctx.lastSent.clear();
+  ctx.retryTimer = null;
+  const textA = "a".repeat(9 << 20), textB = "b".repeat(9 << 20);
+  queue.push({ boot_id: "b", seq: ++seq, hook: "load", stored_chat: { chat_id: "chat-1", rows: [{ data: { text: textA } }] } },
+    { boot_id: "b", seq: ++seq, hook: "beforeRequest", event_chat: { chat_id: "chat-1", rows: [{ data: { text: textB } }] } });
+  cur.text = textA;
+  const flushes = flushed.length;
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 3, "the reverted chat A was not queued after B");
+  assert.strictEqual(queue[2].hook, "load");
+  assert.strictEqual(queue[2].stored_chat.rows[0].data.text, textA, "B would overwrite the reverted A on the backend");
+  // A pressed again: the newest is now A itself, no copy
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 3);
+  assert.strictEqual(flushed.length, flushes + 1);
+  // the newest waiting snapshot is an output's reread_chat equal to the chat: reused
+  queue.length = 0;
+  queue.push({ boot_id: "b", seq: ++seq, hook: "output", event_chat: { chat_id: "chat-1", rows: [{ data: { text: textB } }] }, reread_chat: { chat_id: "chat-1", rows: [{ data: { text: textA } }] } });
+  assert.strictEqual(await ctx.snap("chat-1", false), null);
+  assert.strictEqual(queue.length, 1, "an identical output snapshot was copied again");
+  // the same newest snapshot but small enough to go along: recorded and carried
+  queue.length = 0;
+  cur.text = "small-a";
+  queue.push({ boot_id: "b", seq: ++seq, hook: "beforeRequest", event_chat: { chat_id: "chat-1", rows: [{ data: { text: "small-a" } }] } });
+  await ctx.snap("chat-1", false);
+  assert.strictEqual(queue.length, 2);
+});
+
+test("Issue 7: a raw chat write failure is told with the backend's message and, for a too large packet, the remedy", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  function el(tag, attrs")) +
+    SRC.slice(SRC.indexOf("  function maskCredentials(text, token) {"), SRC.indexOf("  async function collectDiagnosticReport")) + "\nthis.errText = errText;", ctx);
+  const big = ctx.errText({ ok: false, status: 500, kind: "http_error", code: "store_write_failed", json: { code: "store_write_failed", message: "Error 1153: Got a packet bigger than 'max_allowed_packet' bytes", packet_too_large: true } });
+  assert.ok(big.startsWith("채팅 원문을 DB에 저장하지 못했어요.") && big.includes("Got a packet bigger") && big.includes("256M"), big);
+  const apply = ctx.errText({ ok: false, status: 500, kind: "http_error", code: "apply_failed", json: { code: "apply_failed", message: "bad row", packet_too_large: false } });
+  assert.strictEqual(apply, "채팅 원문을 반영하지 못했어요. bad row");
 });

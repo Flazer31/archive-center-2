@@ -86,10 +86,11 @@ const injectionsKept = 50
 // backend (connections, vectors, recent activity). Go decides every state;
 // the plugin only shows it.
 type status struct {
-	db     *store.DB
-	mods   *models
-	worker *generate.Worker
-	now    func() time.Time
+	db      *store.DB
+	mods    *models
+	worker  *generate.Worker
+	observe *observe.Server
+	now     func() time.Time
 
 	mu       sync.Mutex
 	events   []event // oldest first
@@ -304,6 +305,20 @@ func (s *status) view(chat string) map[string]any {
 		vector["query_detail"], vector["query_at"] = query.Detail, query.At
 	}
 	lastErr, _ := d["generation_last_error"].(string)
+	obs := s.observe.ObservationState()
+	obsView := map[string]any{
+		"failing":              obs.Failing,
+		"consecutive_failures": obs.ConsecutiveFailures,
+		"write_failures":       obs.WriteFailures,
+		"last_error":           obs.LastError,
+		"packet_too_large":     obs.PacketTooLarge,
+	}
+	if !obs.LastErrorAt.IsZero() {
+		obsView["last_error_at"] = obs.LastErrorAt.UTC().Format(time.RFC3339)
+	}
+	if n := s.db.MaxAllowedPacket(); n > 0 {
+		obsView["db_max_allowed_packet"] = n
+	}
 	commit, dirty := observe.BuildMetadata()
 	return map[string]any{
 		"chip":         chip,
@@ -325,9 +340,10 @@ func (s *status) view(chat string) map[string]any {
 			"failures":            diagInt(d, "generation_failures"),
 			"last_error":          diagnostics.ErrorSummary(lastErr),
 		},
-		"injection": last,
-		"embedding": vector,
-		"activity":  list,
+		"injection":   last,
+		"embedding":   vector,
+		"activity":    list,
+		"observation": obsView,
 	}
 }
 

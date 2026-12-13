@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.8.0
+//@display-name Archive Center 2 1.8.1
 //@api 3.0
-//@version 1.8.0
+//@version 1.8.1
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.8.0";
+  const PLUGIN_VERSION = "1.8.1";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -40,6 +40,17 @@
   // (a timed-out request may still be applied), so overflow never drops them
   const attempted = new Set();
   let retryTimer = null;
+  // /observe failures in a row as this device saw them (reset by a sent
+  // batch); the status tab and the cold start panel show them with the
+  // backend's own count, and the retry waits longer while they last
+  let observeFailCount = 0;
+  let observeLastError = "";
+  let observePacketTooLarge = false;
+  let observeFailBytes = 0; // the failed request's size
+  // retries scheduled since the last sent batch: the wait doubles per
+  // scheduled retry, not per failure (sends on a new event fail too)
+  let observeBackoffStep = 0;
+  let observeLastRecordedError = ""; // told to the error log once per new error
   let unloaded = false;
   const cleanups = [];
   // the turn HUD's two entry points, set by hudStart (declared here: the
@@ -349,7 +360,10 @@
       }
     }
     persistOutbox();
-    flush();
+    // a batch the backend cannot take (too large) waits for its retry
+    // instead of going again with every new event; other failures (an
+    // outage) try again at once
+    if (!(retryTimer && (observePacketTooLarge || observeFailBytes > BATCH_BYTES))) flush();
     return ev;
   }
 
@@ -414,11 +428,20 @@
     // the mark is saved before the request leaves (this runs in the
     // background, not in a hook), so a reload never forgets a sent event
     await persistOutbox();
+    const body = JSON.stringify(envelope(batch));
+    const bodyBytes = utf8Bytes(body);
     const res = await bridge("/observe", {
       method: "POST",
-      body: JSON.stringify(envelope(batch)),
+      body,
+      timeoutMs: uploadTimeoutMs(bodyBytes),
     });
     if (res.ok) {
+      observeFailCount = 0;
+      observeBackoffStep = 0;
+      observeLastError = "";
+      observePacketTooLarge = false;
+      observeFailBytes = 0;
+      observeLastRecordedError = "";
       // remove exactly the events that were sent (the queue may have
       // changed while sending)
       queue = queue.filter((e) => !inflight.has(eventId(e)));
@@ -440,7 +463,22 @@
       }
       persistOutbox();
     } else {
-      console.warn("[AC2] observe send failed", res);
+      observeFailCount++;
+      observeFailBytes = bodyBytes;
+      let token = "";
+      try { token = (await conn()).token || ""; } catch (_) {}
+      // what the backend said, else how the request failed (errText's
+      // texts are set up later in the load, so they are not used here)
+      const said = (res.json && (res.json.message || res.json.detail)) || res.detail || [res.kind, res.status, res.code].filter(Boolean).join(" · ");
+      observeLastError = maskCredentials(String(said || ""), token).slice(0, 500);
+      observePacketTooLarge = !!(res.json && res.json.packet_too_large) || isPacketTooLargeText(observeLastError);
+      // only what the panel shows (masked), not the whole response
+      console.warn("[AC2] observe send failed", { status: res.status, kind: res.kind, code: maskCredentials(String(res.code || ""), token).slice(0, 100), message: observeLastError });
+      // a retry failing the same way is not logged again (the log keeps 40)
+      if (observeFailCount === 1 || observeLastError !== observeLastRecordedError) {
+        recordPluginError("observe send failed: " + observeLastError);
+        observeLastRecordedError = observeLastError;
+      }
     }
     inflight = new Set();
     flushing = false;
@@ -449,8 +487,60 @@
     if (res.ok && batch.some((e) => e.hook === "output")) { try { refreshChip(); } catch (_) {} }
     if (queue.length) {
       if (res.ok) flush();
-      else if (!retryTimer && !unloaded) retryTimer = setTimeout(() => { retryTimer = null; flush(); }, RETRY_MS);
+      else if (!retryTimer && !unloaded) {
+        // failures in a row wait longer: 10 s, 20 s, 40 s, then 60 s
+        const retryDelay = Math.min(60000, RETRY_MS * Math.pow(2, Math.min(observeBackoffStep, 3)));
+        observeBackoffStep++;
+        retryTimer = setTimeout(() => { retryTimer = null; flush(); }, retryDelay);
+      }
     }
+  }
+
+  // Observation send failures (Issue 7): a large batch gets a longer
+  // request time, and what failed is shown to the user.
+  // Up to 1 MiB the usual request time; larger batches 2 s more per MiB
+  // from 20 s, at most 120 s (a multi-MB snapshot over a remote link).
+  function uploadTimeoutMs(bodyBytes) {
+    if (!(bodyBytes > (1 << 20))) return FETCH_TIMEOUT_MS;
+    return Math.min(120000, 20000 + Math.ceil(bodyBytes / (1 << 20)) * 2000);
+  }
+  function isPacketTooLargeText(text) {
+    return /max_allowed_packet|packet for query is too large|error 1153|er_net_packet_too_large/i.test(String(text || ""));
+  }
+  // The backend's observation failure (its /status "observation", optional)
+  // together with this device's own sending failures; null when neither fails.
+  function observeFailureView(backendObs) {
+    const backend = backendObs && backendObs.failing ? backendObs : null;
+    if (!backend && !(observeFailCount > 0)) return null;
+    const backendCount = backend ? Number(backend.consecutive_failures || backend.write_failures || 0) || 0 : 0;
+    const error = backend && backend.last_error ? maskCredentials(String(backend.last_error), "").slice(0, 500) : observeLastError;
+    return {
+      count: Math.max(observeFailCount, backendCount, 1),
+      error,
+      packetTooLarge: !!(backend && backend.packet_too_large) || observePacketTooLarge || isPacketTooLargeText(error),
+      largeBatch: observeFailBytes > BATCH_BYTES,
+      queued: queue.length,
+    };
+  }
+  // the chat snapshots an outbox event carries for this chat: load's
+  // stored_chat, beforeRequest's event_chat, output's reread_chat
+  function eventSnapshotsForChat(e, chat) {
+    const id = String(chat ?? "");
+    const out = [];
+    for (const s of [e && e.stored_chat, e && e.event_chat, e && e.reread_chat]) {
+      if (s && String(s.chat_id ?? "") === id) out.push(s);
+    }
+    return out;
+  }
+  // whether a raw snapshot of this chat (from any hook) still waits in the outbox
+  function outboxPendingForChat(chat) {
+    return queue.some((e) => eventSnapshotsForChat(e, chat).length > 0);
+  }
+  // "send now": the waiting retry goes at once
+  async function resendObservations() {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    await flush();
   }
 
   // ---- hooks ----
@@ -867,9 +957,26 @@
     bad_importance: "중요도는 0~10이에요.",
     chat_required: "열린 채팅을 읽지 못했어요.",
     pick_name: "남길 이름을 골라 주세요.",
+    store_write_failed: "채팅 원문을 DB에 저장하지 못했어요.",
+    apply_failed: "채팅 원문을 반영하지 못했어요.",
   };
+  // a raw chat larger than the database accepts in one write (Issue 7)
+  const PACKET_HINT = "큰 채팅 원문이 MariaDB 패킷 한도(max_allowed_packet)를 넘었을 수 있어요. AC2를 최신 버전으로 다시 시작하거나 외부 MariaDB의 max_allowed_packet을 256M 이상으로 설정해 주세요.";
+  // the backend's observation failure as told by the cold start answers
+  function backfillObservation(j) {
+    return j && j.observation_failing ? { failing: true, consecutive_failures: j.observation_failures, last_error: j.observation_error, packet_too_large: j.observation_packet_too_large } : null;
+  }
+  // what failed and, for a too large chat, what to do
+  function observeFailureDetail(info) {
+    return (info.error ? " (" + info.error + ")" : "") + (info.packetTooLarge || info.largeBatch ? " " + PACKET_HINT : "");
+  }
   function errText(res) {
     if (res.json && res.json.code === "database_not_ready") return String(res.json.message || "");
+    // a raw chat write failure is shown with what the backend said
+    if (res.code === "store_write_failed" || res.code === "apply_failed") {
+      const said = (res.json && (res.json.message || res.json.detail)) || "";
+      return ERR_TEXT[res.code] + (said ? " " + maskCredentials(said, "") : "") + (res.json && res.json.packet_too_large ? " " + PACKET_HINT : "");
+    }
     if (res.code && ERR_TEXT[res.code]) return ERR_TEXT[res.code];
     if (res.kind === "timeout") return "백엔드 응답 시간이 초과됐어요. DB 작업이 오래 걸리고 있을 수 있으니 잠시 후 다시 시도해 주세요.";
     if (res.kind === "connect_failed") return "백엔드에 연결할 수 없어요. 주소와 백엔드가 켜져 있는지 확인해 주세요.";
@@ -1904,6 +2011,17 @@
     const head = el("div", { class: "ac2-box" },
       el("div", { class: "ac2-chip" }, el("span", { class: "ac2-dot", "data-chip": v.chip }), el("span", { class: "ac2-label" }, CHIP_TEXT[v.chip] || v.chip)),
       line("백엔드", c.url + " · " + v.version));
+    // raw chat observations not saved (the backend's or this device's sending)
+    const obs = observeFailureView(v.observation);
+    const obsBox = obs ? el("div", { class: "ac2-box" },
+      el("div", { class: "ac2-msg ac2-err" }, "원문 관찰 저장이 반복해서 실패하고 있어요 (" + obs.count + "회)"),
+      obs.error ? el("div", { class: "ac2-help" }, "마지막 오류: " + obs.error) : null,
+      obs.packetTooLarge || obs.largeBatch ? el("div", { class: "ac2-help" }, PACKET_HINT) : null,
+      obs.queued > 0 ? el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn", on: { click: async () => {
+        await resendObservations();
+        body.replaceChildren();
+        await statusTab(body);
+      } } }, "지금 다시 보내기")) : null) : null;
     const yn = (b) => (b ? "예" : "아니요");
     const gen = el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "기억 생성"),
       line("평론가", g.critic.provider ? g.critic.provider + " · " + g.critic.model + " (" + (SOURCE_TEXT[g.critic.source] || g.critic.source) + ")" : "없음"),
@@ -1932,7 +2050,7 @@
         a.chat ? el("span", { class: "ac2-help" }, a.chat.slice(0, 8)) : null,
         a.detail && a.kind !== "rearmed" ? el("div", { class: "ac2-help ac2-wide" }, WARNING_TEXT[a.detail] || a.detail) : null))
         : [el("div", { class: "ac2-help" }, "백엔드가 켜진 뒤 아직 활동이 없어요. 목록은 최근 20개만 백엔드 메모리에 둡니다.")]));
-    body.append(head, el("div", { class: "ac2-grid" }, gen, injBox, vec), list, maintenanceBox(), diagnosticsBox(), msg.node, el("div", { class: "ac2-row" }, refresh));
+    body.append(head, ...(obsBox ? [obsBox] : []), el("div", { class: "ac2-grid" }, gen, injBox, vec), list, maintenanceBox(), diagnosticsBox(), msg.node, el("div", { class: "ac2-row" }, refresh));
   }
 
   // Cold start (AC1's session normalize panel): the open chat's earlier
@@ -1949,9 +2067,30 @@
     let cur;
     try { cur = await api.getChatFromIndex(c.character_index, c.chat_index); } catch (_) { return null; }
     if (!cur || String(cur.id ?? "") !== chat) return null;
-    if (again) for (const k of [...lastSent.keys()]) if (k.startsWith(chat + "|")) lastSent.delete(k);
+    if (again) {
+      for (const k of [...lastSent.keys()]) if (k.startsWith(chat + "|")) lastSent.delete(k);
+    }
+    // built first: the snapshot only fills pending (lastSent is set on an
+    // acknowledgement), so one not recorded leaves nothing behind
     const pending = [];
-    const ev = await record("load", { coords: c, reason: "cold_start", stored_chat: await snapshotFromChat(cur, pending, await captureText(), c.character_index) }, pending);
+    const stored = await snapshotFromChat(cur, pending, await captureText(), c.character_index);
+    const storedJSON = JSON.stringify(stored);
+    // the newest event in the outbox carrying a snapshot of this chat (any
+    // hook), when it is too large to go along and its newest snapshot has the
+    // same content (sending or waiting to retry): another copy is not added.
+    // Only that newest event is compared: an older identical load behind a
+    // newer, different snapshot would let the newer one win on the backend,
+    // so a chat changed (or reverted) since then is always recorded again.
+    let last = null, lastSnap = null;
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const snaps = eventSnapshotsForChat(queue[i], chat);
+      if (snaps.length) { last = queue[i]; lastSnap = snaps[snaps.length - 1]; break; }
+    }
+    if (last && JSON.stringify(lastSnap) === storedJSON && utf8Bytes(JSON.stringify(last)) > BATCH_BYTES) {
+      if (!flushing && !retryTimer) flush();
+      return unsentThrough(last);
+    }
+    const ev = await record("load", { coords: c, reason: "cold_start", stored_chat: stored }, pending);
     return unsentThrough(ev);
   }
   // 1.7 라: what Start would ask now, as the backend counts it (range,
@@ -1986,7 +2125,10 @@
       try { res = await bridge("/memory/backfill/preview?chat_id=" + encodeURIComponent(chat) + "&max_turns=" + max + "&order=" + (max ? "recent" : "oldest"), { method: "GET" }); } catch (_) { res = null; }
       if (mine !== plans) return;
       const p = res && res.ok && res.json && res.json.preview;
-      plan.replaceChildren(...(p ? coldPlanText(p).map((t) => el("div", { class: "ac2-help" }, t)) : []));
+      // the chat's raw text not saved: the reason the plan may be empty
+      const obs = observeFailureView(res && res.ok ? backfillObservation(res.json) : null);
+      plan.replaceChildren(...(obs ? [el("div", { class: "ac2-msg ac2-err" }, "채팅 원문을 백엔드에 저장하지 못하고 있어요 (" + obs.count + "회 실패)." + observeFailureDetail(obs))] : []),
+        ...(p ? coldPlanText(p).map((t) => el("div", { class: "ac2-help" }, t)) : []));
     };
     // typing reads the preview once it pauses (fast typing sends one read)
     let previewTimer = null;
@@ -2038,15 +2180,56 @@
       const max = coldMax();
       const how = max ? "최근 " + max + "턴" : "기억이 없거나 만들기에 실패한 지난 턴 전체";
       askHere(slot, "대상 채팅: " + (name || chat.slice(0, 8)) + " · " + how + "의 기억을 만듭니다. 턴마다 평론가를 한 번씩 부르므로 그만큼 비용이 들어요.", "실행", async () => {
-        const ask = async (fresh) => bridge("/memory/backfill", { method: "POST", body: JSON.stringify({ chat_id: chat, max_turns: max, order: max ? "recent" : "oldest", observation: fresh }) });
+        let sentInline = false; // whether the snapshot went along (a too large one stays in the outbox)
+        const ask = async (fresh) => {
+          sentInline = !!fresh;
+          const body = JSON.stringify({ chat_id: chat, max_turns: max, order: max ? "recent" : "oldest", observation: fresh });
+          return bridge("/memory/backfill", { method: "POST", body, ...(fresh ? { timeoutMs: uploadTimeoutMs(utf8Bytes(body)) } : {}) });
+        };
         // the open chat goes along as the host has it now, texts included,
         // so a chat the backend lost (a reset) or never saw is read first;
         // texts the backend asks for again go once more
-        let res = await ask(await coldSnapshot(chat, false));
-        if (res.ok && res.json && res.json.resend_text) res = await ask(await coldSnapshot(chat, true));
+        // a snapshot that did not go along and still waits in the outbox:
+        // the backend may hold an older version of this chat, so nothing is
+        // asked (no paid run on stale turns) until the snapshot is sent
+        const unsent = (snap) => {
+          if (snap || !outboxPendingForChat(chat)) return false;
+          if (observeFailCount > 0) out.show("채팅 원문을 백엔드에 저장하지 못해 콜드 스타트를 시작할 수 없어요." + observeFailureDetail(observeFailureView(null)), false);
+          else out.show("큰 채팅 원문을 백엔드로 보내는 중이에요. 전송이 끝난 뒤 잠시 후 다시 실행해 주세요.", false);
+          preview();
+          return true;
+        };
+        const initial = await coldSnapshot(chat, false);
+        if (unsent(initial)) return { ok: true };
+        let res = await ask(initial);
+        if (res.ok && res.json && res.json.resend_text) {
+          const resent = await coldSnapshot(chat, true);
+          if (unsent(resent)) return { ok: true };
+          // the chat could not be read again (another chat opened, a host
+          // read failed): no second request without the texts, so no run on
+          // the backend's older turns
+          if (!resent) {
+            out.show("채팅 원문을 다시 읽지 못해 콜드 스타트를 시작할 수 없어요. 대상 채팅을 연 상태에서 다시 실행해 주세요.", false);
+            preview();
+            return { ok: true };
+          }
+          res = await ask(resent);
+        }
         if (!res.ok) return res;
+        // the backend still asks for the texts after they went again:
+        // not told as nothing to make
+        if (res.json && res.json.resend_text) {
+          out.show("백엔드가 채팅 원문 재전송을 계속 요청하고 있어요. 잠시 뒤 다시 실행해 주세요.", false);
+          preview();
+          return { ok: true };
+        }
         const turns = (res.json && res.json.turns) || [];
-        if (!turns.length) { out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true); preview(); }
+        const obs = turns.length ? null : observeFailureView(backfillObservation(res.json));
+        // no turns because the raw chat is not saved or still on its way
+        // is not told as nothing to make
+        if (obs) { out.show("채팅 원문을 백엔드에 저장하지 못해 콜드 스타트를 시작할 수 없어요." + observeFailureDetail(obs), false); preview(); }
+        else if (!turns.length && !sentInline && outboxPendingForChat(chat)) { out.show("큰 채팅 원문을 백엔드로 보내는 중이에요. 전송이 끝난 뒤 잠시 후 다시 실행해 주세요.", false); preview(); }
+        else if (!turns.length) { out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true); preview(); }
         else { out.show(turns.length + "개 턴의 기억을 만들기 시작했어요.", true); refreshChip(); await refreshShown(); } // refreshShown reads the preview again too
         return { ok: true };
       }, true);

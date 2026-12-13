@@ -107,8 +107,24 @@ func (c installConfig) connection(user, password, database string) string {
 	v.User, v.Passwd, v.DBName = user, password, database
 	v.Net, v.Addr = "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(c.DatabasePort))
 	v.ParseTime = true
+	v.MaxAllowedPacket = 0
 	v.Timeout, v.ReadTimeout, v.WriteTimeout = 5*time.Second, 30*time.Second, 30*time.Second
 	return v.FormatDSN()
+}
+
+func managedMariaDBArgs(port int, data, pool, initSQL, base, socket string) []string {
+	args := []string{
+		"--no-defaults", "--datadir=" + data, "--bind-address=127.0.0.1",
+		"--port=" + strconv.Itoa(port), "--skip-log-bin", "--innodb-buffer-pool-size=" + pool,
+		"--max-connections=80", "--max-allowed-packet=256M", "--init-file=" + initSQL,
+	}
+	if base != "" {
+		args = append(args, "--basedir="+base, "--console")
+	}
+	if socket != "" {
+		args = append(args, "--socket="+socket)
+	}
+	return args
 }
 
 func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI string, updateAware bool) (result error) {
@@ -203,19 +219,15 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	defer os.Remove(initSQL)
 	pool, poolSource := resolveMariaDBBufferPool(mariadbBufferPoolFlag, os.Getenv("AC2_MARIADB_BUFFER_POOL"), c.MariaDBBufferPool, defaultMariaDBBufferPool)
 	log.Printf("MariaDB innodb-buffer-pool-size=%s (%s)", pool, poolSource)
-	args := []string{"--no-defaults", "--datadir=" + dbData, "--bind-address=127.0.0.1", "--port=" + strconv.Itoa(c.DatabasePort), "--skip-log-bin", "--innodb-buffer-pool-size=" + pool, "--max-connections=80", "--init-file=" + initSQL}
-	if base != "" {
-		args = append(args, "--basedir="+base, "--console")
-	}
 	var socket string
 	if runtime.GOOS != "windows" {
 		// UNIX socket paths have a small OS limit; the private TCP listener
 		// remains the application's connection on every platform.
 		h := sha256.Sum256([]byte(data))
 		socket = filepath.Join(os.TempDir(), "ac2-"+hex.EncodeToString(h[:12])+".sock")
-		args = append(args, "--socket="+socket)
 		defer os.Remove(socket)
 	}
+	args := managedMariaDBArgs(c.DatabasePort, dbData, pool, initSQL, base, socket)
 	logPath := filepath.Join(data, "mariadb.log")
 	if err = secret.WriteFile(logPath, nil); err != nil {
 		return err

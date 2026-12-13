@@ -198,6 +198,7 @@ func runBackend() int {
 			return err
 		}
 		st := newStatus(db, mods, worker)
+		st.observe = server
 		server.ReportSettings = mods.diagnosticSettings
 		server.ReportFailures = st.diagnosticFailures
 		reportModelSecrets = mods.diagnosticSecrets

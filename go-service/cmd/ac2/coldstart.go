@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/generate"
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
@@ -71,8 +73,19 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			req.MaxTurns, _ = strconv.Atoi(q.Get("max_turns"))
 			req.Order = q.Get("order")
 		case r.Method == http.MethodPost:
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				req.ChatID = ""
+			if r.ContentLength > observe.MaxBodyBytes {
+				http.Error(w, "body too large", http.StatusBadRequest)
+				return
+			}
+			body := io.LimitReader(r.Body, observe.MaxBodyBytes+1).(*io.LimitedReader)
+			if err := json.NewDecoder(body).Decode(&req); err != nil {
+				http.Error(w, "invalid or oversized JSON body", http.StatusBadRequest)
+				return
+			}
+			// A decoded object can end before the request body does.
+			if _, err := io.Copy(io.Discard, body); err != nil || body.N == 0 {
+				http.Error(w, "body unreadable or too large", http.StatusBadRequest)
+				return
 			}
 		default:
 			http.Error(w, "GET or POST", http.StatusMethodNotAllowed)
@@ -83,9 +96,19 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			return
 		}
 		key := "chat:" + req.ChatID
-		answer := func(v map[string]any) {
+		answer := func(status int, v map[string]any) {
 			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			json.NewEncoder(w).Encode(v)
+		}
+		answerBackfill := func(v map[string]any) {
+			if obs := server.ObservationState(); obs.Failing {
+				v["observation_failing"] = true
+				v["observation_failures"] = obs.ConsecutiveFailures
+				v["observation_error"] = obs.LastError
+				v["observation_packet_too_large"] = obs.PacketTooLarge
+			}
+			answer(http.StatusOK, v)
 		}
 		switch {
 		case cancel:
@@ -94,7 +117,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			answer(map[string]any{"chat": key, "cancelled": n})
+			answer(http.StatusOK, map[string]any{"chat": key, "cancelled": n})
 		case preview:
 			// 1.7 라: what Start would ask now and its estimated input, read
 			// with the cold start's own choice. Strictly read-only (Astra
@@ -122,17 +145,23 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			if req.Order == "recent" {
 				order = "recent"
 			}
-			answer(map[string]any{"chat": key, "order": order, "max_turns": req.MaxTurns, "preview": plan, "resend_text": false})
+			answerBackfill(map[string]any{"chat": key, "order": order, "max_turns": req.MaxTurns, "preview": plan, "resend_text": false})
 		case r.Method == http.MethodPost:
-			resend := false
 			if b := req.Observation; server != nil && b != nil && len(b.Events) > 0 {
 				if b.Contract != observe.ContractVersion {
 					http.Error(w, "observation contract", http.StatusBadRequest)
 					return
 				}
-				var err error
-				if _, resend, _, err = server.Apply(*b); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+				_, resend, code, err := server.Apply(*b)
+				if err != nil {
+					answer(http.StatusInternalServerError, map[string]any{
+						"code": code, "message": diagnostics.ErrorSummary(err.Error()),
+						"packet_too_large": observe.IsPacketTooLargeError(err.Error()),
+					})
+					return
+				}
+				if resend {
+					answerBackfill(map[string]any{"chat": key, "turns": []int{}, "resend_text": true})
 					return
 				}
 			}
@@ -155,9 +184,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 				runs[key] = &coldRun{turns: asked, started: time.Now()}
 				mu.Unlock()
 			}
-			// resend_text: texts came as fingerprints only and are not known
-			// here; the plugin sends them again and asks once more
-			answer(map[string]any{"chat": key, "turns": asked, "resend_text": resend})
+			answerBackfill(map[string]any{"chat": key, "turns": asked, "resend_text": false})
 		default:
 			mu.Lock()
 			run := runs[key]
@@ -167,7 +194,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			answer(v)
+			answer(http.StatusOK, v)
 		}
 	}, func() { mu.Lock(); runs = map[string]*coldRun{}; mu.Unlock() }
 

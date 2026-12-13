@@ -20,7 +20,8 @@ import (
 )
 
 type DB struct {
-	sql sqlBackend
+	sql              sqlBackend
+	maxAllowedPacket int64
 	// ddlDSN is the DSN without read and write timeouts, for long index
 	// builds (EnsureRawObservationIndexes). It holds credentials: never
 	// logged or shown.
@@ -74,6 +75,13 @@ func Open(dsn string) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
+	var maxAllowedPacket int64
+	if err := db.QueryRow(`SELECT @@max_allowed_packet`).Scan(&maxAllowedPacket); err != nil {
+		maxAllowedPacket = 0
+	}
+	if maxAllowedPacket > 0 && maxAllowedPacket < 64<<20 {
+		log.Printf("MariaDB max_allowed_packet is %.1f MiB; set it to 256M or higher for large chat snapshots", float64(maxAllowedPacket)/(1<<20))
+	}
 	// The migration (backup, schema, 1.6 columns and marks) waits on single
 	// statements longer than the DSN's read and write timeouts (the schema
 	// lock waits up to 60 s, a copy or ALTER on a large table longer): it runs
@@ -87,7 +95,15 @@ func Open(dsn string) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
-	return &DB{sql: db, ddlDSN: migDSN}, nil
+	return &DB{sql: db, ddlDSN: migDSN, maxAllowedPacket: maxAllowedPacket}, nil
+}
+
+// MaxAllowedPacket returns the server packet limit at startup in bytes, or zero when unavailable.
+func (d *DB) MaxAllowedPacket() int64 {
+	if d == nil {
+		return 0
+	}
+	return d.maxAllowedPacket
 }
 
 // migrate brings the database to the current schema on a timeout-free pool.
@@ -170,6 +186,18 @@ func connConfig(dsn string) (*mysql.Config, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
+	}
+	// Match ParseDSN's delimiters because passwords and socket paths may contain '?'.
+	_, params, _ := strings.Cut(dsn[strings.LastIndexByte(dsn, '/')+1:], "?")
+	explicitPacketLimit := false
+	for param := range strings.SplitSeq(params, "&") {
+		if name, _, ok := strings.Cut(param, "="); ok && name == "maxAllowedPacket" {
+			explicitPacketLimit = true
+			break
+		}
+	}
+	if !explicitPacketLimit {
+		cfg.MaxAllowedPacket = 0
 	}
 	if cfg.Params == nil {
 		cfg.Params = map[string]string{}
@@ -264,6 +292,21 @@ func (s RawSink) Write(records []observe.Record) ([]observe.Record, error) {
 		}
 		res, err := stmt.Exec(at, r.ReceiveSeq, r.PluginVersion, head.BootID, head.Seq, head.Hook, chat, chat2, string(r.Event))
 		if err != nil {
+			limit := s.DB.MaxAllowedPacket()
+			var my *mysql.MySQLError
+			isPacketErr := errors.Is(err, mysql.ErrPktTooLarge) ||
+				(errors.As(err, &my) && my.Number == 1153) ||
+				strings.Contains(strings.ToLower(err.Error()), "max_allowed_packet") ||
+				(limit > 0 && int64(len(r.Event)) >= limit)
+			if isPacketErr {
+				eventMiB := float64(len(r.Event)) / (1 << 20)
+				if limit > 0 {
+					return nil, fmt.Errorf("max_allowed_packet exceeded (event %.1f MiB, server %.1f MiB): raise MariaDB max_allowed_packet to 256M or higher: %w",
+						eventMiB, float64(limit)/(1<<20), err)
+				}
+				return nil, fmt.Errorf("max_allowed_packet exceeded (event %.1f MiB): raise MariaDB max_allowed_packet to 256M or higher: %w",
+					eventMiB, err)
+			}
 			return nil, err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {

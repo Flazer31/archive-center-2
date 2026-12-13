@@ -3,12 +3,107 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/go-sql-driver/mysql"
 
 	"archivecenter2/goservice/internal/observe"
 )
+
+func TestConnConfigPacketLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, dsn string
+		want      int
+	}{
+		{"no query", "ac2@tcp(localhost:3306)/ac2", 0},
+		{"unrelated query", "ac2@tcp(localhost:3306)/ac2?parseTime=true", 0},
+		{"explicit default", "ac2@tcp(localhost:3306)/ac2?maxAllowedPacket=67108864&parseTime=true", 64 << 20},
+		{"explicit override", "ac2@tcp(localhost:3306)/ac2?parseTime=true&maxAllowedPacket=16777216", 16 << 20},
+		{"explicit discovery", "ac2@tcp(localhost:3306)/ac2?maxAllowedPacket=0", 0},
+		{"password delimiters", "ac2:part/?maxAllowedPacket=67108864@tcp(localhost:3306)/ac2", 0},
+		{"socket delimiters", "ac2@unix(/tmp/db?maxAllowedPacket=67108864)/ac2?maxAllowedPacket=1024", 1024},
+		{"parameter value", "ac2@tcp(localhost:3306)/ac2?other=maxAllowedPacket=67108864", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := connConfig(tc.dsn)
+			if err != nil || cfg.MaxAllowedPacket != tc.want {
+				t.Fatalf("packet limit should be %d bytes, parse error: %v", tc.want, err)
+			}
+		})
+	}
+	var absent *DB
+	if absent.MaxAllowedPacket() != 0 || (&DB{}).MaxAllowedPacket() != 0 {
+		t.Fatal("unavailable packet limits must report zero")
+	}
+}
+
+// Exercise the real RawSink transaction and prepared-statement error path.
+type rawExecFailure struct {
+	driver.Connector
+	driver.Conn
+	driver.Tx
+	driver.Stmt
+	err        error
+	rolledBack bool
+}
+
+func (f *rawExecFailure) Connect(context.Context) (driver.Conn, error) { return f, nil }
+func (f *rawExecFailure) Prepare(string) (driver.Stmt, error)          { return f, nil }
+func (f *rawExecFailure) Begin() (driver.Tx, error)                    { return f, nil }
+func (f *rawExecFailure) NumInput() int                                { return 9 }
+func (f *rawExecFailure) Exec([]driver.Value) (driver.Result, error)   { return nil, f.err }
+func (f *rawExecFailure) Rollback() error                              { f.rolledBack = true; return nil }
+func (f *rawExecFailure) Close() error                                 { return nil }
+
+func TestRawSinkPacketError(t *testing.T) {
+	const payload = "snapshot-payload-marker"
+	record := rec(1, `{"hook":"load","text":"`+payload+`"}`)
+	for _, tc := range []struct {
+		name       string
+		err        error
+		limit      int64
+		wantPacket bool
+	}{
+		{"driver", mysql.ErrPktTooLarge, 16 << 20, true},
+		{"driver with unknown limit", mysql.ErrPktTooLarge, 0, true},
+		{"server", &mysql.MySQLError{Number: 1153, Message: "packet too large"}, 16 << 20, true},
+		{"server long data below limit", &mysql.MySQLError{
+			Number:   1105,
+			SQLState: [5]byte{'H', 'Y', '0', '0', '0'},
+			Message:  "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes",
+		}, int64(len(record.Event)) + 1, true},
+		{"event at limit", errors.New("connection reset by peer"), int64(len(record.Event)), true},
+		{"other error", errors.New("connection reset by peer"), 16 << 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := &rawExecFailure{err: tc.err}
+			db := &DB{sql: sql.OpenDB(failure), maxAllowedPacket: tc.limit}
+			defer db.Close()
+			stored, err := (RawSink{DB: db}).Write([]observe.Record{record})
+			if !errors.Is(err, tc.err) || len(stored) != 0 || !failure.rolledBack {
+				t.Fatalf("write returned %v, stored %d, rolled back %t", err, len(stored), failure.rolledBack)
+			}
+			if got := strings.Contains(err.Error(), "raise MariaDB max_allowed_packet to 256M or higher"); got != tc.wantPacket ||
+				strings.Contains(err.Error(), payload) || (!tc.wantPacket && err != tc.err) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantPacket && !strings.HasPrefix(err.Error(), "max_allowed_packet exceeded") {
+				t.Fatalf("missing packet error prefix: %v", err)
+			}
+			if tc.limit == 0 && !strings.Contains(err.Error(), "(event 0.0 MiB):") {
+				t.Fatalf("unexpected size information for unknown limit: %v", err)
+			}
+			if tc.wantPacket && tc.limit == 16<<20 && !strings.Contains(err.Error(), "event 0.0 MiB, server 16.0 MiB") {
+				t.Fatalf("missing size information: %v", err)
+			}
+		})
+	}
+}
 
 // Needs a disposable MariaDB: AC2_TEST_MARIADB_DSN=user@tcp(127.0.0.1:port)/
 // The test creates and drops its own database.
@@ -103,6 +198,10 @@ func TestOpenReadsWithSnapshotIsolation(t *testing.T) {
 		t.Fatalf("connection settings: %v %v", cfg, err)
 	}
 	db := testDB(t)
+	var packetLimit int64
+	if err := db.sql.QueryRow(`SELECT @@max_allowed_packet`).Scan(&packetLimit); err != nil || packetLimit <= 0 || db.MaxAllowedPacket() != packetLimit {
+		t.Fatalf("server packet limit = %d, stored = %d, error = %v", packetLimit, db.MaxAllowedPacket(), err)
+	}
 	// three connections held at once are three distinct connections
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
