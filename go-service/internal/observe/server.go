@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,8 +23,38 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "1.7.0"
-var MachineVersion = "1.7.0"
+var ServiceVersion = "1.8.0"
+var MachineVersion = "1.8.0"
+
+// BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
+var BuildCommit = ""
+var BuildDirty = ""
+
+func BuildMetadata() (commit string, dirty bool) {
+	info, _ := debug.ReadBuildInfo()
+	return resolveBuildMetadata(BuildCommit, BuildDirty, info)
+}
+
+func resolveBuildMetadata(commit, dirty string, info *debug.BuildInfo) (string, bool) {
+	if commit = strings.TrimSpace(commit); commit != "" {
+		return commit, dirty == "true" || dirty == "1"
+	}
+	modified := false
+	if info != nil {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				commit = setting.Value
+			case "vcs.modified":
+				modified = setting.Value == "true"
+			}
+		}
+	}
+	if commit == "" {
+		return "unknown", false
+	}
+	return commit, modified
+}
 
 // Stable error codes returned to the plugin.
 const (
@@ -188,10 +220,13 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) version(w http.ResponseWriter, r *http.Request) {
+	commit, dirty := BuildMetadata()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":         ServiceName,
 		"version":         ServiceVersion,
 		"machine_version": MachineVersion,
+		"build_commit":    commit,
+		"build_dirty":     dirty,
 		"contract":        ContractVersion,
 		"connection":      s.Connection,
 	})

@@ -12,9 +12,16 @@ import (
 // exposure without it would not have had.
 func TestContraceptionScalesTheChance(t *testing.T) {
 	s := DefaultSpec()
-	for method, f := range map[string]float64{"condom": 0.15, "pill": 0.08, "withdrawal": 0.25, "iud": 0.01, "implant": 0.001, "injection": 0.05, "patch": 0.08, "magic": 0, "other": 0.15} {
+	// 1.8 ⑥ per-act factors (D5, Fable B8)
+	for method, f := range map[string]float64{"condom": 0.028, "pill": 0.015, "withdrawal": 0.10, "iud": 0.002, "implant": 0.0003, "injection": 0.008, "patch": 0.015, "magic": 0, "other": 0.03} {
 		without, with := 0, 0
-		for i := 0; i < 300; i++ {
+		// enough seeds that the lower bound below holds a condom's factor
+		// (with 300 no factor of 1.8 reached it)
+		seeds := 300
+		if f >= ContraceptionFactors["condom"] {
+			seeds = 3000
+		}
+		for i := 0; i < seeds; i++ {
 			seed := fmt.Sprint("seed", i)
 			for d := 8; d < 20; d++ {
 				none := Conceive(s, seed, "N1", 0, exposureOn(d))
@@ -39,9 +46,24 @@ func TestContraceptionScalesTheChance(t *testing.T) {
 		if without == 0 || with >= without {
 			t.Fatalf("%s: %d pregnancies with, %d without", method, with, without)
 		}
-		// the share kept is about the factor (300 seeds × 12 days drawn)
-		if r := float64(with) / float64(without); r > f*2.5 || (f >= 0.15 && r < f/2.5) {
-			t.Fatalf("%s: kept %.3f of the pregnancies, factor %.2f", method, r, f)
+		// the share kept is about the factor (seeds × 12 days drawn): a
+		// factor of 0 (magic) keeps none; the factors of 1.8 below a condom's
+		// are kept for only a pregnancy or two (a count, not a share: 3 more
+		// allowed); from the condom on (3000 seeds) both bounds hold strictly
+		r := float64(with) / float64(without)
+		switch {
+		case f == 0:
+			if with != 0 {
+				t.Fatalf("%s: %d pregnancies kept, factor 0", method, with)
+			}
+		case f < ContraceptionFactors["condom"]:
+			if float64(with) > f*2.5*float64(without)+3 {
+				t.Fatalf("%s: kept %.3f of the pregnancies, factor %.4f", method, r, f)
+			}
+		default:
+			if float64(with) > f*2.5*float64(without) || r < f/2.5 {
+				t.Fatalf("%s: kept %.3f of the pregnancies, factor %.3f", method, r, f)
+			}
 		}
 	}
 }
@@ -155,7 +177,7 @@ func TestContraceptionWithoutMethodIsACondom(t *testing.T) {
 			condom := said
 			condom.Method = "condom"
 			x, y := Conceive(s, seed, "N1", 0, said), Conceive(s, seed, "N1", 0, condom)
-			if x.Status != "evaluated" || x.Contraception != "condom" || x.ContraceptionFactor != 0.15 || x.Implanted != y.Implanted || x.DayProbability != y.DayProbability {
+			if x.Status != "evaluated" || x.Contraception != "condom" || x.ContraceptionFactor != ContraceptionFactors["condom"] || x.Implanted != y.Implanted || x.DayProbability != y.DayProbability {
 				t.Fatalf("seed %s Day %d: %+v, a condom named: %+v", seed, d, x, y)
 			}
 		}

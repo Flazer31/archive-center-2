@@ -81,6 +81,7 @@ func (s *Server) diagnosticReport(w http.ResponseWriter, r *http.Request) {
 	out["uptime_seconds"] = base.UptimeSeconds
 	out["backend_report_available"] = true
 	out["machine_version"] = MachineVersion
+	out["build_commit"], out["build_dirty"] = BuildMetadata()
 	out["database_configured"] = s.DatabaseConfigured
 	out["token_configured"] = s.Token != nil
 	out["diagnostics"] = s.reportCounts()

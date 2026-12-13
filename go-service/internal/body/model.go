@@ -258,6 +258,78 @@ type Exposure struct {
 	// the result is read later (a branch, a past attached, names merged).
 	// nil in results drawn before 1.1, which are never stopped
 	EmergencyDraw *float64 `json:"emergency_draw,omitempty"`
+	// The term draws (1.8 ⑧), drawn with an implanted result (or a confirmed
+	// term) and kept with it: TermDraw places the modeled birth in 37w0d–42w6d
+	// (BirthDay is drawn with it); PretermDraw and PretermDayDraw decide a
+	// late preterm birth, read with the person's complications setting and
+	// her loads at read time, never frozen into BirthDay. nil in results
+	// drawn before 1.8, which keep their stored term.
+	TermDraw       *float64 `json:"term_draw,omitempty"`
+	PretermDraw    *float64 `json:"preterm_draw,omitempty"`
+	PretermDayDraw *float64 `json:"preterm_day_draw,omitempty"`
+}
+
+// weekShare is a gestational week and the cumulative chance up to it.
+type weekShare struct {
+	week int
+	cum  float64
+}
+
+// termWeeks are the term weeks 37..42 with their cumulative chances (1.8 ⑧,
+// D5: 10/20/30/25/12/3%).
+var termWeeks = []weekShare{{37, .10}, {38, .30}, {39, .60}, {40, .85}, {41, .97}, {42, 1}}
+
+// pretermWeeks are the late preterm weeks 34..36 with their cumulative
+// chances within a preterm birth (15/30/55%); before 34w is not modeled.
+var pretermWeeks = []weekShare{{34, .15}, {35, .45}, {36, 1}}
+
+// PretermBaseProb is a late preterm birth's base chance and PretermMaxProb
+// its ceiling, however high the risk (1.8 ⑧, user-confirmed 2026-12-11).
+const (
+	PretermBaseProb = 0.06
+	PretermMaxProb  = 0.45
+)
+
+// weekDelta maps a uniform draw u in [0,1) to a day of the week table, as
+// days after the ovulation relative to the human 266: week w covers the
+// gestational days 7w..7w+6 (the ovulation + 7w-14 ..), the draw's place
+// within its week's share a day 0..6 of it.
+func weekDelta(table []weekShare, u float64) int {
+	lo := 0.0
+	for _, w := range table {
+		if u < w.cum || w.cum >= 1 {
+			d := 0
+			if w.cum > lo {
+				d = int((u - lo) / (w.cum - lo) * 7)
+			}
+			d = min(max(d, 0), 6)
+			return 7*w.week - 14 + d - humanGestation
+		}
+		lo = w.cum
+	}
+	return 0
+}
+
+// scaledDays is a term of g days moved by delta human days, scaled to g (a
+// term that is not human is never read as 266; g = 266 gives 266+delta).
+func scaledDays(g, delta int) int {
+	return max(1, g+int(math.Round(float64(delta)*float64(g)/float64(humanGestation))))
+}
+
+// termDays is the days from the start to the modeled birth for a term of g
+// days by the term draw u.
+func termDays(g int, u float64) int { return scaledDays(g, weekDelta(termWeeks, u)) }
+
+// pretermDays is the days from the start to a late preterm birth (34w0d–
+// 36w6d, scaled to g) by the draw u.
+func pretermDays(g int, u float64) int { return scaledDays(g, weekDelta(pretermWeeks, u)) }
+
+// drawTerm sets the result's three term draws (1.8 ⑧).
+func (e *Exposure) drawTerm(seed, origin, family string, index int, key string) {
+	term, _ := random(seed, origin, family, index, "term:"+key, 0)
+	pre, _ := random(seed, origin, family, index, "preterm:"+key, 0)
+	preDay, _ := random(seed, origin, family, index, "preterm_day:"+key, 0)
+	e.TermDraw, e.PretermDraw, e.PretermDayDraw = &term, &pre, &preDay
 }
 
 // EmergencyStops reports whether emergency contraception on day taken (on
@@ -294,6 +366,18 @@ func (e Exposure) ovulationSpec() Spec {
 		}
 	}
 	return e.Spec
+}
+
+// expectedPeriod is the day the period after the modeled ovulation was
+// due: the end of the stored cycle it fell in (ovulationSpec's), on the
+// result's days; false when no stored cycle has it (results before 1.1).
+func (e Exposure) expectedPeriod() (int, bool) {
+	for _, c := range e.Cycles {
+		if c.Start <= e.OvulationDay && e.OvulationDay < c.End {
+			return c.End, true
+		}
+	}
+	return 0, false
 }
 
 // storedCycles are the cycles stored with evaluated results of the same
@@ -345,7 +429,17 @@ type ExposureInput struct {
 // since: emergency contraception), and not drawn by the rules before 1.1
 // (a partner, a kind of act or contraception the text left unsaid). Read
 // again, a result is kept as drawn then.
-var Redrawn = map[string]bool{"modeled_pregnancy_ongoing": true, "exposure_context_not_modeled": true, "contraception_context_not_modeled": true}
+// 1.8 adds two read from settings that may change: infertility (a trait set
+// or observed: removed, the exposure is drawn again) and the pause of the
+// cycle after a birth (its length follows the feeding setting).
+var Redrawn = map[string]bool{"modeled_pregnancy_ongoing": true, "exposure_context_not_modeled": true, "contraception_context_not_modeled": true,
+	InfertileReason: true, PausedReason: true}
+
+// The 1.8 reasons a result is kept without a draw, read again each time.
+const (
+	InfertileReason = "infertility_trait_or_observed"
+	PausedReason    = "postpartum_cycle_paused"
+)
 
 // neverConceives reports an exposure whose contraception stops conception
 // always (a factor of 0: magic).
@@ -354,11 +448,18 @@ func (in ExposureInput) neverConceives() bool {
 	return in.Contraception == "present" && ok && f == 0
 }
 
-// ContraceptionFactors scale a day's chance of conception by the method used
-// (typical-use first-year failure against no method, about 85%; magic stops
-// it always). A method not named here is read as other.
-var ContraceptionFactors = map[string]float64{"condom": 0.15, "pill": 0.08, "withdrawal": 0.25,
-	"iud": 0.01, "implant": 0.001, "injection": 0.05, "patch": 0.08, "magic": 0, "other": 0.15}
+// explicitlyNot reports an exposure the settings or the story say cannot
+// conceive (AC1 explicit_exposure_or_world_setting).
+func explicitlyNot(s Spec, in ExposureInput) bool {
+	return !s.CanConceive || in.Classification == "not_potentially_conceiving" || in.Compatibility == "incompatible"
+}
+
+// ContraceptionFactors scale one act's chance of conception by the method
+// used (1.8 ⑥, D5: per act, not the first-year failure; a condom's peak is
+// .4×.7×.028 = 0.784%; magic stops it always). A method not named here is
+// read as other. Results drawn before keep the factor they were drawn with.
+var ContraceptionFactors = map[string]float64{"condom": 0.028, "pill": 0.015, "withdrawal": 0.10,
+	"iud": 0.002, "implant": 0.0003, "injection": 0.008, "patch": 0.015, "magic": 0, "other": 0.03}
 
 // DefaultMethod is the method of contraception the text names without
 // saying which.
@@ -421,7 +522,7 @@ func Conceive(s Spec, seed, origin string, ref int, in ExposureInput) Exposure {
 // person can conceive, and the rest of the rules, are the settings now.
 func conceiveWith(s Spec, seed, origin string, ref int, stored []StoredCycle, in ExposureInput) Exposure {
 	out := Exposure{Version: ModelVersion, Status: "unknown", ExposureDay: in.Day}
-	if !s.CanConceive || in.Classification == "not_potentially_conceiving" || in.Compatibility == "incompatible" {
+	if explicitlyNot(s, in) {
 		out.Status, out.Reason = "not_applicable", "explicit_exposure_or_world_setting"
 		return out
 	}
@@ -496,8 +597,11 @@ func conceiveWith(s Spec, seed, origin string, ref int, stored []StoredCycle, in
 	}
 	if found {
 		out.Implanted, out.OvulationDay, out.ImplantationDay = true, best.OvulationDay, best.ImplantationDay
-		// AC1 term: the modeled birth counts gestation from the modeled ovulation
-		out.BirthDay = best.OvulationDay + bestSpec.GestationDays
+		// AC1 term: the modeled birth counts gestation from the modeled
+		// ovulation; 1.8 ⑧ draws its day in 37w0d–42w6d (scaled to a term not
+		// human), the settings' GestationDays kept as they are
+		out.drawTerm(seed, origin, family, out.CycleIndex, fmt.Sprint(in.Day))
+		out.BirthDay = best.OvulationDay + termDays(bestSpec.GestationDays, *out.TermDraw)
 	}
 	return out
 }

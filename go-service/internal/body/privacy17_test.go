@@ -95,8 +95,9 @@ func TestPregnancyWithoutAwarenessUnchanged(t *testing.T) {
 		t.Fatalf("pregnancy %+v", st.Pregnancy)
 	}
 	got := strings.Join(Lines([]State{st}, func(id string) string { return id }), "\n")
+	// (1.8: the weeks since the confirmation follow the term)
 	want := "- body N1 [story fact, private]: pregnancy confirmed Day 40; modeled term ends " + st.Pregnancy.BirthDay.Text() +
-		" (modeled, not known to anyone); parent established: NB (secret: N1 do not know who the father is)"
+		" (modeled, not known to anyone); confirmed 2 weeks ago; parent established: NB (secret: N1 do not know who the father is)"
 	if got != want {
 		t.Fatalf("lines:\n%s\nwant:\n%s", got, want)
 	}

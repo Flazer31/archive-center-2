@@ -304,10 +304,13 @@ func (s *status) view(chat string) map[string]any {
 		vector["query_detail"], vector["query_at"] = query.Detail, query.At
 	}
 	lastErr, _ := d["generation_last_error"].(string)
+	commit, dirty := observe.BuildMetadata()
 	return map[string]any{
-		"chip":    chip,
-		"chat":    chat,
-		"version": observe.ServiceVersion,
+		"chip":         chip,
+		"chat":         chat,
+		"version":      observe.ServiceVersion,
+		"build_commit": commit,
+		"build_dirty":  dirty,
 		"generation": map[string]any{
 			"critic": map[string]any{"provider": critic["provider"], "model": critic["model"], "source": critic["source"], "problem": critic["problem"]},
 			"chat":   cs,

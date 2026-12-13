@@ -66,6 +66,39 @@ func TestDeliverDatesPreviousWeekdayAndMonth(t *testing.T) {
 	}
 }
 
+func TestDeliverDatesRelativeMonthAndYear(t *testing.T) {
+	for _, tc := range []struct {
+		base time.Time
+		want string
+		text []string
+	}{
+		{calDay(2023, 1, 31), "2022/12", []string{"last month", "A month ago.", "지난달", "지난 달", "저번 달", "한 달 전", "1 month ago", "1개월전", "1 달 전"}},
+		{calDay(2023, 1, 31), "2023/01", []string{"this month", "이번 달", "이번달"}},
+		{calDay(2023, 12, 31), "2024/01", []string{"next month", "다음 달", "다음달", "in 1 month", "1개월 후", "1달후"}},
+		{calDay(2024, 1, 31), "2024/02", []string{"next month"}},
+		{calDay(2023, 1, 31), "2013/01", []string{"120 months ago", "120개월 전"}},
+		{calDay(2023, 1, 31), "2033/01", []string{"in 120 months", "120달 후"}},
+		{calDay(2024, 2, 29), "2023", []string{"last year", "a year ago", "작년", "지난해", "지난 해", "일 년 전", "1 year ago", "1년전"}},
+		{calDay(2024, 2, 29), "2024", []string{"this year", "올해"}},
+		{calDay(2024, 2, 29), "2025", []string{"next year", "내년", "내년도", "in 1 year", "1 년 후"}},
+		{calDay(2024, 2, 29), "1924", []string{"100 years ago", "100년 전"}},
+		{calDay(2024, 2, 29), "2124", []string{"in 100 years", "100년후"}},
+	} {
+		for _, text := range tc.text {
+			got, ok := memory.RelativeDay(text, tc.base)
+			if !ok || memory.DayText(got) != tc.want {
+				t.Errorf("%q from %v: got %s (%t), want %s", text, tc.base, memory.DayText(got), ok, tc.want)
+			}
+		}
+	}
+	base := calDay(2023, 1, 31)
+	for _, text := range []string{"next Friday", "다음 금요일", "0 years ago", "101년후", "in 101 years", "0001년 전", "in 0 months", "121 months ago", "121달 전", "in 0001 month", "several months ago", "last year at the gate"} {
+		if got, ok := memory.RelativeDay(text, base); ok {
+			t.Errorf("%q read as %s", text, memory.DayText(got))
+		}
+	}
+}
+
 // The scene day against a record's turn day gives "N일 전" / "오늘"; the
 // relative time gets its calendar day on its own line.
 func TestDeliverDatesLine(t *testing.T) {
@@ -97,6 +130,18 @@ func TestDeliverDatesLine(t *testing.T) {
 	m.Date, m.Time = "date = 2023/09/01 15:19", ""
 	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/09/01 15:19) ") {
 		t.Fatalf("later %q", got)
+	}
+}
+
+func TestDeliverDatesLineAcrossKinds(t *testing.T) {
+	for _, kind := range []string{"event", "fact", "view"} {
+		for text, want := range map[string]string{"last year": "2022", "다음 달": "2023/06", "yesterday": "2023/05/24"} {
+			m := memory.KnownMemory{ID: "M1", Turn: 1, Date: "date = 2023/05/25", Memory: memory.Memory{Kind: kind, Body: "A parcel arrived", Time: text}}
+			got := deliveryLineOn(calDay(2024, 8, 28), m, nil, "", nil)
+			if !strings.Contains(got, "time "+text+" ("+want+")") {
+				t.Errorf("%s time %q rendered as %q", kind, text, got)
+			}
+		}
 	}
 }
 

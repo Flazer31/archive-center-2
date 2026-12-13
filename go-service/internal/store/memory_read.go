@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
@@ -267,13 +269,13 @@ type StoredLink struct {
 // with the turn its job read. An arbitrary job subset has no story origin,
 // so only calendar dates are hydrated here; scoped readers also compute Day.
 func (d *DB) KnownOf(jobs []int64) (memory.Known, error) {
-	return d.knownOfAt(jobs, nil, nil, 0)
+	return d.knownOfAt(jobs, nil, nil, 0, body.Day{})
 }
 
 // knownOfAt is KnownOf with each job's turn given by at when at is set (a
 // read scope's story order, where a branch's copied parent turns keep the
 // parent's turn numbers).
-func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64) (memory.Known, error) {
+func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64, pendingDay body.Day) (memory.Known, error) {
 	var k memory.Known
 	it, err := d.ItemsOf(jobs)
 	if err != nil {
@@ -309,6 +311,67 @@ func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]stri
 	sort.SliceStable(k.Scenes, func(i, j int) bool { return k.Scenes[i].Turn < k.Scenes[j].Turn })
 	if err := d.hydrateUserAliases(&k); err != nil {
 		return k, err
+	}
+	// Pregnancy audiences can affect only views with both an owner and an about reference.
+	if len(jobs) > 0 && slices.ContainsFunc(k.Memories, func(m memory.KnownMemory) bool {
+		return m.Kind == "view" && strings.TrimSpace(m.Owner) != "" && strings.TrimSpace(m.About) != ""
+	}) {
+		var now body.Day
+		for _, job := range jobs {
+			if day := body.DayOf(date[job]); day.Known() {
+				now = day
+			}
+		}
+		if pendingDay.Known() && (!now.Known() || pendingDay.Same(now)) {
+			now = pendingDay
+		}
+		var public []memory.KnownBodyBoundary
+		in, args := inJobs(jobs)
+		err := d.each(`SELECT job_id, who, detail FROM body_events WHERE kind='pregnancy_confirmed' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(rows *sql.Rows) error {
+			var b memory.KnownBodyBoundary
+			var detail string
+			if err := rows.Scan(&b.Job, &b.Who, &detail); err != nil {
+				return err
+			}
+			var e memory.BodyEvent
+			if err := json.Unmarshal([]byte(detail), &e); err != nil {
+				return err
+			}
+			// Match body.Record.current and Assess's date check.
+			day := body.EventDay(e.When, body.DayOf(date[b.Job]))
+			if e.Scope != "" || (day.Same(now) && day.N > now.N) {
+				return nil
+			}
+			if e.Visibility == "public" {
+				public = append(public, memory.KnownBodyBoundary{Job: b.Job, Who: b.Who,
+					Awareness: []memory.KnownAwareness{{Kind: "public", Turn: turn[b.Job]}}})
+			}
+			target := pregnancyAwarenessTarget(b.Who)
+			add := func(kind string, k memory.Knows) {
+				if k.Who != "" {
+					b.Awareness = append(b.Awareness, memory.KnownAwareness{Target: target, Turn: turn[b.Job], Kind: kind, Knows: k})
+				}
+			}
+			for _, k := range e.Knows {
+				add("knows", k)
+			}
+			for _, who := range e.Unaware {
+				add("unaware", memory.Knows{Who: who})
+			}
+			for _, who := range e.HideFrom {
+				add("hide_from", memory.Knows{Who: who})
+			}
+			if len(b.Awareness) > 0 {
+				k.BodyBoundaries = append(k.BodyBoundaries, b)
+			}
+			return nil
+		})
+		if err != nil {
+			return k, err
+		}
+		if len(k.BodyBoundaries) > 0 {
+			k.BodyBoundaries = append(k.BodyBoundaries, public...)
+		}
 	}
 	return k, nil
 }
@@ -535,7 +598,7 @@ func (d *DB) KnownFor(sources []memory.Source) (memory.Known, error) {
 			dates[id] = memory.DateText(s.Dates)
 		}
 	}
-	k, err := d.knownOfAt(jobs, nil, dates, first)
+	k, err := d.knownOfAt(jobs, nil, dates, first, body.Day{})
 	if err != nil {
 		return k, err
 	}
@@ -568,7 +631,7 @@ func (d *DB) KnownForStory(sources []memory.Source, past int) (memory.Known, err
 			}
 		}
 	}
-	k, err := d.knownOfAt(jobs, at, dates, first)
+	k, err := d.knownOfAt(jobs, at, dates, first, body.Day{})
 	if err != nil {
 		return k, err
 	}

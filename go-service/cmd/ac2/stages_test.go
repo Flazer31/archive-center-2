@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"archivecenter2/goservice/internal/observe"
+	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/store"
 )
 
@@ -15,6 +16,8 @@ import (
 // narrative step, and its two calls run at once.
 func TestDeliveryStagesSplitTotal(t *testing.T) {
 	h := hudFixture(t, "", 0)
+	// Measure overlapping publisher calls with parallel requests enabled.
+	h.st.mods.apply(store.ModelSettings{RequestConcurrency: provider.ConcurrencyParallel}, false)
 	injectionSeed(t, h, "S")
 	srv := observe.NewServer(store.RawSink{DB: h.db})
 	srv.After = h.pipe

@@ -215,7 +215,6 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// a promise, goal or question a later status effect closed is shown
 	// with that status (its stored text says what it was when written, 1.4
 	// scene B), and with the protection of the effect that closed it
-	closed := memory.StatusEffects(k)
 	// a fact later records changed in part is delivered with the slots
 	// they changed, so its earlier values of those are not read as current:
 	// Select sets them on what it selects; the pinned and completing records
@@ -373,23 +372,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	}
 	order = enteringFirst(order, k, scope[cut:n], req.Input, parent)
 	order = append(pinned, order...)
-	aware := map[string][]memory.KnownAwareness{}
-	secret := map[string]bool{}
-	for _, a := range k.Awareness {
-		aware[a.Target] = append(aware[a.Target], a)
-		if a.Kind == "hide_from" || a.Kind == "unaware" {
-			secret[a.Target] = true
-		}
-	}
+	book := NewAwarenessBook(k)
+	aware, secret, byID, closed := book.aware, book.secret, book.byID, book.closed
 	names := map[string]string{}
 	for _, nm := range k.Names {
 		names[nm.ID] = nm.Name
 	}
 	// what a view's basis can point to: a record, or a value an event set
 	bodies := map[string]string{}
-	// the records whose protection goes with a text: a record's line shows
-	// its effects too; an effect's text shows its event's body
-	carried := map[string][]string{}
 	for _, m := range k.Memories {
 		// a muted record's text is not shown as another line's basis either;
 		// its protection still goes with the texts recorded at it
@@ -397,114 +387,30 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		if !muted {
 			bodies[m.ID] = m.Body
 		}
-		carried[m.ID] = []string{m.ID}
 		for i, e := range m.Effects {
 			ref := m.ID + "." + strconv.Itoa(i+1)
 			if !muted {
 				v := strings.TrimSpace(strings.TrimSpace(e.Slot+": "+e.Before+" -> "+e.Value) + " " + e.Status)
 				bodies[ref] = m.Body + " [" + v + "]"
 			}
-			carried[m.ID] = append(carried[m.ID], ref)
-			carried[ref] = []string{m.ID, ref}
 		}
-	}
-	protect := func(ids []string, own []memory.KnownAwareness, isSecret bool) ([]memory.KnownAwareness, bool) {
-		for _, id := range ids {
-			own = append(own, aware[id]...)
-			isSecret = isSecret || secret[id]
-		}
-		return own, isSecret
 	}
 	var lines []string
 	var rendered []renderedRecord
-	// a basis text shown once gets a mark (B1, B2, ...); later views on the
-	// same basis point to the mark instead of repeating the text
+	// A basis text shown once gets a mark (B1, B2, ...).
 	marks := map[string]string{}
 	lastSize, lastSecret := 0, false
-	// A completing fact shown before or without its event carries that
-	// event's protection on its own line.
 	alone := map[string]string{}
-	// what a record was recorded at (an event, or one value it set): its
-	// text shown away from that line (a basis quote, a pinned fact taken
-	// before any event) keeps that protection, along the whole chain of
-	// records recorded at records
-	recordedAt := map[string]string{}
-	for _, m := range k.Memories {
-		if m.At != "" {
-			recordedAt[m.ID] = m.At
+	placement := func(m *memory.KnownMemory, completes string, alongside bool) AwarenessPlacement {
+		p := AwarenessPlacement{Completes: completes, AlongsideParent: alongside, Pinned: holds[m.ID] == HoldPin}
+		if bs := m.Basis; bs != nil {
+			p.OmitBasis = bodies[bs.Ref] == ""
 		}
+		return p
 	}
-	// the secret records recorded at an event: the event retells what they
-	// keep (1.3, 11-17: a secret fact recorded at the event that decided
-	// it, M223/M224, M771/M775); the event's line shows their protection
-	secretBelow := map[string][]string{}
-	for _, m := range k.Memories {
-		if m.At == "" {
-			continue
-		}
-		isSecret := false
-		for _, r := range carried[m.ID] { // the record or one of its effects
-			isSecret = isSecret || secret[r]
-		}
-		if isSecret {
-			at := strings.SplitN(m.At, ".", 2)[0]
-			secretBelow[at] = append(secretBelow[at], m.ID)
-		}
-	}
-	// protectBelow adds the protection of the secrets recorded at an event
-	protectBelow := func(id string, own []memory.KnownAwareness, s bool) ([]memory.KnownAwareness, bool) {
-		for _, below := range secretBelow[id] {
-			own, s = protect(carried[below], own, s)
-		}
-		return own, s
-	}
-	protectAt := func(id string, own []memory.KnownAwareness, isSecret bool) ([]memory.KnownAwareness, bool) {
-		seen := map[string]bool{}
-		for at := recordedAt[id]; at != "" && !seen[at]; at = recordedAt[strings.SplitN(at, ".", 2)[0]] {
-			seen[at] = true
-			own, isSecret = protect(carried[at], own, isSecret)
-		}
-		return own, isSecret
-	}
-	byID := make(map[string]*memory.KnownMemory, len(k.Memories))
-	for i := range k.Memories {
-		byID[k.Memories[i].ID] = &k.Memories[i]
-	}
-	protectWas := func(id string, own []memory.KnownAwareness, isSecret bool) ([]memory.KnownAwareness, bool) {
-		return inheritWasProtection(id, own, isSecret, byID, aware)
-	}
-	protectObject := secretObjectProtection(k, aware)
-	// 1.2: the general lane takes generalOrder (deliver_general.go); the
-	// secret lane keeps the single rank. Both read whether a line is a
-	// secret with take's own rule below (secretAsShown), so a record is
-	// never placed in one lane and shown in the other.
 	singleRank := order
-	// secretAsShown is take's rule for a record counted in the secret lane:
-	// its own records' awareness, its closing effect, its basis, or the
-	// event it completes (a completing fact, as when that event is not
-	// delivered). A record only recorded at a secret event is not a secret
-	// itself: it is shown with that protection but counted in the general
-	// lane (take below).
 	secretAsShown := func(m *memory.KnownMemory, completes string) bool {
-		own, s := protect(carried[m.ID], nil, false)
-		own, s = protectObject(m, own, s)
-		_, s = protectWas(m.ID, own, s)
-		if by, ok := closed[m.ID]; ok {
-			_, s = protect(carried[by.Ref], nil, s)
-		}
-		if completes != "" {
-			_, s = protect(carried[completes], nil, s)
-			// and what that event was recorded at (1.3: an event whose
-			// secret is a fact of its own, recorded at that fact)
-			_, s = protectAt(completes, nil, s)
-		}
-		if bs := m.Basis; bs != nil && bodies[bs.Ref] != "" {
-			basisOwn, basisSecret := protect(carried[bs.Ref], nil, s)
-			_, s = protectWas(bs.Ref, basisOwn, basisSecret)
-			_, s = protectAt(strings.SplitN(bs.Ref, ".", 2)[0], nil, s)
-			_, s = protectBelow(strings.SplitN(bs.Ref, ".", 2)[0], nil, s)
-		}
-		return s
+		return book.resolveRecordAwareness(m.ID, placement(m, completes, false)).secretLane
 	}
 	selected := make(map[string]bool, len(cands))
 	for _, c := range cands {
@@ -562,6 +468,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			continue
 		}
 		completes[at] = append(completes[at], candidate{id: m.ID, pos: place[m.Job], mem: m})
+		inGeneral[m.ID] = m
 	}
 	// Index the general facts recorded at each event in ordinary order.
 	atEvent := map[string]string{}
@@ -589,9 +496,10 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	var contrast map[string]float64
 	removed := func(id string) bool {
 		value, present := contrast[id]
-		return present && value <= 0 && holds[id] != HoldPin &&
-			(inGeneral[id] == nil || (!anchors.refersToAbsent(inGeneral[id]) &&
-				!(cut < n && current[id] && generalLane(inGeneral[id]) == laneOpen)))
+		m := inGeneral[id]
+		_, rankedGeneral := lanes[id]
+		return present && value <= 0 && holds[id] != HoldPin && m != nil &&
+			(!rankedGeneral || (!anchors.refersToAbsent(m) && !(cut < n && current[id] && generalLane(m) == laneOpen)))
 	}
 	order = nil
 	eventStarts := map[int][]int{} // bundle length -> positions in the general order
@@ -705,7 +613,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		})
 		var more map[string]float64
 		if moreErr == nil {
-			more, moreErr = d.contrastAgainst(req, sum, count, scored)
+			more, moreErr = d.contrastAgainst(req, sum, count, scored, func(id string) bool {
+				return generalWhy[id] == WhyNear
+			})
 		}
 		if moreErr != nil {
 			log.Printf("scene contrast of the general order skipped: %v", moreErr)
@@ -746,61 +656,26 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// permission to quote the earlier value in a formerly suffix.
 	formerlyAware := map[string][]memory.KnownAwareness{}
 	take := func(c candidate) bool {
-		// a line carries the awareness of every record whose text it shows
-		// (its own effects, the record its basis points to), and is a
-		// secret when one of them is
-		own, isSecret := protect(carried[c.id], nil, false)
-		own, isSecret = protectObject(c.mem, own, isSecret)
-		wasAware, wasSecret := protectWas(c.id, slices.Clone(own), isSecret)
-		wasAware = wasAware[len(own):]
-		inherited := false
-		if at := alone[c.id]; at != "" {
-			own, isSecret = protect(carried[at], own, isSecret)
-			own, isSecret = protectAt(at, own, isSecret) // 1.3: the event's secret fact
-		} else if holds[c.id] == HoldPin {
-			own, isSecret = protectAt(c.id, own, isSecret)
-		} else if parent[c.id] == "" {
-			// an independent record shown away from the record it was
-			// recorded at keeps that protection (1.2: an independent fact
-			// recorded at a secret event was shown without it). It is shown
-			// as a secret but counted in the general lane, where it was
-			// chosen: it is not a secret itself.
-			own, inherited = protectAt(c.id, own, false)
-		}
-		if c.mem.Kind == "event" && len(secretBelow[c.id]) > 0 {
-			// shown with the protection of the secrets recorded at it,
-			// counted in the general lane where it was chosen (1.3)
-			var up bool
-			own, up = protectBelow(c.id, own, false)
-			inherited = inherited || up
-		}
+		boundary := book.resolveRecordAwareness(c.id, placement(c.mem, alone[c.id], parent[c.id] != ""))
 		closedBy, isClosed := closed[c.id]
-		if isClosed {
-			own, isSecret = protect(carried[closedBy.Ref], own, isSecret)
-		}
 		basis, newMark, sourceAdded := "", "", 0
 		if bs := c.mem.Basis; bs != nil && bodies[bs.Ref] != "" {
-			own, isSecret = protect(carried[bs.Ref], own, isSecret)
-			own, isSecret = protectWas(bs.Ref, own, isSecret)
-			own, isSecret = protectAt(strings.SplitN(bs.Ref, ".", 2)[0], own, isSecret)
-			own, isSecret = protectBelow(strings.SplitN(bs.Ref, ".", 2)[0], own, isSecret)
 			if mk, ok := marks[bs.Ref]; ok {
 				basis = "based on " + mk
 			} else {
 				newMark = "B" + strconv.Itoa(len(marks)+1)
 				basis = "based on " + newMark + " \"" + bodies[bs.Ref] + "\""
-				if (isSecret || inherited) && generalShown[bs.Ref] {
+				if boundary.secretBeforeWas && generalShown[bs.Ref] {
 					if added := len([]rune("[text " + newMark + "=\"\"]")); out.Chars+added <= req.Chars {
 						basis, sourceAdded = "based on "+newMark, added
 					}
 				}
 			}
 		}
-		formerlyAware[c.id] = slices.Clone(own)
-		own = append(own, wasAware...)
-		isSecret = isSecret || wasSecret
-		carriedAwareness := own
-		own = distinctAwareness(own)
+		formerlyAware[c.id] = boundary.beforeWas
+		isSecret := boundary.secretLane
+		carriedAwareness := boundary.rows
+		own := distinctAwareness(carriedAwareness)
 		shown := withoutRepeatedRoles(currentValues(*c.mem, kept, sup), names)
 		if isClosed {
 			shown.Status = closedBy.Status
@@ -821,7 +696,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			full = memory.RenderKnown(memory.Selection{Memories: []memory.KnownMemory{shown}, Awareness: own}, sup)
 			size = lineSize(line)
 		}
-		shownSecret := isSecret || inherited
+		shownSecret := boundary.shownSecret
 		lastSize, lastSecret = size, shownSecret
 		if isSecret {
 			if out.SecretChars+size > req.Secret {
@@ -961,7 +836,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		if !out.SecretIDs[r.memory.ID] {
 			continue
 		}
-		label := namedBoundary(r, names, secret, bodies)
+		label := namedBoundary(r, names, secret, bodies, book.whoKey)
 		labels[i].targets = label.targets
 		extra := utf8.RuneCountInString(label.suffix) - utf8.RuneCountInString(base.suffix)
 		if extra <= req.Secret-out.SecretChars {
@@ -977,14 +852,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// boundary labels: it never moves, drops or shortens anything chosen
 	// above, and a lane without the room keeps the line as it is.
 	// the protection a line showing a record's text carries
-	protection := func(id string) ([]memory.KnownAwareness, bool) {
-		own, s := protect(carried[id], nil, false)
-		if by, ok := closed[id]; ok {
-			own, s = protect(carried[by.Ref], own, s)
-		}
-		own, up := protectAt(id, own, false)
-		return protectWas(id, own, s || up)
-	}
+	protection := book.formerlyProtection
 	for i, r := range rendered {
 		suffix := formerlyText(*r.memory, distinctAwareness(formerlyAware[r.memory.ID]), byID, sup, holds, protection)
 		if suffix == "" {
@@ -1347,6 +1215,7 @@ func (d *DB) knownScope(scope []memory.ScopedTurn, story bool) (memory.Known, ma
 	}
 	var jobs []int64
 	var first int64
+	var pending memory.Source
 	place := map[int64]int{}
 	dates := map[int64]string{}
 	for i, t := range scope {
@@ -1357,6 +1226,12 @@ func (d *DB) knownScope(scope []memory.ScopedTurn, story bool) (memory.Known, ma
 			// parent has not made it (the worker made it as the branch's)
 			src = t.OwnSource()
 			id = ids[indices[i]+1]
+		}
+		if !t.Off && t.Source.Readable() {
+			pending = memory.Source{}
+			if id == 0 {
+				pending = src
+			}
 		}
 		if id != 0 {
 			if i == 0 {
@@ -1374,7 +1249,8 @@ func (d *DB) knownScope(scope []memory.ScopedTurn, story bool) (memory.Known, ma
 			at[j] = p + 1
 		}
 	}
-	k, err := d.knownOfAt(jobs, at, dates, first)
+	pendingDay := body.DayOf(memory.DateText(sourceWithBodyDate(pending).Dates))
+	k, err := d.knownOfAt(jobs, at, dates, first, pendingDay)
 	if err != nil {
 		return k, nil, err
 	}
@@ -1392,137 +1268,6 @@ func score(sim map[string]float64, id string) float64 {
 func textPrint(s string) TextPrint {
 	n, h := ingest.Fingerprint(s)
 	return TextPrint{Len: n, H: h}
-}
-
-// secretObjectProtection carries unresolved audience boundaries between facts
-// about a known non-person entity and records from the same job that mention it.
-func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAwareness) func(*memory.KnownMemory, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool) {
-	entities := map[string]memory.KnownName{}
-	whoNames := map[string]string{}
-	idsByName := map[string]string{}
-	for _, e := range k.Names {
-		name := strings.TrimSpace(e.Name)
-		whoNames[e.ID] = name
-		if id, ok := idsByName[name]; ok && id != e.ID {
-			idsByName[name] = "" // A literal name must identify a single entity.
-		} else {
-			idsByName[name] = e.ID
-		}
-		if e.Type != "" && e.Type != "person" && e.Type != "인물" && utf8.RuneCountInString(name) >= 2 {
-			entities[e.ID] = e
-		}
-	}
-	whoKey := func(w string) string {
-		if name, ok := whoNames[w]; ok {
-			return name
-		}
-		return strings.TrimSpace(w)
-	}
-	type boundary struct {
-		id     string
-		entity memory.KnownName
-		body   string
-		rows   []memory.KnownAwareness
-	}
-	jobs := map[int64][]boundary{}
-	resolved := func(rows []memory.KnownAwareness, target string, hidden memory.KnownAwareness) bool {
-		for _, a := range rows {
-			if a.Target == target && whoKey(a.Who) == whoKey(hidden.Who) && a.Kind == "knows" && a.Via != "추측" && a.Extent != "부분" && a.Turn >= hidden.Turn {
-				return true
-			}
-		}
-		return false
-	}
-	for _, sec := range k.Memories {
-		if sec.Kind != "fact" {
-			continue
-		}
-		var rows []memory.KnownAwareness
-		for _, a := range aware[sec.ID] {
-			if (a.Kind == "hide_from" || a.Kind == "unaware") && !resolved(aware[sec.ID], sec.ID, a) {
-				rows = append(rows, a)
-			}
-		}
-		if len(rows) > 0 {
-			jobs[sec.Job] = append(jobs[sec.Job], boundary{sec.ID, entities[sec.About], sec.Body, rows})
-		}
-	}
-	return func(m *memory.KnownMemory, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
-		aboutID := strings.TrimSpace(m.About)
-		if _, ok := whoNames[aboutID]; !ok {
-			aboutID = idsByName[aboutID]
-		}
-		object, isObject := entities[aboutID]
-		for _, b := range jobs[m.Job] {
-			if m.ID == b.id {
-				continue
-			}
-			forward := b.entity.ID != "" && (m.About == b.entity.ID || strings.Contains(m.Body, b.entity.Name))
-			reverse := m.Kind == "fact" && isObject && mentions(b.body, strings.TrimSpace(object.Name))
-			if !forward && !reverse {
-				continue
-			}
-			for _, a := range b.rows {
-				if resolved(aware[m.ID], m.ID, a) {
-					continue
-				}
-				a.Target = m.ID
-				own = append(own, a)
-				secret = true
-			}
-		}
-		return own, secret
-	}
-}
-
-// inheritWasProtection carries unresolved secrecy through replacement chains.
-// Only full knowledge of the replacement resolves an inherited boundary;
-// knowing an earlier value does not imply knowing the replacement.
-func inheritWasProtection(id string, own []memory.KnownAwareness, isSecret bool, byID map[string]*memory.KnownMemory, aware map[string][]memory.KnownAwareness) ([]memory.KnownAwareness, bool) {
-	seen := map[string]bool{id: true}
-	var prior []memory.KnownAwareness
-	var walk func(string)
-	walk = func(ref string) {
-		base := strings.SplitN(ref, ".", 2)[0]
-		if seen[base] {
-			return
-		}
-		seen[base] = true
-		m := byID[base]
-		if m == nil {
-			return
-		}
-		prior = append(prior, aware[base]...)
-		for i := range m.Effects {
-			prior = append(prior, aware[base+"."+strconv.Itoa(i+1)]...)
-		}
-		for _, w := range m.Was {
-			walk(w)
-		}
-	}
-	if m := byID[id]; m != nil {
-		for _, w := range m.Was {
-			walk(w)
-		}
-	}
-	knows := map[string]memory.KnownAwareness{}
-	for _, a := range own {
-		if old, ok := knows[a.Who]; a.Target == id && a.Kind == "knows" && a.Via != "추측" && a.Extent != "부분" && (!ok || a.Turn > old.Turn) {
-			knows[a.Who] = a
-		}
-	}
-	for _, a := range prior {
-		if a.Kind != "hide_from" && a.Kind != "unaware" {
-			continue
-		}
-		if k, ok := knows[a.Who]; ok && k.Turn >= a.Turn {
-			continue
-		}
-		a.Target = id
-		own = append(own, a)
-		isSecret = true
-	}
-	return own, isSecret
 }
 
 // deliveryLine is one record as the request reads it: when it was recorded

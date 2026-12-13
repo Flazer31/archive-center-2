@@ -8,6 +8,7 @@
 package memory
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -82,6 +83,14 @@ type BodyEvent struct {
 	// Sex (female | male | other) and Species of a profile
 	Sex     string `json:"sex,omitempty"`
 	Species string `json:"species,omitempty"`
+	// Stage of a profile: child | adult (1.8 ⑤; read when given, a child
+	// is not given a cycle or a pregnancy model)
+	Stage string `json:"stage,omitempty"`
+	// Trait and Level of a constitution observation (1.8 ④)
+	Trait string `json:"trait,omitempty"`
+	Level string `json:"level,omitempty"`
+	// Load of a body_load observation during pregnancy (1.8 ⑧): strain | injury | rest
+	Load string `json:"load,omitempty"`
 	// Knows, Unaware and HideFrom are who the text shows knowing, not
 	// knowing or to be kept from a pregnancy itself (1.7; not the father:
 	// that is Paternity.Unaware), as a memory's awareness is written
@@ -143,6 +152,47 @@ type Knows struct {
 	Part   string `json:"part,omitempty"`   // which part, when partial
 	Ref    string `json:"ref,omitempty"`    // evidence (event or utterance)
 	Q      string `json:"q,omitempty"`
+}
+
+// UnmarshalJSON reads a person reference or an object with knowledge details.
+func (k *Knows) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*k = Knows{}
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*k = Knows{Who: s}
+		return nil
+	}
+
+	type plain Knows
+	var p plain
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return err
+	}
+	if p.Who == "" {
+		var alt struct {
+			Name json.RawMessage `json:"name"`
+		}
+		if err := json.Unmarshal(trimmed, &alt); err != nil {
+			return err
+		}
+		if alt.Name != nil {
+			if bytes.Equal(alt.Name, []byte("null")) {
+				return fmt.Errorf("knows name must be a string")
+			}
+			if err := json.Unmarshal(alt.Name, &p.Who); err != nil {
+				return err
+			}
+		}
+	}
+	*k = Knows(p)
+	return nil
 }
 
 // Entity is a new name. same_as/how/relation state an identity relation

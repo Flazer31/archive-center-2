@@ -115,6 +115,9 @@ func migrate(migDSN string) error {
 	if err := finish16(migDB); err != nil {
 		return err
 	}
+	if err := migrateDefaultMemoryBudget18(migDB); err != nil {
+		return err
+	}
 	log.Printf("[시작] DB 스키마 1.6 완료 (%d ms)", time.Since(start).Milliseconds())
 	return nil
 }

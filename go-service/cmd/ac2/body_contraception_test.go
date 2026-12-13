@@ -35,7 +35,7 @@ func TestStoredContraception(t *testing.T) {
 	if len(results) != 2 || results[0] == nil || results[1] == nil {
 		t.Fatalf("facts %v results %+v", kinds, results)
 	}
-	if r := results[0]; r.Status != "evaluated" || r.Contraception != "condom" || r.ContraceptionFactor != 0.15 {
+	if r := results[0]; r.Status != "evaluated" || r.Contraception != "condom" || r.ContraceptionFactor != body.ContraceptionFactors["condom"] {
 		t.Fatalf("condom: %+v", r)
 	}
 	if r := results[1]; r.Status != "evaluated" || r.Contraception != "" {

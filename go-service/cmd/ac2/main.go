@@ -349,7 +349,12 @@ func runBackend() int {
 	if *tlsCert != "" {
 		scheme = "https"
 	}
-	log.Printf("[5/5] %s %s listening on %s (%s)", observe.ServiceName, observe.ServiceVersion, strings.Join(addrs, ", "), scheme)
+	commit, dirty := observe.BuildMetadata()
+	dirtyLabel := ""
+	if dirty {
+		dirtyLabel = " (dirty)"
+	}
+	log.Printf("[5/5] %s %s listening on %s (%s) commit=%s%s", observe.ServiceName, observe.ServiceVersion, strings.Join(addrs, ", "), scheme, commit, dirtyLabel)
 	log.Printf("[5/5] AC2 시작: DB 연결 후 플러그인에서 연결 시험을 해 주세요. 종료: Ctrl+C 또는 종료 파일. 데이터: %s", *dataDir)
 	if connection.LocalURL != "" {
 		log.Printf("이 PC: %s", connection.LocalURL)

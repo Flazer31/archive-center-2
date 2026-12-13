@@ -190,7 +190,8 @@ func TestSceneContrastDirectionsAndAbsentVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if scores["M1"] <= 0 || scores["M2"] >= 0 {
+	// The query equals M1, so for M2 it equals the leave-one-out mean.
+	if scores["M1"] <= 0 || scores["M2"] != 0 {
 		t.Fatalf("directions: %v", scores)
 	}
 	if _, ok := scores["M3"]; ok {
@@ -203,6 +204,8 @@ func TestSceneContrastDirectionsAndAbsentVectors(t *testing.T) {
 		missing bool
 	}{
 		{"no_query", nil, f.vectors, false}, {"zero_query", []float32{0, 0}, f.vectors, false},
+		{"nan_query", []float32{float32(math.NaN()), 0}, f.vectors, false},
+		{"infinite_query", []float32{float32(math.Inf(1)), 0}, f.vectors, false},
 		{"no_vectors", req.Query, nil, false}, {"one_vector", req.Query, map[int64][]float32{1: {1, 0}}, false},
 		{"no_table", req.Query, nil, true},
 	} {
@@ -213,6 +216,62 @@ func TestSceneContrastDirectionsAndAbsentVectors(t *testing.T) {
 				t.Fatalf("want baseline passthrough: %v %v", got, err)
 			}
 		})
+	}
+}
+
+func TestSceneContrastLeaveOneOutTwoRelevantVectors(t *testing.T) {
+	f := &contrastFixture{vectors: map[int64][]float32{1: {4, 1}, 2: {4, -1}}}
+	req := DeliveryRequest{Model: "synthetic", Query: []float32{1, 0}}
+	got, err := fixtureDB(t, f).sceneContrast(contrastKnown(2), req)
+	if err != nil || got["M1"] <= 0 || got["M2"] <= 0 || f.vectorReads != 2 {
+		t.Fatalf("both distinct relevant vectors should survive in two reads: %v, reads %d, err %v", got, f.vectorReads, err)
+	}
+}
+
+func TestSceneContrastLeaveOneOutConverges(t *testing.T) {
+	const n = 200
+	vectors := make(map[int64][]float32, n)
+	units := make([][2]float64, n)
+	var mean [2]float64
+	for i := range units {
+		angle := 2 * math.Pi * float64(i) / n
+		x, y := float32(math.Cos(angle)), float32(math.Sin(angle))
+		vectors[int64(i+1)] = []float32{x, y}
+		length := math.Hypot(float64(x), float64(y))
+		units[i] = [2]float64{float64(x) / length, float64(y) / length}
+		for j, v := range units[i] {
+			mean[j] += v / n
+		}
+	}
+	req := DeliveryRequest{Model: "synthetic", Query: []float32{1, 0}}
+	got, err := fixtureDB(t, &contrastFixture{vectors: vectors}).sceneContrast(contrastKnown(n), req)
+	if err != nil || len(got) != n {
+		t.Fatalf("got %d scores, err %v", len(got), err)
+	}
+	var maxDelta float64
+	for i, v := range units {
+		old := (v[0]-mean[0])*(1-mean[0]) + (v[1]-mean[1])*-mean[1]
+		score := got["M"+strconv.Itoa(i+1)]
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			t.Fatalf("nonfinite score for row %d: %v", i+1, score)
+		}
+		maxDelta = max(maxDelta, math.Abs(score-old))
+	}
+	// On the unit circle with unit query, the maximum shift occurs at v=q.
+	want := (2*float64(n) - 1) / float64((n-1)*(n-1))
+	if math.Abs(maxDelta-want) > 1e-8 {
+		t.Fatalf("maximum old-to-LOO delta %g, want %g (O(1/N))", maxDelta, want)
+	}
+}
+
+func TestContrastAgainstDoesNotSubtractAnOutsideVector(t *testing.T) {
+	f := &contrastFixture{vectors: map[int64][]float32{1: {1, 0}, 2: {0, 1}, 3: {0, -1}}}
+	req := DeliveryRequest{Model: "synthetic", Query: []float32{1, 0}}
+	got, err := fixtureDB(t, f).contrastAgainst(req, []float64{1, 1}, 2, []string{"M1", "M2", "M3"},
+		func(id string) bool { return id == "M3" })
+	want := map[string]float64{"M1": 2, "M2": 0, "M3": 0.5}
+	if err != nil || !reflect.DeepEqual(got, want) || f.vectorReads != 1 {
+		t.Fatalf("got %v, want %v, reads %d, err %v", got, want, f.vectorReads, err)
 	}
 }
 

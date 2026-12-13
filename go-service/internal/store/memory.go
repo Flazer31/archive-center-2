@@ -382,19 +382,19 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			}
 		}
 	}
-	carried, err := carryRevision(tx, j)
-	if err != nil {
-		return nil, err
-	}
-	retained := map[int]bool{}
-	refreshed := map[int]bool{}
-	suppressed := map[int]bool{}
 	originCounts := map[string]int{}
 	for i, m := range out.Memories {
 		if !mention(m) {
 			originCounts[originKeys[i]]++
 		}
 	}
+	carried, err := carryRevision(tx, j, originCounts)
+	if err != nil {
+		return nil, err
+	}
+	retained := map[int]bool{}
+	refreshed := map[int]bool{}
+	suppressed := map[int]bool{}
 	memIDs := make([]int64, len(out.Memories))
 	for i, m := range out.Memories {
 		if mention(m) {

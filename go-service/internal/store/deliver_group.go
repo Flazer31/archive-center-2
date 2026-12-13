@@ -143,10 +143,12 @@ func (label boundaryLabel) groupHeader(present map[string]bool) string {
 	}
 	var parts []string
 	for _, s := range label.subjects {
+		part := s.full
 		if present[s.record] {
-			parts = append(parts, s.people)
-		} else {
-			parts = append(parts, s.full)
+			part = s.people
+		}
+		if !slices.Contains(parts, part) {
+			parts = append(parts, part)
 		}
 	}
 	return strings.Join(parts, " | ")
@@ -160,23 +162,21 @@ func plainBoundary(aware []memory.KnownAwareness, names map[string]string) bound
 // The caller supplies one target's stored rows before display deduplication.
 // Date only states for which this person's earlier ignorance and later
 // knowledge are both recorded. Keep the instruction to hide it independent.
-func knowledgeBoundary(aware []memory.KnownAwareness, names map[string]string) boundaryLabel {
-	firstUnaware, lastKnows := map[string]int{}, map[string]int{}
+func knowledgeBoundary(aware []memory.KnownAwareness, names map[string]string, whoKey func(string) string) boundaryLabel {
+	firstUnaware := map[string]int{}
 	for _, a := range aware {
-		switch a.Kind {
-		case "unaware":
-			if a.Turn > 0 && (firstUnaware[a.Who] == 0 || a.Turn < firstUnaware[a.Who]) {
-				firstUnaware[a.Who] = a.Turn
-			}
-		case "knows":
-			lastKnows[a.Who] = max(lastKnows[a.Who], a.Turn)
+		key := whoKey(a.Who)
+		if a.Kind == "unaware" && a.Turn > 0 && (firstUnaware[key] == 0 || a.Turn < firstUnaware[key]) {
+			firstUnaware[key] = a.Turn
 		}
 	}
+	lastKnows := fullKnowledgeTurns(aware, whoKey)
 	var ordinary, dated []memory.KnownAwareness
 	for _, a := range aware {
-		earlier := firstUnaware[a.Who]
-		if (a.Kind == "knows" && earlier > 0 && earlier < a.Turn) ||
-			(a.Kind == "unaware" && a.Turn > 0 && a.Turn < lastKnows[a.Who]) {
+		key := whoKey(a.Who)
+		earlier := firstUnaware[key]
+		if (IsFullKnowledge(a) && earlier > 0 && earlier < a.Turn) ||
+			(a.Kind == "unaware" && a.Turn > 0 && a.Turn < lastKnows[knowledgeCoordinate{a.Target, key}]) {
 			dated = append(dated, a)
 		} else {
 			ordinary = append(ordinary, a)
@@ -211,7 +211,11 @@ func knowledgeBoundary(aware []memory.KnownAwareness, names map[string]string) b
 // Keep each boundary's people and qualifiers with its own subject. On
 // the source line the body already states it. An inherited boundary must
 // still name its subject when the basis is rendered as a shared B mark.
-func namedBoundary(r renderedRecord, names map[string]string, secret map[string]bool, bodies map[string]string) boundaryLabel {
+func namedBoundary(r renderedRecord, names map[string]string, secret map[string]bool, bodies map[string]string, personKey ...func(string) string) boundaryLabel {
+	whoKey := strings.TrimSpace
+	if len(personKey) > 0 {
+		whoKey = personKey[0]
+	}
 	byTarget := map[string][]memory.KnownAwareness{}
 	var targets []string
 	for _, a := range r.carried {
@@ -225,10 +229,10 @@ func namedBoundary(r renderedRecord, names map[string]string, secret map[string]
 		byTarget[target] = append(byTarget[target], a)
 	}
 	label := boundaryLabel{record: r.memory.ID}
-	var inline, headers []string
+	var suffixes, inline, headers []string
 	groupable := true
 	for _, target := range targets {
-		part := knowledgeBoundary(byTarget[target], names)
+		part := knowledgeBoundary(byTarget[target], names, whoKey)
 		if part.header == "" {
 			groupable = false
 		}
@@ -244,10 +248,17 @@ func namedBoundary(r renderedRecord, names map[string]string, secret map[string]
 			}
 		}
 		label.subjects = append(label.subjects, boundarySubject{record, people, part.header})
-		label.suffix += part.suffix
-		inline = append(inline, part.compact)
-		headers = append(headers, part.header)
+		if !slices.Contains(suffixes, part.suffix) {
+			suffixes = append(suffixes, part.suffix)
+		}
+		if !slices.Contains(inline, part.compact) {
+			inline = append(inline, part.compact)
+		}
+		if !slices.Contains(headers, part.header) {
+			headers = append(headers, part.header)
+		}
 	}
+	label.suffix = strings.Join(suffixes, "")
 	label.targets = strings.Join(targets, ",")
 	if groupable {
 		label.compact = strings.Join(inline, " | ")

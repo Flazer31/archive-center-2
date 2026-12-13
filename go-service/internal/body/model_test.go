@@ -94,7 +94,7 @@ func TestConceiveRules(t *testing.T) {
 			}
 			if x.Implanted {
 				implanted++
-				if x.ImplantationDay <= x.OvulationDay || x.BirthDay != x.OvulationDay+266 || d-x.OvulationDay < -5 || d-x.OvulationDay > 0 {
+				if x.ImplantationDay <= x.OvulationDay || x.TermDraw == nil || x.BirthDay != x.OvulationDay+termDays(266, *x.TermDraw) || x.BirthDay-x.OvulationDay < 245 || x.BirthDay-x.OvulationDay > 286 || d-x.OvulationDay < -5 || d-x.OvulationDay > 0 {
 					t.Fatalf("implausible model: day %d %+v", d, x)
 				}
 			}

@@ -54,13 +54,13 @@ func TestReplyLanguageReminder(t *testing.T) {
 	}{
 		{"KO user, EN reply", koUser, enReply, Known{}, "LANGUAGE: The REPLY lines are not Korean."},
 		{"KO user, FR reply", koUser, frReply, Known{}, "LANGUAGE: The REPLY lines are not Korean."},
-		{"EN-EN with Korean tags in KNOWN", enUser, enReply, enKnown, ""},
+		{"EN-EN with Korean tags in KNOWN", enUser, enReply, enKnown, "LANGUAGE: The REPLY lines are not Korean."},
 		{"KO-KO with English labels in KNOWN", koUser, koReply, koKnown, ""},
 		{"EN user, EN reply, KO KNOWN prose", enUser, enReply, koKnown, "LANGUAGE: The REPLY lines are not Korean."},
 		{"EN user, KO reply", enUser, koReply, Known{}, "LANGUAGE: The REPLY lines are Korean."},
 		{"KO status block in EN reply", enUser, "[상태: HP 100/100]\n" + enReply, koKnown, "LANGUAGE: The REPLY lines are not Korean."},
 		{"KO status block in EN reply, KO user", koUser, "[상태: HP 100/100]\n" + enReply, Known{}, "LANGUAGE: The REPLY lines are not Korean."},
-		{"JA user, EN reply", "リナに門の前で待つように言う。", enReply, Known{}, "LANGUAGE: Write new prose"},
+		{"JA user, EN reply", "リナに門の前で待つように言う。", enReply, Known{}, "LANGUAGE: The REPLY lines are not Korean."},
 		{"empty reply", koUser, "", Known{}, ""},
 		{"punctuation-only reply", koUser, "... !!! 100/100 *** --", Known{}, ""},
 		{"no majority reply", koUser, "abc 가나다", Known{}, ""},
@@ -114,6 +114,14 @@ func TestDominantScript(t *testing.T) {
 }
 
 func TestPromptWithReminder(t *testing.T) {
+	ko := langSrc(koUser, koReply)
+	known := knownOf([]string{"리나"}, "리나는 북문의 경비병이다.")
+	rendered := RenderKnown(Selection{Names: known.Names, Memories: known.Memories}, nil)
+	koText := TurnText(ko)
+	if got := PromptWithReminder(ko, rendered, Instructions, koText, ReplyLanguageReminder(ko, KnownProse(known))); got != PromptWithText(ko, rendered, Instructions, koText) {
+		t.Fatal("KO-KO reminder changed the prompt")
+	}
+
 	s := langSrc(koUser, enReply)
 	text := TurnText(s)
 	base := PromptWithText(s, "", Instructions, text)

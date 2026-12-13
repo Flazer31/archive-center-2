@@ -168,21 +168,14 @@ func Fold(out Output, k Known) (Output, []string) {
 			out.Memories[i].Mode = IdentityMode
 		}
 	}
-	// one current state per subject and aspect
+	// Replace prior-turn states. Facts emitted together can describe
+	// different details of the same aspect.
 	type state struct{ id, slot string }
 	var current map[string][]state // subject -> its current states in k
-	earlier := map[string]string{} // subject + slot -> this answer's earlier state
 	for i, m := range out.Memories {
 		if m.Kind != "fact" || m.Mode != "상태" || !stateSlot(m.Slot) || m.About == "" {
 			continue
 		}
-		// a second state of the same subject and slot in one answer replaces
-		// the first (1.4)
-		key := m.About + "|" + m.Slot
-		if id, ok := earlier[key]; ok && id != "" {
-			out.Memories[i].Was = append(append(Refs{}, out.Memories[i].Was...), id)
-		}
-		earlier[key] = m.ID
 		if current == nil {
 			current = map[string][]state{}
 			sup := Superseded(k)

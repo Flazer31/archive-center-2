@@ -51,6 +51,9 @@ func kinds(v map[string]any) []string {
 // memories still waiting for a vector, and the recent activity, newest
 // first and at most 20.
 func TestStatusView(t *testing.T) {
+	commit, dirty := observe.BuildCommit, observe.BuildDirty
+	t.Cleanup(func() { observe.BuildCommit, observe.BuildDirty = commit, dirty })
+	observe.BuildCommit, observe.BuildDirty = "8ebb0c4", "false"
 	db := modelsDB(t)
 	box, _ := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
 	w := generate.NewWorker(db, nil, "", time.Minute)
@@ -59,6 +62,9 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.8.0" {
+		t.Fatalf("status build metadata: %v", v)
+	}
 	emb := v["embedding"].(map[string]any)
 	if v["chip"] != "no_critic" || emb["state"] != "off" || v["injection"] != nil || len(v["activity"].([]any)) != 0 || v["version"] != observe.ServiceVersion {
 		t.Fatalf("first status %v", v)

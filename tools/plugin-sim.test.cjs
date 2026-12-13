@@ -3477,7 +3477,86 @@ test("memories: the body screen shows the switches, each person's state and fact
   await s.btn("새로고침").listeners.click(); await tick(5);
   assert.strictEqual(uiAll(s.body).find((e) => e["aria-label"] === "생리통").value, "3");
   await s.btn("설정 저장").listeners.click(); await tick(5);
-  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: "N1", spec: { ...spec, cycle_days: 30 }, intensity: { ...intensity, cramps: 3 } }]);
+  // the traits go as shown, and only the fields edited are named (1.8 ⑫)
+  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: "N1", spec: { ...spec, cycle_days: 30 }, intensity: { ...intensity, cramps: 3 },
+    traits: { fertility: "", fragility: "", complications: "", feeding: "", tracking: "" }, changed: ["cycle_days", "cramps"] }]);
+  uiNoNull(s.body);
+});
+
+test("memories: the body screen shows where Go read each setting from, saves the traits naming only the fields edited, and resets one field (1.8 ⑫)", async () => {
+  const spec = { cycle_days: 28, variation_days: 2, period_days: 5, luteal_min_days: 10, luteal_max_days: 16, viability: 0.4, peak: 0.7, gestation_days: 266, can_conceive: true, cycle_enabled: true };
+  const intensity = { cramps: 3, premenstrual: 1, nausea: 2, pregnancy_discomfort: 0, recovery_speed: 2 };
+  const sources = { cramps: "story T1", premenstrual: "drawn", nausea: "manual", pregnancy_discomfort: "drawn", recovery_speed: "drawn",
+    fertility: "story T1", fragility: "default", complications: "default", feeding: "manual", tracking: "default" };
+  for (const k of Object.keys(spec)) sources[k] = "default";
+  const view = { cycle_tracking_enabled: true, automatic_pregnancy_enabled: true, wait_for_latest_reply: false, budget: 3000, tendency_budget: 3000, default_spec: spec,
+    people: [{ who: "N1", name: "리나", spec, intensity, traits: { fertility: "subfertile", feeding: "formula", pinned: ["feeding"] }, sources, state: { lines: [] }, facts: [] }] };
+  const s = uiSim([["/body", () => OK(JSON.parse(JSON.stringify(view)))], ["/body/person", OK({ status: "ok" })]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  const t = uiText(s.body);
+  assert.ok(t.includes("생리통 · 이야기 T1") && t.includes("월경 전 변화 · 추첨") && t.includes("입덧 · 직접 설정") && t.includes("회복 속도(임신이 끝난 뒤) · 추첨"), t);
+  assert.ok(t.includes("가임력 · 이야기 T1") && t.includes("수유 방식 · 직접 설정") && t.includes("추적 · 기본") && t.includes("주기(일) · 기본"), t);
+  const sel = (label) => uiAll(s.body).find((e) => e["aria-label"] === label);
+  // the values Go read (the story's severe cramps and subfertility) are shown as they are
+  assert.strictEqual(sel("생리통").value, "3");
+  assert.strictEqual(sel("가임력").value, "subfertile");
+  assert.strictEqual(sel("수유 방식").value, "formula");
+  assert.strictEqual(sel("체질 취약도").value, "");
+  // a reset only where Go says the user set the value
+  const resets = () => uiAll(s.body).filter((e) => e.tag === "button" && uiText(e) === "초기화").map((e) => e["aria-label"]).sort();
+  assert.deepStrictEqual(resets(), ["수유 방식 초기화", "입덧 초기화"]);
+  // the five traits are edited and saved; the untouched story values go as shown and are not named
+  for (const [label, v] of [["가임력", "infertile"], ["체질 취약도", "marked"], ["합병증(조산) 모델", "on"], ["수유 방식", "breastfeeding"], ["추적", "off"]]) {
+    const e = sel(label); e.value = v; await e.listeners.change();
+  }
+  // a choice not saved yet survives a redraw
+  await s.btn("새로고침").listeners.click(); await tick(5);
+  assert.strictEqual(sel("체질 취약도").value, "marked");
+  await s.btn("설정 저장").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: "N1", spec, intensity,
+    traits: { fertility: "infertile", fragility: "marked", complications: "on", feeding: "breastfeeding", tracking: "off" }, changed: ["fertility", "fragility", "complications", "feeding", "tracking"] }]);
+  // saved: the screen shows Go's values again; one more edit names that field only
+  assert.strictEqual(sel("가임력").value, "subfertile");
+  sel("추적").value = "on"; await sel("추적").listeners.change();
+  await s.btn("설정 저장").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person")[1].changed, ["tracking"]);
+  assert.deepStrictEqual(s.posts("/body/person")[1].traits, { fertility: "subfertile", fragility: "", complications: "", feeding: "formula", tracking: "on" });
+  // a reset sends that field only, with the spec as kept
+  await uiAll(s.body).find((e) => e["aria-label"] === "입덧 초기화").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person")[2], { chat_id: "A", who: "N1", spec, reset: ["nausea"] });
+  uiNoNull(s.body);
+});
+
+test("memories: a child not tracked (no intensity) is saved without an intensity invented, and a choice made while a reset is sent stays (1.8 S6 #3)", async () => {
+  const spec = { cycle_days: 28, variation_days: 2, period_days: 5, luteal_min_days: 10, luteal_max_days: 16, viability: 0.4, peak: 0.7, gestation_days: 266, can_conceive: true, cycle_enabled: true };
+  const sources = { fertility: "default", fragility: "default", complications: "default", feeding: "default", tracking: "manual" };
+  for (const k of Object.keys(spec)) sources[k] = "default";
+  const view = { cycle_tracking_enabled: true, automatic_pregnancy_enabled: true, wait_for_latest_reply: false, budget: 3000, tendency_budget: 3000, default_spec: spec,
+    people: [{ who: "N2", name: "미나", spec, intensity: null, traits: { tracking: "off", pinned: ["tracking"] }, sources, excluded: true, state: { lines: [] }, facts: [] }] };
+  let hold = null;
+  const s = uiSim([["/body", () => OK(JSON.parse(JSON.stringify(view)))],
+    ["/body/person", () => hold ? new Promise((r) => { const go = hold; hold = null; go.push(() => r(OK({ status: "ok" }))); }) : OK({ status: "ok" })]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  const sel = (label) => uiAll(s.body).find((e) => e["aria-label"] === label);
+  // no intensity level is invented: the controls are not shown, a note is
+  assert.ok(uiText(s.body).includes("추적을 켜면 몸 변화 세기가 정해져요."), uiText(s.body));
+  assert.strictEqual(sel("생리통"), undefined);
+  assert.strictEqual(sel("회복 속도"), undefined);
+  sel("추적").value = "on"; await sel("추적").listeners.change();
+  await s.btn("설정 저장").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: "N2", spec,
+    traits: { fertility: "", fragility: "", complications: "", feeding: "", tracking: "on" }, changed: ["tracking"] }]);
+  assert.ok(!("intensity" in s.posts("/body/person")[0]), "no intensity sent");
+  // a reset in flight: the choice made meanwhile is not cleared by it
+  const waiting = []; hold = waiting;
+  const resetting = uiAll(s.body).find((e) => e["aria-label"] === "추적 초기화").listeners.click(); await tick();
+  assert.deepStrictEqual(s.posts("/body/person")[1], { chat_id: "A", who: "N2", spec, reset: ["tracking"] });
+  sel("추적").value = "auto"; await sel("추적").listeners.change();
+  waiting[0](); await resetting; await tick(10);
+  assert.strictEqual(sel("추적").value, "auto", "chosen while the reset was sent");
+  // negative: a choice made before the reset is cleared by it
+  await uiAll(s.body).find((e) => e["aria-label"] === "추적 초기화").listeners.click(); await tick(10);
+  assert.strictEqual(sel("추적").value, "off", "the reset clears the choice it was sent over");
   uiNoNull(s.body);
 });
 

@@ -47,6 +47,19 @@ type carryItem struct {
 	deleted  bool
 }
 
+// Retired basis markers use a separate target namespace so the retired item is
+// neither a candidate nor a source of text. Part holds only the subject key.
+const retiredBasisPrefix = "retired:"
+const retiredBasisKind = "retired_basis"
+const retiredSourceKind = "retired_source"
+
+func basisSubjectKey(m memory.Memory) string {
+	if m.About == "" && m.Slot == "" {
+		return ""
+	}
+	return originKey(memory.Memory{Kind: m.Kind, About: m.About, Slot: m.Slot})
+}
+
 func originKeyOn(tx *sql.Tx, m memory.Memory) (string, error) {
 	for _, p := range []*string{&m.About, &m.Owner} {
 		if !strings.HasPrefix(*p, "N") {
@@ -78,9 +91,9 @@ func revisionParent(tx *sql.Tx, job int64) (sql.NullInt64, error) {
 	return parent, err
 }
 
-// carryRevision keeps the original IDs and cognition timestamps of anchored
-// records. Later-turn references continue to point at those IDs, unchanged.
-func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
+// carryRevision moves surviving anchors into the remake with their original IDs.
+// Later-turn references are left as written.
+func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]carryItem, error) {
 	parent, e := revisionParent(tx, j.ID)
 	if e != nil {
 		return nil, e
@@ -109,7 +122,10 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 	if e != nil {
 		return nil, e
 	}
-	rows, e := tx.Query(`SELECT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,'') FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? AND
+	rows, e := tx.Query(`SELECT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,''),
+	 u.memory_id IS NULL AND m.hold='' AND m.kind='fact' AND EXISTS(
+	  SELECT 1 FROM awareness a WHERE a.job_id=m.job_id AND a.target=CONCAT('M',m.id) AND a.kind IN ('hide_from','unaware'))
+	 FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? AND
 	 (u.memory_id IS NOT NULL OR m.hold<>'' OR EXISTS(SELECT 1 FROM search_refs r WHERE r.job_id<>m.job_id AND (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%')))
 	 OR EXISTS(SELECT 1 FROM awareness a WHERE a.job_id<>m.job_id AND (a.target=CONCAT('M',m.id) OR a.target LIKE CONCAT('M',m.id,'.%') OR a.ref=CONCAT('M',m.id) OR a.ref LIKE CONCAT('M',m.id,'.%')))
 	 OR EXISTS(SELECT 1 FROM mentions x WHERE x.job_id<>m.job_id AND (x.target=CONCAT('M',m.id) OR x.target LIKE CONCAT('M',m.id,'.%')))
@@ -120,15 +136,16 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 	var ids []int64
 	included := map[int64]bool{}
 	duplicates := map[string]bool{}
-	add := func(id int64, raw string, preserve bool, key string) error {
+	retired := map[int64]string{}
+	add := func(id int64, raw string, preserve bool, key string, generatedSecret bool) error {
 		if included[id] {
 			return nil
 		}
-		included[id] = true
 		var m memory.Memory
 		if e := json.Unmarshal([]byte(raw), &m); e != nil {
 			return e
 		}
+		subject := basisSubjectKey(m)
 		if key == "" || key == originKey(m) {
 			if name, ok := names[m.About]; ok {
 				m.About = name
@@ -138,6 +155,13 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 			}
 			key = originKey(m)
 		}
+		// A later reference alone cannot bring an unmatched generated secret
+		// fact into the remake. User anchors and their evidence still carry.
+		if generatedSecret && originCounts[key] == 0 {
+			retired[id] = subject
+			return nil
+		}
+		included[id] = true
 		if _, ok := out[key]; ok {
 			duplicates[key] = true
 		}
@@ -147,14 +171,16 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 	for rows.Next() {
 		var id int64
 		var raw string
-		var edited bool
+		var edited, generatedSecret bool
 		var key string
-		if e = rows.Scan(&id, &raw, &edited, &key); e != nil {
+		if e = rows.Scan(&id, &raw, &edited, &key, &generatedSecret); e != nil {
 			break
 		}
-		ids = append(ids, id)
-		if e = add(id, raw, edited, key); e != nil {
+		if e = add(id, raw, edited, key, generatedSecret); e != nil {
 			break
+		}
+		if included[id] {
+			ids = append(ids, id)
 		}
 	}
 	if e == nil {
@@ -185,7 +211,7 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 				continue
 			}
 			ids = append(ids, id)
-			if e = add(id, raw, edited, key); e != nil {
+			if e = add(id, raw, edited, key, false); e != nil {
 				break
 			}
 		}
@@ -210,7 +236,7 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 		if e = rows.Scan(&id, &raw, &key); e != nil {
 			break
 		}
-		if e = add(id, raw, true, key); e != nil {
+		if e = add(id, raw, true, key, false); e != nil {
 			break
 		}
 		var m memory.Memory
@@ -242,6 +268,12 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 			delete(out, key)
 		}
 	}
+	refreshed := map[int64]bool{}
+	for key, item := range out {
+		if originCounts[key] == 1 && !item.preserve && !item.deleted {
+			refreshed[item.id] = true
+		}
+	}
 	for _, id := range ids {
 		if _, e = tx.Exec(`UPDATE memories SET origin_job=COALESCE(origin_job,job_id),job_id=? WHERE id=?`, j.ID, id); e != nil {
 			return nil, e
@@ -251,14 +283,94 @@ func carryRevision(tx *sql.Tx, j Job) (map[string]carryItem, error) {
 				return nil, e
 			}
 		}
-		if _, e = tx.Exec(`UPDATE awareness SET job_id=? WHERE job_id=? AND (target=? OR target LIKE ?)`, j.ID, parent.Int64, fmt.Sprintf("M%d", id), fmt.Sprintf("M%d.%%", id)); e != nil {
+		// Keep pre-disclosure unaware in history when a later job fully discloses
+		// the fact. Other replaced boundaries stay on the retired job.
+		ref := fmt.Sprintf("M%d", id)
+		update := `UPDATE awareness SET job_id=? WHERE job_id=?
+		 AND (target LIKE ? OR (target=? AND (kind NOT IN ('hide_from','unaware') OR NOT ?`
+		args := []any{j.ID, parent.Int64, ref + ".%", ref, refreshed[id]}
+		if refreshed[id] {
+			rows, err := tx.Query(`SELECT k.who,k.via,k.extent FROM awareness k JOIN gen_jobs g ON g.job_id=k.job_id
+			 WHERE k.session_key=? AND k.target=? AND k.kind='knows' AND k.job_id<>?
+			  AND g.turn_id>? AND g.state='done' AND g.source_key NOT LIKE 'remade:%'`,
+				j.Session, ref, parent.Int64, j.Turn)
+			if err != nil {
+				return nil, err
+			}
+			full := map[string]bool{}
+			for rows.Next() {
+				a := memory.KnownAwareness{Kind: "knows"}
+				if err = rows.Scan(&a.Who, &a.Via, &a.Extent); err != nil {
+					break
+				}
+				if IsFullKnowledge(a) && !full[a.Who] {
+					full[a.Who] = true
+					args = append(args, a.Who)
+				}
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			rows.Close()
+			if err != nil {
+				return nil, err
+			}
+			if len(full) > 0 {
+				// Match the exact stored who value used to build full.
+				update += ` OR (kind='unaware' AND BINARY who IN (?` + strings.Repeat(",?", len(full)-1) + `))`
+			}
+		}
+		if _, e = tx.Exec(update+`)))`, args...); e != nil {
 			return nil, e
 		}
+	}
+	if e = carryRetiredBases(tx, j, parent.Int64, retired, included); e != nil {
+		return nil, e
 	}
 	// Keep identity and scene endpoints used by the retained records. Their
 	// stable IDs also preserve references from later turns.
 	e = carryDependencies(tx, j, parent.Int64)
 	return out, e
+}
+
+// The new output has not been written at carry time. Preserve the coordinates
+// needed to check its active boundaries at read time, without moving old text.
+func carryRetiredBases(tx *sql.Tx, j Job, parent int64, retired map[int64]string, included map[int64]bool) error {
+	if _, err := tx.Exec(`INSERT INTO awareness (session_key,job_id,target,kind,who,part,ref,q)
+	 SELECT session_key,?,target,kind,who,part,ref,'' FROM awareness WHERE job_id=? AND kind IN (?,?)`,
+		j.ID, parent, retiredBasisKind, retiredSourceKind); err != nil {
+		return err
+	}
+	for id, subject := range retired {
+		if included[id] {
+			continue // the retained evidence closure already protects this basis
+		}
+		ref := fmt.Sprintf("M%d", id)
+		// A retired intermediate can still connect a later derivation to its
+		// evidence. Keep the outgoing coordinates on its logical turn only.
+		if _, err := tx.Exec(`INSERT INTO awareness (session_key,job_id,target,kind,who,part,ref,q)
+		 SELECT DISTINCT ?,?,?,?,'',r.field,r.ref,'' FROM search_refs r
+		 WHERE r.job_id=? AND r.item=? AND r.field IN ('basis','basis_from','about','was','at')
+		   AND r.ref REGEXP '^M[0-9]+([.].+)?$'
+		   AND EXISTS (SELECT 1 FROM search_refs x WHERE x.job_id<>r.job_id
+		    AND x.field IN ('basis','basis_from','about','was','at')
+		    AND (x.ref=r.item OR x.ref LIKE CONCAT(r.item,'.%')))`,
+			j.Session, j.ID, retiredBasisPrefix+ref, retiredSourceKind, parent, ref); err != nil {
+			return err
+		}
+		if subject == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO awareness (session_key,job_id,target,kind,who,part,q)
+		 SELECT DISTINCT a.session_key,?,?,?,a.who,?,'' FROM awareness a
+		 WHERE a.job_id=? AND a.target=? AND a.kind IN ('hide_from','unaware')
+	 AND EXISTS (SELECT 1 FROM search_refs r WHERE r.job_id<>a.job_id AND r.field IN ('basis','basis_from','about','was','at')
+		  AND (r.ref=a.target OR r.ref LIKE CONCAT(a.target,'.%')))`,
+			j.ID, retiredBasisPrefix+ref, retiredBasisKind, subject, parent, ref); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Bindings retain an opaque identity when the original quotation is discarded.

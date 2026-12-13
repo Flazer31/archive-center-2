@@ -70,7 +70,7 @@ func TestConfirmedTermKept(t *testing.T) {
 	recs[1].Result = &kept
 	p.Spec.GestationDays = 100
 	st, _, again := Assess(on, "seed", p, recs, day(150))
-	if pg := st.Pregnancy; pg == nil || pg.Stage != "observed" || pg.BirthDay != day(40+DefaultSpec().GestationDays) || len(again) != 0 {
+	if pg := st.Pregnancy; pg == nil || pg.Stage != "observed" || kept.TermDraw == nil || pg.BirthDay != day(40+termDays(DefaultSpec().GestationDays, *kept.TermDraw)) || len(again) != 0 {
 		t.Fatalf("a settings change moved the kept term: %+v %v", pg, again)
 	}
 }

@@ -94,8 +94,8 @@ func dateQueryWord(w string) bool {
 	return false
 }
 
-// documentWords adds each calendar token once, including dates stored on
-// the turn rather than in the memory's prose. Month-only dates keep their precision.
+// documentWords adds each calendar token once, including the turn's date
+// and relative times resolved against it at their original precision.
 func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.IndexEntry {
 	ws := memory.MemoryWords(m)
 	if !l.dates {
@@ -105,7 +105,25 @@ func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.Index
 	for _, w := range ws {
 		seen[w.Value] = true
 	}
-	for _, text := range append(dates, m.Time) {
+	addDateWord := func(w string) {
+		if !seen[w] {
+			ws = append(ws, memory.IndexEntry{Field: "date", Value: w})
+			seen[w] = true
+		}
+	}
+	turnDates := strings.Join(dates, "; ")
+	texts := []string{turnDates, m.Time}
+	if turnDay, ok := turnCalendar(turnDates); ok {
+		if d, ok := memory.RelativeDay(m.Time, turnDay); ok {
+			resolved := memory.DayText(d)
+			if len(resolved) == 4 && d.Year() >= 1000 {
+				addDateWord(resolved)
+			} else {
+				texts = append(texts, resolved)
+			}
+		}
+	}
+	for _, text := range texts {
 		for _, match := range lexCalendar.FindAllStringSubmatch(text, -1) {
 			y, _ := strconv.Atoi(match[1])
 			mo, _ := strconv.Atoi(match[2])
@@ -119,10 +137,7 @@ func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.Index
 			}
 			name := strings.ToLower(day.Month().String())
 			for _, w := range []string{match[1], match[1] + "-" + match[2], name, name[:3], strconv.Itoa(mo) + "월"} {
-				if !seen[w] {
-					ws = append(ws, memory.IndexEntry{Field: "date", Value: w})
-					seen[w] = true
-				}
+				addDateWord(w)
 			}
 		}
 	}

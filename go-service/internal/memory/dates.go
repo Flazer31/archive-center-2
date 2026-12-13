@@ -97,11 +97,21 @@ var (
 		"하루 전": -1, "이틀 전": -2, "사흘 전": -3, "나흘 전": -4,
 		"일주일 전": -7, "a week ago": -7, "a day ago": -1,
 	}
-	relativeCount = regexp.MustCompile(`^(\d{1,4})\s*(?:(일|주)\s*(전|후)|(days?|weeks?)\s+ago)$`)
-	relativeIn    = regexp.MustCompile(`^in\s+(\d{1,4})\s+(days?|weeks?)$`)
-	// The location preserves month precision through RelativeDay's time.Time
-	// result and DayText, without inventing a day in the delivered text.
+	relativeYearOffset = map[string]int{
+		"last year": -1, "a year ago": -1, "작년": -1, "지난해": -1, "지난 해": -1, "일년 전": -1, "일 년 전": -1,
+		"this year": 0, "올해": 0,
+		"next year": 1, "내년": 1, "내년도": 1,
+	}
+	relativeMonthOffset = map[string]int{
+		"last month": -1, "a month ago": -1, "지난달": -1, "지난 달": -1, "저번달": -1, "저번 달": -1, "한 달 전": -1,
+		"this month": 0, "이번 달": 0, "이번달": 0,
+		"next month": 1, "다음 달": 1, "다음달": 1,
+	}
+	relativeCount = regexp.MustCompile(`^(\d{1,4})\s*(?:(일|주|개월|달|년)\s*(전|후)|(days?|weeks?|months?|years?)\s+ago)$`)
+	relativeIn    = regexp.MustCompile(`^in\s+(\d{1,4})\s+(days?|weeks?|months?|years?)$`)
+	// The locations preserve precision through RelativeDay and DayText.
 	relativeMonth    = time.FixedZone("relative-month", 0)
+	relativeYear     = time.FixedZone("relative-year", 0)
 	previousWeekdays = map[string]time.Weekday{
 		"last monday": time.Monday, "지난 월요일": time.Monday,
 		"last tuesday": time.Tuesday, "지난 화요일": time.Tuesday,
@@ -113,10 +123,8 @@ var (
 	}
 )
 
-// RelativeDay reads a record's time that is only a plain relative day
-// ("yesterday", "어제", "3일 전", "last Friday") against its turn's day.
-// A previous weekday is strictly 1..7 days earlier. "last month"/"지난달"
-// returns the previous calendar month with month precision for DayText.
+// RelativeDay reads a plain relative time against its turn's day, preserving
+// day, month, or year precision. A previous weekday is strictly 1..7 days earlier.
 // Ambiguous times ("last week", "며칠 전", "recently") give false.
 func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	if base.IsZero() {
@@ -124,8 +132,11 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	}
 	v := strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), ".!,")))
 	v = strings.Join(strings.Fields(v), " ")
-	if v == "last month" || v == "지난달" {
-		return time.Date(base.Year(), base.Month()-1, 1, 0, 0, 0, 0, relativeMonth), true
+	if n, ok := relativeYearOffset[v]; ok {
+		return time.Date(base.Year()+n, time.January, 1, 0, 0, 0, 0, relativeYear), true
+	}
+	if n, ok := relativeMonthOffset[v]; ok {
+		return time.Date(base.Year(), base.Month()+time.Month(n), 1, 0, 0, 0, 0, relativeMonth), true
 	}
 	if weekday, ok := previousWeekdays[v]; ok {
 		days := (int(base.Weekday()-weekday) + 7) % 7
@@ -137,20 +148,30 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	if d, ok := relativeFixed[v]; ok {
 		return base.AddDate(0, 0, d), true
 	}
-	n, unit, sign := 0, "", -1
+	digits, unit, sign := "", "", -1
 	if m := relativeCount.FindStringSubmatch(v); m != nil {
-		n, _ = strconv.Atoi(m[1])
-		unit = m[2] + m[4]
+		digits, unit = m[1], m[2]+m[4]
 		if m[3] == "후" {
 			sign = 1
 		}
 	} else if m := relativeIn.FindStringSubmatch(v); m != nil {
-		n, _ = strconv.Atoi(m[1])
-		unit, sign = m[2], 1
+		digits, unit, sign = m[1], m[2], 1
 	} else {
 		return time.Time{}, false
 	}
-	if unit == "주" || strings.HasPrefix(unit, "week") {
+	n, _ := strconv.Atoi(digits)
+	switch unit {
+	case "년", "year", "years":
+		if n < 1 || n > 100 || len(digits) > 3 {
+			return time.Time{}, false
+		}
+		return time.Date(base.Year()+sign*n, time.January, 1, 0, 0, 0, 0, relativeYear), true
+	case "개월", "달", "month", "months":
+		if n < 1 || n > 120 || len(digits) > 3 {
+			return time.Time{}, false
+		}
+		return time.Date(base.Year(), base.Month()+time.Month(sign*n), 1, 0, 0, 0, 0, relativeMonth), true
+	case "주", "week", "weeks":
 		n *= 7
 	}
 	if n == 0 || n > maxRelativeDays {
@@ -159,9 +180,12 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	return base.AddDate(0, 0, sign*n), true
 }
 
-// DayText writes year/mm/dd, or year/mm for a month-only relative date.
+// DayText writes only the available calendar precision.
 func DayText(t time.Time) string {
-	if t.Location() == relativeMonth {
+	switch t.Location() {
+	case relativeYear:
+		return fmt.Sprintf("%d", t.Year())
+	case relativeMonth:
 		return fmt.Sprintf("%d/%02d", t.Year(), int(t.Month()))
 	}
 	return fmt.Sprintf("%d/%02d/%02d", t.Year(), int(t.Month()), t.Day())

@@ -79,6 +79,84 @@ func yesNo(b bool) string {
 	return "no"
 }
 
+func weeksAgo(w int) string {
+	if w == 1 {
+		return "1 week ago"
+	}
+	return fmt.Sprintf("%d weeks ago", w)
+}
+
+// recoveryLine is the recovery fact; after a birth it tells the week since
+// the birth only where the birth is as open as the line: a private birth
+// is never told on a public recovery line, nor a twin of it born the day
+// before (1.8 ①).
+func recoveryLine(st State, who string) string {
+	line := fmt.Sprintf("- body %s [story fact, %s]: recovering", who, visibility(st.RecoveryVisibility))
+	ep := st.Recovering
+	w, ok := PostpartumWeek(ep, st.Now)
+	if !ok {
+		return line
+	}
+	// the deliveries ended that day, and every birth of them (twins, also
+	// born across midnight) as open as the line
+	ofs := map[int]bool{}
+	for _, b := range st.Births {
+		if b.Day == ep.Ended {
+			ofs[b.of] = true
+		}
+	}
+	if len(ofs) == 0 {
+		return line
+	}
+	for _, b := range st.Births {
+		if ofs[b.of] && visibility(b.Visibility) != "public" && visibility(st.RecoveryVisibility) == "public" {
+			return line
+		}
+	}
+	return line + fmt.Sprintf("; postpartum week %d", w)
+}
+
+// constitutionLabels name the constitution fields a story observation may
+// give, in the order the line tells them.
+var constitutionLabels = [][2]string{{"fertility", "fertility"}, {"fragility", "frailty"}, {"cramps", "period cramps"},
+	{"premenstrual", "premenstrual symptoms"}, {"nausea", "pregnancy nausea"}, {"pregnancy_discomfort", "pregnancy discomfort"},
+	{"recovery_speed", "recovery"}}
+
+// constitutionLine tells the recurring body traits the story itself stated
+// of the person (1.8 ④⑦), as read (st.Read: a field whose source is the
+// story, so no pin holds over it); never a drawn, default or manual value,
+// never "usual", nothing for a child not tracked. "" when there is none.
+func constitutionLine(st State, who string) string {
+	rd := st.Read
+	if rd == nil || st.Excluded {
+		return ""
+	}
+	var parts []string
+	for _, f := range constitutionLabels {
+		if !strings.HasPrefix(rd.Sources[f[0]], "story") {
+			continue
+		}
+		v := TraitValue(rd.Traits, f[0])
+		if levels, ok := intensityKinds[f[0]]; ok {
+			v = ""
+			if rd.Intensity != nil {
+				for lv, n := range levels {
+					if n == *rd.Intensity.field(f[0]) {
+						v = lv
+					}
+				}
+			}
+		}
+		if v != "" && v != "usual" {
+			parts = append(parts, f[1]+" "+v)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("- body %s [story fact, private]: constitution: %s", who, strings.Join(parts, "; "))
+}
+
 // Lines writes each person's body as delivered lines, in the order given,
 // up to Budget chars: a story fact keeps its visibility; a calculated cycle
 // and the pregnancy model are private and known to no one (AC1).
@@ -111,13 +189,27 @@ func Lines(states []State, name func(string) string) []string {
 				switch {
 				case p.Stage == "modeled_birth_completed":
 					line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s; modeled term reached %s (no birth observed, modeled, not known to anyone)", who, visibility(p.Visibility), p.Since.Text(), p.BirthDay.Text())
-				case p.BirthDay.Known():
-					line += fmt.Sprintf("; modeled term ends %s (modeled, not known to anyone)", p.BirthDay.Text())
+				default:
+					if p.BirthDay.Known() {
+						line += fmt.Sprintf("; modeled term ends %s (modeled, not known to anyone)", p.BirthDay.Text())
+					}
+					// the time: a modeled start's week, tagged as the model's;
+					// else the weeks since the confirmation, a story fact
+					if w, ok := GestWeek(*p, st.Now); ok {
+						line += fmt.Sprintf("; gestational week %d, %s trimester (modeled, not known to anyone)", w, Trimester(w))
+					} else if !p.startModeled && p.Since.Same(st.Now) && st.Now.N >= p.Since.N {
+						if w := (st.Now.N - p.Since.N) / 7; w > 0 {
+							line += "; confirmed " + weeksAgo(w)
+						}
+					}
 				}
 			} else {
 				line = fmt.Sprintf("- body %s [modeled, private, not known to anyone]: %s since %s, modeled birth %s", who,
 					map[string]string{"modeled_implanted_pregnancy": "pregnancy", "modeled_birth_completed": "modeled term reached (no birth observed)"}[p.Stage],
 					p.Since.Text(), p.BirthDay.Text())
+				if w, ok := GestWeek(*p, st.Now); ok && p.Stage != "modeled_birth_completed" {
+					line += fmt.Sprintf(", gestational week %d, %s trimester", w, Trimester(w))
+				}
 			}
 			switch {
 			case p.ModeledParent && p.Paternity == "modeled_link":
@@ -146,7 +238,7 @@ func Lines(states []State, name func(string) string) []string {
 				return out
 			}
 		}
-		if st.Recovery && !add(fmt.Sprintf("- body %s [story fact, %s]: recovering", who, visibility(st.RecoveryVisibility))) {
+		if st.Recovery && !add(recoveryLine(st, who)) {
 			return out
 		}
 		// the children she bore, the latest first (1.1: the mother and
@@ -162,6 +254,9 @@ func Lines(states []State, name func(string) string) []string {
 			if !add(line) {
 				return out
 			}
+		}
+		if line := constitutionLine(st, who); line != "" && !add(line) {
+			return out
 		}
 		if c := st.Cycle; c != nil && c.Status == "estimated" {
 			ref := "model start"
@@ -181,6 +276,11 @@ func Lines(states []State, name func(string) string) []string {
 				// one drawn cycle: its days, so the main model can place a
 				// scene a day or two on
 				line += fmt.Sprintf("; fertile window %s, ovulation %s", dayRange(st.Now.Axis, c.Fertile), Day{st.Now.Axis, c.Fertile.Max}.Text())
+				// its phase, as the tendencies read it (1.8 ②)
+				d := c.CycleDay.Min
+				start := st.Now.N - d + 1
+				phase, _ := phaseOf(c.PeriodDays, c.NextPeriod.Min-start, c.Ovulation.Min-start+1, d)
+				line += "; phase " + phase
 			}
 			if !add(line) {
 				return out

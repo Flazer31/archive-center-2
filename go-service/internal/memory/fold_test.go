@@ -133,11 +133,7 @@ func TestFoldStateReplacesSameAspect(t *testing.T) {
 	}
 }
 
-// 1.4: two aspects of one answer naming an earlier whole
-// state replace it whole, so it is not left current as changed in part; a
-// second state of the same subject and aspect in one answer replaces the
-// first.
-func TestStateAspectsReplaceWholeAndEachOther(t *testing.T) {
+func TestStateAspectsReplaceEarlierWholeState(t *testing.T) {
 	k := Known{Memories: []KnownMemory{
 		{ID: "M1", Turn: 1, Memory: Memory{Kind: "fact", Mode: "상태", Slot: StateSlot, About: "N1", Body: "가람은 복도에 있고 튜닉을 입었다."}},
 	}}
@@ -145,8 +141,8 @@ func TestStateAspectsReplaceWholeAndEachOther(t *testing.T) {
 	 {"id":"m2","kind":"fact","mode":"상태","slot":"지금/차림·소지","about":"N1","body":"가람은 잠옷을 입었다."},
 	 {"id":"m3","kind":"fact","mode":"상태","slot":"지금/위치","about":"N1","body":"가람은 침대에 누웠다."}]}`)
 	got, _ := Fold(out, k)
-	if w := got.Memories[2].Was; !hasRef(w, "m1") {
-		t.Fatalf("the second place state of one answer names %v, want the first (m1) too", w)
+	if w := got.Memories[2].Was; len(w) != 1 || w[0] != "M1" {
+		t.Fatalf("the second place state names %v, want only the prior turn's state", w)
 	}
 	k.Memories = append(k.Memories,
 		KnownMemory{ID: "M2", Turn: 2, Memory: got.Memories[0]},
@@ -158,6 +154,33 @@ func TestStateAspectsReplaceWholeAndEachOther(t *testing.T) {
 	for _, m := range CurrentFacts(k) {
 		if m.ID == "M1" {
 			t.Fatal("the earlier whole state is still a current fact")
+		}
+	}
+}
+
+func TestFoldSameTurnBodyStates(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		k := Known{Memories: []KnownMemory{
+			{ID: "M1", Turn: 4, Memory: Memory{Kind: "fact", Mode: "상태", Slot: "지금/몸", About: "N1", Body: "어깨에 깊은 칼자국이 있다."}},
+		}}
+		out, notes := Parse(`{"memories":[
+			{"id":"m1","kind":"fact","slot":"지금/몸","about":"N1","body":"회임 일곱 달째이며 배가 불러 있다"},
+			{"id":"m2","kind":"fact","slot":"지금/몸","about":"N1","body":"어깨의 칼자국 딱지가 떨어져 거의 아물었다"}]}`)
+		if len(notes) != 0 {
+			t.Fatal(notes)
+		}
+		if explicit {
+			out.Memories[1].Was = Refs{"m1"}
+		}
+		folded, _ := Fold(out, k)
+		if got := hasRef(folded.Memories[1].Was, "m1"); got != explicit {
+			t.Fatalf("explicit=%t, got was %v", explicit, folded.Memories[1].Was)
+		}
+		for _, m := range folded.Memories {
+			k.Memories = append(k.Memories, KnownMemory{ID: m.ID, Turn: 5, Memory: m})
+		}
+		if sup := Superseded(k); !sup["M1"] || sup["m1"] != explicit || sup["m2"] {
+			t.Fatalf("explicit=%t, superseded %v", explicit, sup)
 		}
 	}
 }

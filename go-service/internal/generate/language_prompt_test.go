@@ -123,10 +123,17 @@ func TestLanguageReminderAfterThisTurn(t *testing.T) {
 	}
 }
 
-func TestNoLanguageReminderForOneLanguage(t *testing.T) {
+func TestNoLanguageReminderForKoreanChat(t *testing.T) {
 	m, _ := langTurn(t, &langStore{}, langKoUser, langKoReply, 0)
 	if strings.Contains(m.prompts[0], "LANGUAGE:") {
 		t.Fatalf("KO-KO request carries a reminder:\n%s", m.prompts[0])
+	}
+}
+
+func TestLanguageReminderForNonKoreanChat(t *testing.T) {
+	m, _ := langTurn(t, &langStore{}, "I tell Lena to wait at the gate.", langEnReply, 0)
+	if rem := reminderOf(m.prompts[0]); !strings.HasPrefix(rem, "LANGUAGE: The REPLY lines are not Korean.") {
+		t.Fatalf("EN-EN reminder %q", rem)
 	}
 }
 

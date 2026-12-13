@@ -21,7 +21,12 @@ func implanted(exposure, ovulation, implantation, birth int) *Exposure {
 func TestConfirmedPregnancyTermElapses(t *testing.T) {
 	p := Person{Who: "N1", Spec: DefaultSpec()}
 	recs := []Record{{ID: 1, Kind: "period_start", Day: day(0)}, {ID: 2, Kind: "pregnancy_confirmed", Day: day(40), Paternity: "confirmed", Candidates: []string{"N2"}}}
-	birth := 40 + p.Spec.GestationDays
+	// 1.8 ⑧: the term's day is drawn (37w0d–42w6d) and kept with it
+	_, _, kept := Assess(on, "seed", p, recs, day(41))
+	if kept[2].TermDraw == nil {
+		t.Fatalf("no term draw kept: %+v", kept[2])
+	}
+	birth := 40 + termDays(p.Spec.GestationDays, *kept[2].TermDraw)
 	st, _, _ := Assess(on, "seed", p, recs, day(birth-1))
 	if st.Pregnancy == nil || st.Pregnancy.Stage != "observed" || st.Pregnancy.BirthDay != day(birth) || st.Cycle != nil {
 		t.Fatalf("before the term: %+v", st.Pregnancy)

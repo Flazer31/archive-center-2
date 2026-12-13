@@ -108,9 +108,6 @@ func (s *status) traceHandler() http.HandlerFunc {
 			return
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		if limit <= 0 {
-			limit = 1
-		}
 		w.Header().Set("Content-Type", "application/json")
 		if rawID := r.URL.Query().Get("delivery_id"); rawID != "" {
 			id, err := strconv.ParseInt(rawID, 10, 64)
@@ -140,7 +137,20 @@ func (s *status) traceHandler() http.HandlerFunc {
 			json.NewEncoder(w).Encode(map[string]any{"chat": chat, "delivery": page})
 			return
 		}
-		if r.URL.Query().Get("view") == "index" {
+		view := r.URL.Query().Get("view")
+		if view == "changes" {
+			changes, err := s.db.DeliveryTraceChanges("chat:"+chat, limit)
+			if err != nil {
+				storeFailed(w, http.StatusInternalServerError, err)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"chat": chat, "changes": changes})
+			return
+		}
+		if limit <= 0 {
+			limit = 1
+		}
+		if view == "index" {
 			index, err := s.db.DeliveryTraceIndex("chat:"+chat, limit)
 			if err != nil {
 				storeFailed(w, http.StatusInternalServerError, err)

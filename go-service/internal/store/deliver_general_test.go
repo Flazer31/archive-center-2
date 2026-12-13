@@ -233,7 +233,7 @@ func TestSimilaritiesWithSumMatchesSeparateReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.contrastAgainst(req, sum, count, ids)
+	got, err := db.contrastAgainst(req, sum, count, ids, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

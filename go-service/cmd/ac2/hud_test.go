@@ -138,6 +138,9 @@ func TestHUDConcurrentChats(t *testing.T) {
 	}))
 	defer func() { releaseModel(); model.Close() }()
 	h := hudFixture(t, model.URL, 0)
+	// Auto serializes the loopback fixture. This test exercises the HUD
+	// while two provider requests are allowed to run concurrently.
+	h.st.mods.apply(store.ModelSettings{RequestConcurrency: provider.ConcurrencyParallel}, false)
 	for i, chat := range []string{"HUD-A", "HUD-B"} {
 		body := []string{"alpha evidence", "beta evidence"}[i]
 		u, a := memRow(0, "user", "u1", "", body), memRow(1, "char", "a1", "g1", body)

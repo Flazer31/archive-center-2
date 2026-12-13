@@ -16,6 +16,8 @@ type Known struct {
 	Awareness []KnownAwareness
 	Links     []KnownLink
 	Scenes    []KnownScene // in story order: by turn, then as stored
+
+	BodyBoundaries []KnownBodyBoundary `json:"-"`
 }
 
 type KnownName struct {
@@ -50,6 +52,13 @@ type KnownAwareness struct {
 	Target, Kind string
 	Turn         int
 	Knows
+}
+
+// KnownBodyBoundary carries the audience of a stored pregnancy confirmation.
+type KnownBodyBoundary struct {
+	Job       int64
+	Who       string
+	Awareness []KnownAwareness
 }
 
 type KnownLink struct {

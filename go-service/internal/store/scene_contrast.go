@@ -11,51 +11,29 @@ import (
 	"archivecenter2/goservice/internal/memory"
 )
 
-// sceneContrast centers unit query/document vectors on the pre-request corpus.
+// sceneContrast centers each score on the other unit vectors in the corpus.
 // Two streamed passes avoid retaining a dimension-sized vector per memory.
 // Missing vectors have no score and keep the baseline delivery decision.
 func (d *DB) sceneContrast(k memory.Known, req DeliveryRequest) (map[string]float64, error) {
-	out := map[string]float64{}
-	dim := len(req.Query)
-	var norm float64
-	for _, v := range req.Query {
-		norm += float64(v) * float64(v)
+	q := unitContrastQuery(req.Query)
+	if len(q) == 0 || len(k.Memories) <= 1 {
+		return map[string]float64{}, nil
 	}
-	if norm == 0 || len(k.Memories) <= 1 {
-		return out, nil
-	}
-	norm = math.Sqrt(norm)
-	mean := make([]float64, dim)
+	sum := make([]float64, len(q))
 	ids := make([]string, len(k.Memories))
 	for i, m := range k.Memories {
 		ids[i] = m.ID
 	}
-	visit := func(use func(string, []float64)) error { return d.unitVectors(req.Model, dim, ids, use) }
 	count := 0
-	if err := visit(func(_ string, v []float64) {
+	if err := d.unitVectors(req.Model, len(q), ids, func(_ string, v []float64) {
 		count++
-		for i := range mean {
-			mean[i] += v[i]
+		for i := range sum {
+			sum[i] += v[i]
 		}
 	}); err != nil {
 		return nil, err
 	}
-	if count <= 1 {
-		return out, nil
-	}
-	q := make([]float64, dim)
-	for i := range q {
-		mean[i] /= float64(count)
-		q[i] = float64(req.Query[i])/norm - mean[i]
-	}
-	err := visit(func(id string, v []float64) {
-		var score float64
-		for i := range v {
-			score += (v[i] - mean[i]) * q[i]
-		}
-		out[id] = score
-	})
-	return out, err
+	return d.leaveOneOutContrast(req.Model, q, sum, count, ids, nil)
 }
 
 // unitVectors streams the stored vectors of ids as unit vectors, in pages
@@ -112,30 +90,42 @@ func (d *DB) unitVectors(model string, dim int, ids []string, use func(string, [
 	return nil
 }
 
-// contrastAgainst scores ids as sceneContrast does, against the center of a
-// population whose unit vectors sum to sum (count of them), so a population
-// already read once (1.2: the general order's records, read with their
-// similarity) is not read twice more.
-func (d *DB) contrastAgainst(req DeliveryRequest, sum []float64, count int, ids []string) (map[string]float64, error) {
-	out := map[string]float64{}
-	dim := len(req.Query)
+// contrastAgainst reuses the general delivery reads. An entering record
+// outside that population uses its mean directly.
+func (d *DB) contrastAgainst(req DeliveryRequest, sum []float64, count int, ids []string, outside func(string) bool) (map[string]float64, error) {
+	return d.leaveOneOutContrast(req.Model, unitContrastQuery(req.Query), sum, count, ids, outside)
+}
+
+func unitContrastQuery(query []float32) []float64 {
 	var norm float64
-	for _, v := range req.Query {
+	for _, v := range query {
 		norm += float64(v) * float64(v)
 	}
-	if norm == 0 || count <= 1 || len(sum) != dim {
-		return out, nil
+	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+		return nil
 	}
 	norm = math.Sqrt(norm)
-	mean, q := make([]float64, dim), make([]float64, dim)
+	q := make([]float64, len(query))
 	for i := range q {
-		mean[i] = sum[i] / float64(count)
-		q[i] = float64(req.Query[i])/norm - mean[i]
+		q[i] = float64(query[i]) / norm
 	}
-	err := d.unitVectors(req.Model, dim, ids, func(id string, v []float64) {
+	return q
+}
+
+func (d *DB) leaveOneOutContrast(model string, q, sum []float64, count int, ids []string, outside func(string) bool) (map[string]float64, error) {
+	out := map[string]float64{}
+	if len(q) == 0 || count <= 1 || len(sum) != len(q) {
+		return out, nil
+	}
+	err := d.unitVectors(model, len(q), ids, func(id string, v []float64) {
+		denominator, ownWeight := float64(count-1), 1.0
+		if outside != nil && outside(id) {
+			denominator, ownWeight = float64(count), 0
+		}
 		var score float64
 		for i := range v {
-			score += (v[i] - mean[i]) * q[i]
+			mean := (sum[i] - ownWeight*v[i]) / denominator
+			score += (v[i] - mean) * (q[i] - mean)
 		}
 		out[id] = score
 	})

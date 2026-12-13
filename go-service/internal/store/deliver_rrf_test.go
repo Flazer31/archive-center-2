@@ -169,6 +169,74 @@ func TestRRFCalendarDateTokens(t *testing.T) {
 	}
 }
 
+func TestRRFRelativeCalendarDateTokens(t *testing.T) {
+	const turn = "clock = 12:00; date = 2023/05/31"
+	k := memory.Known{}
+	for i, spec := range [][2]string{{"event", "last week"}, {"fact", "next month"}, {"view", "last year"}, {"event", "tomorrow"}} {
+		id := fmt.Sprintf("M%d", i+1)
+		k.Memories = append(k.Memories, memory.KnownMemory{ID: id, Turn: 1, Job: 1, Date: turn, Memory: memory.Memory{
+			ID: id, Kind: spec[0], Time: spec[1], Body: "A parcel arrived",
+		}})
+	}
+	for _, tc := range []struct {
+		query string
+		first string
+	}{
+		{"June", "M2"}, {"jun", "M2"}, {"6월", "M2"},
+	} {
+		got, _, _ := rrfNear(t, rrfCase{k: k, input: tc.query,
+			selected: map[string]bool{"M1": true, "M2": true, "M3": true, "M4": true},
+			sims:     map[string]float64{"M1": 0.5, "M2": 0.5, "M3": 0.5, "M4": 0.5}})
+		if len(got) != 4 || got[0] != tc.first {
+			t.Errorf("%q: order %v, want %s first", tc.query, got, tc.first)
+		}
+	}
+
+	l := newLexicon(k, "2022 June", "")
+	year := newLexicon(k, "2022", "")
+	if got := year.bm25(&k.Memories[2].Memory, turn); got <= 0 {
+		t.Error("last year did not match the year query")
+	}
+	if got := year.bm25(&k.Memories[0].Memory, turn); got != 0 {
+		t.Errorf("ambiguous time matched the year query: %v", got)
+	}
+	for i, want := range [][]string{
+		{"2023", "2023-05", "may", "5월"},
+		{"2023", "2023-05", "may", "5월", "2023-06", "june", "jun", "6월"},
+		{"2023", "2023-05", "may", "5월", "2022"},
+		{"2023", "2023-05", "may", "5월", "2023-06", "june", "jun", "6월"},
+	} {
+		var got []string
+		for _, word := range l.documentWords(k.Memories[i].Memory, turn) {
+			if word.Field == "date" {
+				got = append(got, word.Value)
+			}
+		}
+		slices.Sort(want)
+		slices.Sort(got)
+		if !slices.Equal(want, got) {
+			t.Errorf("%s date tokens %v, want %v", k.Memories[i].ID, got, want)
+		}
+	}
+	for w, want := range map[string]int{"2022": 1, "2023": 4, "2023-06": 2, "june": 2, "january": 0} {
+		if got := l.df[w]; got != want {
+			t.Errorf("frequency of %q = %d, want %d", w, got, want)
+		}
+	}
+	m := k.Memories[1].Memory
+	plain := newLexicon(k, "parcel", "")
+	if got := plain.documentWords(m, turn); !reflect.DeepEqual(got, memory.MemoryWords(m)) {
+		t.Errorf("non-date query changed the document words: %v", got)
+	}
+	for _, dates := range [][]string{nil, {"day 1"}, {"2023/05/31", "2023/04/30"}} {
+		for _, word := range l.documentWords(m, dates...) {
+			if word.Field == "date" && word.Value == "june" {
+				t.Errorf("resolved next month without a valid turn day: %v", dates)
+			}
+		}
+	}
+}
+
 // The base order's rank 1 with no shared word stays ahead of its rank 60
 // that shares the only word (equal weights put 1/120+1/61 over 1/61); a
 // word still breaks a near tie (rank 2 with the word passes rank 1 without).

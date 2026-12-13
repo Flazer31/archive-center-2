@@ -44,15 +44,22 @@ var bodyTables = []string{
 
 // bodyKinds are the event kinds stored; any other is noted and skipped.
 var bodyKinds = map[string]bool{"period_start": true, "pregnancy_confirmed": true, "pregnancy_ended": true,
-	"recovery_started": true, "recovery_ended": true, "conception_exposure": true, "emergency_contraception": true, "child_named": true, "paternity_learned": true, "profile": true}
+	"recovery_started": true, "recovery_ended": true, "conception_exposure": true, "emergency_contraception": true, "child_named": true, "paternity_learned": true, "profile": true,
+	"constitution": true, "body_load": true}
 
 // sexWords are the words a profile's sex is read as (the model may answer
 // in the story's language).
 var sexWords = map[string]string{"female": "female", "f": "female", "woman": "female", "girl": "female", "여성": "female", "여자": "female", "여": "female", "암컷": "female", "女": "female", "女性": "female",
 	"male": "male", "m": "male", "man": "male", "boy": "male", "남성": "male", "남자": "male", "남": "male", "수컷": "male", "男": "male", "男性": "male", "other": "other"}
 
+// stageWords are the words a profile's stage is read as (1.8 ⑤: child |
+// adult; any other word is no stage).
+var stageWords = map[string]string{"child": "child", "kid": "child", "infant": "child", "baby": "child", "newborn": "child", "toddler": "child",
+	"아이": "child", "아동": "child", "어린이": "child", "유아": "child", "아기": "child", "신생아": "child", "子供": "child", "子ども": "child", "幼児": "child", "赤ちゃん": "child",
+	"adult": "adult", "grown": "adult", "성인": "adult", "어른": "adult", "大人": "adult", "成人": "adult"}
+
 // bodyProfile is a person's latest recorded profile.
-type bodyProfile struct{ sex, species string }
+type bodyProfile struct{ sex, species, stage string }
 
 // over is p updated by a later profile: each value the later one gives
 // holds (AC1: the last non-empty value)
@@ -63,11 +70,20 @@ func (p bodyProfile) over(later bodyProfile) bodyProfile {
 	if later.species != "" {
 		p.species = later.species
 	}
+	if later.stage != "" {
+		p.stage = later.stage
+	}
 	return p
 }
 
 func (p bodyProfile) text() string {
-	return strings.Trim(p.sex+", "+p.species, ", ")
+	t := p.sex
+	for _, v := range []string{p.species, p.stage} {
+		if v != "" {
+			t += ", " + v
+		}
+	}
+	return strings.Trim(t, ", ")
 }
 
 // profileNow reports a profile of the story now: not a flashback, a plan or
@@ -77,13 +93,14 @@ func profileNow(e memory.BodyEvent) bool {
 	return strings.TrimSpace(e.Scope) == "" && strings.TrimSpace(e.When) == ""
 }
 
-// readProfile is a stored profile's sex (normalized) and species.
+// readProfile is a stored profile's sex (normalized), species and stage
+// (child | adult, else none).
 func readProfile(e memory.BodyEvent) bodyProfile {
 	sex := strings.ToLower(strings.TrimSpace(e.Sex))
 	if w, ok := sexWords[sex]; ok {
 		sex = w
 	}
-	return bodyProfile{sex, strings.TrimSpace(e.Species)}
+	return bodyProfile{sex, strings.TrimSpace(e.Species), stageWords[strings.ToLower(strings.TrimSpace(e.Stage))]}
 }
 
 // profileRow is a profile recorded under a name.
@@ -252,7 +269,23 @@ func saveBodyEvents(tx *sql.Tx, j Job, events []memory.BodyEvent, r *resolver) (
 		}
 		if e.Kind == "profile" {
 			p := readProfile(e)
-			e.Sex, e.Species = p.sex, p.species
+			e.Sex, e.Species, e.Stage = p.sex, p.species, p.stage
+		}
+		// a constitution or a body load the model does not read is noted,
+		// never stored (the body package's tables, 1.8 ④⑧)
+		switch e.Kind {
+		case "constitution":
+			e.Trait, e.Level = strings.ToLower(strings.TrimSpace(e.Trait)), strings.ToLower(strings.TrimSpace(e.Level))
+			if !body.ValidConstitution(e.Trait, e.Level) {
+				notes = append(notes, "body event skipped: constitution "+e.Trait+" "+e.Level+" who "+e.Who)
+				continue
+			}
+		case "body_load":
+			e.Load = strings.ToLower(strings.TrimSpace(e.Load))
+			if !body.ValidLoad(e.Load) {
+				notes = append(notes, "body event skipped: body_load "+e.Load+" who "+e.Who)
+				continue
+			}
 		}
 		e.Partners = r.list(e.Partners)
 		if c := strings.TrimSpace(e.Child); c != "" {
@@ -282,6 +315,8 @@ type bodyPerson struct {
 	Spec      body.Spec       `json:"spec"`
 	Ref       body.Day        `json:"ref"`
 	Intensity *body.Intensity `json:"intensity,omitempty"`
+	// Traits are the manual settings (1.8); absent in a row kept before
+	Traits *body.Traits `json:"traits,omitempty"`
 }
 
 // bodySeed is the chat's model seed, made once (AC1: a random seed per
@@ -306,6 +341,10 @@ func (d *DB) bodySeed(chatKey string) (string, error) {
 	return seed, err
 }
 
+// BodySeed is the chat's model seed (made once when none is kept), for the
+// draw the screen's reset and edits are read against (1.8 ⑫).
+func (d *DB) BodySeed(chatKey string) (string, error) { return d.bodySeed(chatKey) }
+
 // BodyPerson reads a person's settings (the defaults when none are kept).
 func (d *DB) BodyPerson(chatKey, who string) (body.Person, error) {
 	p := body.Person{Who: who, Spec: body.DefaultSpec()}
@@ -322,6 +361,9 @@ func (d *DB) BodyPerson(chatKey, who string) (body.Person, error) {
 		return p, err
 	}
 	p.Spec, p.Ref, p.Intensity = v.Spec, v.Ref, v.Intensity
+	if v.Traits != nil {
+		p.Traits = *v.Traits
+	}
 	return p, nil
 }
 
@@ -405,12 +447,21 @@ func (d *DB) BodySettings(chatKey, who string) (body.Person, error) {
 	return p, err
 }
 
+// TraitsGiven reports traits given rather than omitted: a value, or the pins
+// given (an empty non-nil list clears the last pin, 1.8).
+func TraitsGiven(t body.Traits) bool {
+	return !t.IsZero() || t.Pinned != nil
+}
+
 // SetBodyPerson keeps a person's settings; the model start chosen before
-// is kept unless ref is given.
+// is kept unless ref is given, the intensity unless one is given, and the
+// traits unless given (TraitsGiven; 1.8: a trait is reset by giving "auto"
+// or another value, a pin by giving the pins without it, the last pin by
+// giving no pins).
 func (d *DB) SetBodyPerson(chatKey string, p body.Person) error {
-	if !p.Ref.Known() || p.Intensity == nil {
-		// the model start chosen and the intensity drawn are kept, ones kept
-		// under a merged name too
+	if !p.Ref.Known() || p.Intensity == nil || !TraitsGiven(p.Traits) {
+		// the model start chosen, the intensity drawn and the traits set are
+		// kept, ones kept under a merged name too
 		old, err := d.BodySettings(chatKey, p.Who)
 		if err != nil {
 			return err
@@ -421,8 +472,16 @@ func (d *DB) SetBodyPerson(chatKey string, p body.Person) error {
 		if p.Intensity == nil {
 			p.Intensity = old.Intensity
 		}
+		if !TraitsGiven(p.Traits) {
+			p.Traits = old.Traits
+		}
 	}
-	b, _ := json.Marshal(bodyPerson{Spec: p.Spec, Ref: p.Ref, Intensity: p.Intensity})
+	v := bodyPerson{Spec: p.Spec, Ref: p.Ref, Intensity: p.Intensity}
+	if !p.Traits.IsZero() {
+		t := p.Traits
+		v.Traits = &t
+	}
+	b, _ := json.Marshal(v)
 	_, err := d.sql.Exec(`INSERT INTO body_settings (session_key, who, spec) VALUES (?,?,?) ON DUPLICATE KEY UPDATE spec=VALUES(spec)`, chatKey, p.Who, string(b))
 	return err
 }
@@ -435,6 +494,19 @@ func (d *DB) SetBodyPerson(chatKey string, p body.Person) error {
 // keeps that day. A model start chosen and pregnancy results
 // computed here are kept, so later reads give the same story.
 func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State, error) {
+	return d.bodyStates(chatKey, scope, false)
+}
+
+// BodyScreenStates are BodyStates for the body screen (1.8 S6 #1): a person
+// not tracked as a child with no fact of her own, and a child born in the
+// story with no row of her own, are listed too (excluded, her settings
+// read, nothing drawn or kept), so the screen can turn her tracking on or
+// back. Delivery reads BodyStates, which leaves them out.
+func (d *DB) BodyScreenStates(chatKey string, scope []memory.ScopedTurn) ([]body.State, error) {
+	return d.bodyStates(chatKey, scope, true)
+}
+
+func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExcluded bool) ([]body.State, error) {
 	on, err := d.BodyTracking()
 	if err != nil || !on.Any() {
 		return nil, err
@@ -491,6 +563,10 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		who     string
 		job     int64
 		profile *bodyProfile // a profile: no body event, the person's sex and species
+		// side: a constitution or a body load (1.8 ④⑧), no body event: read
+		// into the person's observations only, never a fact, never tracking
+		side               bool
+		trait, level, load string
 	}
 	var rows []row
 	// story order: the turns' order in the read scope (job ids are not:
@@ -548,7 +624,7 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 					}
 				}
 			}
-			x := row{rec: rec, who: e.Who, job: job}
+			x := row{rec: rec, who: e.Who, job: job, side: e.Kind == "constitution" || e.Kind == "body_load", trait: e.Trait, level: e.Level, load: e.Load}
 			if e.Kind == "profile" {
 				if !profileNow(e) {
 					return nil // a planned, hypothetical or later profile is not the body now
@@ -587,13 +663,14 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		return nil, err
 	}
 	// a fact recorded here goes where its day falls among the turns' facts
-	// (after the last one on or before it; at the end when not comparable)
+	// (after the last one on or before it; at the end when not comparable);
+	// a constitution, a body load or a profile is no fact and places none
 	recorded := append([]row(nil), rows[turnRows:]...)
 	rows = rows[:turnRows]
 	for _, u := range recorded {
 		at := len(rows)
 		for i, r := range rows {
-			if r.rec.Day.Same(u.rec.Day) && r.rec.Day.N > u.rec.Day.N {
+			if !r.side && r.profile == nil && r.rec.Day.Same(u.rec.Day) && r.rec.Day.N > u.rec.Day.N {
 				at = i
 				break
 			}
@@ -679,7 +756,7 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 			var order, wait []row
 			for _, k := range at {
 				switch r := rows[k].rec; {
-				case rows[k].profile != nil:
+				case rows[k].profile != nil || rows[k].side:
 					order = append(order, rows[k]) // no body event: passed over
 				case r.Kind == "child_named" || r.Kind == "paternity_learned":
 					wait = append(wait, rows[k])
@@ -705,7 +782,28 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 	var order []string
 	byWho := map[string][]body.Record{}
 	tracked := map[string]bool{}
+	// the story's constitution and body load observations of each person
+	// (1.8 ④⑧): of the story now and reached, the latest level of a trait
+	// in story order; read only, never a fact, never tracking her
+	obs := map[string]map[string]string{}
+	obsTurn := map[string]map[string]int{} // the turn of each (the screen's source, 1.8 ⑫)
+	loads := map[string][]body.Load{}
 	for _, r := range rows {
+		if r.side {
+			if strings.TrimSpace(r.rec.Scope) != "" || (r.rec.Day.Known() && r.rec.Day.Same(now) && r.rec.Day.N > now.N) {
+				continue
+			}
+			switch {
+			case r.rec.Kind == "constitution" && body.ValidConstitution(r.trait, r.level):
+				if obs[r.who] == nil {
+					obs[r.who], obsTurn[r.who] = map[string]string{}, map[string]int{}
+				}
+				obs[r.who][r.trait], obsTurn[r.who][r.trait] = r.level, turnOf(r.job)
+			case r.rec.Kind == "body_load" && body.ValidLoad(r.load):
+				loads[r.who] = append(loads[r.who], body.Load{Day: r.rec.Day, Kind: r.load})
+			}
+			continue
+		}
 		if _, ok := byWho[r.who]; !ok {
 			order = append(order, r.who)
 			byWho[r.who] = nil
@@ -716,7 +814,17 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		tracked[r.who] = true
 		byWho[r.who] = append(byWho[r.who], r.rec)
 	}
-	var out []body.State
+	// two phases (1.8 ⑤): every candidate is first read on her observed
+	// facts only (no cycle, no pregnancy model, nothing drawn or kept); only
+	// then, with the children known, are the people tracked modeled and
+	// kept: a child is never modeled and her model start, intensity and
+	// results are never written
+	type assessed struct {
+		who, owner string
+		p          body.Person // as kept: the intensity not drawn yet
+		st         body.State  // her observed facts only
+	}
+	var cands []assessed
 	for _, who := range order {
 		if !tracked[who] && profile[who].sex != "female" {
 			continue
@@ -727,27 +835,82 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 		if err != nil {
 			return nil, err
 		}
+		facts := p
+		facts.Ref, facts.Intensity = body.Day{}, nil
+		st, _, _ := assessBody(body.Toggles{}, seed, facts, byWho[who], now)
+		cands = append(cands, assessed{who, owner, p, st})
+	}
+	// the children born in the story now (current scope, reached, named
+	// later included; names joined), dated or not (D2: no age unblocks them)
+	born := map[string]bool{}
+	for _, c := range cands {
+		for _, b := range c.st.Births {
+			if b.Child != "" {
+				born[b.Child] = true
+			}
+		}
+	}
+	if includeExcluded {
+		// the screen: a child born with no row of her own is listed too
+		listed := map[string]bool{}
+		for _, c := range cands {
+			listed[c.who] = true
+		}
+		var kids []string
+		for who := range born {
+			if !listed[who] {
+				kids = append(kids, who)
+			}
+		}
+		sort.Strings(kids)
+		for _, who := range kids {
+			p, owner, err := d.bodyPersonAs(chatKey, who, merged)
+			if err != nil {
+				return nil, err
+			}
+			facts := p
+			facts.Ref, facts.Intensity = body.Day{}, nil
+			st, _, _ := assessBody(body.Toggles{}, seed, facts, nil, now)
+			cands = append(cands, assessed{who, owner, p, st})
+		}
+	}
+	var out []body.State
+	for _, c := range cands {
+		who, owner, p := c.who, c.owner, c.p
+		if childNow(p.Traits.Tracking, profile[who].stage, born[who], byWho[who], now) {
+			if !tracked[who] && !includeExcluded {
+				continue // no fact of her own: no state at all (delivery)
+			}
+			// her observed facts only (the first phase's read): no cycle, no
+			// pregnancy model, no tendency; a model start kept before (1.7) is
+			// left as kept and not read (A4), nothing is drawn or kept
+			st := c.st
+			st.Tendency, st.Excluded = nil, true
+			st.Owner, st.Species, st.Joined = owner, profile[who].species, joinedOf(merged, who)
+			st.Pending = pending
+			readP := p
+			readP.Observed = obs[who]
+			r := body.Read(seed, owner, readP, obsTurn[who])
+			st.Read = &r
+			out = append(out, st)
+			continue
+		}
 		// a person's intensity is drawn once from the chat's seed
 		// (random) and kept with the settings that own it
 		drawn := p.Intensity == nil || p.Intensity.Recovery == 0
-		if drawn {
-			in := body.DrawIntensity(seed, owner)
-			if p.Intensity != nil {
-				// kept before the recovery speed (1.1.0-test.6): only it is drawn
-				kept := *p.Intensity
-				kept.Recovery = in.Recovery
-				in = kept
-			}
-			p.Intensity = &in
-		}
-		st, ref, frozen := body.Assess(on, seed, p, byWho[who], now)
-		st.Owner, st.Species = owner, profile[who].species
-		for id, k := range merged {
-			if k == who && id != who {
-				st.Joined = append(st.Joined, id)
-			}
-		}
-		sort.Strings(st.Joined)
+		p = withIntensity(p, seed, owner)
+		// read with the story's observations (1.8 D4: a pin, else the
+		// story, else the draw of the owner's settings); the settings kept
+		// are p, never written with what the story observed
+		readP := p
+		readP.Observed, readP.Loads = obs[who], loads[who]
+		// the screen shows what is read and delivered (1.8 ⑫ T12)
+		reading := body.Read(seed, owner, readP, obsTurn[who])
+		eff := body.EffectiveIntensity(seed, owner, readP)
+		readP.Intensity = &eff
+		st, ref, frozen := assessBody(on, seed, readP, byWho[who], now)
+		st.Owner, st.Species, st.Joined = owner, profile[who].species, joinedOf(merged, who)
+		st.Read = &reading
 		if ref.Known() || drawn {
 			kept := p
 			kept.Who = owner
@@ -766,7 +929,7 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 			// a result kept once is kept; one kept without a draw by a rule
 			// that no longer holds (body.Redrawn) is replaced by what it is
 			// read as now
-			if _, err := d.sql.Exec(`UPDATE body_events SET result=? WHERE id=? AND (result IS NULL OR JSON_VALUE(result,'$.reason') IN ('modeled_pregnancy_ongoing','exposure_context_not_modeled','contraception_context_not_modeled'))`, string(b), id); err != nil {
+			if _, err := d.sql.Exec(`UPDATE body_events SET result=? WHERE id=? AND (result IS NULL OR JSON_VALUE(result,'$.reason') IN (`+redrawnIn+`))`, string(b), id); err != nil {
 				return nil, err
 			}
 		}
@@ -776,12 +939,85 @@ func (d *DB) BodyStates(chatKey string, scope []memory.ScopedTurn) ([]body.State
 	return out, nil
 }
 
+// redrawnIn is body.Redrawn as an SQL list of quoted reasons, sorted: a
+// result kept with one of them is replaced by what it is read as now (1.8
+// adds infertility_trait_or_observed and postpartum_cycle_paused). The
+// reasons are the package's own constants, never user text.
+var redrawnIn = func() string {
+	var rs []string
+	for r := range body.Redrawn {
+		rs = append(rs, "'"+r+"'")
+	}
+	slices.Sort(rs)
+	return strings.Join(rs, ",")
+}()
+
+// assessBody is body.Assess, the one BodyStates reads with (a test records
+// which people are modeled).
+var assessBody = body.Assess
+
+// withIntensity is p with its intensity drawn from the chat's seed when none
+// is kept (or one kept before the recovery speed: only it is drawn,
+// 1.1.0-test.6); nothing is kept here.
+func withIntensity(p body.Person, seed, owner string) body.Person {
+	if p.Intensity != nil && p.Intensity.Recovery != 0 {
+		return p
+	}
+	in := body.DrawIntensity(seed, owner)
+	if p.Intensity != nil {
+		kept := *p.Intensity
+		kept.Recovery = in.Recovery
+		in = kept
+	}
+	p.Intensity = &in
+	return p
+}
+
+// joinedOf are the other names read as who, sorted.
+func joinedOf(merged map[string]string, who string) []string {
+	var out []string
+	for id, k := range merged {
+		if k == who && id != who {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// childNow reports a person not tracked as a child (1.8 ⑤): the screen's
+// tracking decides when set (off: never tracked; on: always); else a
+// profile's stage child excludes her whatever she shows (A2), adult tracks
+// her; else a child born in the story is excluded until her own period
+// start or pregnancy confirmation of the story now is reached. No number
+// of days unblocks her (D2).
+func childNow(tracking, stage string, born bool, recs []body.Record, now body.Day) bool {
+	switch {
+	case tracking == "off":
+		return true
+	case tracking == "on":
+		return false
+	case stage == "child":
+		return true
+	case stage == "adult" || !born:
+		return false
+	}
+	for _, r := range recs {
+		if (r.Kind == "period_start" || r.Kind == "pregnancy_confirmed") && r.Scope == "" && (!r.Day.Same(now) || r.Day.N <= now.N) {
+			return false
+		}
+	}
+	return true
+}
+
 // eventAwareness is who a body event shows knowing, not knowing or to be
 // kept from the pregnancy itself, dated on the event's turn (1.7).
 func eventAwareness(e memory.BodyEvent, turn int) []body.Aware {
 	var out []body.Aware
 	for _, k := range e.Knows {
-		out = append(out, body.Aware{Kind: "knows", Who: strings.TrimSpace(k.Who), Turn: turn})
+		if IsFullKnowledge(memory.KnownAwareness{Kind: "knows", Knows: k}) {
+			out = append(out, body.Aware{Kind: "knows", Who: strings.TrimSpace(k.Who), Turn: turn})
+		}
 	}
 	for _, w := range e.Unaware {
 		out = append(out, body.Aware{Kind: "unaware", Who: strings.TrimSpace(w), Turn: turn})
@@ -917,13 +1153,16 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(
 		a body.Aware
 	}
 	var all []found
-	q := `SELECT job_id, target, kind, who FROM awareness WHERE kind IN ('knows','unaware','hide_from') AND job_id IN ` + in +
+	q := `SELECT job_id, target, kind, who, via, extent FROM awareness WHERE kind IN ('knows','unaware','hide_from') AND job_id IN ` + in +
 		` AND target IN (` + strings.Join(marks, ",") + `) ORDER BY id`
 	if err := d.each(q, append(append([]any(nil), args...), targets...), func(r *sql.Rows) error {
 		var job int64
-		var target, kind, who string
-		if err := r.Scan(&job, &target, &kind, &who); err != nil {
+		var target, kind, who, via, extent string
+		if err := r.Scan(&job, &target, &kind, &who, &via, &extent); err != nil {
 			return err
+		}
+		if kind == "knows" && !IsFullKnowledge(memory.KnownAwareness{Kind: kind, Knows: memory.Knows{Via: via, Extent: extent}}) {
+			return nil
 		}
 		for _, k := range owner[target] {
 			all = append(all, found{k, body.Aware{Kind: kind, Who: strings.TrimSpace(who), Turn: turnOf(job)}})

@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.7.0
+//@display-name Archive Center 2 1.8.0
 //@api 3.0
-//@version 1.7.0
+//@version 1.8.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.7.0";
+  const PLUGIN_VERSION = "1.8.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -1240,7 +1240,7 @@
     for (const i of [mem, sec]) i.addEventListener("input", () => status.clear());
     body.append(
       el("div", { class: "ac2-help" }, "두 예산은 따로 계산되는 상한입니다. 비밀 기억은 비밀 예산으로만 들어갑니다."),
-      el("div", { class: "ac2-help" }, "추천: 기억 예산은 기본 2,000자로 시작하세요. 긴 채팅에서 옛 기억이 자주 빠진다고 느낄 때만 3,000자까지 올려 보세요. 그보다 크게 잡으면 필요 없는 기억이 더 많이 들어가요."),
+      el("div", { class: "ac2-help" }, "추천: 기억 예산은 기본 3,000자로 시작하세요. 짧은 채팅이거나 토큰을 아끼고 싶으면 2,000자로 줄여 쓸 수 있고, 너무 크게 잡으면 필요 없는 기억이 더 많이 들어가요."),
       el("div", { class: "ac2-grid" },
         el("div", { class: "ac2-box" }, el("label", { class: "ac2-label", for: "ac2-mem" }, "기억 예산 (글자)"), mem),
         el("div", { class: "ac2-box" }, el("label", { class: "ac2-label", for: "ac2-sec" }, "비밀 예산 (글자)"), sec)),
@@ -2751,6 +2751,15 @@
   const BODY_LEVEL = ["없음", "가벼움", "보통", "심함"];
   const BODY_SPEED = [["1", "빠름"], ["2", "보통"], ["3", "느림"]]; // recovery after a pregnancy ends
   const BODY_OUTCOME = { birth: "출산", loss: "유산" };
+  // a person's traits (1.8 ⑫): "" is the default, the story's or the usual
+  const BODY_TRAITS = [["fertility", "가임력", [["", "기본(보통)"], ["usual", "보통"], ["subfertile", "저가임"], ["infertile", "불임"]]],
+    ["fragility", "체질 취약도", [["", "기본(없음)"], ["none", "없음"], ["mild", "약함"], ["marked", "뚜렷함"]]],
+    ["complications", "합병증(조산) 모델", [["", "끔(기본)"], ["off", "끔"], ["on", "켬"]]],
+    ["feeding", "수유 방식", [["", "모름(기본)"], ["unknown", "모름"], ["breastfeeding", "모유"], ["formula", "분유"]]],
+    ["tracking", "추적", [["", "자동(기본)"], ["auto", "자동"], ["on", "항상 추적"], ["off", "추적 안 함"]]]];
+  // where Go read a setting's value from: manual | story T<n> | drawn | default
+  const BODY_SOURCE = { manual: "직접 설정", drawn: "추첨", default: "기본" };
+  const bodySource = (s) => BODY_SOURCE[s] || s.replace(/^story/, "이야기");
   // settings typed on the body screen and not saved yet, kept across
   // redraws: chat|person|field -> value
   const bodyDrafts = new Map();
@@ -2825,21 +2834,48 @@
         const speed = el("select", { "aria-label": "회복 속도" }, ...BODY_SPEED.map(([v, t]) => el("option", { value: v }, t)));
         speed.value = bodyDrafts.has(speedKey) ? bodyDrafts.get(speedKey) : String((p.intensity && p.intensity.recovery_speed) || 2);
         speed.addEventListener("change", () => bodyDrafts.set(speedKey, speed.value));
+        const shown = p.traits || {}, src = p.sources || {};
+        const traitSels = BODY_TRAITS.map(([k, label, opts]) => {
+          const sel = el("select", { "aria-label": label }, ...opts.map(([v, t]) => el("option", { value: v }, t)));
+          const dk = draftKey("traits." + k);
+          sel.value = bodyDrafts.has(dk) ? bodyDrafts.get(dk) : shown[k] || "";
+          sel.addEventListener("change", () => bodyDrafts.set(dk, sel.value));
+          return sel;
+        });
+        // a field with where Go read it from, and a reset where it was set here (1.8 ⑫)
+        const reset = (k) => write(slot, async () => {
+          const keys = [k, "intensity." + k, "traits." + k].map(draftKey), before = keys.map((d) => bodyDrafts.get(d));
+          const r = await bridge("/body/person", { method: "POST", body: JSON.stringify({ chat_id: chatId, who: p.who, spec: p.spec, reset: [k] }) });
+          // a value typed while the reset was sent stays as typed
+          if (r.ok) keys.forEach((d, i) => { if (bodyDrafts.get(d) === before[i]) bodyDrafts.delete(d); });
+          return r;
+        }, "되돌렸어요.");
+        const resetBtn = (k, label) => src[k] === "manual" ? el("button", { type: "button", class: "ac2-sbtn", "aria-label": label + " 초기화", on: { click: () => reset(k) } }, "초기화") : null;
+        const field = (k, label, control) => el("label", { class: "ac2-field" }, el("span", { class: "ac2-help" }, label + (src[k] ? " · " + bodySource(src[k]) : "")), control, resetBtn(k, label));
         const saveSpec = () => {
           const spec = { can_conceive: conceive.checked, cycle_enabled: cycleOn.checked };
-          const intensity = {};
+          const intensity = {}, traits = {};
           const chosen = levels.map((sel) => sel.value);
           BODY_INTENSITY.forEach(([k], i) => { intensity[k] = Number(chosen[i]); });
           const chosenSpeed = speed.value;
           intensity.recovery_speed = Number(chosenSpeed);
           const sent = BODY_SPEC.map((_, i) => inputs[i].value);
           BODY_SPEC.forEach(([k], i) => { spec[k] = Number(sent[i]); });
+          const picked = traitSels.map((sel) => sel.value);
+          BODY_TRAITS.forEach(([k], i) => { traits[k] = picked[i]; });
+          // only the fields edited here are pinned in Go; the others stay as read
+          // a child not tracked has no intensity: none is sent or invented (S6 #3)
+          const was = { ...p.spec, ...p.intensity };
+          if (!was.recovery_speed) was.recovery_speed = 2;
+          const changed = [...Object.keys(spec), ...(p.intensity ? Object.keys(intensity) : [])].filter((k) => (k in spec ? spec[k] : intensity[k]) !== was[k])
+            .concat(BODY_TRAITS.map(([k]) => k).filter((k) => traits[k] !== (shown[k] || "")));
           write(slot, async () => {
-            const r = await bridge("/body/person", { method: "POST", body: JSON.stringify({ chat_id: chatId, who: p.who, spec, intensity }) });
+            const r = await bridge("/body/person", { method: "POST", body: JSON.stringify({ chat_id: chatId, who: p.who, spec, ...(p.intensity ? { intensity } : {}), traits, changed }) });
             // a value typed after these were sent stays as typed
             if (r.ok) BODY_SPEC.forEach(([k], i) => { if (bodyDrafts.get(draftKey(k)) === sent[i]) bodyDrafts.delete(draftKey(k)); });
             if (r.ok) BODY_INTENSITY.forEach(([k], i) => { if (bodyDrafts.get(draftKey("intensity." + k)) === chosen[i]) bodyDrafts.delete(draftKey("intensity." + k)); });
             if (r.ok && bodyDrafts.get(speedKey) === chosenSpeed) bodyDrafts.delete(speedKey);
+            if (r.ok) BODY_TRAITS.forEach(([k], i) => { if (bodyDrafts.get(draftKey("traits." + k)) === picked[i]) bodyDrafts.delete(draftKey("traits." + k)); });
             return r;
           }, "설정을 저장했어요.");
         };
@@ -2852,11 +2888,13 @@
           ...(p.state.lines.length ? p.state.lines.filter((l) => !l.startsWith("[")).map((l) => el("div", { class: "ac2-meta" }, l.replace(/^- body [^\[]*/, ""))) : [el("div", { class: "ac2-help" }, "계산할 수 있는 상태가 아직 없어요(작중 날짜를 모르거나 꺼져 있음).")]),
           el("details", { class: "ac2-ver" }, el("summary", {}, "기록된 일 " + p.facts.length + "개"), facts),
           el("details", { class: "ac2-ver" }, el("summary", {}, "사실 직접 기록"), el("div", { class: "ac2-acts" }, kind, day, sbtn("기록", record))),
-          el("details", { class: "ac2-ver" }, el("summary", {}, "설정"), el("div", { class: "ac2-grid" }, ...BODY_SPEC.map(([, label], i) => el("label", { class: "ac2-field" }, el("span", { class: "ac2-help" }, label), inputs[i]))),
-            el("div", { class: "ac2-help" }, "몸 변화의 세기(처음에 무작위로 정해져요)"),
-            el("div", { class: "ac2-grid" }, ...BODY_INTENSITY.map(([, label], i) => el("label", { class: "ac2-field" }, el("span", { class: "ac2-help" }, label), levels[i])),
-              el("label", { class: "ac2-field" }, el("span", { class: "ac2-help" }, "회복 속도(임신이 끝난 뒤)"), speed)),
-            el("div", { class: "ac2-acts" }, el("label", {}, conceive, " 임신 가능"), el("label", {}, cycleOn, " 주기 사용"), sbtn("설정 저장", saveSpec))),
+          el("details", { class: "ac2-ver" }, el("summary", {}, "설정"), el("div", { class: "ac2-grid" }, ...BODY_SPEC.map(([k, label], i) => field(k, label, inputs[i]))),
+            el("div", { class: "ac2-help" }, "몸 변화의 세기(처음에 무작위로 정해지고, 이야기에 나오면 그 값을 따라요)"),
+            p.intensity ? el("div", { class: "ac2-grid" }, ...BODY_INTENSITY.map(([k, label], i) => field(k, label, levels[i])), field("recovery_speed", "회복 속도(임신이 끝난 뒤)", speed))
+              : el("div", { class: "ac2-help" }, "추적을 켜면 몸 변화 세기가 정해져요."),
+            el("div", { class: "ac2-help" }, "체질과 추적(기본이면 이야기에 나온 값이나 보통 값을 따라요)"),
+            el("div", { class: "ac2-grid" }, ...BODY_TRAITS.map(([k, label], i) => field(k, label, traitSels[i]))),
+            el("div", { class: "ac2-acts" }, el("label", {}, conceive, " 임신 가능"), resetBtn("can_conceive", "임신 가능"), el("label", {}, cycleOn, " 주기 사용"), resetBtn("cycle_enabled", "주기 사용"), sbtn("설정 저장", saveSpec))),
           slot));
       }
     };

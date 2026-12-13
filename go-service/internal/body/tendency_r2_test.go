@@ -32,14 +32,15 @@ func TestPhaseBoundaries(t *testing.T) {
 	}
 }
 
-// Pregnancy time boundaries in weeks since the start (days/7+1): very early
-// to week 4, early to 12, mid to 27, late from 28 (as designed).
+// Pregnancy time boundaries in days since the start: very early to day 27,
+// early to 83, mid to 181, late from 182 (gestational week 28, the 3rd
+// trimester; 1.8 D1, was 189).
 func TestPregnancyTimeBoundaries(t *testing.T) {
 	p := Person{Who: "N1", Spec: DefaultSpec(), Intensity: &Intensity{2, 2, 2, 2, 2}}
 	recs := []Record{{ID: 1, Kind: "period_start", Day: day(0)}, {ID: 2, Kind: "pregnancy_confirmed", Day: day(10)}}
-	for days, want := range map[int]string{27: "very early", 28: "early", 83: "early", 84: "mid", 188: "mid", 189: "late"} {
+	for days, want := range map[int]string{27: "very early", 28: "early", 83: "early", 84: "mid", 181: "mid", 182: "late"} {
 		st, _, _ := Assess(on, "seed", p, recs, day(10+days))
-		if st.Tendency == nil || !strings.HasPrefix(st.Tendency.Phase, want+" pregnancy (") {
+		if st.Tendency == nil || st.Tendency.Phase != want+" pregnancy" {
 			t.Fatalf("%d days: %+v, want %s", days, st.Tendency, want)
 		}
 	}

@@ -7,28 +7,17 @@ import (
 	"archivecenter2/goservice/internal/memory"
 )
 
-// Audit 2026-11-10: a completing fact delivered with its secret event keeps
-// the event's protection when scene contrast then removes the event and
-// keeps the fact.
-func TestContrastRemovedEventKeepsCompletingFactProtection(t *testing.T) {
+// Scene contrast keeps the secret event and its completing fact protected.
+func TestContrastKeepsSecretEventAndCompletingFactProtected(t *testing.T) {
 	mems := []memory.Memory{
 		// M1: the secret event of the open scene, against the scene
 		{Kind: "event", Scene: "S1", Body: "몰래 장부를 옮겼다", Awareness: memory.Awareness{HideFrom: memory.Who{"N1"}}},
-		// M2: a fact recorded at it that Select does not find (another
-		// scene, about no name in the turn): a completion candidate
-		{Kind: "fact", Scene: "S2", About: "N2", Mode: "상태", At: "M1", Body: "장부는 창고 밑에 있다"},
+		// M2: a completion whose subject is the protected event itself.
+		{Kind: "fact", Scene: "S2", About: "M1", Mode: "상태", At: "M1", Body: "장부는 창고 밑에 있다"},
 	}
 	f := &contrastFixture{memories: mems, vectors: map[int64][]float32{1: {0, 1}, 2: {1, 0}}}
 	db := fixtureDB(t, f)
 	req := syntheticRequest()
-	lineOf := func(d Delivery, id string) string {
-		for i, x := range d.IDs {
-			if x == id {
-				return d.Lines[i]
-			}
-		}
-		return ""
-	}
 	baseReq := req
 	baseReq.Query = nil
 	base, err := db.Deliver(syntheticScope(), baseReq)
@@ -43,31 +32,42 @@ func TestContrastRemovedEventKeepsCompletingFactProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	removed := false
+	completed := false
 	for _, tr := range got.Trace {
-		removed = removed || (tr.ID == "M1" && tr.Result == "contrast_removed")
+		if tr.ID == "M1" && tr.Result == "contrast_removed" {
+			t.Fatalf("contrast removed the secret event: %+v", got)
+		}
+		completed = completed || tr.ID == "M2" && tr.Parent == "M1" && tr.Result == "taken"
 	}
-	if !removed || has(got.IDs, "M1") || !has(got.IDs, "M2") {
-		t.Fatalf("contrast did not remove the event and keep its fact: %+v", got)
+	if !completed {
+		t.Fatalf("M2 did not complete M1: %+v", got.Trace)
 	}
-	line := lineOf(got, "M2")
-	if !strings.Contains(line, "hide from: 대상") {
-		t.Fatalf("the fact shown without its event lost the event's protection: %q", line)
+	for _, id := range []string{"M1", "M2"} {
+		if !got.SecretIDs[id] || !strings.Contains(completionLineOf(got, id), "hide from: 대상") {
+			t.Fatalf("%s lost its protection: %+v", id, got)
+		}
 	}
-	if !got.SecretIDs["M2"] || got.SecretChars == 0 || got.Chars != 0 {
-		t.Fatalf("the fact is not in the secret lane: secret %v chars %d/%d", got.SecretIDs, got.Chars, got.SecretChars)
+	for _, m := range mems {
+		if strings.Contains(got.PDFBlock, m.Body) || !strings.Contains(got.RetainedBlock, m.Body) {
+			t.Fatalf("lanes: general %q secret %q", got.PDFBlock, got.RetainedBlock)
+		}
 	}
-	if strings.Contains(got.PDFBlock, "장부는 창고") || !strings.Contains(got.RetainedBlock, "장부는 창고") {
-		t.Fatalf("lanes: general %q secret %q", got.PDFBlock, got.RetainedBlock)
+}
+
+func completionLineOf(d Delivery, id string) string {
+	for i, x := range d.IDs {
+		if x == id {
+			return d.Lines[i]
+		}
 	}
+	return ""
 }
 
 // Audit 2026-11-10 (source trace only before 1.1): the text of a record
 // recorded at a secret event keeps the event's protection wherever it is
 // shown away from the event's line: quoted as a pinned view's basis, and on
-// its own line when it is pinned; also when the event is muted, and along a
-// record recorded at such a record. Scene contrast removes the event. A
-// record at an event that is no secret stays in the general lane.
+// its own line, and along a record recorded at such a record. The secret
+// event is muted. A record at an open event stays in the general lane.
 func TestSecretEventFactKeepsProtectionWhenPinnedOrQuoted(t *testing.T) {
 	secretText := "장부는 창고 밑에 있다"
 	deliver := func(mems []memory.Memory, vectors map[int64][]float32, holds map[int64]string) Delivery {
@@ -79,22 +79,14 @@ func TestSecretEventFactKeepsProtectionWhenPinnedOrQuoted(t *testing.T) {
 		}
 		return got
 	}
-	lineOf := func(d Delivery, id string) string {
-		for i, x := range d.IDs {
-			if x == id {
-				return d.Lines[i]
-			}
-		}
-		return ""
-	}
 	check := func(name string, mems []memory.Memory, vectors map[int64][]float32, holds map[int64]string, shown string) {
 		t.Helper()
 		got := deliver(mems, vectors, holds)
 		if has(got.IDs, "M1") || !has(got.IDs, shown) {
 			t.Fatalf("%s: want the event left out and %s delivered: %+v", name, shown, got)
 		}
-		if !got.SecretIDs[shown] || !strings.Contains(lineOf(got, shown), "hide from: 대상") {
-			t.Fatalf("%s: %s, which shows the secret event's record, lacks its protection: secret %v line %q", name, shown, got.SecretIDs, lineOf(got, shown))
+		if line := completionLineOf(got, shown); !got.SecretIDs[shown] || !strings.Contains(line, "hide from: 대상") {
+			t.Fatalf("%s: %s, which shows the secret event's record, lacks its protection: secret %v line %q", name, shown, got.SecretIDs, line)
 		}
 		if strings.Contains(got.PDFBlock, secretText) || !strings.Contains(got.RetainedBlock, secretText) {
 			t.Fatalf("%s: lanes: general %q secret %q", name, got.PDFBlock, got.RetainedBlock)
@@ -106,14 +98,16 @@ func TestSecretEventFactKeepsProtectionWhenPinnedOrQuoted(t *testing.T) {
 	two := map[int64][]float32{1: {0, 1}, 2: {1, 0}}
 	three := map[int64][]float32{1: {0, 1}, 2: {1, 0}, 3: {1, 0}}
 	// a pinned view of another scene quotes the fact
-	check("pinned view", []memory.Memory{event, fact, view}, three, map[int64]string{3: HoldPin}, "M3")
+	check("pinned view", []memory.Memory{event, fact, view}, three, map[int64]string{1: HoldMute, 3: HoldPin}, "M3")
 	// the fact itself is pinned
-	check("pinned fact", []memory.Memory{event, fact}, two, map[int64]string{2: HoldPin}, "M2")
-	// the event is muted (never delivered): its protection still goes
-	check("muted event", []memory.Memory{event, fact}, two, map[int64]string{1: HoldMute, 2: HoldPin}, "M2")
+	check("pinned fact", []memory.Memory{event, fact}, two, map[int64]string{1: HoldMute, 2: HoldPin}, "M2")
+	// a fact selected on its own inherits the same protection
+	selectedFact := fact
+	selectedFact.About = "N1"
+	check("selected fact", []memory.Memory{event, selectedFact}, two, map[int64]string{1: HoldMute}, "M2")
 	// a record recorded at the fact, pinned: the protection goes along
 	deeper := memory.Memory{Kind: "fact", Scene: "S3", About: "N3", Mode: "상태", At: "M2", Body: "창고 열쇠는 " + secretText}
-	check("record at the fact", []memory.Memory{event, fact, deeper}, map[int64][]float32{1: {0, 1}, 2: {0, 1}, 3: {1, 0}}, map[int64]string{3: HoldPin}, "M3")
+	check("record at the fact", []memory.Memory{event, fact, deeper}, map[int64][]float32{1: {0, 1}, 2: {0, 1}, 3: {1, 0}}, map[int64]string{1: HoldMute, 3: HoldPin}, "M3")
 	// an event that is no secret: the pinned fact stays in the general lane
 	open := event
 	open.Awareness = memory.Awareness{}

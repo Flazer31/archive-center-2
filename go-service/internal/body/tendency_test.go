@@ -84,8 +84,9 @@ func TestPregnancyTendencies(t *testing.T) {
 	for now, want := range map[int]string{50: "very early pregnancy", 100: "early pregnancy", 160: "mid pregnancy", 260: "late pregnancy"} {
 		st, _, _ := Assess(on, "seed", p, recs, day(now))
 		// a confirmation without a modeled conception counts from the
-		// confirmation and says so
-		if st.Tendency == nil || !strings.HasPrefix(st.Tendency.Phase, want+" (modeled from the confirmation ") || st.Tendency.CauseUnknown {
+		// confirmation; the phase gives its name only, no calculated time
+		// (1.8: the time is on the fact line, tagged)
+		if st.Tendency == nil || st.Tendency.Phase != want || st.Tendency.CauseUnknown {
 			t.Fatalf("Day %d: %+v, want %s", now, st.Tendency, want)
 		}
 	}
@@ -99,7 +100,7 @@ func TestPregnancyTendencies(t *testing.T) {
 	st, _, _ = Assess(on, "seed", p, recs, day(60))
 	l := TendencyLines([]State{st}, func(id string) string { return id })
 	if st.Tendency == nil || !st.Tendency.CauseUnknown || len(l) != 2 || !strings.Contains(l[1], "no one knows it is a pregnancy") ||
-		!strings.Contains(st.Tendency.Phase, "since conception") || !strings.Contains(l[1], "late period") {
+		st.Tendency.Phase != "unexplained body changes, early stage" || !strings.Contains(l[1], "late period") {
 		t.Fatalf("modeled pregnancy tendency: %+v %v", st.Tendency, l)
 	}
 	// the period is not late before it was due: implantation day
@@ -108,7 +109,7 @@ func TestPregnancyTendencies(t *testing.T) {
 	}
 	// the fact line and the tendency agree on the time
 	st, _, _ = Assess(on, "seed", p, recs, day(210))
-	if f := Lines([]State{st}, func(id string) string { return id }); strings.Contains(f[0], "early pregnancy") || !strings.HasPrefix(st.Tendency.Phase, "late pregnancy") {
+	if f := Lines([]State{st}, func(id string) string { return id }); strings.Contains(f[0], "early pregnancy") || st.Tendency.Phase != "unexplained body changes, late stage" {
 		t.Fatalf("fact %v / tendency %+v", f, st.Tendency)
 	}
 	// a recovery after a pregnancy ended, not named a birth (a loss too)

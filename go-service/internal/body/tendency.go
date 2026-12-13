@@ -2,6 +2,7 @@ package body
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ import (
 const TendencyBudget = 3000
 
 // TendencyHeader opens the tendency lines.
-const TendencyHeader = "[Archive Center: body tendencies — modeled, typical for the phase; the person feels them, others notice only what shows; show one only when it fits the scene, in your own words, never as a label or diagnosis]"
+const TendencyHeader = "[Archive Center: body tendencies — modeled, typical for the phase; the person feels them, others notice only what shows; show one only when it fits the scene, in your own words, never as a label or diagnosis; a tendency, not a rule — most turns show none, and her own character decides whether and how it shows]"
 
 // TendencyEvery: the tendencies go with one turn in this many (a line
 // sent every turn was shown every turn, and asking for less in the header
@@ -107,24 +108,36 @@ type Tendency struct {
 	// Note is a guide said after the words (after a loss: feelings follow
 	// the story, never a word list)
 	Note string
+	// ofPregnancy: the pregnancy's tendency, kept from the people its
+	// observed pregnancy is hidden from (1.8)
+	ofPregnancy bool
 }
 
-// a tendency word; kind names the intensity that scales it ("" always)
+// a tendency word; kind names the intensity that scales it ("" always;
+// every word added in 1.8 has a kind)
 type tword struct{ text, kind string }
 
+// maxWords is the most words one phase group gives, a "none" text and
+// "late period" counted (1.8 ③): a ceiling, so a group never grows long
+const maxWords = 7
+
 var (
-	menstrualWords    = []tword{{"cramps", "cramps"}, {"lower back ache", "cramps"}, {"fatigue", ""}, {"low energy", ""}}
+	menstrualWords    = []tword{{"cramps", "cramps"}, {"lower back ache", "cramps"}, {"shorter temper when the cramps are bad", "cramps"}, {"fatigue", ""}, {"low energy", ""}, {"wants rest and comfort", "mood"}}
 	follicularWords   = []tword{{"rising energy", ""}, {"brighter mood", ""}, {"more sociable", ""}}
 	ovulatoryWords    = []tword{{"heightened libido", ""}, {"confidence", ""}, {"mild pelvic twinge", ""}}
 	lutealWords       = []tword{{"calmer, lower energy", ""}, {"warmer body", ""}, {"appetite up", "premenstrual"}}
-	premenstrualWords = []tword{{"bloating", "premenstrual"}, {"breast tenderness", "premenstrual"}, {"irritability", "premenstrual"}, {"cravings", "premenstrual"}, {"mood swings", "premenstrual"}}
-	veryEarlyWords    = []tword{{"unusual tiredness", ""}, {"breast tenderness", ""}}
-	earlyWords        = []tword{{"nausea", "nausea"}, {"food aversions", "nausea"}, {"fatigue", ""}, {"breast tenderness", ""}, {"frequent urination", ""}}
-	midWords          = []tword{{"more energy", ""}, {"growing belly", ""}, {"round ligament aches", "pregnancy_discomfort"}, {"back ache", "pregnancy_discomfort"}}
-	lateWords         = []tword{{"back pain", "pregnancy_discomfort"}, {"shortness of breath", "pregnancy_discomfort"}, {"swollen feet", "pregnancy_discomfort"}, {"poor sleep", "pregnancy_discomfort"}, {"frequent urination", ""}}
-	recoveryWords     = []tword{{"soreness", ""}, {"exhaustion", ""}, {"mood swings", ""}}
+	premenstrualWords = []tword{{"bloating", "premenstrual"}, {"breast tenderness", "premenstrual"}, {"irritability", "premenstrual"}, {"cravings", "premenstrual"}, {"mood swings", "premenstrual"}, {"more easily hurt or tearful", "mood"}}
+	veryEarlyWords    = []tword{{"unusual tiredness", ""}, {"breast tenderness", ""}, {"emotions closer to the surface", "mood"}}
+	// early and late leave out frequent urination (1.8: seven words at most)
+	earlyWords    = []tword{{"nausea", "nausea"}, {"food aversions", "nausea"}, {"nausea makes her short-tempered", "nausea"}, {"fatigue", ""}, {"breast tenderness", ""}, {"emotions closer to the surface", "mood"}}
+	midWords      = []tword{{"more energy", ""}, {"growing belly", ""}, {"round ligament aches", "pregnancy_discomfort"}, {"back ache", "pregnancy_discomfort"}}
+	lateWords     = []tword{{"back pain", "pregnancy_discomfort"}, {"shortness of breath", "pregnancy_discomfort"}, {"swollen feet", "pregnancy_discomfort"}, {"poor sleep", "pregnancy_discomfort"}, {"restless and uneasy", "mood"}, {"tires and gets frustrated easily", "pregnancy_discomfort"}}
+	recoveryWords = []tword{{"soreness", ""}, {"exhaustion", ""}, {"mood swings", ""}}
+	// a raised risk of a late preterm birth from 30w (1.8 ⑧ tier 3): signs
+	// only, never what they mean
+	pretermWarnWords = []tword{{"tightenings that come and go", "pregnancy_discomfort"}, {"needs to rest more", "pregnancy_discomfort"}}
 	// after a birth, by days since it
-	birthEarlyWords = []tword{{"bleeding", ""}, {"cramping as the womb shrinks", ""}, {"soreness where she is healing", ""}, {"deep exhaustion", ""}, {"hard to move far", ""}, {"breasts filling", ""}}
+	birthEarlyWords = []tword{{"bleeding", ""}, {"cramping as the womb shrinks", ""}, {"soreness where she is healing", ""}, {"deep exhaustion", ""}, {"hard to move far", ""}, {"breasts filling", ""}, {"tearful, up-and-down days", "mood"}}
 	birthMidWords   = []tword{{"still healing", ""}, {"broken sleep", ""}, {"tires quickly", ""}, {"mood swings", ""}}
 	birthLateWords  = []tword{{"strength coming back slowly", ""}, {"tires more easily than before", ""}}
 	// after a loss: the body only; how she feels is the story's
@@ -154,10 +167,15 @@ func recoveryOf(st State, in Intensity) (*Tendency, Day) {
 	if !ok {
 		return nil, base
 	}
-	f := recoveryFactor[in.Recovery]
-	if f == 0 {
-		f = 1
+	// a preterm birth's recovery is one step slower (1.8 ⑧)
+	speed := in.Recovery
+	if speed < 1 || speed > 3 {
+		speed = 2
 	}
+	if ep.preterm && outcome == "birth" && speed < 3 {
+		speed++
+	}
+	f := recoveryFactor[speed]
 	days := st.Now.N - base.N
 	within := func(limit int) bool { return float64(days) < float64(limit)*f }
 	t := &Tendency{}
@@ -195,7 +213,7 @@ func recoveryOf(st State, in Intensity) (*Tendency, Day) {
 
 // noneText says a kind is not felt (intensity 0), so the main model does not
 // fall back on the typical change (review: an omitted word is not "none").
-var noneText = map[string]string{"cramps": "no cramps", "premenstrual": "few premenstrual changes", "nausea": "no nausea", "pregnancy_discomfort": "little discomfort"}
+var noneText = map[string]string{"cramps": "no cramps", "premenstrual": "few premenstrual changes", "nausea": "no nausea", "pregnancy_discomfort": "little discomfort", "mood": "steady mood"}
 
 func (i Intensity) level(kind string) int {
 	switch kind {
@@ -207,13 +225,29 @@ func (i Intensity) level(kind string) int {
 		return i.Nausea
 	case "pregnancy_discomfort":
 		return i.Discomfort
+	case "mood":
+		// mood changes go with the premenstrual intensity (1.8 D3; the stored
+		// levels are unchanged)
+		return i.PMS
 	}
 	return 2
 }
 
 // words applies the intensity: none drops a word and says the kind is not
-// felt (once), mild and severe mark it.
+// felt (once), mild and severe mark it; maxWords at most.
 func (i Intensity) words(ws []tword) []string {
+	return capWords(i.allWords(ws), maxWords)
+}
+
+// capWords keeps the first n words.
+func capWords(ws []string, n int) []string {
+	if len(ws) > n {
+		return ws[:n]
+	}
+	return ws
+}
+
+func (i Intensity) allWords(ws []tword) []string {
 	var out []string
 	said := map[string]bool{}
 	for _, w := range ws {
@@ -275,27 +309,49 @@ func tendencyOf(st State, p Person) *Tendency {
 		var ws []tword
 		switch {
 		case days < 28:
-			phase, ws = "very early pregnancy", veryEarlyWords
+			phase, ws = "very early", veryEarlyWords
 		case days < 84:
-			phase, ws = "early pregnancy", earlyWords
-		case days < 189: // late from week 28 (days/7+1), as designed
-			phase, ws = "mid pregnancy", midWords
+			phase, ws = "early", earlyWords
+		case days < 182: // late from gestational week 28, the 3rd trimester (1.8 D1)
+			phase, ws = "mid", midWords
 		default:
-			phase, ws = "late pregnancy", lateWords
+			phase, ws = "late", lateWords
 		}
 		words := in.words(ws)
-		if !pg.Observed && days > (p.Spec.LutealMinDays+p.Spec.LutealMaxDays)/2 && days < 84 {
-			// the period expected a mean luteal phase after the conception has
-			// not come: no one knows why (the model's own pregnancy)
-			words = append(words, "late period")
+		if !pg.Observed && days < 84 {
+			// the period due has not come: no one knows why (the model's own
+			// pregnancy). Due the end of the cycle the ovulation fell in (1.8
+			// ⑨), else a mean luteal phase after it (results before 1.1)
+			overdue := days - (p.Spec.LutealMinDays+p.Spec.LutealMaxDays)/2
+			if pg.expected.Same(st.Now) {
+				overdue = st.Now.N - pg.expected.N
+			}
+			if overdue > 0 {
+				late := fmt.Sprintf("late period: overdue by %d days", overdue)
+				if overdue == 1 {
+					late = "late period: overdue by 1 day"
+				}
+				words = append(capWords(words, maxWords-1), late)
+			}
 		}
-		// the time counts from the modeled conception; a pregnancy the story
-		// confirmed without one counts from the confirmation, its latest start
-		when := fmt.Sprintf("week %d since conception", days/7+1)
-		if !pg.startModeled {
-			when = fmt.Sprintf("modeled from the confirmation %d days ago; follow the story's timing", days)
+		// a raised risk of a late preterm birth, complications on (1.8 ⑧ tier
+		// 3): signs from 30w0d (scaled to a term not human), felt as
+		// discomfort; none when she feels no discomfort
+		from30 := 196
+		if pg.gestDays > 0 && pg.gestDays != humanGestation {
+			from30 = int(math.Round(196 * float64(pg.gestDays) / humanGestation))
 		}
-		return &Tendency{Phase: phase + " (" + when + ")", Words: words, CauseUnknown: !pg.Observed}
+		if pg.pretermWarn && days >= from30 && in.Discomfort > 0 {
+			warn := in.words(pretermWarnWords)
+			words = append(capWords(words, maxWords-len(warn)), warn...)
+		}
+		// the phase name only: the time is a calculated value, told on the
+		// fact line under its own tag, never as what she knows (1.8 ①). A
+		// pregnancy no one knows of is not named one: she feels changes only
+		if !pg.Observed {
+			return &Tendency{Phase: "unexplained body changes, " + phase + " stage", Words: words, CauseUnknown: true, ofPregnancy: true}
+		}
+		return &Tendency{Phase: phase + " pregnancy", Words: words, ofPregnancy: true}
 	}
 	// a cycle read again from a period start observed on or after the
 	// recovery's start comes first; else the recovery does (an earlier
@@ -384,6 +440,11 @@ func TendencyLines(states []State, name func(string) string) []string {
 			who = "felt by her; modeled, no one knows it is a pregnancy, she only feels the changes"
 		}
 		line := fmt.Sprintf("- body tendency %s [%s]: %s — %s", name(st.Who), who, t.Phase, words)
+		if pg := st.Pregnancy; t.ofPregnancy && pg != nil && pg.Observed && len(pg.HiddenFrom) > 0 {
+			// the pregnancy's changes are kept from the people the pregnancy
+			// is, as on its fact line
+			line += " | unaware, hide from: " + names(pg.HiddenFrom, name)
+		}
 		if used+len([]rune(line))+1 > TendencyBudget {
 			break
 		}
