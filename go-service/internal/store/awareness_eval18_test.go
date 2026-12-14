@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/memory"
@@ -91,7 +92,7 @@ func TestAwarenessEval18Group(t *testing.T) {
 		{Target: "M1", Kind: "knows", Turn: 3, Knows: memory.Knows{Who: "Mina", Via: " GUESS "}},
 	}
 	names := map[string]string{"N1": "Mina"}
-	key := awarenessWhoKey(memory.Known{Names: []memory.KnownName{{ID: "N1", Name: "Mina"}}}, nil)
+	key := awarenessWhoKey(map[string]string{"N1": "Mina"}, nil)
 	if got := knowledgeBoundary(rows, names, key).suffix; strings.Contains(got, " at T") || !strings.Contains(got, "unaware: Mina") {
 		t.Fatalf("guess changed the boundary: %q", got)
 	}
@@ -653,12 +654,21 @@ func TestAwarenessEval18LegacyBytes(t *testing.T) {
 }
 
 func TestAwarenessEval18ExactGraphDelivery(t *testing.T) {
+	testAwarenessEval18ExactGraphDelivery(t, "slot")
+}
+
+func TestObligationModeAtEventDelivery(t *testing.T) {
+	testAwarenessEval18ExactGraphDelivery(t, "mode")
+}
+
+func testAwarenessEval18ExactGraphDelivery(t *testing.T, obligationField string) {
+	t.Helper()
 	db := testDB(t)
 	s := chatOf(t, [][2]string{
 		{"첫 장면", "첫 대답"}, {"둘째 장면", "둘째 대답"}, {"셋째 장면", "셋째 대답"},
 		{"넷째 장면", "공개한다"},
 	}, "계획과 빚을 살핀다.")
-	_, items, _ := a24Save(t, db, turnSource(s, 1), `{
+	raw := `{
 		"entities":[{"id":"n1","name":"토마스"},{"id":"n2","name":"레나"},{"id":"n3","name":"세라"},{"id":"n4","name":"이안"},{"id":"n5","name":"도윤"},{"id":"n6","name":"민호"}],
 		"memories":[
 			{"id":"m382","kind":"event","body":"토마스가 은밀히 편지를 펼친다."},
@@ -673,7 +683,8 @@ func TestAwarenessEval18ExactGraphDelivery(t *testing.T) {
 			{"id":"m67","kind":"event","body":"민호가 마을 사람들을 만난다."},
 			{"id":"m69","kind":"fact","at":"m67","about":"n3","body":"세라의 발설 금지","knows":[{"who":"n3"}],"hide_from":["n6"]},
 			{"id":"m70","kind":"fact","at":"m67","about":"n6","body":"올봄 빌린 볏값 걱정에 밤잠을 설치고 있다"}
-		]}`)
+		]}`
+	_, items, _ := a24Save(t, db, turnSource(s, 1), strings.ReplaceAll(raw, `"slot":"의무"`, fmt.Sprintf(`%q:"의무"`, obligationField)))
 	_, people := p17Names(items)
 	mem := items.Memories
 	view, obligation, debt := mem[3], mem[6], mem[11]
@@ -726,6 +737,394 @@ func TestAwarenessEval18ExactGraphDelivery(t *testing.T) {
 	a24Save(t, db, turnSource(s, 3), fmt.Sprintf(`{"memories":[{"ref":%q,"knows":[{"who":%q}]},{"ref":%q,"knows":[{"who":%q}]},{"ref":%q,"knows":[{"who":%q}]}]}`,
 		mem[1].ID, people["레나"], mem[2].ID, people["레나"], mem[5].ID, people["도윤"]))
 	assertDelivery(true, 0)
+}
+
+const obligationSecretQuote = "방금 창고에서 있었던 일은 둘만의 비밀로 무덤까지 가져가기로 하자."
+
+func obligationSecretScene() memory.Known {
+	return memory.Known{
+		Names: []memory.KnownName{
+			{ID: "N1", Name: "세라", Type: "person"},
+			{ID: "N2", Name: "이안", Type: "person"},
+			{ID: "N3", Name: "도윤", Type: "person"},
+		},
+		Memories: []memory.KnownMemory{
+			{ID: "M101", Job: 424, Turn: 15, Memory: memory.Memory{
+				Kind: "fact", Mode: "의무", About: "N1", To: memory.Who{"N2"}, Status: "active", Q: obligationSecretQuote,
+			}},
+			{ID: "M102", Job: 424, Turn: 15, Memory: memory.Memory{
+				Kind: "fact", Mode: "정체", About: "N1", Q: obligationSecretQuote,
+			}},
+		},
+		Awareness: []memory.KnownAwareness{
+			{Target: "M102", Turn: 15, Kind: "unaware", Knows: memory.Knows{Who: "N3"}},
+			{Target: "M102", Turn: 15, Kind: "knows", Knows: memory.Knows{Who: "N1"}},
+			{Target: "M102", Turn: 15, Kind: "knows", Knows: memory.Knows{Who: "N2"}},
+		},
+	}
+}
+
+func TestObligationSameJobQuote(t *testing.T) {
+	assert := func(t *testing.T, k memory.Known, hidden bool) {
+		t.Helper()
+		book := NewAwarenessBook(k)
+		got := book.PersonKnowsRecord("도윤", "M101", AwarenessPlacement{})
+		if hidden {
+			if got.Status != HiddenOrUnaware || !got.SecretLane || !slices.Equal(got.Unresolved, k.Awareness[:1]) {
+				t.Fatalf("expected the source's unresolved boundary, got %+v", got)
+			}
+			line := book.resolveRecordAwareness("M101", AwarenessPlacement{})
+			label := namedBoundary(renderedRecord{memory: &k.Memories[0], carried: line.rows},
+				map[string]string{"N3": "도윤"}, book.secret, nil, book.whoKey)
+			if !strings.Contains(label.suffix, "unaware: 도윤") {
+				t.Fatalf("missing delivery label: %q", label.suffix)
+			}
+		} else if got.Status != PublicDefault || got.SecretLane || len(got.Unresolved) != 0 {
+			t.Fatalf("expected a public obligation, got %+v", got)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		edit   func(*memory.Known)
+		hidden bool
+	}{
+		{"same job and quote", func(k *memory.Known) {}, true},
+		{"trimmed quote", func(k *memory.Known) { k.Memories[0].Q += " \t" }, true},
+		{"job takes precedence over turn", func(k *memory.Known) { k.Memories[0].Turn++ }, true},
+		{"same turn without jobs", func(k *memory.Known) { k.Memories[0].Job, k.Memories[1].Job = 0, 0 }, true},
+		{"different turns without jobs", func(k *memory.Known) {
+			k.Memories[0].Job, k.Memories[1].Job = 0, 0
+			k.Memories[0].Turn++
+		}, false},
+		{"no job or turn", func(k *memory.Known) {
+			k.Memories[0].Job, k.Memories[1].Job = 0, 0
+			k.Memories[0].Turn, k.Memories[1].Turn = 0, 0
+		}, false},
+		{"same subject without knows", func(k *memory.Known) { k.Awareness = k.Awareness[:1] }, true},
+		{"different quote", func(k *memory.Known) { k.Memories[0].Q += "!" }, false},
+		{"empty quotes", func(k *memory.Known) { k.Memories[0].Q, k.Memories[1].Q = "", " \t" }, false},
+		{"non-obligation", func(k *memory.Known) { k.Memories[0].Mode = "상태" }, false},
+		{"non-holder", func(k *memory.Known) { k.Memories[0].About, k.Memories[0].To = "N_other", nil }, false},
+		{"different job on same turn", func(k *memory.Known) { k.Memories[0].Job++ }, false},
+		{"viewer is subject", func(k *memory.Known) { k.Memories[0].About = "N3" }, false},
+		{"disclosure on obligation", func(k *memory.Known) {
+			k.Awareness = append(k.Awareness, memory.KnownAwareness{
+				Target: "M101", Turn: 16, Kind: "knows", Knows: memory.Knows{Who: "N3"},
+			})
+		}, true},
+		{"disclosure on source", func(k *memory.Known) {
+			k.Awareness = append(k.Awareness, memory.KnownAwareness{
+				Target: "M102", Turn: 16, Kind: "knows", Knows: memory.Knows{Who: "N3"},
+			})
+		}, false},
+		{"source disclosed without holder knows", func(k *memory.Known) {
+			k.Awareness = append(k.Awareness[:1], memory.KnownAwareness{
+				Target: "M102", Turn: 16, Kind: "knows", Knows: memory.Knows{Who: "N3"},
+			})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := obligationSecretScene()
+			tc.edit(&k)
+			assert(t, k, tc.hidden)
+		})
+	}
+}
+
+func TestObligationSameJobQuoteDirectAtBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		targetAt  string
+		parentAt  string
+		disclosed bool
+		status    EpistemicStatus
+	}{
+		{name: "direct event boundary", status: HiddenOrUnaware},
+		{name: "event disclosure", disclosed: true, status: PublicDefault},
+		{name: "shared event alongside parent", targetAt: "M103", status: PublicDefault},
+		{name: "ancestor event boundary", parentAt: "M104", status: HiddenOrUnaware},
+		{name: "ancestor event disclosure", parentAt: "M104", disclosed: true, status: PublicDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := obligationSecretScene()
+			k.Memories[0].At, k.Memories[1].At = tc.targetAt, "M103"
+			k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Turn: 15, Memory: memory.Memory{
+				Kind: "event", At: tc.parentAt,
+			}})
+			event := "M103"
+			if tc.parentAt != "" {
+				event = tc.parentAt
+				k.Memories = append(k.Memories, memory.KnownMemory{ID: event, Turn: 14, Memory: memory.Memory{Kind: "event"}})
+			}
+			boundary := memory.KnownAwareness{Target: event, Turn: 15, Kind: "hide_from", Knows: memory.Knows{Who: "N3"}}
+			k.Awareness = []memory.KnownAwareness{boundary}
+			if tc.disclosed {
+				k.Awareness = append(k.Awareness, memory.KnownAwareness{
+					Target: event, Turn: 16, Kind: "knows", Knows: memory.Knows{Who: "N3"},
+				})
+			}
+			placement := AwarenessPlacement{AlongsideParent: tc.targetAt != ""}
+			got := NewAwarenessBook(k).PersonKnowsRecord("N3", "M101", placement)
+			var unresolved []memory.KnownAwareness
+			hidden := tc.status == HiddenOrUnaware
+			if hidden {
+				unresolved = []memory.KnownAwareness{boundary}
+			}
+			if got.Status != tc.status || got.SecretLane != hidden || !slices.Equal(got.Unresolved, unresolved) {
+				t.Fatalf("expected status=%v, secret lane=%t, unresolved=%+v, got %+v", tc.status, hidden, unresolved, got)
+			}
+		})
+	}
+}
+
+func TestObligationModeAtEvent(t *testing.T) {
+	k := obligationSecretScene()
+	k.Memories[0].At, k.Memories[1].At = "M103", "M103"
+	k.Memories[0].Q = ""
+	k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Memory: memory.Memory{Kind: "event"}})
+	k.Awareness[0].Kind = "hide_from"
+	for _, tc := range []struct {
+		name   string
+		about  string
+		to     memory.Who
+		reveal bool
+		hidden bool
+	}{
+		{"holder through to", "N_other", memory.Who{"N2"}, false, true},
+		{"non-holder", "N_other", nil, false, false},
+		{"viewer is subject", "N3", memory.Who{"N2"}, false, false},
+		{"source disclosed", "N1", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := k
+			k.Memories = slices.Clone(k.Memories)
+			k.Memories[0].About, k.Memories[0].To = tc.about, tc.to
+			if tc.reveal {
+				k.Awareness = append(slices.Clone(k.Awareness), memory.KnownAwareness{
+					Target: "M102", Turn: 16, Kind: "knows", Knows: memory.Knows{Who: "N3"},
+				})
+			}
+			got := NewAwarenessBook(k).PersonKnowsRecord("N3", "M101", AwarenessPlacement{AlongsideParent: true})
+			if got.SecretLane != tc.hidden || (got.Status == HiddenOrUnaware) != tc.hidden {
+				t.Fatalf("protected=%t, got %+v", tc.hidden, got)
+			}
+		})
+	}
+}
+
+func TestObligationSameSubjectIndirectBoundary(t *testing.T) {
+	for _, field := range []string{"was", "basis", "object", "at"} {
+		t.Run(field, func(t *testing.T) {
+			k := obligationSecretScene()
+			k.Awareness = []memory.KnownAwareness{
+				{Target: "M100", Turn: 14, Kind: "hide_from", Knows: memory.Knows{Who: "N3"}},
+			}
+			k.Memories = append(k.Memories, memory.KnownMemory{ID: "M100", Turn: 14, Memory: memory.Memory{Kind: "fact"}})
+			source := &k.Memories[1]
+			want := k.Awareness[0]
+			switch field {
+			case "was":
+				source.Was = []string{"M100"}
+				want.Target = source.ID
+			case "basis":
+				source.Basis = &memory.Basis{Ref: "M100"}
+			case "object":
+				k.Names = append(k.Names, memory.KnownName{ID: "N4", Name: "황동 열쇠", Type: "object"})
+				secret := &k.Memories[2]
+				secret.About, secret.Job = "N4", source.Job
+				source.Body = "세라가 황동 열쇠를 맡았다."
+				want.Target = source.ID
+			case "at":
+				source.At = "M103"
+				k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Turn: 15, Memory: memory.Memory{
+					Kind: "event", Basis: &memory.Basis{Ref: "M100"},
+				}})
+			}
+			got := NewAwarenessBook(k).PersonKnowsRecord("N3", "M101", AwarenessPlacement{})
+			if got.Status != HiddenOrUnaware || !got.SecretLane || !slices.Equal(got.Unresolved, []memory.KnownAwareness{want}) {
+				t.Fatalf("expected the exact inherited boundary %+v, got %+v", want, got)
+			}
+			k.Awareness = nil
+			got = NewAwarenessBook(k).PersonKnowsRecord("N3", "M101", AwarenessPlacement{})
+			if got.Status != PublicDefault || got.SecretLane || len(got.Unresolved) != 0 {
+				t.Fatalf("expected a public obligation without the boundary, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestObligationCompositeAbout(t *testing.T) {
+	for _, gate := range []string{"knows", "same subject"} {
+		t.Run(gate, func(t *testing.T) {
+			k := obligationSecretScene()
+			target, source := &k.Memories[0], &k.Memories[1]
+			target.About, target.To = "N1,N2", nil
+			k.Awareness[0].Kind = "hide_from"
+			k.Awareness = k.Awareness[:1]
+			if gate == "knows" {
+				target.At, source.At, target.Q = "M103", "M103", ""
+				k.Awareness = append(k.Awareness, memory.KnownAwareness{
+					Target: source.ID, Turn: 15, Kind: "knows", Knows: memory.Knows{Who: "세라"},
+				})
+				k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Memory: memory.Memory{Kind: "event"}})
+			} else {
+				k.Awareness = append(k.Awareness, memory.KnownAwareness{
+					Target: source.ID, Turn: 15, Kind: "hide_from", Knows: memory.Knows{Who: "세라"},
+				})
+			}
+			k.Awareness = append(k.Awareness, memory.KnownAwareness{
+				Target: source.ID, Turn: 15, Kind: "hide_from", Knows: memory.Knows{Who: "이안"},
+			})
+			book := NewAwarenessBook(k)
+			placement := AwarenessPlacement{AlongsideParent: true}
+			for _, viewer := range []string{"N1", "N2", "N3"} {
+				got := book.PersonKnowsRecord(viewer, target.ID, placement)
+				want := PublicDefault
+				if viewer == "N3" {
+					want = HiddenOrUnaware
+				}
+				if got.Status != want || !got.SecretLane || !slices.Equal(got.Unresolved, k.Awareness[:1]) {
+					t.Fatalf("viewer %s: expected %s with only N3's boundary, got %+v", viewer, want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestObligationDenseSiblings(t *testing.T) {
+	for _, group := range []string{"quote", "event"} {
+		t.Run(group, func(t *testing.T) {
+			k := obligationSecretScene()
+			if group == "event" {
+				for i := range k.Memories {
+					k.Memories[i].At, k.Memories[i].Q = "M103", ""
+				}
+				k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Memory: memory.Memory{Kind: "event"}})
+			}
+			target := k.Memories[0]
+			k.Awareness[0].Kind = "hide_from"
+			k.Awareness = append(k.Awareness, k.Awareness[0])
+			for i := 0; i < 10; i++ {
+				sibling := target
+				sibling.ID = fmt.Sprintf("M%d", 110+i)
+				k.Memories = append(k.Memories, sibling)
+				k.Awareness = append(k.Awareness, memory.KnownAwareness{
+					Target: sibling.ID, Turn: sibling.Turn, Kind: "knows", Knows: memory.Knows{Who: "N1"},
+				})
+			}
+			book := NewAwarenessBook(k)
+			path := awarenessPath{target.ID: true, "M199": true}
+			start := time.Now()
+			rows := book.obligationProtection(book.byID[target.ID], path)
+			t.Logf("resolved %s siblings in %v", group, time.Since(start))
+			if !slices.Equal(rows, k.Awareness[:1]) || len(path) != 2 || !path[target.ID] || !path["M199"] {
+				t.Fatalf("expected one boundary and the original path, got rows=%+v path=%v", rows, path)
+			}
+			got := book.PersonKnowsRecord("N3", target.ID, AwarenessPlacement{AlongsideParent: true})
+			if got.Status != HiddenOrUnaware || !got.SecretLane || !slices.Equal(got.Unresolved, k.Awareness[:1]) {
+				t.Fatalf("expected the exact secret lane boundary, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestObligationRecipientFailsClosed(t *testing.T) {
+	k := obligationSecretScene()
+	k.Memories[0].To = memory.Who{"N3"}
+	k.Awareness = k.Awareness[:1]
+	k.Awareness[0].Kind = "hide_from"
+	// Addressing N3 does not disclose the sibling fact to N3.
+	got := NewAwarenessBook(k).PersonKnowsRecord("N3", "M101", AwarenessPlacement{})
+	if got.Status != HiddenOrUnaware || !got.SecretLane || !slices.Equal(got.Unresolved, k.Awareness) {
+		t.Fatalf("expected the recipient to remain in the secret lane, got %+v", got)
+	}
+}
+
+func TestObligationSiblingCycle(t *testing.T) {
+	k := obligationSecretScene()
+	first, second := &k.Memories[0], &k.Memories[1]
+	second.Mode = "의무"
+	// Both siblings qualify through full knowledge and the same event and quote.
+	k.Awareness = append(k.Awareness, memory.KnownAwareness{
+		Target: first.ID, Turn: 15, Kind: "knows", Knows: memory.Knows{Who: "N1"},
+	})
+	first.At, second.At = "M103", "M103"
+	k.Memories = append(k.Memories, memory.KnownMemory{ID: "M103", Memory: memory.Memory{Kind: "event"}})
+	book := NewAwarenessBook(k)
+	want := k.Awareness[:1]
+	if got := book.PersonKnowsRecord("N3", first.ID, AwarenessPlacement{}); !got.SecretLane || !slices.Equal(got.Unresolved, want) {
+		t.Fatalf("cycle or duplicate inheritance: %+v", got)
+	}
+	rows, secret := book.formerlyProtection(first.ID)
+	if !secret || !slices.Equal(book.appendUnresolved(nil, rows), want) {
+		t.Fatalf("formerly lost the sibling boundary: secret=%t, rows=%+v", secret, rows)
+	}
+	path := awarenessPath{"dependent": true}
+	rows, secret = book.basisSource(first.ID, 16, path)
+	if !secret || !slices.Equal(book.appendUnresolved(nil, rows), want) || len(path) != 1 || !path["dependent"] {
+		t.Fatalf("basis lost the sibling boundary or retained a cycle marker: secret=%t, rows=%+v, path=%v", secret, rows, path)
+	}
+}
+
+func TestObligationQuoteDelivery(t *testing.T) {
+	db := testDB(t)
+	for _, holderKnows := range []bool{true, false} {
+		s := chatOf(t, [][2]string{
+			{"창고에서 무슨 일이 있었어?", obligationSecretQuote},
+			{"도윤에게 말했어?", "아직 말하지 않았어."},
+			{"이제 도윤에게 말하자.", "창고에서 있었던 일을 도윤에게 공개했다."},
+		}, "창고에서 있었던 일을 기억해?")
+		s.Key = fmt.Sprintf("chat:obligation-quote/%t", holderKnows)
+		const obligation = "창고에서 있었던 일을 비밀로 유지해야 한다."
+		knows := ""
+		if holderKnows {
+			knows = `,"knows":[{"who":"n1"},{"who":"n2"}]`
+		}
+		job, items, _ := a24Save(t, db, turnSource(s, 0), fmt.Sprintf(`{
+			"entities":[{"id":"n1","name":"세라","type":"person"},{"id":"n2","name":"이안","type":"person"},{"id":"n3","name":"도윤","type":"person"}],
+			"memories":[
+				{"id":"m101","kind":"fact","mode":"의무","about":"n1","to":["n2"],"status":"active","body":%q,"q":%q},
+				{"id":"m102","kind":"fact","mode":"정체","about":"n1","body":"창고에서 있었던 일은 둘만의 비밀이다.","q":%q,"unaware":["n3"]%s}
+			]}`, obligation, obligationSecretQuote, obligationSecretQuote, knows))
+		_, people := p17Names(items)
+		target, source := items.Memories[0].ID, items.Memories[1].ID
+		scope := memory.ScopeOf(s)
+		assertDelivery := func(hidden bool) {
+			t.Helper()
+			k, _, err := db.knownScope(scope, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			book := NewAwarenessBook(k)
+			m := book.byID[target]
+			if m == nil || m.Mode != "의무" || m.Slot != "" || m.At != "" || m.Job != job.ID || m.Q != obligationSecretQuote {
+				t.Fatalf("obligation fixture did not round-trip: %+v", m)
+			}
+			aw := book.PersonKnowsRecord(people["도윤"], target, AwarenessPlacement{})
+			if aw.SecretLane != hidden || (aw.Status == HiddenOrUnaware) != hidden || (len(aw.Unresolved) > 0) != hidden {
+				t.Fatalf("holder knows=%t, protected=%t, got %+v", holderKnows, hidden, aw)
+			}
+			for _, budget := range []int{0, 4000} {
+				d, err := db.Deliver(scope, DeliveryRequest{Input: obligation, Chars: 4000, Secret: budget})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if line := lineOf(d, target); hidden && budget == 0 {
+					if line != "" {
+						t.Fatalf("obligation leaked into general delivery: %s", line)
+					}
+				} else if !strings.Contains(line, obligation) || d.SecretIDs[target] != hidden ||
+					strings.Contains(line, "unaware: 도윤") != hidden {
+					t.Fatalf("holder knows=%t, protected=%t, budget=%d, line=%q\n%s", holderKnows, hidden, budget, line, d.Block)
+				}
+			}
+		}
+		assertDelivery(true)
+		a24Save(t, db, turnSource(s, 1), fmt.Sprintf(`{"memories":[{"ref":%q,"knows":[{"who":%q}]}]}`, target, people["도윤"]))
+		assertDelivery(true)
+		a24Save(t, db, turnSource(s, 2), fmt.Sprintf(`{"memories":[{"ref":%q,"knows":[{"who":%q}]}]}`, source, people["도윤"]))
+		assertDelivery(false)
+	}
 }
 
 func TestAwarenessEval18SuffixDedupKeepsSubjects(t *testing.T) {

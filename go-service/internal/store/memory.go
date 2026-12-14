@@ -78,7 +78,7 @@ func (d *DB) ActiveJob(src memory.Source) (j Job, ok bool, err error) {
 	return j, true, nil
 }
 
-var bodyDatePattern =regexp.MustCompile(`\b[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b`)
+var bodyDatePattern = regexp.MustCompile(`\b[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b`)
 
 // sourceWithBodyDate records the last explicit calendar date in this turn
 // when no observed variable supplied one. It only enriches a job's source
@@ -293,7 +293,11 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return res.LastInsertId()
 	}
 	out := g.Output
-	priorNames, persistent, err := generationIdentities(tx, j)
+	scope, scoped, err := identityScope(tx, j)
+	if err != nil {
+		return nil, err
+	}
+	priorNames, persistent, err := generationIdentities(tx, j, scope, scoped)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +325,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if e.Q == "" {
 			continue
 		}
-		if exact[i], err = revisionRow(tx, j, claims, "names", `name=? AND type=? AND q=?`, e.Name, e.Type, e.Q); err != nil {
+		if exact[i], err = revisionName(tx, j, claims, e, true); err != nil {
 			return nil, fmt.Errorf("name: %w", err)
 		}
 	}
@@ -339,7 +343,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		id := exact[i]
 		var err error
 		if id == 0 {
-			id, err = revisionRow(tx, j, claims, "names", `name=? AND type=?`, e.Name, e.Type)
+			id, err = revisionName(tx, j, claims, e, false)
 		}
 		if err == nil && id == 0 {
 			id, err = insert(`INSERT INTO names (session_key, job_id, name, type, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, e.Name, e.Type, e.Q)

@@ -57,12 +57,14 @@ type RecordAwareness struct {
 // AwarenessBook indexes one active, alias-hydrated Known snapshot. The caller
 // should keep the snapshot immutable while using the book.
 type AwarenessBook struct {
+	names               map[string]string
 	aware               map[string][]memory.KnownAwareness
 	secret              map[string]bool
 	byID                map[string]*memory.KnownMemory
 	carried             map[string][]string
 	secretBelow         map[string][]string
 	atChildren          map[string][]string
+	jobQuotes           map[jobQuoteKey][]string
 	retiredLinks        map[string][]retiredSourceLink
 	closed              map[string]memory.StatusEffect
 	retiredBases        map[string][]memory.KnownAwareness
@@ -70,14 +72,33 @@ type AwarenessBook struct {
 	protectObjectForJob objectProtector
 }
 
+type jobQuoteKey struct {
+	job  int64
+	turn int
+	q    string
+}
+
+func obligationQuoteKey(m *memory.KnownMemory) (jobQuoteKey, bool) {
+	q := strings.TrimSpace(m.Q)
+	if m.Kind != "fact" || q == "" {
+		return jobQuoteKey{}, false
+	}
+	if m.Job > 0 {
+		return jobQuoteKey{job: m.Job, q: q}, true
+	}
+	return jobQuoteKey{turn: m.Turn, q: q}, m.Job == 0 && m.Turn > 0
+}
+
 func NewAwarenessBook(k memory.Known) *AwarenessBook {
 	b := &AwarenessBook{
+		names:        awarenessNames(k),
 		aware:        make(map[string][]memory.KnownAwareness),
 		secret:       make(map[string]bool),
 		byID:         make(map[string]*memory.KnownMemory, len(k.Memories)),
 		carried:      make(map[string][]string),
 		secretBelow:  make(map[string][]string),
 		atChildren:   make(map[string][]string),
+		jobQuotes:    make(map[jobQuoteKey][]string),
 		retiredLinks: make(map[string][]retiredSourceLink),
 		closed:       memory.StatusEffects(k),
 	}
@@ -98,11 +119,14 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 			b.secret[a.Target] = true
 		}
 	}
-	publicIDs := awarenessPublicIDs(k, b.aware)
-	b.whoKey = awarenessWhoKey(k, publicIDs)
+	publicIDs := awarenessPublicIDs(k, b.aware, b.names)
+	b.whoKey = awarenessWhoKey(b.names, publicIDs)
 	for i := range k.Memories {
 		m := &k.Memories[i]
 		b.byID[m.ID] = m
+		if key, ok := obligationQuoteKey(m); ok {
+			b.jobQuotes[key] = append(b.jobQuotes[key], m.ID)
+		}
 		refs := []string{m.ID}
 		for i := range m.Effects {
 			ref := m.ID + "." + strconv.Itoa(i+1)
@@ -167,11 +191,15 @@ func isAwarenessBoundary(a memory.KnownAwareness) bool {
 	return a.Kind == "hide_from" || a.Kind == "unaware"
 }
 
-func awarenessPublicIDs(k memory.Known, aware map[string][]memory.KnownAwareness) map[string]string {
+func awarenessNames(k memory.Known) map[string]string {
 	names := make(map[string]string, len(k.Names))
 	for _, n := range k.Names {
 		names[n.ID] = strings.TrimSpace(n.Name)
 	}
+	return names
+}
+
+func awarenessPublicIDs(k memory.Known, aware map[string][]memory.KnownAwareness, names map[string]string) map[string]string {
 	var links []bodyLink
 	for _, r := range k.Relations {
 		switch how := strings.ToLower(strings.TrimSpace(r.How)); how {
@@ -184,11 +212,7 @@ func awarenessPublicIDs(k memory.Known, aware map[string][]memory.KnownAwareness
 	return bodySets(nil, links)
 }
 
-func awarenessWhoKey(k memory.Known, publicIDs map[string]string) func(string) string {
-	names := make(map[string]string, len(k.Names))
-	for _, n := range k.Names {
-		names[n.ID] = strings.TrimSpace(n.Name)
-	}
+func awarenessWhoKey(names, publicIDs map[string]string) func(string) string {
 	key := func(id string) string {
 		return cmp.Or(publicIDs[id], id)
 	}
@@ -211,6 +235,38 @@ func awarenessWhoKey(k memory.Known, publicIDs map[string]string) func(string) s
 		}
 		return who
 	}
+}
+
+func (b *AwarenessBook) aboutKeys(about string) []string {
+	if parts := compositeAbout(about, b.names); len(parts) > 0 {
+		keys := parts[:0]
+		for _, part := range parts {
+			if key := b.whoKey(part); key != "" && !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+		return keys
+	}
+	if key := b.whoKey(about); key != "" {
+		return []string{key}
+	}
+	return nil
+}
+
+// compositeAbout accepts a list only when every token identifies a named entity.
+func compositeAbout(about string, entities map[string]string) []string {
+	if !strings.Contains(about, ",") {
+		return nil
+	}
+	parts := strings.Split(about, ",")
+	for i, part := range parts {
+		id := strings.TrimSpace(part)
+		if id == "" || strings.TrimSpace(entities[id]) == "" {
+			return nil
+		}
+		parts[i] = id
+	}
+	return parts
 }
 
 type knowledgeCoordinate struct{ target, who string }
@@ -306,48 +362,78 @@ func (b *AwarenessBook) protectBelow(id string, rows []memory.KnownAwareness, se
 	return rows, secret
 }
 
-// Only a holder's obligation at the same event inherits a sibling fact's
-// boundary. Other facts at the event keep their independent audience.
+// A holder's obligation can inherit a sibling fact's boundary through a
+// shared event reference or a shared quotation from the same generation.
 func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarenessPath) []memory.KnownAwareness {
-	if m.Kind != "fact" || m.Slot != "의무" || m.At == "" {
+	if m.Kind != "fact" || (m.Mode != "의무" && m.Slot != "의무") {
 		return nil
 	}
-	event, _, _ := strings.Cut(m.At, ".")
-	if parent := b.byID[event]; parent == nil || parent.Kind != "event" {
-		return nil
+	var atSiblings, quoteSiblings []string
+	if m.At != "" {
+		event, _, _ := strings.Cut(m.At, ".")
+		if parent := b.byID[event]; parent != nil && parent.Kind == "event" {
+			atSiblings = b.atChildren[event]
+		}
 	}
-	about := b.whoKey(m.About)
+	key, hasQuote := obligationQuoteKey(m)
+	if hasQuote {
+		quoteSiblings = b.jobQuotes[key]
+	}
+	about := b.aboutKeys(m.About)
 	var result []memory.KnownAwareness
-	for _, id := range b.atChildren[event] {
-		source := b.byID[id]
-		if path[id] || source.Kind != "fact" || source.At != m.At {
+	seen := make(map[string]bool)
+	boundaries := make(map[memory.KnownAwareness]bool)
+	addBoundary := func(a memory.KnownAwareness) {
+		if !slices.Contains(about, b.whoKey(a.Who)) && !boundaries[a] {
+			boundaries[a] = true
+			result = append(result, a)
+		}
+	}
+	for _, id := range slices.Concat(atSiblings, quoteSiblings) {
+		if id == m.ID || path[id] || seen[id] {
 			continue
 		}
+		seen[id] = true
+		source := b.byID[id]
+		sourceKey, sourceHasQuote := obligationQuoteKey(source)
+		sameQuote := hasQuote && sourceHasQuote && sourceKey == key
+		if source.Kind != "fact" || (!sameQuote && source.At != m.At) {
+			continue
+		}
+		sameSubject := sameQuote && slices.ContainsFunc(b.aboutKeys(source.About), func(who string) bool {
+			return slices.Contains(about, who)
+		})
 		hasHolder := false
 		for _, ref := range b.refs(id) {
 			rows := b.aware[ref]
-			if !slices.ContainsFunc(rows, func(a memory.KnownAwareness) bool {
+			knows := slices.ContainsFunc(rows, func(a memory.KnownAwareness) bool {
 				who := b.whoKey(a.Who)
-				return who != "" && IsFullKnowledge(a) && (who == about || slices.ContainsFunc(m.To, func(to string) bool {
+				return who != "" && IsFullKnowledge(a) && (slices.Contains(about, who) || slices.ContainsFunc(m.To, func(to string) bool {
 					return b.whoKey(to) == who
 				}))
-			}) {
+			})
+			if !knows && !sameSubject {
 				continue
 			}
-			hasHolder = true
+			hasHolder = hasHolder || knows
 			turns := fullKnowledgeTurns(rows, b.whoKey)
 			for _, a := range rows {
 				viewer := b.whoKey(a.Who)
-				if isAwarenessBoundary(a) && viewer != about && !resolvesBoundary(turns, a.Target, viewer, a) {
-					result = append(result, a)
+				if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, viewer, a) {
+					addBoundary(a)
 				}
 			}
 		}
-		if hasHolder {
+		if hasHolder || sameSubject {
 			path[id] = true
-			for _, a := range b.contextSource(source, path) {
-				if b.whoKey(a.Who) != about && !slices.Contains(result, a) {
-					result = append(result, a)
+			// Each sibling is inspected once. Explicit graph links still apply
+			// their own inheritance rules, including any obligations they reach.
+			rows := b.contextSource(source, path, false)
+			rows = b.contextAt(source.At, source.Turn, path, rows, source.At != m.At)
+			turns := fullKnowledgeTurns(rows, b.whoKey)
+			for _, a := range rows {
+				if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
+					addBoundary(a)
 				}
 			}
 			delete(path, id)
@@ -593,16 +679,18 @@ func (b *AwarenessBook) contextAt(ref string, before int, path awarenessPath, ro
 		rows, _ = b.protect(b.carried[ref], rows, false)
 		rows, _ = b.protectAt(id, rows, false, path)
 	}
-	rows = append(rows, b.contextSource(parent, path)...)
+	rows = append(rows, b.contextSource(parent, path, true)...)
 	return b.contextInheritance(parent, path, rows, false)
 }
 
-func (b *AwarenessBook) contextSource(m *memory.KnownMemory, path awarenessPath) []memory.KnownAwareness {
+func (b *AwarenessBook) contextSource(m *memory.KnownMemory, path awarenessPath, siblings bool) []memory.KnownAwareness {
 	own, _ := b.protect(b.refs(m.ID), nil, false)
 	object, _ := b.protectObject(m, nil, false)
 	rows := b.protectWas(m.ID, append(own, object...), path)
 	rows = append(rows, object...)
-	rows = append(rows, b.obligationProtection(m, path)...)
+	if siblings {
+		rows = append(rows, b.obligationProtection(m, path)...)
+	}
 	basis := b.basisProtection(m, path, false)
 	return append(rows, basis.rows...)
 }
@@ -695,8 +783,9 @@ func (b *AwarenessBook) protectObject(m *memory.KnownMemory, rows []memory.Known
 // about a known non-person entity and records from the same job that mention it.
 // An owner's view may also inherit a boundary from a fact or a body event.
 func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAwareness) func(*memory.KnownMemory, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool) {
-	publicIDs := awarenessPublicIDs(k, aware)
-	protect := secretObjectProtectionWithKey(k, aware, awarenessWhoKey(k, publicIDs), publicIDs)
+	names := awarenessNames(k)
+	publicIDs := awarenessPublicIDs(k, aware, names)
+	protect := secretObjectProtectionWithKey(k, aware, awarenessWhoKey(names, publicIDs), publicIDs)
 	return func(m *memory.KnownMemory, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
 		return protect(m, m.Job, rows, secret)
 	}

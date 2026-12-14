@@ -31,7 +31,8 @@ func TestLive16EntityMatch(t *testing.T) {
 	}{
 		{"서라희", "person", "", 27},
 		{"서라희", "person", "first person", 27},
-		{"서라희", "person", "different person", 0},
+		// the one namesake is reused; a differing quote only disambiguates
+		{"서라희", "person", "different person", 27},
 		{"서라희", "place", "", 0},
 		{"other", "person", "", 0},
 	} {
@@ -124,7 +125,8 @@ func TestLive16TurnThreeNewQuote(t *testing.T) {
 	}
 	j, _ := detailSave(t, db, memory.SourceOf(s.Key, s.ActiveTurns()[2]), `{"entities":[{"id":"n1","name":"서라희","type":"person","q":"B"}]}`)
 	var id string
-	if err := db.sql.QueryRow(`SELECT item_id FROM gen_items WHERE job_id=? AND arr='entities'`, j.ID).Scan(&id); err != nil || id == "" || id == first.Names[0].ID || count(t, db, "names") != 2 {
+	// a new quote of the one namesake reuses it (issue #8): no duplicate row
+	if err := db.sql.QueryRow(`SELECT item_id FROM gen_items WHERE job_id=? AND arr='entities'`, j.ID).Scan(&id); err != nil || id != first.Names[0].ID || count(t, db, "names") != 1 {
 		t.Fatal(id, err)
 	}
 }

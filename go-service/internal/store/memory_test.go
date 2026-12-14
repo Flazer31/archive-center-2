@@ -230,26 +230,75 @@ func TestRefAwarenessUpdatesScopeWithoutCopy(t *testing.T) {
 	}
 }
 
-// 4-3 checklist: a new entity with a stored name gets its own id (never
-// merged by name), both are read with their quotes; a scene continued by
-// ref keeps its id; entity type and quote round-trip.
+// 4-3 checklist (Issue #8): a later turn that re-declares the only stored
+// (name, type) reuses that id even with a different quote; genuine twins
+// (two distinct entities with the same name and type) keep their own ids and
+// both are read with their quotes; a scene continued by ref keeps its id;
+// entity type and quote round-trip. The twin case is
+// TestSameNameTwinsKeepDistinctIDs (testDB names the database after
+// t.Name(), so a subtest's "/" cannot be used).
 func TestSameNameNewIDAndSceneContinue(t *testing.T) {
 	db := testDB(t)
 	s := twoTurnSession()
-	j1, _ := db.JobFor(turnSource(s, 0))
-	db.SaveGeneration(j1, Generation{Output: parse(t, `{"entities":[{"id":"n1","name":"민재","type":"person","q":"주막의 민재"}],"scenes":[{"id":"s1","change":"open"}]}`)})
-	it1, _ := db.ItemsOf([]int64{j1.ID})
-	j2, _ := db.JobFor(turnSource(s, 1))
-	db.SaveGeneration(j2, Generation{Output: parse(t, `{"entities":[{"id":"n1","name":"민재","type":"person","q":"상단의 민재"}],"scenes":[{"ref":"`+it1.Scenes[0].Ref+`","change":"continue"}]}`)})
-	k, _ := db.KnownOf([]int64{j1.ID, j2.ID})
-	if len(k.Names) != 2 || k.Names[0].ID == k.Names[1].ID || k.Names[0].Type != "person" || k.Names[1].Q != "상단의 민재" {
-		t.Fatalf("names %+v", k.Names)
+	j1, err := db.JobFor(turnSource(s, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveGeneration(j1, Generation{Output: parse(t, `{"entities":[{"id":"n1","name":"민재","type":"person","q":"주막의 민재"}],"scenes":[{"id":"s1","change":"open"}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	it1, err := db.ItemsOf([]int64{j1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := db.JobFor(turnSource(s, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveGeneration(j2, Generation{Output: parse(t, `{"entities":[{"id":"n1","name":"민재","type":"person","q":"상단의 민재"}],"scenes":[{"ref":"`+it1.Scenes[0].Ref+`","change":"continue"}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := db.KnownOf([]int64{j1.ID, j2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(k.Names) != 1 || k.Names[0].ID != it1.Names[0].ID || k.Names[0].Type != "person" || k.Names[0].Q != "주막의 민재" {
+		t.Fatalf("names %+v (want single reused %s)", k.Names, it1.Names[0].ID)
 	}
 	if len(k.Scenes) != 2 || k.Scenes[1].ID != k.Scenes[0].ID || k.Scenes[1].Change != "continue" || count(t, db, "scenes") != 1 {
 		t.Fatalf("scenes %+v (scene rows %d)", k.Scenes, count(t, db, "scenes"))
 	}
 	out := memory.RenderKnown(memory.Select(k, "민재가 왔다", nil), nil)
-	if !strings.Contains(out, "주막의 민재") || !strings.Contains(out, "상단의 민재") || !strings.Contains(out, "current scene: "+k.Scenes[0].ID) {
+	if !strings.Contains(out, "["+k.Names[0].ID+"] 민재 (person)") || !strings.Contains(out, "current scene: "+k.Scenes[0].ID) {
+		t.Fatalf("render:\n%s", out)
+	}
+}
+
+// Issue #8 counterpart: two distinct entities sharing (name, type) keep
+// distinct ids, and both are rendered with their quotes.
+func TestSameNameTwinsKeepDistinctIDs(t *testing.T) {
+	db := testDB(t)
+	s := twoTurnSession()
+	j1, err := db.JobFor(turnSource(s, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveGeneration(j1, Generation{Output: parse(t, `{"entities":[{"id":"n1","name":"민재","type":"person","q":"주막의 민재"},{"id":"n2","name":"민재","type":"person","q":"상단의 민재"}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := db.KnownOf([]int64{j1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(k.Names) != 2 || k.Names[0].ID == k.Names[1].ID || k.Names[0].Type != "person" || k.Names[1].Type != "person" {
+		t.Fatalf("names %+v", k.Names)
+	}
+	qs := map[string]bool{k.Names[0].Q: true, k.Names[1].Q: true}
+	if !qs["주막의 민재"] || !qs["상단의 민재"] {
+		t.Fatalf("twin quotes %+v", k.Names)
+	}
+	out := memory.RenderKnown(memory.Select(k, "민재가 왔다", nil), nil)
+	if !strings.Contains(out, "주막의 민재") || !strings.Contains(out, "상단의 민재") {
 		t.Fatalf("render:\n%s", out)
 	}
 }

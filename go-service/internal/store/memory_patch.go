@@ -242,7 +242,7 @@ func (d *DB) editMemoryPatch(chat, id string, body *string, imp *float64, patch 
 		if refErr != nil || !patchSuppliesRef(patch, path) {
 			return
 		}
-		*p, refErr = referenceValue(tx, r, origins, 0, chat, job, "memories", n, path, *p, true)
+		*p, refErr = referenceValue(tx, r, origins, opOnly(0), chat, job, "memories", n, path, *p, true)
 	})
 	if refErr != nil {
 		return false, refErr

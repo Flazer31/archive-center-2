@@ -255,6 +255,8 @@ func runBackend() int {
 			"/names/merge":               namesHandler(pipe, db, worker),
 			"/names/unmerge":             namesHandler(pipe, db, worker),
 			"/names/merge/preview":       namesPreviewHandler(db),
+			"/names/dedup/preview":       namesDedupHandler(pipe, db, worker),
+			"/names/dedup":               namesDedupHandler(pipe, db, worker),
 		}
 		pipe.Changed = func(s *lifecycle.Session) { worker.Notify(s.Key, memory.WithPast(s)) }
 		pipe.Label = func(key, charName, chatName string) {

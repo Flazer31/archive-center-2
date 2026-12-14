@@ -5,7 +5,57 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// nameInText reports whether a name is written in text. A literal substring
+// always matches (Korean/CJK names attach particles: "서라희가"). A name
+// differing only in letter case also matches, but where the name starts or
+// ends with a Latin letter or digit, the case-folded match must not run on
+// into another Latin letter or digit: "Academy" matches "the academy." and
+// "academy의", while "Ann" does not match "annual" or "banner". This is for
+// reading KNOWN only; identity reuse and automatic merges stay case-sensitive.
+func nameInText(text string) func(name string) bool {
+	var folded string
+	foldedDone := false
+	return func(name string) bool {
+		if name == "" {
+			return false
+		}
+		if strings.Contains(text, name) {
+			return true
+		}
+		lname := strings.Map(unicode.ToLower, name)
+		if lname == name && strings.Map(unicode.ToUpper, name) == name {
+			return false // no letter case to fold
+		}
+		if !foldedDone {
+			folded, foldedDone = strings.Map(unicode.ToLower, text), true
+		}
+		first, _ := utf8.DecodeRuneInString(lname)
+		last, _ := utf8.DecodeLastRuneInString(lname)
+		for from := 0; from <= len(folded); {
+			i := strings.Index(folded[from:], lname)
+			if i < 0 {
+				return false
+			}
+			start, end := from+i, from+i+len(lname)
+			before, _ := utf8.DecodeLastRuneInString(folded[:start])
+			after, _ := utf8.DecodeRuneInString(folded[end:])
+			if (!latinWordRune(first) || start == 0 || !latinWordRune(before)) && (!latinWordRune(last) || end == len(folded) || !latinWordRune(after)) {
+				return true
+			}
+			_, size := utf8.DecodeRuneInString(folded[start:])
+			from = start + size
+		}
+		return false
+	}
+}
+
+func latinWordRune(r rune) bool {
+	return unicode.Is(unicode.Latin, r) || (r >= '0' && r <= '9')
+}
 
 // Known is the stored memory a generation can read: current items of the
 // chat (current jobs only), each with the turn it came from.
@@ -467,8 +517,9 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 	var sel Selection
 	why := map[string]int{}
 	ids := map[string]bool{}
+	named := nameInText(text)
 	for _, n := range k.Names {
-		if n.Name != "" && strings.Contains(text, n.Name) {
+		if named(n.Name) {
 			ids[n.ID] = true
 		}
 	}

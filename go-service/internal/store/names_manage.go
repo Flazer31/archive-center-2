@@ -194,27 +194,7 @@ func (d *DB) MergeNames(chat, keep, merge string) ([]string, error) {
 	if keep == merge {
 		return []string{}, tx.Commit()
 	}
-	res, err := tx.Exec(`INSERT INTO name_relations (session_key,job_id,name_ref,same_as,how,q) VALUES (?,?,?,?,'user_alias',?)`, chat, n.Job, merge, keep, n.Q)
-	if err != nil {
-		return nil, err
-	}
-	relation, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	res, err = tx.Exec(`INSERT INTO name_merges (session_key,job_id,keep_ref,merge_ref,relation_id,created_at) VALUES (?,?,?,?,?,?)`, chat, n.Job, keep, merge, relation, time.Now().UTC())
-	if err != nil {
-		return nil, err
-	}
-	op, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	r, err := userNameResolver(tx)
-	if err != nil {
-		return nil, err
-	}
-	sessions, err := applyNameReferences(tx, 0, op, r)
+	_, sessions, err := mergeNameTx(tx, chat, keep, n)
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +202,43 @@ func (d *DB) MergeNames(chat, keep, merge string) ([]string, error) {
 		return nil, err
 	}
 	return sessions, nil
+}
+
+// insertNameMerge writes one merge's user_alias edge and its name_merges row
+// (the operation id) without replaying references.
+func insertNameMerge(tx *sql.Tx, chat, keep string, n StoredName) (int64, error) {
+	res, err := tx.Exec(`INSERT INTO name_relations (session_key,job_id,name_ref,same_as,how,q) VALUES (?,?,?,?,'user_alias',?)`, chat, n.Job, n.ID, keep, n.Q)
+	if err != nil {
+		return 0, err
+	}
+	relation, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	res, err = tx.Exec(`INSERT INTO name_merges (session_key,job_id,keep_ref,merge_ref,relation_id,created_at) VALUES (?,?,?,?,?,?)`, chat, n.Job, keep, n.ID, relation, time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// mergeNameTx records one merge (its user_alias edge and name_merges row) and
+// rewrites structured references under that operation, so UnmergeNames can
+// undo it alone. Shared by MergeNames and ApplyDedupNames.
+func mergeNameTx(tx *sql.Tx, chat, keep string, n StoredName) (int64, []string, error) {
+	op, err := insertNameMerge(tx, chat, keep, n)
+	if err != nil {
+		return 0, nil, err
+	}
+	r, err := userNameResolver(tx)
+	if err != nil {
+		return 0, nil, err
+	}
+	sessions, err := applyNameReferences(tx, 0, op, r)
+	if err != nil {
+		return 0, nil, err
+	}
+	return op, sessions, nil
 }
 
 // Generation may still refer to a stored alias id. Only an explicit user

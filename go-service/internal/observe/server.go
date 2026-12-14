@@ -25,8 +25,8 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "1.8.1"
-var MachineVersion = "1.8.1"
+var ServiceVersion = "1.8.2"
+var MachineVersion = "1.8.2"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""

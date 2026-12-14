@@ -2521,6 +2521,7 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
       const body = init && init.body ? JSON.parse(init.body) : null;
       calls.push({ path, method: init.method, body, timeoutMs: init.timeoutMs });
       for (const [match, reply] of answers) if (path === match || path.startsWith(match + "?")) return typeof reply === "function" ? reply(body, path) : JSON.parse(JSON.stringify(reply));
+      if (path === "/names/dedup/preview") return { ok: false, status: 404 };
       throw new Error("unexpected request " + path);
     },
   });
@@ -3980,6 +3981,172 @@ test("memories: a read answered after the editor already saved does not put the 
   assert.strictEqual(stored.body, "new body");
   uiNoNull(s.body);
 });
+const DEDUP_BUTTON = "같은 이름·종류 한꺼번에 합치기";
+const dedupName = (id, name, memories, type = "person") => ({ id, name, type, memories, aliases: [] });
+const elena = dedupName("N12", "엘레나", 42, "Person");
+const lina = dedupName("N7", "리나", 10);
+const academy = dedupName("N20", "Academy", 12, "place");
+const academyVariant = dedupName("N44", "academy", 2, "place");
+const dedupPlan = (token) => ({
+  plan_token: token,
+  exact_groups: [{ keep: elena, merges: [dedupName("N35", "엘레나", 3), dedupName("N51", "엘레나", 0)], warnings: [], skip_reason: "" }],
+  skipped_groups: [
+    { keep: { ...lina, name: "" }, merges: [dedupName("N19", "", 2)], warnings: ["protected_name_change"], skip_reason: "protected_name_change" },
+    { keep: dedupName("N8", "", 5), merges: [dedupName("N9", "", 1)], warnings: ["protection_check_unavailable"], skip_reason: "protection_check_unavailable" },
+  ],
+  case_candidates: [{ type: "place", items: [academy, academyVariant].map((n) => ({ ...n, inherited: false })) }],
+  summary: { group_count: 1, merge_count: 2, skipped_group_count: 2, case_candidate_count: 1,
+    memories: { count: 3, status: "available" }, other_sessions: { count: 1, status: "available" },
+    flat_documents: { count: 3, status: "available" }, contextual_documents: { count: 0, status: "unavailable" } },
+});
+const showNames = async (s) => {
+  s.ctx.setSub("names");
+  await s.ctx.memoriesTab(s.body);
+  await tick(1);
+};
+
+test("names dedup: the Names list loads while a legacy preview request is pending and survives its 404", async () => {
+  let finish;
+  const s = uiSim([["/names", OK({ names: [elena], merges: [] })],
+    ["/names/dedup/preview", () => new Promise((resolve) => { finish = resolve; })]]);
+  await showNames(s);
+  assert.match(uiText(s.items()[0]), /엘레나/);
+  assert.deepStrictEqual(s.calls.find((c) => c.path.startsWith("/names?")), {
+    path: "/names?chat_id=A", method: "GET", body: null, timeoutMs: undefined,
+  });
+  assert.deepStrictEqual(s.posts("/names/dedup/preview"), [{ chat_id: "A", include_counts: false }]);
+  finish({ ok: false, status: 404 });
+  await tick(1);
+  assert.ok(s.btn(DEDUP_BUTTON));
+  assert.match(uiText(s.items()[0]), /엘레나/);
+  assert.ok(!uiAll(s.body).some((e) => e.className.includes("ac2-err") && uiShown(e)));
+});
+
+test("names dedup: a fresh preview shows counts and protected groups, then confirmation sends only its plan token and refreshes", async () => {
+  const before = dedupPlan("a".repeat(64)), clicked = dedupPlan("b".repeat(64));
+  let reads = 0, merged = false;
+  const s = uiSim([["/names", () => OK({ names: [elena, lina, academy, academyVariant], merges: merged ? [{ merge_id: 101, keep: "N12", merge: "N35" }] : [] })],
+    ["/names/dedup/preview", () => OK(merged ? { ...clicked, exact_groups: [] } : (++reads === 1 ? before : clicked))],
+    ["/names/dedup", () => { merged = true; return OK({ ok: true, merged_count: 2, merged_groups: 1, merge_ids: [101, 102], reindexed_sessions: 1 }); }]]);
+  await showNames(s);
+  assert.match(uiText(s.items()[0]), /인물/);
+  await s.btn(DEDUP_BUTTON + " (2개)").click();
+  const text = uiText(s.confirm());
+  for (const line of ["1개 묶음에서 중복 2개", "기억이 가장 많은 항목", "바뀌는 기억 3개 · 다른 채팅 1개",
+    "임베딩 문서 3개 · 문맥 문서 ?개", "엘레나 (인물): 남길 항목 기억 42개", "합칠 항목 2개 (기억 3개, 0개)",
+    "일괄 합치기에서 제외된 묶음", "리나 (인물)", "N8 (인물)", "비밀 표시(숨김·모름)"]) assert.ok(text.includes(line), line);
+  assert.doesNotMatch(text, /Academy|academy/);
+  assert.deepStrictEqual(s.posts("/names/dedup"), []);
+  await s.btn("한꺼번에 합치기", s.confirm()).click();
+  assert.deepStrictEqual(s.calls.filter((c) => c.path === "/names/dedup"), [{
+    path: "/names/dedup", method: "POST", body: { chat_id: "A", plan_token: clicked.plan_token }, timeoutMs: 0,
+  }]);
+  assert.strictEqual(s.calls.filter((c) => c.path.startsWith("/names?")).length, 2);
+  assert.deepStrictEqual(s.posts("/names/dedup/preview"), [false, true, false].map((include_counts) => ({ chat_id: "A", include_counts })));
+  assert.deepStrictEqual(s.posts("/names/merge"), []);
+  assert.ok(!s.confirm());
+  assert.ok(s.btn("되돌리기"));
+  assert.match(uiText(s.body), /중복 이름 2개\(1개 묶음\)를 합쳤어요/);
+});
+
+test("names dedup: a 409 refreshes the list and badge, keeps the error visible, and requires a fresh preview", async () => {
+  let read = 0, changed = false;
+  const updatedName = { ...elena, name: "갱신된 이름" };
+  const s = uiSim([["/names", () => OK({ names: [changed ? updatedName : elena], merges: [] })],
+    ["/names/dedup/preview", () => {
+      const plan = dedupPlan(String(++read).repeat(64));
+      if (changed) {
+        plan.exact_groups[0].keep = updatedName;
+        plan.exact_groups[0].merges.pop();
+        plan.summary.merge_count = 1;
+      }
+      return OK(plan);
+    }],
+    ["/names/dedup", () => { changed = true; return { ok: false, status: 409, code: "dedup_plan_changed" }; }]]);
+  await showNames(s);
+  await s.btn(DEDUP_BUTTON + " (2개)").click();
+  await s.btn("한꺼번에 합치기", s.confirm()).click();
+  assert.strictEqual(s.calls.filter((c) => c.path.startsWith("/names?")).length, 2);
+  assert.match(uiText(s.items()[0]), /갱신된 이름/);
+  assert.ok(s.btn(DEDUP_BUTTON + " (1개)"));
+  const note = uiAll(s.body).find((e) => e.className === "ac2-msg ac2-err" && uiShown(e));
+  assert.ok(note);
+  assert.strictEqual(uiText(note), "미리보기 뒤 이름 목록이 바뀌었어요. 다시 확인해 주세요.");
+  assert.ok(!s.confirm());
+  await s.btn(DEDUP_BUTTON + " (1개)").click();
+  await s.btn("한꺼번에 합치기", s.confirm()).click();
+  assert.deepStrictEqual(s.posts("/names/dedup").map((body) => body.plan_token), ["2".repeat(64), "4".repeat(64)]);
+});
+
+test("names dedup: a late click preview cannot replace a newer click preview", async () => {
+  const pending = [];
+  const oldPlan = dedupPlan("a".repeat(64));
+  const latest = { ...oldPlan, exact_groups: [], case_candidates: [] };
+  const s = uiSim([["/names", OK({ names: [elena], merges: [] })],
+    ["/names/dedup/preview", () => new Promise((resolve) => pending.push(resolve))]]);
+  await showNames(s);
+  const first = s.btn(DEDUP_BUTTON).click(), second = s.btn(DEDUP_BUTTON).click();
+  pending[2](OK(latest));
+  await second;
+  pending[1](OK(oldPlan));
+  pending[0](OK(oldPlan));
+  await first;
+  await tick(1);
+  assert.ok(s.btn(DEDUP_BUTTON + " (2개)"));
+  assert.ok(!s.confirm());
+  assert.match(uiText(s.body), /이름과 종류가 완전히 같은 중복 항목이 없어요/);
+});
+
+test("names dedup: a liveView refresh leaves an in-flight click preview usable", async () => {
+  let finishClick, refreshed = false;
+  const plan = dedupPlan("a".repeat(64));
+  const s = uiSim([["/names", () => OK({ names: [refreshed ? lina : elena], merges: [] })],
+    ["/names/dedup/preview", ({ include_counts }) => include_counts
+      ? new Promise((resolve) => { finishClick = resolve; })
+      : OK(refreshed ? { ...plan, exact_groups: [], case_candidates: [] } : plan)],
+    ["/names/dedup", OK({ merged_count: 2, merged_groups: 1 })]]);
+  await showNames(s);
+  const clicking = s.btn(DEDUP_BUTTON + " (2개)").click();
+  refreshed = true;
+  await vm.runInContext("refreshShown()", s.ctx);
+  assert.match(uiText(s.items()[0]), /리나/);
+  assert.deepStrictEqual(s.posts("/names/dedup/preview"), [false, true, false].map((include_counts) => ({ chat_id: "A", include_counts })));
+  finishClick(OK(plan));
+  await clicking;
+  assert.ok(s.btn(DEDUP_BUTTON));
+  assert.match(uiText(s.confirm()), /바뀌는 기억 3개/);
+  await s.btn("한꺼번에 합치기", s.confirm()).click();
+  assert.deepStrictEqual(s.posts("/names/dedup"), [{ chat_id: "A", plan_token: plan.plan_token }]);
+});
+
+test("names dedup: empty exact preview still shows exclusions and case variants use the manual pair preview", async () => {
+  const plan = { ...dedupPlan("a".repeat(64)), exact_groups: [] };
+  plan.summary.group_count = plan.summary.merge_count = 0;
+  plan.case_candidates[0].items.splice(1, 0, dedupName("N21", " Academy ", 4, "place"));
+  const s = uiSim([["/names", OK({ names: [academy, academyVariant, lina], merges: [] })],
+    ["/names/dedup/preview", OK(plan)],
+    ["/names/merge/preview", OK({ counts: { memories: { count: 2, status: "available" } }, warnings: ["same_name_distinct_ids"] })],
+    ["/names/merge", OK({ ok: true })]]);
+  await showNames(s);
+  const candidates = () => uiAll(s.body).find((e) => e.className === "ac2-box" && uiText(e).includes("대소문자만 다른 이름 후보"));
+  assert.match(uiText(candidates()), /Academy \(기억 12개\).*academy \(기억 2개\)/);
+  await s.btn(DEDUP_BUTTON).click();
+  assert.match(uiText(s.body), /이름과 종류가 완전히 같은 중복 항목이 없어요.*리나 \(인물\).*비밀 표시/);
+  assert.ok(!s.btn("한꺼번에 합치기"));
+  assert.strictEqual(s.btns("미리보고 합치기").length, 1);
+  await s.btn("미리보고 합치기", candidates()).click();
+  assert.match(uiText(s.confirm()), /academy → Academy.*합치면 바뀌는 기억 2개.*서로 다른 기록/);
+  const pair = { chat_id: "A", keep: "N20", merge: "N44" };
+  assert.deepStrictEqual(s.posts("/names/merge/preview"), [pair]);
+  assert.deepStrictEqual(s.posts("/names/merge"), []);
+  await s.btn("합치기", s.confirm()).click();
+  assert.deepStrictEqual(s.calls.filter((c) => c.path === "/names/merge"), [{
+    path: "/names/merge", method: "POST", body: pair, timeoutMs: 0,
+  }]);
+  assert.strictEqual(s.calls.filter((c) => c.path.startsWith("/names?")).length, 2);
+  assert.deepStrictEqual(s.posts("/names/dedup"), []);
+});
+
 test("names: while a merge or undo runs, a list drawn again cannot send it a second time, and the list shown then reads the result", async () => {
   // one write at a time, and the view drawn during the write reads again after it
   for (const op of ["merge", "unmerge"]) {

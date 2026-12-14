@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.8.1
+//@display-name Archive Center 2 1.8.2
 //@api 3.0
-//@version 1.8.1
+//@version 1.8.2
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.8.1";
+  const PLUGIN_VERSION = "1.8.2";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -944,6 +944,9 @@
     hypa_too_many: "HypaMemory 요약은 한 번에 500개까지 가져올 수 있어요.",
     store_failed: "백엔드가 값을 저장하지 못했어요.",
     unmerge_no_record: "이 병합을 되돌릴 기록을 찾지 못했어요.",
+    dedup_plan_changed: "미리보기 뒤 이름 목록이 바뀌었어요. 다시 확인해 주세요.",
+    nothing_to_merge: "한꺼번에 합칠 수 있는 중복 이름이 없어요.",
+    plan_token_required: "미리보기를 먼저 확인해 주세요.",
     unknown_provider: "알 수 없는 제공자예요.",
     model_required: "모델 이름을 넣어 주세요.",
     url_required: "이 제공자는 주소가 필요해요.",
@@ -3090,7 +3093,9 @@
 
   // The merge preview as lines: counts Go read (a "?" where a read failed) and its warnings.
   const MERGE_WARN = { same_name_other_targets: "같은 이름을 쓰는 다른 대상이 있어요. 정말 같은 것인지 확인해 주세요.", same_name_distinct_ids: "같은 이름이 서로 다른 기록으로 저장돼 있어요.",
-    different_types: "두 이름의 종류가 달라요(예: 인물과 물건).", protected_name_change: "비밀 표시(숨김·모름)에 쓰인 이름이 바뀌어요." };
+    different_types: "두 이름의 종류가 달라요(예: 인물과 물건).", protected_name_change: "비밀 표시(숨김·모름)에 쓰인 이름이 바뀌어요.",
+    explicit_relation_conflict: "이미 별명·변장 관계가 기록된 항목이라 자동 일괄 합치기에서 제외했어요.",
+    protection_check_unavailable: "비밀 보호 여부를 확인하지 못해 자동 일괄 합치기에서 제외했어요." };
   function mergePreviewLines(v) {
     const c = v.counts || {}, n = (k) => c[k] ? (c[k].status === "available" && c[k].count != null ? c[k].count : "?") : 0;
     const out = [el("div", {}, "합치면 바뀌는 기억 " + n("memories") + "개(사건 " + n("memories_event") + " · 사실 " + n("memories_fact") + " · 주관 " + n("memories_view") + "), 바뀐 값 " + n("effects") + ", 연결 " + n("links") + ", 누가 아는가 " + n("awareness") + ", 다른 이름 " + n("user_aliases") + "개")];
@@ -3106,11 +3111,108 @@
     const box = el("div", { class: "ac2-field", style: "gap:14px" });
     const list = el("div", { class: "ac2-list" });
     const note = msgBox();
-    let reads = 0;
+    const dedupSlot = el("div");
+    const caseSlot = el("div", { class: "ac2-box" });
+    caseSlot.hidden = true;
+    const bulkLabel = "같은 이름·종류 한꺼번에 합치기";
+    let reads = 0, bgPreviewReads = 0, clickPreviewReads = 0;
+    let label = Object.create(null);
+    const typeLabel = (type) => NAME_TYPE[String(type || "").trim().toLowerCase()] || type || "이름";
+    const previewPair = (keep, merge) => bridge("/names/merge/preview", { method: "POST", body: JSON.stringify({ chat_id: chatId, keep, merge }) });
+    const mergePair = async (keep, merge) => {
+      const res = await bridge("/names/merge", { method: "POST", body: JSON.stringify({ chat_id: chatId, keep, merge }), timeoutMs: 0 });
+      if (res.ok) await refreshShown();
+      return res;
+    };
+    const showCaseCandidates = (groups) => {
+      caseSlot.hidden = !groups.length;
+      caseSlot.replaceChildren();
+      if (!groups.length) return;
+      caseSlot.append(el("div", { class: "ac2-label" }, "대소문자만 다른 이름 후보"),
+        el("div", { class: "ac2-help" }, "대소문자만 다른 이름이에요. 자동으로 합치지 않으니 같은 대상일 때만 미리보고 합쳐 주세요."));
+      for (const { type, items: [keep, ...variants] } of groups) {
+        const slot = el("div");
+        let asked = 0;
+        const preview = async (other) => {
+          if (busyHere(slot)) return;
+          const mine = ++asked;
+          slot.replaceChildren(el("div", { class: "ac2-help" }, "합치면 무엇이 바뀌는지 확인하는 중…"));
+          const p = await previewPair(keep.id, other.id);
+          if (mine !== asked || !slot.isConnected) return;
+          if (!p.ok) {
+            slot.replaceChildren(el("div", { class: "ac2-err" }, "바뀔 내용을 미리 읽지 못했어요. " + errText(p)));
+            return;
+          }
+          if (askHere(slot, other.name + " → " + keep.name + "으로 합쳐요.", "합치기", () => mergePair(keep.id, other.id))) {
+            slot.querySelector(".ac2-say").append(...mergePreviewLines(p.json));
+          }
+        };
+        caseSlot.append(el("div", { class: "ac2-field" },
+          el("div", {}, tag(typeLabel(type)), " " + keep.name + " (기억 " + keep.memories + "개)"),
+          ...variants.filter((other) => other.name.trim() !== keep.name.trim()).map((other) => el("div", { class: "ac2-acts" }, other.name + " (기억 " + other.memories + "개)",
+            sbtn("미리보고 합치기", () => preview(other)))), slot));
+      }
+    };
+    const readDedup = async (includeCounts) => {
+      const mine = includeCounts ? ++clickPreviewReads : ++bgPreviewReads;
+      const p = await bridge("/names/dedup/preview", { method: "POST", body: JSON.stringify({ chat_id: chatId, include_counts: includeCounts }) });
+      if (mine !== (includeCounts ? clickPreviewReads : bgPreviewReads)) return;
+      if (!p.ok) {
+        if (includeCounts) note.show(p.status === 404 ? "현재 백엔드에서는 일괄 합치기 미리보기를 지원하지 않아요." : "일괄 합치기를 미리 읽지 못했어요. " + errText(p), false);
+        return;
+      }
+      const plan = p.json, s = plan.summary;
+      const groups = plan.exact_groups || [];
+      if (!includeCounts) {
+        bulk.replaceChildren(bulkLabel + (groups.length ? " (" + s.merge_count + "개)" : ""));
+        showCaseCandidates(plan.case_candidates || []);
+        return;
+      }
+      const nameOf = (n) => (n.name || label[n.id] || n.id) + " (" + typeLabel(n.type) + ")";
+      const skipped = (plan.skipped_groups || []).map((g) =>
+        el("div", { class: "ac2-warn" }, nameOf(g.keep) + " · " + (MERGE_WARN[g.skip_reason] || g.skip_reason)));
+      if (skipped.length) skipped.unshift(el("div", { class: "ac2-label" }, "일괄 합치기에서 제외된 묶음"));
+      if (!groups.length) {
+        dedupSlot.replaceChildren(el("div", { class: "ac2-help" }, "이름과 종류가 완전히 같은 중복 항목이 없어요."), ...skipped);
+        return;
+      }
+      const count = (k) => s[k]?.status === "available" ? s[k].count : "?";
+      const others = count("other_sessions");
+      if (askHere(dedupSlot, s.group_count + "개 묶음에서 중복 " + s.merge_count + "개를 한꺼번에 합쳐요(기억이 가장 많은 항목을 남겨요).", "한꺼번에 합치기", async () => {
+        const res = await bridge("/names/dedup", { method: "POST", body: JSON.stringify({ chat_id: chatId, plan_token: plan.plan_token }), timeoutMs: 0 });
+        if (res.ok) {
+          dedupSlot.replaceChildren();
+          await refreshShown();
+          note.show("중복 이름 " + res.json.merged_count + "개(" + res.json.merged_groups + "개 묶음)를 합쳤어요. 합친 이름은 아래에서 개별 되돌리기할 수 있어요.", true);
+        } else if (res.code === "dedup_plan_changed") {
+          await load();
+          note.show(ERR_TEXT.dedup_plan_changed, false);
+        }
+        return res;
+      })) {
+        dedupSlot.querySelector(".ac2-say").append(
+          el("div", {}, "바뀌는 기억 " + count("memories") + "개" + (others ? " · 다른 채팅 " + others + "개" : "")),
+          el("div", {}, "다시 만들 임베딩 문서 " + count("flat_documents") + "개 · 문맥 문서 " + count("contextual_documents") + "개"),
+          ...groups.map((g) => el("div", {}, nameOf(g.keep) + ": 남길 항목 기억 " + g.keep.memories + "개 ← 합칠 항목 " +
+            g.merges.length + "개 (기억 " + g.merges.map((n) => n.memories + "개").join(", ") + ")")),
+          ...skipped);
+      }
+    };
+    const bulk = sbtn(bulkLabel, () => {
+      if (busyHere(dedupSlot)) return;
+      note.clear();
+      dedupSlot.replaceChildren();
+      return readDedup(true);
+    });
     const load = async () => {
       const mine = ++reads;
       note.clear();
-      const r = await bridge("/names?chat_id=" + encodeURIComponent(chatId), { method: "GET" });
+      dedupSlot.replaceChildren();
+      bulk.replaceChildren(bulkLabel);
+      showCaseCandidates([]);
+      const pending = bridge("/names?chat_id=" + encodeURIComponent(chatId), { method: "GET" });
+      readDedup(false).catch(recordPluginError);
+      const r = await pending;
       if (mine !== reads) return;
       if (!r.ok) return note.show(r.code === "store_failed" ? "이름 목록을 읽지 못했어요. 새로고침해 주세요." : errText(r), false);
       list.replaceChildren();
@@ -3137,28 +3239,26 @@
             preview.replaceChildren();
             if (!target.value) return;
             preview.textContent = "합치면 무엇이 바뀌는지 확인하는 중…";
-            const p = await bridge("/names/merge/preview", { method: "POST", body: JSON.stringify({ chat_id: chatId, keep: target.value, merge: n.id }) });
+            const p = await previewPair(target.value, n.id);
             if (mine !== asked) return;
             preview.textContent = p.ok ? "" : "바뀔 내용을 미리 읽지 못했어요. 합치기는 그대로 할 수 있어요.";
             if (p.ok) preview.append(...mergePreviewLines(p.json));
           });
           if (!askHere(slot, "", "합치기", async () => {
             if (!target.value) return { ok: false, code: "pick_name" };
-            const res = await bridge("/names/merge", { method: "POST", body: JSON.stringify({ chat_id: chatId, keep: target.value, merge: n.id }), timeoutMs: 0 });
-            if (res.ok) await refreshShown();
-            return res;
+            return mergePair(target.value, n.id);
           })) return;
           slot.querySelector(".ac2-say").replaceChildren(el("span", {}, n.name + "을(를) 같은 인물·물건으로 합쳐요. 참조는 남길 이름으로 옮기고, 이 이름은 다른 이름(별명)으로 남아요. "), target, preview);
         };
         list.append(el("div", { class: "ac2-item" },
           el("div", { class: "ac2-top" }, el("div", { class: "ac2-main" }, el("div", { class: "ac2-title2" }, n.name),
             el("div", { class: "ac2-meta" }, "기억 " + n.memories + "개 · 다른 이름 " + (n.aliases.join(", ") || "없음") + (n.inherited ? " · 부모 채팅에서 읽음" : ""))),
-            el("div", { class: "ac2-tags" }, tag(NAME_TYPE[n.type] || n.type || "이름"))),
+            el("div", { class: "ac2-tags" }, tag(typeLabel(n.type)))),
           n.inherited ? null : el("div", { class: "ac2-acts" }, sbtn("이름 고치기", rename), sbtn("같은 것과 합치기", merge)), slot));
       }
       if (!names.length) list.append(el("div", { class: "ac2-item" }, el("div", { class: "ac2-help" }, "저장된 이름이 없어요.")));
       // merges that kept a record can be undone (C17); older ones cannot
-      const label = {};
+      label = Object.create(null);
       for (const n of names) { label[n.id] = n.name; (n.alias_ids || []).forEach((id, i) => { label[id] = (n.aliases || [])[i] || id; }); }
       merged.replaceChildren(...(r.json.merges || []).map((g) => {
         const slot = el("div");
@@ -3177,7 +3277,7 @@
     const mergedHead = el("div", { class: "ac2-label" }, "합친 이름");
     box.append(el("div", { class: "ac2-top" }, el("div", { class: "ac2-main" }, el("h1", { class: "ac2-h1" }, "이름"),
       el("span", { class: "ac2-help" }, "인물·장소·물건의 이름이에요. 고친 이름과 합친 별명은 다음 기억 찾기부터 쓰여요.")), sbtn("새로고침", load)),
-      note.node, list, mergedHead, merged);
+      el("div", { class: "ac2-acts" }, bulk), note.node, dedupSlot, caseSlot, list, mergedHead, merged);
     load();
     liveView(box, load);
     return box;

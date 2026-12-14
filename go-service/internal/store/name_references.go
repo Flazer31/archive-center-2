@@ -133,14 +133,14 @@ func userNameResolver(tx *sql.Tx) (*resolver, error) {
 	return r, nil
 }
 
-func referenceValue(tx *sql.Tx, r *resolver, origins map[string]refOrigin, op int64, session string, job int64, table string, row int64, path, current string, reset bool) (string, error) {
+func referenceValue(tx *sql.Tx, r *resolver, origins map[string]refOrigin, opFor func(string) int64, session string, job int64, table string, row int64, path, current string, reset bool) (string, error) {
 	origin := current
 	if old, ok := origins[path]; ok && !reset {
 		origin = old.origin
 	}
 	after := r.ref(origin)
 	if after != current || reset {
-		if err := recordNameRef(tx, op, session, job, table, row, path, origin, current, after); err != nil {
+		if err := recordNameRef(tx, opFor(origin), session, job, table, row, path, origin, current, after); err != nil {
 			return "", err
 		}
 	}
@@ -206,6 +206,15 @@ func writeMemoryMirrors(tx *sql.Tx, session string, job, id int64, m memory.Memo
 // Page by real PK. At most one page of bodies is retained; affected sessions
 // and jobs are metadata only. job=0 replays journaled references globally.
 func applyNameReferences(tx *sql.Tx, job, op int64, r *resolver) ([]string, error) {
+	return applyNameReferencesBatch(tx, job, opOnly(op), r)
+}
+
+func opOnly(op int64) func(string) int64 { return func(string) int64 { return op } }
+
+// applyNameReferencesBatch is one replay pass whose journal rows are recorded
+// under opFor(origin): a bulk merge attributes each rewritten slot to the
+// merge of its original reference, so each merge stays undoable alone.
+func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r *resolver) ([]string, error) {
 	// Generation already reported unresolved temporary references once.
 	probe := *r
 	probe.notes = nil
@@ -269,7 +278,7 @@ func applyNameReferences(tx *sql.Tx, job, op int64, r *resolver) ([]string, erro
 				if refErr != nil {
 					return
 				}
-				*p, refErr = referenceValue(tx, r, origins, op, v.session, v.job, "memories", v.id, path, *p, false)
+				*p, refErr = referenceValue(tx, r, origins, opFor, v.session, v.job, "memories", v.id, path, *p, false)
 			})
 			if refErr != nil {
 				return nil, refErr
@@ -354,7 +363,7 @@ func applyNameReferences(tx *sql.Tx, job, op int64, r *resolver) ([]string, erro
 					if col == "how" || (spec.table == "name_relations" && col == "name_ref" && v.vals[2] == "user_alias") {
 						continue
 					}
-					next, err := referenceValue(tx, r, origins, op, v.session, v.job, spec.table, v.id, col, v.vals[i], false)
+					next, err := referenceValue(tx, r, origins, opFor, v.session, v.job, spec.table, v.id, col, v.vals[i], false)
 					if err != nil {
 						return nil, err
 					}

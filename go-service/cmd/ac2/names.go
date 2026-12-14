@@ -48,6 +48,89 @@ func namesPreviewHandler(db *store.DB) http.HandlerFunc {
 	}
 }
 
+// namesDedupHandler serves the bulk exact-duplicate merge: /names/dedup/preview
+// lists the plan (with its token); /names/dedup applies exactly that plan in
+// one transaction, between worker runs, like /names/merge.
+func namesDedupHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			settingsError(w, 405, "method_not_allowed")
+			return
+		}
+		var req struct {
+			ChatID    string `json:"chat_id"`
+			PlanToken string `json:"plan_token"`
+
+			// preview only: false reads the plan without the affected-row
+			// counts (the plugin's background badge); omitted means true
+			IncludeCounts *bool `json:"include_counts"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			settingsError(w, 400, "bad_request")
+			return
+		}
+		if req.ChatID == "" {
+			settingsError(w, 400, "chat_required")
+			return
+		}
+		preview := r.URL.Path == "/names/dedup/preview"
+		if !preview && req.PlanToken == "" {
+			settingsError(w, 400, "plan_token_required")
+			return
+		}
+		key := "chat:" + req.ChatID
+		var out any
+		var actionErr error
+		var err error
+		if preview {
+			// Only the scope is read under the session; the scans run after
+			// it is released, so the pipeline is never held by a preview.
+			var scope []memory.ScopedTurn
+			err = pipe.WithSession(key, func(s *lifecycle.Session) { scope = memory.Own(s) })
+			if err == nil {
+				out, actionErr = db.PreviewDedupNames(key, scope, req.IncludeCounts == nil || *req.IncludeCounts)
+			}
+		} else {
+			run := func() error {
+				return pipe.WithSession(key, func(s *lifecycle.Session) {
+					names, err := db.ChatNames(key, memory.Own(s))
+					if err != nil {
+						actionErr = err
+						return
+					}
+					out, actionErr = db.ApplyDedupNames(key, names, req.PlanToken)
+				})
+			}
+			if worker != nil {
+				err = worker.WithChatOperation(run)
+			} else {
+				err = run()
+			}
+		}
+		if err == nil {
+			err = actionErr
+		}
+		if err != nil {
+			code, status := "store_failed", 500
+			switch {
+			case errors.Is(err, store.ErrDedupPlanChanged):
+				code, status = "dedup_plan_changed", 409
+			case errors.Is(err, store.ErrNothingToMerge):
+				code, status = "nothing_to_merge", 409
+			}
+			settingsError(w, status, code)
+			return
+		}
+		if res, ok := out.(store.DedupResult); ok && worker != nil {
+			for _, session := range res.Sessions {
+				worker.Reindex(session)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	}
+}
+
 func namesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
