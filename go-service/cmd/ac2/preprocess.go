@@ -128,10 +128,13 @@ func prepState(input string, scope []memory.ScopedTurn, window int) string {
 	var b strings.Builder
 	b.WriteString("### 현재 사용자 입력\n" + input + "\n\n### 최근 대화 (직전 " + fmt.Sprint(n-from) + "턴, 전문)\n")
 	for _, t := range scope[from:n] {
-		for _, m := range t.Source.Members {
+		// the turn as the story shows it: a reply's hidden reasoning and
+		// markup are never read by the preprocessing models
+		src := memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(t.Source))
+		for _, m := range src.Members {
 			b.WriteString("[user]\n" + m.Data + "\n")
 		}
-		for _, r := range t.Source.Responses {
+		for _, r := range src.Responses {
 			b.WriteString("[assistant]\n" + r.Data + "\n")
 		}
 	}

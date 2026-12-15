@@ -167,6 +167,10 @@ type renderedRecord struct {
 	aware   []memory.KnownAwareness
 	carried []memory.KnownAwareness // before display deduplication, including each boundary's target
 	today   time.Time               // the scene's day the line was written against (deliveryLineOn)
+
+	// the at parent delivered on its own secret line in the same delivery:
+	// its subject is already shown there, so the boundary does not quote it
+	parentShown string
 }
 
 // Deliver chooses the memory for a request (step 7). Generation's Select
@@ -835,6 +839,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		labels[i] = base
 		if !out.SecretIDs[r.memory.ID] {
 			continue
+		}
+		// A fact delivered with its secret event keeps the event's boundary
+		// and grouping header, but does not quote the event's body a second
+		// time (hotfix 1.8.3: that charged the event twice in the secret lane).
+		// Only completing facts placed alongside their parent qualify; a
+		// standalone view or event keeps its full boundary.
+		if at := parent[r.memory.ID]; at != "" && out.SecretIDs[at] {
+			r.parentShown = at
 		}
 		label := namedBoundary(r, names, secret, bodies, book.whoKey)
 		labels[i].targets = label.targets

@@ -286,10 +286,13 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 		// Keep pre-disclosure unaware in history when a later job fully discloses
 		// the fact. Other replaced boundaries stay on the retired job.
 		ref := fmt.Sprintf("M%d", id)
-		update := `UPDATE awareness SET job_id=? WHERE job_id=?
-		 AND (target LIKE ? OR (target=? AND (kind NOT IN ('hide_from','unaware') OR NOT ?`
-		args := []any{j.ID, parent.Int64, ref + ".%", ref, refreshed[id]}
+		// A refreshed record's own knows and allow_to rows are written again by
+		// the remake (saveAwareness); a retracted grant is never carried over.
+		update := `UPDATE awareness SET job_id=? WHERE job_id=? AND (target LIKE ? OR target=?`
+		args := []any{j.ID, parent.Int64, ref + ".%", ref}
 		if refreshed[id] {
+			update = `UPDATE awareness SET job_id=? WHERE job_id=? AND (target LIKE ?`
+			args = args[:3]
 			rows, err := tx.Query(`SELECT k.who,k.via,k.extent FROM awareness k JOIN gen_jobs g ON g.job_id=k.job_id
 			 WHERE k.session_key=? AND k.target=? AND k.kind='knows' AND k.job_id<>?
 			  AND g.turn_id>? AND g.state='done' AND g.source_key NOT LIKE 'remade:%'`,
@@ -298,6 +301,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 				return nil, err
 			}
 			full := map[string]bool{}
+			var who []any
 			for rows.Next() {
 				a := memory.KnownAwareness{Kind: "knows"}
 				if err = rows.Scan(&a.Who, &a.Via, &a.Extent); err != nil {
@@ -305,7 +309,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 				}
 				if IsFullKnowledge(a) && !full[a.Who] {
 					full[a.Who] = true
-					args = append(args, a.Who)
+					who = append(who, a.Who)
 				}
 			}
 			if err == nil {
@@ -317,10 +321,12 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 			}
 			if len(full) > 0 {
 				// Match the exact stored who value used to build full.
-				update += ` OR (kind='unaware' AND BINARY who IN (?` + strings.Repeat(",?", len(full)-1) + `))`
+				update += ` OR (target=? AND kind='unaware' AND BINARY who IN (?` + strings.Repeat(",?", len(full)-1) + `))`
+				args = append(args, ref)
+				args = append(args, who...)
 			}
 		}
-		if _, e = tx.Exec(update+`)))`, args...); e != nil {
+		if _, e = tx.Exec(update+`)`, args...); e != nil {
 			return nil, e
 		}
 	}

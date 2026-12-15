@@ -41,6 +41,90 @@ func claimServer(tok *Token) *Server {
 	return s
 }
 
+func TestClaimRejectsUntrustedOriginWithoutConsumingToken(t *testing.T) {
+	tok, _, err := LoadToken(filepath.Join(t.TempDir(), "token.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := claimServer(tok).Public()
+	for _, origin := range []string{"https://evil.example", "https://evil.ts.net", "http://foo.local"} {
+		for _, method := range []string{http.MethodOptions, http.MethodPost} {
+			req := httptest.NewRequest(method, "/settings/token/claim", nil)
+			req.Header.Set("Origin", origin)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || code(t, rec) != "forbidden" {
+				t.Fatalf("%s %s: %d %s", method, origin, rec.Code, rec.Body)
+			}
+			if rec.Header().Get("Access-Control-Allow-Origin") != "" || rec.Header().Get("Access-Control-Allow-Private-Network") != "" {
+				t.Fatalf("%s %s exposed CORS headers: %v", method, origin, rec.Header())
+			}
+		}
+	}
+	if status, reply := claimRequest(t, h, "127.0.0.1:6000"); status != http.StatusOK || reply.Token == "" {
+		t.Fatalf("rejected origin consumed the claim: %d", status)
+	}
+}
+
+func TestClaimAllowsTrustedOrigins(t *testing.T) {
+	for _, origin := range []string{
+		"", "https://risuai.xyz", "https://web.risuai.net",
+		"http://127.0.0.1:5173", "https://[::1]:6001", "http://localhost:6001",
+		"http://192.168.1.5:6001", "http://100.64.0.5:6001", "http://169.254.1.2",
+		"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+		"capacitor://localhost", "app://localhost",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			tok, _, err := LoadToken(filepath.Join(t.TempDir(), "token.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := claimServer(tok).Public()
+			for _, method := range []string{http.MethodOptions, http.MethodPost} {
+				req := httptest.NewRequest(method, "/settings/token/claim", nil)
+				if origin != "" {
+					req.Header.Set("Origin", origin)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				headers := rec.Header()
+				if headers.Get("Access-Control-Allow-Origin") != origin || headers.Get("Vary") != "Origin" {
+					t.Fatalf("%s CORS: %v", method, headers)
+				}
+				if origin != "" && (headers.Get("Access-Control-Allow-Headers") != "Content-Type, X-AC2-Token" ||
+					headers.Get("Access-Control-Allow-Methods") != "POST, OPTIONS" ||
+					headers.Get("Access-Control-Allow-Private-Network") != "true") {
+					t.Fatalf("%s CORS: %v", method, headers)
+				}
+				if method == http.MethodOptions {
+					if rec.Code != http.StatusNoContent {
+						t.Fatalf("preflight: %d %s", rec.Code, rec.Body)
+					}
+					continue
+				}
+				var reply claimReply
+				if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || rec.Code != http.StatusOK || reply.Token == "" {
+					t.Fatalf("claim failed: %d (%v)", rec.Code, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClaimOriginRejectsMisleadingHostsAndMalformedOrigins(t *testing.T) {
+	for _, origin := range []string{
+		"", "null", "http://risuai.xyz", "https://risuai.xyz.evil.example", "https://evilrisuai.xyz",
+		"https://risuai.xyz:8443",
+		"https://risuai.xyz@evil.example", "https://evil.example@risuai.xyz", "https://risuai.xyz/path",
+		"https://risuai.xyz?x", "https://risuai.xyz, https://evil.example", "http://100.128.0.5",
+		"https://8.8.8.8", "tauri://evil.example",
+	} {
+		if isTrustedClaimOrigin(origin) {
+			t.Errorf("trusted %q", origin)
+		}
+	}
+}
+
 func TestFirstTokenClaimOnceAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "chosen-data", "token.txt")
 	tok, made, err := LoadToken(path)
@@ -98,6 +182,65 @@ func TestFirstTokenClaimOnceAndRestart(t *testing.T) {
 	status, fresh := claimRequest(t, claimServer(reopened).Public(), "new-device")
 	if status != http.StatusOK || fresh.Token != reopened.Value() || fresh.Address != "new-device" {
 		t.Fatal("deleting token.txt did not reopen first assignment with the new token")
+	}
+}
+
+func TestFirstTokenClaimSealedByAuthenticationOrRotation(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		name := "valid token header"
+		if rotate {
+			name = "rotation"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "token.txt")
+			tok, _, err := LoadToken(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := claimServer(tok).Public()
+			req := httptest.NewRequest(http.MethodGet, "/version", nil)
+			address := req.RemoteAddr
+			if rotate {
+				if _, _, err := tok.Rotate(); err != nil {
+					t.Fatal(err)
+				}
+				address = "rotated"
+			} else {
+				req.Header.Set(TokenHeader, tok.Value())
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("GET /version: %d", w.Code)
+				}
+			}
+			status, reply := claimRequest(t, h, "late device")
+			if status != http.StatusConflict || reply.Address != address || !reply.Closed || reply.Token != "" {
+				t.Fatalf("claim returned code %d and metadata %+v", status, withoutClaimToken(reply))
+			}
+			raw, err := os.ReadFile(path + ".claim.json")
+			var saved claimReply
+			if err != nil || json.Unmarshal(raw, &saved) != nil || !saved.Closed || saved.Address != address {
+				t.Fatalf("claim record was not persisted: %v", err)
+			}
+		})
+	}
+}
+
+func TestFirstTokenClaimRejectsNoCORSWithoutConsumingClaim(t *testing.T) {
+	tok, _, err := LoadToken(filepath.Join(t.TempDir(), "token.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := claimServer(tok).Public()
+	req := httptest.NewRequest(http.MethodPost, "/settings/token/claim", nil)
+	req.Header.Set("Sec-Fetch-Mode", "no-cors")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), tok.Value()) {
+		t.Fatalf("no-cors claim: status %d", w.Code)
+	}
+	if code, reply := claimRequest(t, h, "first device"); code != http.StatusOK || reply.Token != tok.Value() {
+		t.Fatalf("first claim after rejection: status %d", code)
 	}
 }
 

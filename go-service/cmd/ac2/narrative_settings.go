@@ -104,8 +104,11 @@ func narrativeHandler(m *models) http.HandlerFunc {
 			if req.AIOwn != nil {
 				s.AIOwn = *req.AIOwn
 			}
+			previousKey := s.AI.Key
+			originChanged := false
 			if a := req.AI; a != nil {
-				if a.Provider != s.AI.Provider {
+				originChanged = a.Provider == s.AI.Provider && chatEndpointOriginChanged(s.AI.Provider, s.AI.URL, a.URL)
+				if a.Provider != s.AI.Provider || originChanged {
 					s.AI.Key = ""
 				}
 				s.AI.Provider, s.AI.Model, s.AI.URL, s.AI.Reasoning, s.AI.Options = a.Provider, strings.TrimSpace(a.Model), strings.TrimSpace(a.URL), a.Reasoning, a.Options
@@ -117,7 +120,11 @@ func narrativeHandler(m *models) http.HandlerFunc {
 				}
 			}
 			if s.AIOwn && s.AI.Provider != "" {
-				if err := s.AI.Check(); err != nil {
+				cfg := s.AI
+				if originChanged && cfg.Key == "" {
+					cfg.Key = previousKey
+				}
+				if err := cfg.Check(); err != nil {
 					settingsError(w, http.StatusBadRequest, err.Error())
 					return
 				}

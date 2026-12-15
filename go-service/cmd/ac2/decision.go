@@ -123,7 +123,10 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 				storeFailed(w, http.StatusInternalServerError, err)
 				return
 			}
-			if req.Provider != s.Provider {
+			p, _ := provider.FindDecision(req.Provider)
+			originChanged := req.Provider == s.Provider && endpointOrigin(s.URL, p.DefaultURL) != endpointOrigin(req.URL, p.DefaultURL)
+			previousKey := s.Key
+			if req.Provider != s.Provider || originChanged {
 				s.Key = ""
 			}
 			s.Provider, s.URL, s.Model = req.Provider, strings.TrimSpace(req.URL), strings.TrimSpace(req.Model)
@@ -134,7 +137,11 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 				s.Key = k
 			}
 			if s.Provider != "" {
-				if _, err := provider.NewDecider(provider.DecisionConfig{Provider: s.Provider, URL: s.URL, Model: s.Model, Key: s.Key}); errors.Is(err, provider.ErrDecisionNoKey) {
+				key := s.Key
+				if originChanged && key == "" {
+					key = previousKey
+				}
+				if _, err := provider.NewDecider(provider.DecisionConfig{Provider: s.Provider, URL: s.URL, Model: s.Model, Key: key}); errors.Is(err, provider.ErrDecisionNoKey) {
 					settingsError(w, http.StatusBadRequest, "key_required")
 					return
 				}

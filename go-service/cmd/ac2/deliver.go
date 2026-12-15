@@ -520,7 +520,8 @@ func currentInput(scope []memory.ScopedTurn) string {
 func previousTurnText(scope []memory.ScopedTurn) string {
 	for i := len(scope) - 1; i >= 0; i-- {
 		if len(scope[i].Source.Responses) > 0 {
-			return memory.TurnText(scope[i].Source)
+			// the turn as shown: a reply's hidden reasoning is never embedded
+			return memory.TurnText(memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(scope[i].Source)))
 		}
 	}
 	return ""

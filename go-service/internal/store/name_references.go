@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"archivecenter2/goservice/internal/memory"
@@ -90,6 +91,220 @@ func referenceOrigins(tx *sql.Tx, table string, row int64) (map[string]refOrigin
 		out[path] = v
 	}
 	return out, rows.Err()
+}
+
+// referenceOriginsPage reads referenceOrigins for one page of rows at once.
+func referenceOriginsPage(tx *sql.Tx, table string, ids []int64) (map[int64]map[string]refOrigin, error) {
+	out := make(map[int64]map[string]refOrigin, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := []any{table}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := tx.Query(`SELECT c.row_id,c.path,c.origin_ref,c.after_ref FROM name_ref_changes c WHERE c.row_table=? AND c.row_id IN (?`+strings.Repeat(",?", len(ids)-1)+`) AND NOT EXISTS (SELECT 1 FROM name_ref_changes n WHERE n.row_table=c.row_table AND n.row_id=c.row_id AND n.path=c.path AND n.id>c.id)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var path string
+		var v refOrigin
+		if err := rows.Scan(&id, &path, &v.origin, &v.after); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = map[string]refOrigin{}
+		}
+		out[id][path] = v
+	}
+	return out, rows.Err()
+}
+
+// Bounded replay: a global pass never builds one query over every user alias
+// and never locks rows that reference none of them. Candidates are found by
+// plain (non-locking) reads; only candidate PKs are then locked, in ascending
+// order, a bounded batch at a time, and replayed against the live rows.
+const (
+	replayTableRefs  = 200 // aliases per IN (...) candidate filter
+	replayScanPage   = 100 // rows per non-locking candidate page
+	replayLockBatch  = 100 // PKs per FOR UPDATE batch (also the batch query's LIMIT)
+	replayJournalIDs = 100
+)
+
+func chunkStrings(xs []string, n int) [][]string {
+	var out [][]string
+	for len(xs) > 0 {
+		k := min(n, len(xs))
+		out = append(out, xs[:k])
+		xs = xs[k:]
+	}
+	return out
+}
+
+func chunkIDs(xs []int64, n int) [][]int64 {
+	var out [][]int64
+	for len(xs) > 0 {
+		k := min(n, len(xs))
+		out = append(out, xs[:k])
+		xs = xs[k:]
+	}
+	return out
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return "?" + strings.Repeat(",?", n-1)
+}
+
+func idArgs(ids []int64) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}
+
+func sortedIDs(set map[int64]bool) []int64 {
+	out := make([]int64, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// readIDs runs a non-locking keyset page query whose single column is a PK
+// and adds every returned id to set. The query takes the cursor as its first
+// argument and returns at most limit rows in ascending order.
+func readIDs(tx *sql.Tx, set map[int64]bool, limit int, query string, args ...any) error {
+	var after int64
+	for {
+		rows, err := tx.Query(query, append([]any{after}, args...)...)
+		if err != nil {
+			return err
+		}
+		n := 0
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			set[id] = true
+			after = id
+			n++
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if n < limit {
+			return nil
+		}
+	}
+}
+
+// journaledRows adds the rows of table that already carry a replay journal.
+func journaledRows(tx *sql.Tx, table string, set map[int64]bool) error {
+	return readIDs(tx, set, replayJournalIDs, `SELECT DISTINCT row_id FROM name_ref_changes WHERE row_id>? AND row_table=? ORDER BY row_id LIMIT `+fmt.Sprint(replayJournalIDs), table)
+}
+
+// memoryHoldsAlias reports whether a typed reference slot holds an alias key:
+// the only unjournaled values the user resolver can rewrite.
+func memoryHoldsAlias(m *memory.Memory, r *resolver) bool {
+	found := false
+	memoryReferenceSlots(m, func(_ string, p *string) {
+		if _, ok := r.ids[*p]; ok {
+			found = true
+		}
+	})
+	return found
+}
+
+// memoryReplayCandidates finds, without locking, the memories a global
+// replay may change: every journaled row, plus every row whose typed slots
+// hold an alias key. It reads memories once, one page at a time, whatever
+// the number of aliases.
+func memoryReplayCandidates(tx *sql.Tx, r *resolver) ([]int64, error) {
+	set := map[int64]bool{}
+	if err := journaledRows(tx, "memories", set); err != nil {
+		return nil, err
+	}
+	if len(r.ids) == 0 {
+		return sortedIDs(set), nil
+	}
+	var after int64
+	for {
+		rows, err := tx.Query(`SELECT id,detail FROM memories WHERE id>? ORDER BY id LIMIT `+fmt.Sprint(replayScanPage), after)
+		if err != nil {
+			return nil, err
+		}
+		type row struct {
+			id     int64
+			detail sql.NullString
+		}
+		page := make([]row, 0, replayScanPage)
+		for rows.Next() {
+			var v row
+			if err := rows.Scan(&v.id, &v.detail); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			page = append(page, v)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range page {
+			after = v.id
+			if set[v.id] || !v.detail.Valid {
+				continue
+			}
+			var m memory.Memory
+			if json.Unmarshal([]byte(v.detail.String), &m) != nil {
+				continue // unreadable JSON matches no alias (JSON_CONTAINS gave NULL)
+			}
+			if memoryHoldsAlias(&m, r) {
+				set[v.id] = true
+			}
+		}
+		if len(page) < replayScanPage {
+			return sortedIDs(set), nil
+		}
+	}
+}
+
+// tableReplayCandidates finds, without locking, the rows of a reference
+// table a global replay may change: journaled rows, plus rows whose
+// reference columns hold an alias key.
+func tableReplayCandidates(tx *sql.Tx, table string, refCols, aliases []string) ([]int64, error) {
+	set := map[int64]bool{}
+	if err := journaledRows(tx, table, set); err != nil {
+		return nil, err
+	}
+	for _, chunk := range chunkStrings(aliases, replayTableRefs) {
+		in := `IN (` + placeholders(len(chunk)) + `)`
+		conds := make([]string, len(refCols))
+		var args []any
+		for i, col := range refCols {
+			conds[i] = col + ` ` + in
+			for _, from := range chunk {
+				args = append(args, from)
+			}
+		}
+		if err := readIDs(tx, set, replayScanPage, `SELECT id FROM `+table+` WHERE id>? AND (`+strings.Join(conds, " OR ")+`) ORDER BY id LIMIT `+fmt.Sprint(replayScanPage), args...); err != nil {
+			return nil, err
+		}
+	}
+	return sortedIDs(set), nil
 }
 
 func recordNameRef(tx *sql.Tx, op int64, session string, job int64, table string, row int64, path, origin, before, after string) error {
@@ -220,32 +435,26 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 	probe.notes = nil
 	r = &probe
 	changed := map[string]bool{}
-	var after int64
-	for {
-		where := `id>?`
-		args := []any{after}
-		if job != 0 {
-			where += ` AND job_id=?`
-			args = append(args, job)
-		} else {
-			parts := []string{`EXISTS (SELECT 1 FROM name_ref_changes c WHERE c.row_table='memories' AND c.row_id=memories.id)`}
-			for from := range r.ids {
-				parts = append(parts, "("+mergeMemoryRefs+")")
-				args = append(args, from)
-			}
-			where += " AND (" + strings.Join(parts, " OR ") + ")"
-		}
-		rows, err := tx.Query(`SELECT id,session_key,job_id,detail FROM memories WHERE `+where+` ORDER BY id LIMIT 100 FOR UPDATE`, args...)
+	// Only a journaled row or a row holding an alias key can change: a
+	// user resolver maps exactly its alias keys and nothing else.
+	aliases := make([]string, 0, len(r.ids))
+	for from := range r.ids {
+		aliases = append(aliases, from)
+	}
+	sort.Strings(aliases)
+	replayed := map[int64]bool{}
+	type memoryRow struct {
+		id, job      int64
+		session, raw string
+	}
+	readMemories := func(query string, args ...any) ([]memoryRow, error) {
+		rows, err := tx.Query(query, args...)
 		if err != nil {
 			return nil, err
 		}
-		type row struct {
-			id, job      int64
-			session, raw string
-		}
-		page := []row{}
+		page := []memoryRow{}
 		for rows.Next() {
-			var v row
+			var v memoryRow
 			if err := rows.Scan(&v.id, &v.session, &v.job, &v.raw); err != nil {
 				rows.Close()
 				return nil, err
@@ -254,25 +463,34 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 		}
 		err = rows.Err()
 		rows.Close()
-		if err != nil {
-			return nil, err
+		return page, err
+	}
+	// replayMemoryPage rewrites one locked page against the live resolver.
+	// A row whose slots no longer hold an alias writes nothing.
+	replayMemoryPage := func(page []memoryRow) error {
+		var ids []int64
+		for _, v := range page {
+			if !replayed[v.id] {
+				ids = append(ids, v.id)
+			}
 		}
-		if len(page) == 0 {
-			break
+		pageOrigins, err := referenceOriginsPage(tx, "memories", ids)
+		if err != nil {
+			return err
 		}
 		for _, v := range page {
-			after = v.id
+			if replayed[v.id] {
+				continue
+			}
+			replayed[v.id] = true
 			var before memory.Memory
 			if err = json.Unmarshal([]byte(v.raw), &before); err != nil {
-				return nil, err
+				return err
 			}
 			// JSON round trip gives independently owned nested lists/pointers.
 			var m memory.Memory
 			json.Unmarshal([]byte(v.raw), &m)
-			origins, err := referenceOrigins(tx, "memories", v.id)
-			if err != nil {
-				return nil, err
-			}
+			origins := pageOrigins[v.id]
 			var refErr error
 			memoryReferenceSlots(&m, func(path string, p *string) {
 				if refErr != nil {
@@ -281,7 +499,7 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 				*p, refErr = referenceValue(tx, r, origins, opFor, v.session, v.job, "memories", v.id, path, *p, false)
 			})
 			if refErr != nil {
-				return nil, refErr
+				return refErr
 			}
 			b, _ := json.Marshal(before)
 			a, _ := json.Marshal(m)
@@ -290,15 +508,49 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			}
 			names, err := memoryNamesOn(tx, before, m)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if memory.DocText(memory.KnownMemory{Memory: before}, names) != memory.DocText(memory.KnownMemory{Memory: m}, names) {
 				if err = unlinkVectors(tx, v.job); err != nil {
-					return nil, err
+					return err
 				}
 				changed[v.session] = true
 			}
 			if err = writeMemoryMirrors(tx, v.session, v.job, v.id, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if job != 0 {
+		var after int64
+		for {
+			page, err := readMemories(`SELECT id,session_key,job_id,detail FROM memories WHERE id>? AND job_id=? ORDER BY id LIMIT 100 FOR UPDATE`, after, job)
+			if err != nil {
+				return nil, err
+			}
+			if len(page) == 0 {
+				break
+			}
+			after = page[len(page)-1].id
+			if err := replayMemoryPage(page); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		// Global replay (hotfix 1.8.3): find candidates without locks, then
+		// lock only those rows by PK in ascending batches and replay under
+		// the lock. A scanned row that references no alias is never locked.
+		candidates, err := memoryReplayCandidates(tx, r)
+		if err != nil {
+			return nil, err
+		}
+		for _, batch := range chunkIDs(candidates, replayLockBatch) {
+			page, err := readMemories(`SELECT id,session_key,job_id,detail FROM memories WHERE id IN (`+placeholders(len(batch))+`) ORDER BY id LIMIT `+fmt.Sprint(replayLockBatch)+` FOR UPDATE`, idArgs(batch)...)
+			if err != nil {
+				return nil, err
+			}
+			if err := replayMemoryPage(page); err != nil {
 				return nil, err
 			}
 		}
@@ -311,30 +563,26 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 		{"name_relations", []string{"name_ref", "same_as", "how"}}, {"mentions", []string{"target"}},
 		{"awareness", []string{"target", "who", "from_who", "ref"}}, {"links", []string{"from_ref", "to_ref"}},
 	} {
-		after = 0
-		for {
-			where := `id>?`
-			args := []any{after}
-			if job != 0 {
-				where += ` AND job_id=?`
-				args = append(args, job)
-			}
-			// A manual relation is the operation's edge, not a materialized use.
+		replayedRows := map[int64]bool{}
+		type tableRow struct {
+			id, job int64
+			session string
+			vals    []string
+		}
+		// readTable reads one locked page; a manual relation is the
+		// operation's edge, not a materialized use.
+		readTable := func(filter, limit string, args ...any) ([]tableRow, error) {
+			where := filter
 			if spec.table == "name_relations" {
 				where += ` AND id NOT IN (SELECT relation_id FROM name_merges)`
 			}
-			rows, err := tx.Query(`SELECT id,session_key,job_id,`+strings.Join(spec.cols, ",")+` FROM `+spec.table+` WHERE `+where+` ORDER BY id LIMIT 100 FOR UPDATE`, args...)
+			rows, err := tx.Query(`SELECT id,session_key,job_id,`+strings.Join(spec.cols, ",")+` FROM `+spec.table+` WHERE `+where+` ORDER BY id`+limit+` FOR UPDATE`, args...)
 			if err != nil {
 				return nil, err
 			}
-			type row struct {
-				id, job int64
-				session string
-				vals    []string
-			}
-			page := []row{}
+			page := []tableRow{}
 			for rows.Next() {
-				v := row{vals: make([]string, len(spec.cols))}
+				v := tableRow{vals: make([]string, len(spec.cols))}
 				scan := []any{&v.id, &v.session, &v.job}
 				for i := range v.vals {
 					scan = append(scan, &v.vals[i])
@@ -347,36 +595,80 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			}
 			err = rows.Err()
 			rows.Close()
-			if err != nil {
-				return nil, err
+			return page, err
+		}
+		replayTablePage := func(page []tableRow) error {
+			var ids []int64
+			for _, v := range page {
+				if !replayedRows[v.id] {
+					ids = append(ids, v.id)
+				}
 			}
-			if len(page) == 0 {
-				break
+			pageOrigins, err := referenceOriginsPage(tx, spec.table, ids)
+			if err != nil {
+				return err
 			}
 			for _, v := range page {
-				after = v.id
-				origins, err := referenceOrigins(tx, spec.table, v.id)
-				if err != nil {
-					return nil, err
+				if replayedRows[v.id] {
+					continue
 				}
+				replayedRows[v.id] = true
+				origins := pageOrigins[v.id]
 				for i, col := range spec.cols {
 					if col == "how" || (spec.table == "name_relations" && col == "name_ref" && v.vals[2] == "user_alias") {
 						continue
 					}
 					next, err := referenceValue(tx, r, origins, opFor, v.session, v.job, spec.table, v.id, col, v.vals[i], false)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if next == v.vals[i] {
 						continue
 					}
 					if _, err = tx.Exec(`UPDATE `+spec.table+` SET `+col+`=? WHERE id=?`, next, v.id); err != nil {
-						return nil, err
+						return err
 					}
 					if spec.table == "mentions" {
 						mentionJobs[v.job] = v.session
 					}
 				}
+			}
+			return nil
+		}
+		if job != 0 {
+			var after int64
+			for {
+				page, err := readTable(`id>? AND job_id=?`, ` LIMIT 100`, after, job)
+				if err != nil {
+					return nil, err
+				}
+				if len(page) == 0 {
+					break
+				}
+				after = page[len(page)-1].id
+				if err := replayTablePage(page); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		var refCols []string
+		for _, col := range spec.cols {
+			if col != "how" {
+				refCols = append(refCols, col)
+			}
+		}
+		candidates, err := tableReplayCandidates(tx, spec.table, refCols, aliases)
+		if err != nil {
+			return nil, err
+		}
+		for _, batch := range chunkIDs(candidates, replayLockBatch) {
+			page, err := readTable(`id IN (`+placeholders(len(batch))+`)`, "", idArgs(batch)...)
+			if err != nil {
+				return nil, err
+			}
+			if err := replayTablePage(page); err != nil {
+				return nil, err
 			}
 		}
 	}

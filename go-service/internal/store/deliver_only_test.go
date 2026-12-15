@@ -159,7 +159,7 @@ func TestDeliverOnlyCompletionFact(t *testing.T) {
 // An event's disclosure limit stays with its completing fact when the fact
 // is delivered without the event (the event not chosen): the fact's line
 // shows it and goes by the secret ceiling. With both delivered (no chosen
-// set) the delivery is as before.
+// set) the fact rides in the secret lane with its event.
 func TestDeliverOnlyLoneFactKeepsEventProtection(t *testing.T) {
 	db := testDB(t)
 	input := "리나가 진홍인장을 떠올렸다" // the fact is not a Select candidate: it completes the event
@@ -182,8 +182,13 @@ func TestDeliverOnlyLoneFactKeepsEventProtection(t *testing.T) {
 			t.Fatalf("fixture: the fact must complete the event, trace %+v", r)
 		}
 	}
-	if !has(both.IDs, event) || !has(both.IDs, rule) || !both.SecretIDs[event] || both.SecretIDs[rule] {
+	// Delivered alongside its secret event, the fact stays in the secret
+	// lane (hotfix 1.8.3): it is never placed bare in the PDF block.
+	if !has(both.IDs, event) || !has(both.IDs, rule) || !both.SecretIDs[event] || !both.SecretIDs[rule] {
 		t.Fatalf("fixture: %v secret %v", both.IDs, both.SecretIDs)
+	}
+	if strings.Contains(both.PDFBlock, "같은 등급의 열쇠") || !strings.Contains(both.RetainedBlock, "같은 등급의 열쇠") {
+		t.Fatalf("fact of a secret event left the secret lane\nPDF:\n%s\nRetained:\n%s", both.PDFBlock, both.RetainedBlock)
 	}
 	lone := deliver(4000, map[string]bool{rule: true})
 	if has(lone.IDs, event) || !has(lone.IDs, rule) {

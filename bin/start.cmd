@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 if defined AC2_START_CONSOLE goto console_owner
 chcp 65001 >nul
 echo Archive Center 2 백엔드를 시작합니다. 이 창을 닫으면 백엔드가 꺼집니다.
@@ -36,30 +36,33 @@ set "AC2_START_CONSOLE=1"
 start "" /b "%ComSpec%" /d /c call "%~f0" %*
 set "AC2_EXIT=%ERRORLEVEL%"
 if "%AC2_EXIT%"=="0" exit /b 0
-goto launch_failed
+set "AC2_START_CONSOLE="
 :console_owner
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%AC2_SCRIPT_DIR%start.ps1" %*
-set "AC2_EXIT=%ERRORLEVEL%"
-if "%AC2_EXIT%"=="0" goto finished
-:launch_failed
-setlocal EnableDelayedExpansion
-echo 오류: 시작 명령에서 멈췄습니다. 종료 코드: !AC2_EXIT!
-echo PowerShell 실행 파일: !SystemRoot!\System32\WindowsPowerShell\v1.0\powershell.exe
-echo 시작 스크립트: !AC2_SCRIPT_DIR!start.ps1
-echo PowerShell 또는 실행 파일을 열 수 없으면 압축 해제 상태와 백신 차단·격리를 확인해 주세요.
-if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(오류: 시작 명령에서 멈췄습니다. 종료 코드: !AC2_EXIT!
-if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(PowerShell 실행 파일: !SystemRoot!\System32\WindowsPowerShell\v1.0\powershell.exe
-if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(시작 스크립트: !AC2_SCRIPT_DIR!start.ps1
-if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(PowerShell 또는 실행 파일을 열 수 없으면 압축 해제 상태와 백신 차단·격리를 확인해 주세요.
-if defined AC2_START_LOG echo 시작 로그: !AC2_START_LOG!
-if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(시작 로그: !AC2_START_LOG!
-endlocal
-:finished
-echo 창을 닫으려면 아무 키나 누르세요.
-if defined AC2_START_LOG >>"%AC2_START_LOG%" echo(창을 닫으려면 아무 키나 누르세요.
-pause >nul
-popd
-exit /b %AC2_EXIT%
+rem Load the complete continuation before the updater can replace this script.
+(
+    if defined AC2_START_CONSOLE (
+        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%AC2_SCRIPT_DIR%start.ps1" %*
+        call set "AC2_EXIT=%%ERRORLEVEL%%"
+    )
+    setlocal EnableDelayedExpansion
+    if not "!AC2_EXIT!"=="0" (
+        echo 오류: 시작 명령에서 멈췄습니다. 종료 코드: !AC2_EXIT!
+        echo PowerShell 실행 파일: !SystemRoot!\System32\WindowsPowerShell\v1.0\powershell.exe
+        echo 시작 스크립트: !AC2_SCRIPT_DIR!start.ps1
+        echo PowerShell 또는 실행 파일을 열 수 없으면 압축 해제 상태와 백신 차단·격리를 확인해 주세요.
+        if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(오류: 시작 명령에서 멈췄습니다. 종료 코드: !AC2_EXIT!
+        if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(PowerShell 실행 파일: !SystemRoot!\System32\WindowsPowerShell\v1.0\powershell.exe
+        if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(시작 스크립트: !AC2_SCRIPT_DIR!start.ps1
+        if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(PowerShell 또는 실행 파일을 열 수 없으면 압축 해제 상태와 백신 차단·격리를 확인해 주세요.
+        if defined AC2_START_LOG echo 시작 로그: !AC2_START_LOG!
+        if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(시작 로그: !AC2_START_LOG!
+    )
+    echo 창을 닫으려면 아무 키나 누르세요.
+    if defined AC2_START_LOG >>"!AC2_START_LOG!" echo(창을 닫으려면 아무 키나 누르세요.
+    pause >nul
+    popd
+    exit /b !AC2_EXIT!
+)
 
 :select_log_data
 if "%~1"=="" exit /b

@@ -242,7 +242,9 @@ func namedBoundary(r renderedRecord, names map[string]string, secret map[string]
 		if what != "" {
 			subject := " (what: " + what + ")"
 			part.header += subject
-			if record != r.memory.ID && what != r.memory.Body {
+			// the record's own line, or its at parent's delivered line,
+			// already shows the subject
+			if record != r.memory.ID && record != r.parentShown && what != r.memory.Body {
 				part.suffix += subject
 				part.compact += subject
 			}

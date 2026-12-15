@@ -116,7 +116,7 @@ func TestDeliveryTraceChangesWindow(t *testing.T) {
 	}
 }
 
-// P2-7 (Astra 6.3 ultra audit): the stored IDs are those a preprocessing
+// P2-7: the stored IDs are those a preprocessing
 // mode chose when it ran and changed Go's selection; the window says so.
 func TestCompareDeliveryChangesSelectionBasis(t *testing.T) {
 	ns := func(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }

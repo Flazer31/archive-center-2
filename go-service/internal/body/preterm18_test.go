@@ -406,7 +406,7 @@ func TestT11PretermWarning(t *testing.T) {
 // 5b. Twins recorded one by one: the second child of the same delivery (the
 // same day or past midnight) keeps the delivery's preterm reading; the
 // recovery counts from the delivery's last child. A birth that is not the
-// same delivery is read on its own (P2-6, Astra 6.3 ultra audit).
+// same delivery is read on its own (P2-6).
 func TestT11PretermTwinRecovery(t *testing.T) {
 	in := Intensity{2, 2, 2, 2, 2}
 	p := Person{Who: "N1", Spec: DefaultSpec(), Intensity: &in}

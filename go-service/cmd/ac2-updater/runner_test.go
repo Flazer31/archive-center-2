@@ -1,12 +1,21 @@
 package main
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,11 +31,371 @@ import (
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/serve"
+	"archivecenter2/goservice/internal/updateapi"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AC2_TEST_UPDATE_CHILD") == "1" {
+		if len(os.Args) > 1 && os.Args[1] == "run" {
+			os.Exit(run(os.Args[1:]))
+		}
+		os.Exit(runUpdateChild())
+	}
+	os.Exit(m.Run())
+}
+
+func TestWindowsLauncherContinuationSurvivesReplacement(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires cmd.exe")
+	}
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	startLog := filepath.Join(root, "startup.log")
+	copyLauncherScript(t, root, "start.cmd")
+	writeLauncherFixture(t, filepath.Join(bin, "start.ps1"), `
+$path = Join-Path $PSScriptRoot 'start.cmd'
+Move-Item -LiteralPath $path -Destination ($path + '.previous') -ErrorAction Stop
+[IO.File]::WriteAllLines($path, @('@echo off', 'exit /b 99'))
+exit 23
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "cmd.exe", "/d", "/c", "chcp 65001 >nul && bin\\start.cmd")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "AC2_START_CONSOLE=1", "AC2_SCRIPT_DIR="+bin+"\\", "AC2_START_LOG="+startLog)
+	output, err := cmd.CombinedOutput()
+	if exitCode(err) != 23 {
+		t.Fatalf("launcher lost its parked continuation: %v\n%s", err, output)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "start.cmd.previous")); err != nil {
+		t.Fatalf("the fixture did not replace the running script: %v", err)
+	}
+	recorded, err := os.ReadFile(startLog)
+	if err != nil || !strings.Contains(string(recorded), "종료 코드: 23") || !strings.Contains(string(recorded), "아무 키나 누르세요.") {
+		t.Fatalf("missing failure and pause messages in the startup log: %v\n%s", err, recorded)
+	}
+}
+
+func TestSecondLauncherCannotInspectOrRecoverWhileFirstOwnsLock(t *testing.T) {
+	root := t.TempDir()
+	unlock, err := packageupdate.LockLauncher(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	pending := filepath.Join(root, ".updates", "pending-update.json")
+	const fixture = "invalid pending file for the recovery test"
+	if err := os.WriteFile(pending, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervise(root, nil, nil); err == nil || err.Error() != "다른 업데이트 준비 또는 복구 작업이 진행 중입니다. 잠시 뒤 다시 시도해 주세요." {
+		t.Fatalf("second supervisor was not refused by the lock: %v", err)
+	}
+	for _, action := range []string{"prepare-runner", "apply-pending", "commit", "rollback"} {
+		if status := run([]string{action, "--root", root}); status != 1 {
+			t.Errorf("%s returned %d during active recovery", action, status)
+		}
+	}
+	raw, err := os.ReadFile(pending)
+	if err != nil || string(raw) != fixture {
+		t.Fatalf("pending state changed during the first launch: %v", err)
+	}
+}
+
+func TestSecondLauncherLeavesStagedUpdateForRunningBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lock func(string) (func(), error)
+	}{
+		{"supervisor_running", packageupdate.LockLauncherShared},
+		{"supervisor_dead", packageupdate.LockBackendShared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertLauncherLeavesStagedUpdate(t, tc.lock)
+		})
+	}
+}
+
+func assertLauncherLeavesStagedUpdate(t *testing.T, lock func(string) (func(), error)) {
+	t.Helper()
+	root := t.TempDir()
+	unlock, err := lock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	name := "ac2"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	backend := filepath.Join(root, "bin", name)
+	// With no mutation and the first shared lock held, the second launcher
+	// should reach the backend exec call. Leave the executable absent here.
+	var startErr *os.PathError
+	if err := supervise(root, nil, nil); !errors.As(err, &startErr) || startErr.Path != backend || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second launcher did not reach backend startup: %v", err)
+	}
+
+	const installed = "running backend binary"
+	writeLauncherFixture(t, backend, installed)
+	pending := filepath.Join(root, ".updates", "pending-update.json")
+	raw, err := json.Marshal(packageupdate.Pending{
+		ContractVersion: packageupdate.PendingContract,
+		CurrentVersion:  "1.0.0",
+		TargetVersion:   "1.0.1",
+		AssetPath:       ".updates/candidate.zip",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLauncherFixture(t, pending, string(raw))
+
+	const busy = "실행 중인 Archive Center 2가 있어 지금은 업데이트를 적용할 수 없습니다. 실행 중인 창에서 업데이트를 마치거나 종료한 뒤 다시 시도해 주세요."
+	if err := supervise(root, nil, nil); err == nil || err.Error() != busy {
+		t.Fatalf("staged update did not report the running backend: %v", err)
+	}
+	for path, want := range map[string]string{backend: installed, pending: string(raw)} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s changed: %q, %v", path, got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, ".updates", "update-state.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second launcher wrote an update journal: %v", err)
+	}
+}
+
+func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
+	root, data, candidate := t.TempDir(), t.TempDir(), t.TempDir()
+	name := "bin/ac2"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLauncherFixture(t, filepath.Join(root, name), string(binary))
+	writeLauncherFixture(t, filepath.Join(root, "build.txt"), "1")
+	if err := packageupdate.WritePackageManifest(root, "1", []string{name, "build.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	// The executable doubles as a fixture on both OSes. The candidate's
+	// version file tells the replacement which version to report.
+	writeLauncherFixture(t, filepath.Join(candidate, name), string(binary))
+	writeLauncherFixture(t, filepath.Join(candidate, "build.txt"), "2")
+	releaseStatus := packageupdate.PackageReleaseStatusName
+	writeLauncherFixture(t, filepath.Join(candidate, releaseStatus), fmt.Sprintf(
+		`{"contract_version":%q,"target_version":"2","release_ready":true}`, packageupdate.PackageReleaseStatusContract))
+	managed := []string{name, "build.txt", releaseStatus}
+	if err := packageupdate.WritePackageManifest(candidate, "2", managed); err != nil {
+		t.Fatal(err)
+	}
+	const asset = ".updates/candidate.zip"
+	archive := filepath.Join(root, asset)
+	if err := os.MkdirAll(filepath.Dir(archive), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	z := zip.NewWriter(f)
+	for _, path := range append(managed, packageupdate.ManifestName) {
+		w, err := z.CreateHeader(&zip.FileHeader{Name: filepath.ToSlash(path), Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(filepath.Join(candidate, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(packageupdate.Pending{
+		ContractVersion: packageupdate.PendingContract, CurrentVersion: "1", TargetVersion: "2",
+		AssetPath: asset, RequiredFiles: managed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLauncherFixture(t, filepath.Join(root, ".updates", "queued.json"), string(raw))
+	writeLauncherFixture(t, filepath.Join(data, "token.txt"), "test-token")
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := filepath.Join(root, ".updates", "runner", "ac2-fixture", filepath.Base(executable))
+	writeLauncherFixture(t, runner, string(binary))
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, runner, "run", "--root", root, "--", "-data", data, "-port", port, "-listen", "127.0.0.1")
+	cmd.Env = append(os.Environ(), "AC2_TEST_UPDATE_CHILD=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("supervisor: %v\n%s", err, output)
+	}
+	state, err := packageupdate.Status(root)
+	if err != nil || state.Status != "committed" || state.CurrentVersion != "2" {
+		t.Fatalf("replacement was not committed: %+v, %v", state, err)
+	}
+}
+
+func runUpdateChild() int {
+	run := func() (int, error) {
+		root, err := os.Getwd()
+		if err != nil {
+			return 1, err
+		}
+		unlock, err := packageupdate.LockBackendShared(root)
+		if err != nil {
+			return 1, err
+		}
+		defer unlock()
+		version, err := os.ReadFile(filepath.Join(root, "build.txt"))
+		if err != nil {
+			return 1, err
+		}
+		if string(version) == "1" {
+			updates := filepath.Join(root, ".updates")
+			err := os.Rename(filepath.Join(updates, "queued.json"), filepath.Join(updates, "pending-update.json"))
+			return updateapi.ApplyExitCode, err
+		}
+		addr := "127.0.0.1:" + argumentValue(os.Args[1:], "port", "")
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return 1, err
+		}
+		server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/ready" {
+				fmt.Fprint(w, `{"status":"ready"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"machine_version":%q}`, version)
+		})}
+		go server.Serve(listener)
+		defer server.Close()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			state, err := packageupdate.Status(root)
+			if err == nil && state.Status == "committed" {
+				return 0, nil
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return 1, errors.New("replacement never observed commit")
+	}
+	code, err := run()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return code
+}
+
+func TestReadinessTimeoutUsesGoManagedBoolValues(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		managed bool
+	}{
+		{nil, false},
+		{[]string{"-managed"}, true},
+		{[]string{"--managed"}, true},
+		{[]string{"-managed=1"}, true},
+		{[]string{"--managed=t"}, true},
+		{[]string{"-managed=0"}, false},
+		{[]string{"--managed=false"}, false},
+		{[]string{"-managed", "--managed=F"}, false},
+		{[]string{"-managed=false", "--managed=TRUE"}, true},
+		{[]string{"--", "-managed"}, false},
+	} {
+		want := time.Minute
+		if tc.managed {
+			want = 210 * time.Second
+		}
+		if got := readinessTimeout(tc.args); got != want {
+			t.Errorf("%v: got %v, want %v", tc.args, got, want)
+		}
+	}
+}
+
+func TestWaitReadyPinsDNSCertificateWhenDialingLoopback(t *testing.T) {
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(data, "token.txt"), []byte("fixture-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(observe.TokenHeader) != "fixture-token" {
+			t.Error("readiness token missing")
+		}
+		fmt.Fprint(w, `{"status":"ready","machine_version":"expected"}`)
+	}))
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"test.local"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	server.StartTLS()
+	defer server.Close()
+	certPath := filepath.Join(data, "server.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := []string{"-managed", "-listen=127.0.0.1", "-port=" + port, "-tls-cert=" + certPath}
+	if err := waitReady(ctx, data, args, "expected", make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	other := httptest.NewTLSServer(http.NotFoundHandler())
+	defer other.Close()
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	done <- nil
+	if err := waitReady(ctx, data, args, "expected", done); err == nil {
+		t.Fatal("a different TLS leaf was trusted")
+	}
+}
 
 func TestStopManagedReapsStuckChildBeforeRollback(t *testing.T) {
 	if os.Getenv("AC2_TEST_STUCK_MANAGER") == "1" {
 		signal.Ignore(os.Interrupt)
+		unlock, err := packageupdate.LockBackendShared(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
 		fmt.Println("ready")
 		time.Sleep(time.Minute)
 		return
@@ -60,6 +429,7 @@ func TestStopManagedReapsStuckChildBeforeRollback(t *testing.T) {
 	guard, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(guard, os.Args[0], "-test.run=^TestStopManagedReapsStuckChildBeforeRollback$")
+	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "AC2_TEST_STUCK_MANAGER=1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -76,6 +446,9 @@ func TestStopManagedReapsStuckChildBeforeRollback(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	if _, err := packageupdate.Rollback(root); !errors.Is(err, packageupdate.ErrBackendBusy) {
+		t.Fatalf("rollback while the failed child still owns backend.lock: %v", err)
+	}
 	oldGrace := managedStopGrace
 	managedStopGrace = time.Second
 	defer func() { managedStopGrace = oldGrace }()

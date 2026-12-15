@@ -42,18 +42,18 @@ type TrustReport struct {
 
 var trustExts = map[string]bool{".exe": true, ".dll": true, ".ps1": true, ".cmd": true, ".bat": true, ".sh": true}
 
-// PackageTrust reads the package under root (the data folder is skipped:
-// it holds no program of the package) and Defender's detections naming root
+// PackageTrust skips the data and update staging directories and reads Defender's detections naming root
 // or data.
 func PackageTrust(root, data string) *TrustReport {
 	r := &TrustReport{Note: "읽기 전용 진단입니다. Defender를 끄거나 예외를 추가하거나 파일을 바꾸지 않습니다.", Files: []TrustFile{}, Detections: []json.RawMessage{}}
 	skip, _ := filepath.Abs(data)
+	updates, _ := filepath.Abs(filepath.Join(root, ".updates"))
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if abs, _ := filepath.Abs(path); skip != "" && strings.EqualFold(abs, skip) {
+			if abs, _ := filepath.Abs(path); strings.EqualFold(abs, updates) || (skip != "" && strings.EqualFold(abs, skip)) {
 				return filepath.SkipDir
 			}
 			return nil

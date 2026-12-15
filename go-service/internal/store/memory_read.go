@@ -322,7 +322,9 @@ func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]stri
 				now = day
 			}
 		}
-		if pendingDay.Known() && (!now.Known() || pendingDay.Same(now)) {
+		// The pending turn only moves the story forward: an earlier date it
+		// mentions never rewinds the day boundaries already reached.
+		if pendingDay.Known() && (!now.Known() || (pendingDay.Same(now) && pendingDay.N >= now.N)) {
 			now = pendingDay
 		}
 		var public []memory.KnownBodyBoundary

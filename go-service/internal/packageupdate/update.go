@@ -228,6 +228,127 @@ func ApplyPendingFromRunner(root, runnerPath string) (Result, error) {
 	return applyPending(root, runnerPath, nil)
 }
 
+var errLauncherBusy = errors.New("다른 업데이트 준비 또는 복구 작업이 진행 중입니다. 잠시 뒤 다시 시도해 주세요.")
+
+// ErrBackendBusy reports that another process owns an incompatible backend lock.
+var ErrBackendBusy = errors.New("실행 중인 Archive Center 2가 있어 지금은 업데이트를 적용할 수 없습니다. 실행 중인 창에서 업데이트를 마치거나 종료한 뒤 다시 시도해 주세요.")
+
+// IsLauncherBusy reports contention from an immediate launcher lock attempt.
+func IsLauncherBusy(err error) bool { return errors.Is(err, errLauncherBusy) }
+
+// LockLauncher serializes update mutations for an installation. Keep the
+// lock file in place so every launcher locks the same file across restarts.
+func LockLauncher(root string) (func(), error) {
+	_, unlock, err := LockLauncherForUpdate(root)
+	return unlock, err
+}
+
+// LockLauncherShared holds the supervisor's side of the installation lock.
+func LockLauncherShared(root string) (func(), error) {
+	return lockInstallationFile(root, "launcher.lock", true)
+}
+
+// LockBackendShared pins the installed binaries for the backend's lifetime.
+func LockBackendShared(root string) (func(), error) {
+	return lockInstallationFile(root, "backend.lock", true)
+}
+
+// LockBackendExclusive permits file replacement only after all backends exit.
+func LockBackendExclusive(root string) (func(), error) {
+	unlock, err := lockInstallationFile(root, "backend.lock", false)
+	if IsLauncherBusy(err) {
+		return nil, ErrBackendBusy
+	}
+	return unlock, err
+}
+
+func lockInstallationFile(root, name string, shared bool) (func(), error) {
+	f, err := openInstallationLock(root, name)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockFile(f, shared)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		f.Close()
+	}, nil
+}
+
+// LockLauncherForUpdate acquires exclusive ownership. The returned share
+// function switches to shared ownership without admitting another updater.
+// The caller must release the lock even if the switch fails.
+func LockLauncherForUpdate(root string) (share func() error, release func(), err error) {
+	f, err := openInstallationLock(root, "launcher.lock")
+	if err != nil {
+		return nil, nil, err
+	}
+	endHandoff, err := lockLauncherHandoff(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	unlock, err := lockFile(f, false)
+	if err != nil {
+		endHandoff()
+		f.Close()
+		return nil, nil, err
+	}
+	share = func() error {
+		unlock()
+		unlock, err = lockFile(f, true)
+		if err == nil {
+			endHandoff()
+			endHandoff = nil
+		}
+		return err
+	}
+	release = func() {
+		if unlock != nil {
+			unlock()
+		}
+		if endHandoff != nil {
+			endHandoff()
+		}
+		f.Close()
+	}
+	return share, release, nil
+}
+
+func openInstallationLock(root, name string) (*os.File, error) {
+	_, paths, err := resolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(paths.updates, 0o700); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(paths.updates, name), os.O_CREATE|os.O_RDWR, 0o600)
+}
+
+// NeedsMutation checks for staged work or a journal that still needs recovery
+// or cleanup. It does not change the package and can run under a shared lock.
+func NeedsMutation(root string) (bool, error) {
+	_, paths, err := resolveRoot(root)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(paths.pending); !errors.Is(err, os.ErrNotExist) {
+		return err == nil, err
+	}
+	state, exists, err := readState(paths.state)
+	if err != nil || !exists {
+		return false, err
+	}
+	return state.Status == "applying" || state.Status == "applied_pending_health" ||
+		hasBackupJournal(state), nil
+}
+
+func hasBackupJournal(state State) bool { return state.BackupDir != "" || len(state.Journal) != 0 }
+
 // PrepareRunner preserves the updater outside the managed file set. A recovery
 // transaction keeps the same executable that originally wrote its journal.
 func PrepareRunner(root string) (string, error) {
@@ -235,13 +356,27 @@ func PrepareRunner(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	share, unlock, err := LockLauncherForUpdate(root)
+	if IsLauncherBusy(err) {
+		unlock, err = LockLauncherShared(root)
+	}
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	state, exists, err := readState(paths.state)
 	if err != nil {
 		return "", err
 	}
+	if share != nil {
+		pruneRunners(root, state.RunnerPath)
+		if err := share(); err != nil {
+			return "", err
+		}
+	}
 	if exists && (state.Status == "applying" || state.Status == "applied_pending_health") && state.RunnerPath != "" {
 		runner := filepath.Join(root, filepath.FromSlash(state.RunnerPath))
-		if _, err := resolveRunnerIdentity(root, paths, runner); err != nil {
+		if _, err := resolveRunnerIdentity(root, runner); err != nil {
 			return "", err
 		}
 		return runner, nil
@@ -272,6 +407,80 @@ func PrepareRunner(root string) (string, error) {
 		return "", err
 	}
 	return runner, nil
+}
+
+// PinRunner keeps a live supervisor's executable available for its next
+// update even when a second launcher prunes old runner copies.
+func PinRunner(root, executable string) (func(), error) {
+	root = evalSymlinksOrAbs(root)
+	dir := filepath.Dir(evalSymlinksOrAbs(executable))
+	if !inside(dir, filepath.Join(root, ".updates", "runner")) {
+		return func() {}, nil
+	}
+	return pinRunnerDirectory(dir)
+}
+
+func evalSymlinksOrAbs(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := canonicalPath(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+// Preserve recent copies, the journal owner and running executables.
+func pruneRunners(root, runnerPath string) {
+	dir := filepath.Join(".updates", "runner")
+	current, err := os.Executable()
+	if err != nil {
+		return
+	}
+	packageRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return
+	}
+	defer packageRoot.Close()
+	runners, err := packageRoot.Open(dir)
+	if err != nil {
+		return
+	}
+	entries, err := runners.ReadDir(-1)
+	runners.Close()
+	if err != nil {
+		return
+	}
+	referenced := filepath.Dir(filepath.Join(root, filepath.FromSlash(runnerPath)))
+	running := filepath.Dir(current)
+	runningInfo, _ := os.Stat(running)
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "ac2-") {
+			continue
+		}
+		relative := filepath.Join(dir, entry.Name())
+		path := filepath.Join(root, relative)
+		if sameDirectory(path, referenced) || sameDirectory(path, running) {
+			continue
+		}
+		info, err := packageRoot.Lstat(relative)
+		if err != nil || !info.IsDir() || (runningInfo != nil && os.SameFile(info, runningInfo)) {
+			continue
+		}
+		if time.Since(info.ModTime()) > 5*time.Minute {
+			unpin, err := pinRunnerDirectory(path)
+			if err != nil {
+				continue
+			}
+			_ = packageRoot.RemoveAll(relative)
+			unpin()
+		}
+	}
+}
+
+func sameDirectory(path, other string) bool {
+	rel, err := filepath.Rel(other, path)
+	return err == nil && rel == "."
 }
 
 // WritePackageManifest records only the build's explicitly selected program
@@ -315,12 +524,27 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
 	}
+	noPending := Result{ContractVersion: ResultContract, Action: "apply-pending", Status: "no_pending", Message: "no pending update"}
+	if _, err := os.Lstat(paths.updates); errors.Is(err, os.ErrNotExist) {
+		return noPending, nil
+	}
+	unlock, err := LockBackendExclusive(root)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
+
 	state, stateExists, err := readState(paths.state)
 	if err != nil {
 		return Result{}, updateErr("state_invalid", err)
 	}
 	if stateExists && state.Status == "applying" {
 		if _, err := rollback(root, paths, state, false); err != nil {
+			return Result{}, updateErr("interrupted_recovery_failed", err)
+		}
+	}
+	if stateExists && state.Status == "rolled_back" && hasBackupJournal(state) {
+		if err := clearBackupJournal(paths, &state, "rollback_cleanup_failed"); err != nil {
 			return Result{}, updateErr("interrupted_recovery_failed", err)
 		}
 	}
@@ -368,12 +592,12 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 		}
 	}
 	if !exists {
-		return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: "no_pending", HealthRequired: false, Message: "no pending update"}, nil
+		return noPending, nil
 	}
 	if err := validatePending(pending); err != nil {
 		return Result{}, updateErr("pending_invalid", err)
 	}
-	boundRunnerPath, err := resolveRunnerIdentity(root, paths, runnerPath)
+	boundRunnerPath, err := resolveRunnerIdentity(root, runnerPath)
 	if err != nil {
 		return Result{}, updateErr("runner_identity_invalid", err)
 	}
@@ -490,7 +714,7 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 }
 
 func Commit(root string) (Result, error) {
-	_, paths, err := resolveRoot(root)
+	root, paths, err := resolveRoot(root)
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
 	}
@@ -516,22 +740,62 @@ func Commit(root string) (Result, error) {
 		return Result{}, updateErr("commit_cleanup_failed", pendingErr)
 	}
 	if pendingExists && strings.EqualFold(strings.TrimSpace(pending.TargetVersion), strings.TrimSpace(state.TargetVersion)) {
+		if err := removeConsumedZIP(root, paths.updates, pending.AssetPath); err != nil {
+			return Result{}, updateErr("commit_cleanup_failed", err)
+		}
 		if err := os.Remove(paths.pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Result{}, updateErr("commit_cleanup_failed", err)
 		}
 	}
+	if err := clearBackupJournal(paths, &state, "commit_cleanup_failed"); err != nil {
+		return Result{}, err
+	}
+	pruneRunners(root, state.RunnerPath)
+	return Result{ContractVersion: ResultContract, Action: "commit", Status: "committed", CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, Message: "update committed"}, nil
+}
+
+func clearBackupJournal(paths rootPaths, state *State, cleanupErrorCode string) error {
 	if state.BackupDir != "" {
 		if err := os.RemoveAll(filepath.Join(paths.updates, filepath.FromSlash(state.BackupDir))); err != nil {
-			return Result{}, updateErr("commit_cleanup_failed", err)
+			return updateErr(cleanupErrorCode, err)
 		}
 	}
 	state.BackupDir = ""
 	state.Journal = nil
 	state.UpdatedAt = now()
 	if err := writeJSONAtomic(paths.state, state); err != nil {
-		return Result{}, updateErr("state_write_failed", err)
+		return updateErr("state_write_failed", err)
 	}
-	return Result{ContractVersion: ResultContract, Action: "commit", Status: "committed", CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, Message: "update committed"}, nil
+	return nil
+}
+
+func removeConsumedZIP(root, updates, asset string) error {
+	if !strings.EqualFold(filepath.Ext(asset), ".zip") {
+		return nil
+	}
+	if !filepath.IsAbs(asset) {
+		asset = filepath.Join(root, filepath.FromSlash(asset))
+	}
+	if !inside(asset, updates) {
+		return nil
+	}
+	rel, err := filepath.Rel(root, asset)
+	if err != nil {
+		return err
+	}
+	packageRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer packageRoot.Close()
+	info, err := packageRoot.Lstat(rel)
+	if err == nil && info.Mode().IsRegular() {
+		err = packageRoot.Remove(rel)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func Rollback(root string) (Result, error) {
@@ -539,12 +803,22 @@ func Rollback(root string) (Result, error) {
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
 	}
+	nothing := Result{ContractVersion: ResultContract, Action: "rollback", Status: "nothing_to_rollback", Message: "no active update journal"}
+	if _, err := os.Lstat(paths.updates); errors.Is(err, os.ErrNotExist) {
+		return nothing, nil
+	}
+	unlock, err := LockBackendExclusive(root)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
+
 	state, exists, err := readState(paths.state)
 	if err != nil {
 		return Result{}, updateErr("state_invalid", err)
 	}
 	if !exists || (state.Status != "applying" && state.Status != "applied_pending_health") {
-		return Result{ContractVersion: ResultContract, Action: "rollback", Status: "nothing_to_rollback", Message: "no active update journal"}, nil
+		return nothing, nil
 	}
 	return rollback(root, paths, state, true)
 }
@@ -582,18 +856,16 @@ func resolveRoot(root string) (string, rootPaths, error) {
 	return abs, rootPaths{updates: u, pending: filepath.Join(u, "pending-update.json"), state: filepath.Join(u, "update-state.json"), extracted: filepath.Join(u, "extracted")}, nil
 }
 
-func resolveRunnerIdentity(root string, paths rootPaths, runnerPath string) (string, error) {
+func resolveRunnerIdentity(root, runnerPath string) (string, error) {
 	if strings.TrimSpace(runnerPath) == "" {
 		// Direct library callers may omit a runner. The production CLI always
 		// supplies one; this exception keeps transaction tests and embedders
 		// independent from process executable layout.
 		return "", nil
 	}
-	abs, err := filepath.Abs(runnerPath)
-	if err != nil {
-		return "", err
-	}
-	runnerRoot := filepath.Join(paths.updates, "runner")
+	root = evalSymlinksOrAbs(root)
+	abs := evalSymlinksOrAbs(runnerPath)
+	runnerRoot := filepath.Join(root, ".updates", "runner")
 	if !inside(abs, runnerRoot) {
 		return "", fmt.Errorf("runner must be preserved under .updates/runner")
 	}
@@ -715,7 +987,7 @@ func validatePending(p Pending) error {
 	return nil
 }
 
-func resolveAsset(root, updates, value string) (string, error) {
+func resolveAsset(root, updatesDir, value string) (string, error) {
 	p := filepath.FromSlash(value)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(root, p)
@@ -724,7 +996,9 @@ func resolveAsset(root, updates, value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !inside(abs, updates) {
+	asset := evalSymlinksOrAbs(abs)
+	updatesDir = evalSymlinksOrAbs(updatesDir)
+	if !inside(asset, updatesDir) {
 		return "", fmt.Errorf("asset must be under .updates")
 	}
 	info, err := os.Lstat(abs)
@@ -734,7 +1008,7 @@ func resolveAsset(root, updates, value string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("asset is not a regular file")
 	}
-	return abs, nil
+	return asset, nil
 }
 
 func extractVerifiedArchive(asset, extractedRoot string) (string, error) {

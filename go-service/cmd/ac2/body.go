@@ -244,11 +244,11 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				}
 			} else if person.Spec = old.Spec; !editBody(&person, seed, req.Spec, req.Intensity, req.Traits, req.Changed, req.Reset) {
 				// an edit starts from the cycle settings kept, not the spec
-				// given (Astra S6 #2: another screen's edit is not overwritten)
+				// submitted, preserving another screen's saved edit.
 				settingsError(w, 400, "invalid_body_settings")
 				return
 			}
-			// Fable N5: a 1.7 edit is read as pinned only while no intensity
+			// A 1.7 edit is read as pinned only while no intensity
 			// field is; once one is pinned, the edits kept unchanged are
 			// pinned too, so they are not read as drawn or observed
 			if person.Intensity != nil && slices.ContainsFunc(person.Traits.Pinned, func(f string) bool { return slices.Contains(body.IntensityFields, f) }) {

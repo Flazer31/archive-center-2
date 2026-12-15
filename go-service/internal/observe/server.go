@@ -25,8 +25,8 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "1.8.2"
-var MachineVersion = "1.8.2"
+var ServiceVersion = "1.8.3"
+var MachineVersion = "1.8.3"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""
@@ -220,12 +220,25 @@ func (s *Server) routes() *http.ServeMux {
 // addresses) is set separately.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+TokenHeader)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		// a public page calling a private address (Tailscale 100.x, LAN)
-		// asks this in the preflight (Private Network Access)
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		origin, methods := "*", "GET, POST, OPTIONS"
+		if r.URL.Path == "/settings/token/claim" {
+			w.Header().Add("Vary", "Origin")
+			origins := r.Header.Values("Origin")
+			origin, methods = "", "POST, OPTIONS"
+			if len(origins) != 0 {
+				if len(origins) != 1 || !isTrustedClaimOrigin(origins[0]) {
+					writeError(w, http.StatusForbidden, "forbidden", "origin is not trusted for token claim")
+					return
+				}
+				origin = origins[0]
+			}
+		}
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+TokenHeader)
+			w.Header().Set("Access-Control-Allow-Methods", methods)
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

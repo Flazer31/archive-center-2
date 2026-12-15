@@ -81,6 +81,14 @@ func run(args []string) int {
 		err    error
 	)
 	switch action {
+	case "apply-pending", "commit", "rollback":
+		unlock, err := packageupdate.LockLauncher(*root)
+		if err != nil {
+			return failure(action, "launcher_lock_failed", err)
+		}
+		defer unlock()
+	}
+	switch action {
 	case "diagnostics":
 		name, exportErr := exportOfflineDiagnostics(*root, *data)
 		if exportErr != nil {

@@ -120,12 +120,12 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			answer(http.StatusOK, map[string]any{"chat": key, "cancelled": n})
 		case preview:
 			// 1.7 라: what Start would ask now and its estimated input, read
-			// with the cold start's own choice. Strictly read-only (Astra
-			// BLOCK #1·#2): a POST's observation is NOT applied (no write, no
+			// with the cold start's own choice. The preview is read-only:
+			// a POST's observation is NOT applied (no write, no
 			// worker notice; the chat is read as last observed), and nothing
 			// is granted, remade or called (the start stays the user's). Only
 			// the chat's scope is copied under the observation lock; the
-			// reads and the estimate run after it is released (Fable note #2).
+			// reads and the estimate run after the lock is released.
 			var scope []memory.ScopedTurn
 			if err := pipe.WithSession(key, func(s *lifecycle.Session) {
 				scope = memory.WithPast(s)

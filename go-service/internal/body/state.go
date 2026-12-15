@@ -158,7 +158,7 @@ func (i *Intensity) field(kind string) *int {
 // pinned kept value, else the story's latest observation, else the draw
 // (DrawIntensity of the owner's settings). A 1.7 manual edit is kept: when
 // no intensity field is pinned, a kept value that differs from the draw is
-// read as pinned (1.7 kept edits and draws alike; Fable B7), so a story
+// read as pinned (1.7 kept edits and draws alike), so a story
 // observation never overwrites it. A recovery speed kept as 0 (before
 // 1.1.0-test.6) is not drawn yet and not an edit.
 func EffectiveIntensity(seed, owner string, p Person) Intensity {
@@ -200,7 +200,7 @@ var IntensityFields = []string{"cramps", "premenstrual", "nausea", "pregnancy_di
 // name), nil for another name.
 func IntensityField(i *Intensity, kind string) *int { return i.field(kind) }
 
-// ImplicitEdits are the intensity fields a 1.7 edit kept (Fable B7, N5):
+// ImplicitEdits are the intensity fields a 1.7 edit kept:
 // while no intensity field is pinned, each kept value that differs from the
 // owner's draw (a recovery speed kept as 0 is not drawn yet, no edit).
 func ImplicitEdits(seed, owner string, p Person) []string {

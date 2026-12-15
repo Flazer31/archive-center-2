@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.8.2
+//@display-name Archive Center 2 1.8.3
 //@api 3.0
-//@version 1.8.2
+//@version 1.8.3
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.8.2";
+  const PLUGIN_VERSION = "1.8.3";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -29,12 +29,14 @@
   // a request carries at most this much JSON (the backend accepts 256 MiB);
   // a single larger event still goes alone
   const BATCH_BYTES = 8 << 20;
+  const MAX_EVENT_BYTES = 256 << 20;
   const BATCH_EVENTS = 200;
   const RETRY_MS = 10000;
   let seq = 0;
   let queue = [];
   let dropped = 0;
   let flushing = false;
+  let observeBatchLimit = BATCH_EVENTS;
   let inflight = new Set(); // ids of the batch being sent
   // ids sent at least once and not yet acknowledged: their fate is unknown
   // (a timed-out request may still be applied), so overflow never drops them
@@ -143,16 +145,20 @@
   }
   // Returns whether it was kept; the values are used for this session
   // either way.
-  async function saveConn(next) {
-    connCache = { url: String(next.url || "").trim().replace(/\/+$/, ""), token: String(next.token || "").trim() };
-    let kept = false;
-    try { if (store) { await store.setItem(SHARED_TOKEN_KEY, connCache.token); kept = true; } } catch (_) {}
-    try {
-      await api.safeLocalStorage.setItem(CONN_KEY, JSON.stringify(connCache));
-      return true;
-    } catch (_) {
-      return kept;
-    }
+  let connWrites = Promise.resolve();
+  function saveConn(next) {
+    const saved = connCache = { url: String(next.url || "").trim().replace(/\/+$/, ""), token: String(next.token || "").trim() };
+    connWrites = connWrites.then(async () => {
+      let kept = false;
+      try { if (store) { await store.setItem(SHARED_TOKEN_KEY, saved.token); kept = true; } } catch (_) {}
+      try {
+        await api.safeLocalStorage.setItem(CONN_KEY, JSON.stringify(saved));
+        return true;
+      } catch (_) {
+        return kept;
+      }
+    });
+    return connWrites;
   }
 
   // Short content fingerprint for comparing rows across hooks without sending text.
@@ -183,7 +189,7 @@
   // the hosts set an int argument to 0 until the user changes it, so 0 is
   // the default: the text is sent
   async function captureText() {
-    return Number(await arg("ac2_hash_only", 0)) !== 1;
+    try { return Number(await api.getArgument("ac2_hash_only")) !== 1; } catch (_) { return false; }
   }
 
   function textField(text, capture) {
@@ -419,23 +425,41 @@
     let bytes = utf8Bytes(JSON.stringify(envelope([]))); // the request around the events
     for (const e of queue) {
       const size = utf8Bytes(JSON.stringify(e)) + (batch.length ? 1 : 0);
-      if (batch.length && (batch.length >= BATCH_EVENTS || bytes + size > BATCH_BYTES)) break;
+      if (batch.length && (batch.length >= observeBatchLimit || bytes + size > Math.min(BATCH_BYTES, MAX_EVENT_BYTES))) break;
       batch.push(e);
       bytes += size;
     }
     inflight = new Set(batch.map(eventId));
-    for (const id of inflight) attempted.add(id);
-    // the mark is saved before the request leaves (this runs in the
-    // background, not in a hook), so a reload never forgets a sent event
-    await persistOutbox();
-    const body = JSON.stringify(envelope(batch));
-    const bodyBytes = utf8Bytes(body);
-    const res = await bridge("/observe", {
-      method: "POST",
-      body,
-      timeoutMs: uploadTimeoutMs(bodyBytes),
-    });
-    if (res.ok) {
+    const oversized = bytes > MAX_EVENT_BYTES;
+    let res = { ok: false };
+    if (!oversized) {
+      for (const id of inflight) attempted.add(id);
+      // the mark is saved before the request leaves (this runs in the
+      // background, not in a hook), so a reload never forgets a sent event
+      await persistOutbox();
+      res = await bridge("/observe", {
+        method: "POST",
+        body: JSON.stringify(envelope(batch)),
+        timeoutMs: uploadTimeoutMs(bytes),
+      });
+    }
+    const invalid = res.status === 400 && res.code === "bad_request" &&
+      [res.json?.message, res.json?.detail, res.detail].some((s) => typeof s === "string" && s.trim().toLowerCase() === "invalid json");
+    const isolate = invalid && batch.length > 1;
+    const discard = batch.length === 1 && (oversized || invalid);
+    if (discard) {
+      const id = eventId(batch[0]);
+      queue = queue.filter((e) => eventId(e) !== id);
+      pendingSent.delete(id);
+      attempted.delete(id);
+      dropped++;
+      const reason = oversized ? "256 MiB 초과" : res.code;
+      recordPluginError("보낼 수 없는 관찰 이벤트를 제외했어요. " + reason);
+      await persistOutbox();
+    } else if (isolate) {
+      observeBatchLimit = Math.ceil(batch.length / 2);
+    } else if (res.ok) {
+      observeBatchLimit = BATCH_EVENTS;
       observeFailCount = 0;
       observeBackoffStep = 0;
       observeLastError = "";
@@ -464,13 +488,14 @@
       persistOutbox();
     } else {
       observeFailCount++;
-      observeFailBytes = bodyBytes;
+      observeFailBytes = bytes;
       let token = "";
       try { token = (await conn()).token || ""; } catch (_) {}
       // what the backend said, else how the request failed (errText's
       // texts are set up later in the load, so they are not used here)
       const said = (res.json && (res.json.message || res.json.detail)) || res.detail || [res.kind, res.status, res.code].filter(Boolean).join(" · ");
-      observeLastError = maskCredentials(String(said || ""), token).slice(0, 500);
+      const issue = res.code === "unsupported_contract" ? "플러그인과 백엔드의 관찰 규격이 맞지 않아요. (unsupported_contract)" : said;
+      observeLastError = maskCredentials(String(issue || ""), token).slice(0, 500);
       observePacketTooLarge = !!(res.json && res.json.packet_too_large) || isPacketTooLargeText(observeLastError);
       // only what the panel shows (masked), not the whole response
       console.warn("[AC2] observe send failed", { status: res.status, kind: res.kind, code: maskCredentials(String(res.code || ""), token).slice(0, 100), message: observeLastError });
@@ -486,7 +511,7 @@
     // once the backend has applied it (the chip is set up later in the load)
     if (res.ok && batch.some((e) => e.hook === "output")) { try { refreshChip(); } catch (_) {} }
     if (queue.length) {
-      if (res.ok) flush();
+      if (res.ok || discard || isolate) flush();
       else if (!retryTimer && !unloaded) {
         // failures in a row wait longer: 10 s, 20 s, 40 s, then 60 s
         const retryDelay = Math.min(60000, RETRY_MS * Math.pow(2, Math.min(observeBackoffStep, 3)));
@@ -1173,16 +1198,24 @@
     const token = el("input", { id: "ac2-token", type: "password", value: c.token, autocomplete: "off", "aria-label": "접속 토큰" });
     const status = msgBox();
     const addresses = el("div", { class: "ac2-help" });
-    // connects by itself: when the tab opens and when typing stops; an
-    // address and token the backend accepts are kept on this device
+    // Check the saved origin automatically. A new origin needs an explicit test.
     let asked = 0;
     let typing = null;
-    const check = async () => {
+    const originOf = (value) => {
+      try { return new URL(value.trim()).origin; } catch (_) { return ""; }
+    };
+    const check = async (explicit = false) => {
+      clearTimeout(typing);
       const mine = ++asked;
       status.clear();
       addresses.textContent = "";
       const next = { url: url.value.trim().replace(/\/+$/, ""), token: token.value.trim() };
       if (!next.url) return status.show("백엔드 주소를 넣어 주세요.", false);
+      const origin = originOf(next.url);
+      const savedOrigin = originOf((await conn()).url);
+      if (mine !== asked) return;
+      if (!origin || origin === "null") return status.show("백엔드 주소를 확인해 주세요.", false);
+      if (!explicit && origin !== savedOrigin) return status.show("새 주소로 접속하려면 연결 시험을 눌러 주세요.", false);
       // an empty token is tried too: the backend may have its check off
       let res = await bridge("/version", { method: "GET" }, next);
       if (mine !== asked) return;
@@ -1201,12 +1234,13 @@
           return status.show(errText(claim), false);
         }
         if (claim.json && claim.json.token) {
+          if (originOf(url.value) !== origin) return;
           next.token = String(claim.json.token);
           // Keep a one-time assignment as soon as it arrives, using the
           // existing shared plugin storage and device-local connection path.
           assignmentKept = await saveConn(next);
           assigned = true;
-          if (mine === asked) token.value = next.token;
+          if (mine === asked || (!token.value.trim() && originOf(url.value) === origin)) token.value = next.token;
         }
         if (mine !== asked) return;
         res = await bridge("/version", { method: "GET" }, next);
@@ -1214,6 +1248,7 @@
       if (mine !== asked) return; // a newer value is being checked
       if (!res.ok) return status.show(errText(res), false);
       const was = await conn();
+      if (mine !== asked) return;
       const kept = assigned ? assignmentKept : was.url === next.url && was.token === next.token ? true : await saveConn(next);
       const ready = await bridge("/ready", { method: "GET" }, next);
       if (mine !== asked) return;
@@ -1224,7 +1259,11 @@
       else status.show("연결됨 · " + ver + " · 이 기기에 저장하지 못했어요. 다시 열면 이전 주소와 토큰으로 돌아갑니다.", false);
       loadTokenInfo();
     };
-    for (const i of [url, token]) i.addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(check, 800); });
+    for (const i of [url, token]) i.addEventListener("input", () => {
+      asked++;
+      clearTimeout(typing);
+      typing = setTimeout(check, 800);
+    });
     const tokenInfo = el("div", { class: "ac2-help" }, "연결하면 토큰 정보가 여기에 나와요.");
     const rotateMsg = msgBox();
     const rotateArea = el("div", { class: "ac2-row" });
@@ -1313,6 +1352,7 @@
         el("label", { class: "ac2-label", for: "ac2-url" }, "이 기기에서 백엔드에 접속할 주소"), url,
         el("label", { class: "ac2-label", for: "ac2-token" }, "접속 토큰"),
         token,
+        el("div", { class: "ac2-acts" }, sbtn("연결 시험", () => check(true))),
         status.node,
         addresses,
         el("div", { class: "ac2-help" }, "백엔드가 토큰을 처음 만든 뒤 첫 연결에는 토큰을 자동으로 받아 저장해요. 토큰은 백엔드 창과 데이터 폴더 token.txt에서도 확인할 수 있고, 여기에 직접 붙여 넣어도 연결됩니다. 토큰 사용이 켜져 있으면 받을 주소가 ‘이 기기만’이어도 모든 요청에서 토큰을 확인합니다. 주소는 기기마다 따로 저장돼요. 토큰은 플러그인 저장소에 저장돼서, 같은 PocketRisu 서버를 쓰는 기기라면 한 번만 넣으면 돼요.")),
@@ -2747,6 +2787,7 @@
     const count = el("span", { class: "ac2-help" });
     // choosing several: a box on each row, then one confirmation for all
     const selected = new Set();
+    let selectionRevision = 0;
     let choosing = false;
     const bar = el("div");
     const slot = el("div");
@@ -2758,7 +2799,9 @@
     };
     const removeSome = () => {
       const ids = [...selected];
+      const revision = selectionRevision;
       askHere(slot, "고른 기억 " + ids.length + "개를 지울까요? 되돌릴 수 없어요. 이 채팅에서 갈라진 분기 채팅에서도 사라져요. 한 턴의 기억을 모두 지우면 그 턴은 다시 만들어요(평론가를 한 번 불러 비용이 들어요).", "삭제", async () => {
+        if (revision !== selectionRevision) return;
         const r = await bridge("/memory/delete", { method: "POST", body: JSON.stringify({ chat_id: chatId, ids }) });
         if (r.ok) {
           await refreshShown();
@@ -2774,7 +2817,10 @@
     const choose = (pick, id, on) => {
       if (pick.disabled) return;
       pick.checked = on;
+      if (selected.has(id) === on) return;
       if (on) selected.add(id); else selected.delete(id);
+      selectionRevision++;
+      slot.replaceChildren();
     };
     const groupHead = (g, n) => {
       const entry = { box: null, rows: [], body: null };
@@ -2801,7 +2847,7 @@
     const load = async (reset) => {
       const mine = ++reads;
       msg.clear();
-      if (reset) { offset = 0; list.replaceChildren(); selected.clear(); if (!(activeBox && slot.contains(activeBox))) slot.replaceChildren(); lastGroup = null; groups.clear(); }
+      if (reset) { offset = 0; list.replaceChildren(); selected.clear(); selectionRevision++; if (!(activeBox && slot.contains(activeBox))) slot.replaceChildren(); lastGroup = null; groups.clear(); }
       drawBar();
       const q = encodeURIComponent(find.value.trim());
       const kind = memoryKind;

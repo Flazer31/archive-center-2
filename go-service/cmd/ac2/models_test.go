@@ -21,6 +21,118 @@ import (
 	"archivecenter2/goservice/internal/store"
 )
 
+func TestEndpointOriginComparison(t *testing.T) {
+	for _, tc := range []struct {
+		old, next string
+		changed   bool
+	}{
+		{"", " HTTPS://API.OPENAI.COM:443/other ", false},
+		{"https://api.openai.com/v1", "https://proxy.example/v1", true},
+		{"https://api.openai.com/v1", "https://api.openai.com:444/v1", true},
+		{"https://api.openai.com/v1", "http://api.openai.com/v1", true},
+		{" invalid %zz ", "invalid %zz", false},
+		{"invalid %zz", "invalid %yy", true},
+	} {
+		if got := chatEndpointOriginChanged("openai", tc.old, tc.next); got != tc.changed {
+			t.Errorf("%q -> %q: changed = %v; want %v", tc.old, tc.next, got, tc.changed)
+		}
+	}
+}
+
+func TestVoyageEnvKeyUsesOnlyOfficialOrigin(t *testing.T) {
+	m := &models{envKey: "pa-env-fixture"}
+	for _, tc := range []struct {
+		url, key, source string
+	}{
+		{"", "", "env"},
+		{"HTTPS://API.VOYAGEAI.COM:443/other", "", "env"},
+		{"https://api.voyageai.com:444/v1", "", "none"},
+		{"http://api.voyageai.com/v1", "", "none"},
+		{"https://proxy.invalid/v1", "", "none"},
+		{"https://proxy.invalid/v1", "saved-fixture-key", "saved"},
+	} {
+		s := store.ModelSettings{EmbedProvider: "voyageai", EmbedURL: tc.url, EmbedKey: tc.key}
+		m.apply(s, false)
+		cfg, source := m.embedding(s)
+		wantKey := tc.key
+		if tc.source == "env" {
+			wantKey = m.envKey
+		}
+		if source != tc.source || cfg.Key != wantKey || (m.query() != nil) != (wantKey != "") {
+			t.Errorf("Voyage endpoint %q: key source %q, want %q, embedder configured: %v", tc.url, source, tc.source, m.query() != nil)
+		}
+	}
+}
+
+func TestSettingsDropSavedKeysWhenOriginsChange(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box, envKey: "pa-env-fixture"}
+	saved, err := db.ModelSettings(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.apply(saved, false)
+	for _, tc := range []struct {
+		name, group, view, provider, defaultURL string
+		handler                                 http.HandlerFunc
+	}{
+		{"models", "critic", "critic", "openai", "https://api.openai.com/v1", m.handler()},
+		{"models", "embedding", "embedding", "openai", "https://api.openai.com/v1", m.handler()},
+		{"models", "embedding", "embedding", "voyageai", "https://api.voyageai.com/v1", m.handler()},
+		{"decision", "", "", "typesafe", "https://api.typesafe.ai", decisionHandler(db, box, m)},
+		{"preprocess", "ai", "ai", "openai", "https://api.openai.com/v1", preprocessHandler(m)},
+		{"narrative", "ai", "ai", "openai", "https://api.openai.com/v1", narrativeHandler(m)},
+	} {
+		t.Run(tc.name+"/"+tc.group+"/"+tc.provider, func(t *testing.T) {
+			save := func(endpoint, key string, wantKey bool) {
+				t.Helper()
+				fields := map[string]any{"provider": tc.provider, "model": "test", "url": endpoint, "key": key}
+				var req any = fields
+				if tc.group != "" {
+					req = map[string]any{tc.group: fields}
+					if tc.group == "ai" {
+						req.(map[string]any)["ai_own"] = true
+					}
+				}
+				body, err := json.Marshal(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := httptest.NewRecorder()
+				tc.handler(w, httptest.NewRequest(http.MethodPost, "/settings/"+tc.name, strings.NewReader(string(body))))
+				var view map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || w.Code != http.StatusOK {
+					t.Fatalf("settings save: %d %s", w.Code, w.Body)
+				}
+				if tc.view != "" {
+					view, _ = view[tc.view].(map[string]any)
+				}
+				if view["key_set"] != wantKey {
+					t.Fatalf("key_set = %v, want %v", view["key_set"], wantKey)
+				}
+			}
+			save("", "saved-fixture-key", true)
+			save(tc.defaultURL, "", true)
+			save("https://new-origin.invalid/v1", "  ", false)
+			if tc.provider == "voyageai" {
+				s, err := db.ModelSettings(box)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, source := m.embedding(s)
+				if s.EmbedKey != "" || cfg.Key != "" || source != "none" || m.query() != nil {
+					t.Fatal("custom Voyage origin retained a key or enabled an embedder")
+				}
+			}
+			save("https://another-origin.invalid/v1", "replacement-fixture-key", true)
+		})
+	}
+}
+
 func modelsDB(t *testing.T) *store.DB {
 	t.Helper()
 	base := os.Getenv("AC2_TEST_MARIADB_DSN")

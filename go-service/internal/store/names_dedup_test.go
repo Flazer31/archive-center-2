@@ -416,7 +416,7 @@ func TestNamesDedupProtectedPrivacy(t *testing.T) {
 	}
 }
 
-// Fable #5: an explicit relation on an alias already merged into a member is
+// An explicit relation on an alias already merged into a member is
 // that member's relation.
 func TestNamesDedupAliasRelationConflict(t *testing.T) {
 	db := testDB(t)
@@ -626,7 +626,7 @@ func TestNamesDedupApplyReindexesChildBranch(t *testing.T) {
 	}
 }
 
-// Astra F1: a user_alias edge is followed only into the generating job's
+// A user_alias edge is followed only into the generating job's
 // strictly earlier scope. T1 makes Bob (N1), T3 makes Robert (N3), the user
 // merges N1 -> N3, then a retried T2 declares Bob: T2 still issues N1, and the
 // merge is materialized afterwards with origin N1 so unmerge restores it.

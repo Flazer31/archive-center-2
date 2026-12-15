@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"archivecenter2/goservice/internal/generate"
 	"archivecenter2/goservice/internal/lifecycle"
@@ -31,14 +30,17 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 			Turn   int    `json:"turn"`
 		}
 		get := r.Method == http.MethodGet && r.URL.Path == "/chats/turns"
-		if get {
+		remake := r.Method == http.MethodPost && r.URL.Path == "/memory/turn/remake"
+		clear := r.Method == http.MethodPost && r.URL.Path == "/memory/turn/clear"
+		switch {
+		case get:
 			req.ChatID = r.URL.Query().Get("chat_id")
-		} else if r.Method == http.MethodPost {
+		case remake, clear:
 			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Turn < 1 {
 				settingsError(w, 400, "bad_request")
 				return
 			}
-		} else {
+		default:
 			settingsError(w, 405, "method_not_allowed")
 			return
 		}
@@ -125,7 +127,7 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 					return
 				}
 			}
-			if strings.HasSuffix(r.URL.Path, "/remake") {
+			if remake {
 				actionErr = db.RemakeGeneration(t.OwnSource())
 				if actionErr == nil && worker != nil {
 					worker.Notify(key, memory.WithPast(s))

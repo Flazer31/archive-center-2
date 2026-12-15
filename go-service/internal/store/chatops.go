@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -385,7 +386,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	turns, mems := 0, 0
 	var destination string
 	for _, p := range pairs {
-		rows, err := chatRows(tx, "gen_jobs", `session_key=? AND turn_id=? AND source_key=?`, p.from.Session, p.from.Turn, p.from.Key())
+		// Only a finished result is carried: a parent's failed or pending job
+		// never replaces the destination's own completed generation.
+		rows, err := chatRows(tx, "gen_jobs", `session_key=? AND turn_id=? AND source_key=? AND state='done'`, p.from.Session, p.from.Turn, p.from.Key())
 		if err != nil {
 			return 0, 0, nil, err
 		}
@@ -804,6 +807,10 @@ func deleteChatJob(tx *sql.Tx, job int64) error {
 	if _, err := tx.Exec(`DELETE FROM name_merges WHERE job_id=?`, job); err != nil {
 		return err
 	}
+	// The replaced job's write history goes with it.
+	if _, err := tx.Exec(`DELETE FROM memory_revisions WHERE job_id=?`, job); err != nil {
+		return err
+	}
 	for _, table := range []string{"effects", "memory_was"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE memory_id IN (SELECT id FROM memories WHERE job_id=?)`, job); err != nil {
 			return err
@@ -910,7 +917,13 @@ func bodyEventRefs(detail string) []string {
 		refs = append(refs, e.Paternity.Unaware...)
 		refs = append(refs, e.Paternity.Learns...)
 	}
-	return refs
+	// who knows of the pregnancy itself: a copy must keep these audiences
+	for _, k := range e.Knows {
+		refs = append(refs, k.Who, k.From, k.Ref)
+	}
+	refs = append(refs, e.Unaware...)
+	refs = append(refs, e.HideFrom...)
+	return slices.DeleteFunc(refs, func(s string) bool { return s == "" })
 }
 
 // remapBodyEvent maps a copied body event's name ids to the copy's.
@@ -928,6 +941,9 @@ func remapBodyEvent(detail string, r *resolver) string {
 		p.Candidates, p.Unaware, p.Learns = r.list(p.Candidates), r.list(p.Unaware), r.list(p.Learns)
 		e.Paternity = &p
 	}
+	// the pregnancy's own audience, as saveBodyEvents keeps it
+	a := r.awareness(memory.Awareness{Knows: e.Knows, Unaware: e.Unaware, HideFrom: e.HideFrom})
+	e.Knows, e.Unaware, e.HideFrom = a.Knows, a.Unaware, a.HideFrom
 	b, _ := json.Marshal(e)
 	return string(b)
 }

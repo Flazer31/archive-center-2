@@ -838,10 +838,12 @@ func TestObligationSameJobQuoteDirectAtBoundary(t *testing.T) {
 		parentAt  string
 		disclosed bool
 		status    EpistemicStatus
+		general   bool // labelled, but paid from the general budget
 	}{
 		{name: "direct event boundary", status: HiddenOrUnaware},
 		{name: "event disclosure", disclosed: true, status: PublicDefault},
-		{name: "shared event alongside parent", targetAt: "M103", status: PublicDefault},
+		// Shown alongside its secret event, the line keeps the event's boundary.
+		{name: "shared event alongside parent", targetAt: "M103", status: HiddenOrUnaware, general: true},
 		{name: "ancestor event boundary", parentAt: "M104", status: HiddenOrUnaware},
 		{name: "ancestor event disclosure", parentAt: "M104", disclosed: true, status: PublicDefault},
 	} {
@@ -870,8 +872,9 @@ func TestObligationSameJobQuoteDirectAtBoundary(t *testing.T) {
 			if hidden {
 				unresolved = []memory.KnownAwareness{boundary}
 			}
-			if got.Status != tc.status || got.SecretLane != hidden || !slices.Equal(got.Unresolved, unresolved) {
-				t.Fatalf("expected status=%v, secret lane=%t, unresolved=%+v, got %+v", tc.status, hidden, unresolved, got)
+			lane := hidden && !tc.general
+			if got.Status != tc.status || got.SecretLane != lane || !slices.Equal(got.Unresolved, unresolved) || (hidden && !got.Secret) {
+				t.Fatalf("expected status=%v, secret lane=%t, unresolved=%+v, got %+v", tc.status, lane, unresolved, got)
 			}
 		})
 	}

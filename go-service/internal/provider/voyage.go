@@ -42,6 +42,15 @@ type GroupEmbedding struct {
 	Tokens  int
 }
 
+func (v Voyage) client() *http.Client {
+	client := http.Client{Timeout: 2 * time.Minute}
+	if v.HTTP != nil {
+		client = *v.HTTP
+	}
+	client.CheckRedirect = noRedirect
+	return &client
+}
+
 // EmbedGroups embeds groups of chunks in one request to the contextualized
 // endpoint: each chunk's vector is conditioned on the other chunks of its group.
 func (v Voyage) EmbedGroups(ctx context.Context, groups [][]string, inputType string) (GroupEmbedding, error) {
@@ -53,11 +62,7 @@ func (v Voyage) EmbedGroups(ctx context.Context, groups [][]string, inputType st
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+v.Key)
-	client := v.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
-	}
-	res, err := client.Do(req)
+	res, err := v.client().Do(req)
 	if err != nil {
 		return GroupEmbedding{}, errors.New(scrub(err.Error(), v.Key))
 	}
@@ -128,11 +133,7 @@ func (v Voyage) Embed(ctx context.Context, texts []string, inputType string) (Em
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+v.Key)
-	client := v.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
-	}
-	res, err := client.Do(req)
+	res, err := v.client().Do(req)
 	if err != nil {
 		return Embedding{}, errors.New(scrub(err.Error(), v.Key))
 	}

@@ -47,7 +47,7 @@ func TestBuildMetadataRoutes(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
 			t.Fatalf("%s: %d %s", route, rec.Code, rec.Body)
 		}
-		if out["build_commit"] != "8ebb0c4" || out["build_dirty"] != true || out["version"] != "1.8.2" || out["machine_version"] != "1.8.2" {
+		if out["build_commit"] != "8ebb0c4" || out["build_dirty"] != true || out["version"] != "1.8.3" || out["machine_version"] != "1.8.3" {
 			t.Fatalf("%s: %v", route, out)
 		}
 	}

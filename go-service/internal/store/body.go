@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/memory"
@@ -553,8 +555,9 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		// the latest reply is not made yet: a date it gives (a variable, or
 		// one its text writes) is the scene's day now on the axis the chat's
 		// days are read on: a calendar date in a chat counted in Days is
-		// read with the turn once its memory is made
-		if day := body.DayOf(memory.DateText(sourceWithBodyDate(latest).Dates)); day.Known() && (!now.Known() || day.Same(now)) {
+		// read with the turn once its memory is made. An earlier date it
+		// mentions never rewinds the day already reached.
+		if day := body.DayOf(memory.DateText(sourceWithBodyDate(latest).Dates)); day.Known() && (!now.Known() || (day.Same(now) && day.N >= now.N)) {
 			now = day
 		}
 	}
@@ -644,13 +647,33 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		}
 	}
 	sort.SliceStable(rows, func(a, b int) bool { return place[rows[a].job] < place[rows[b].job] })
+	// merged names (the user's alias relations, as the memory readers read
+	// them, an attached past's included): a person, a partner and a parent
+	// candidate are read as the name kept, so one person's facts are one
+	// state (1.1); undoing a merge reads them apart again
+	// one person under several names is one body (1.1; AC1 kept a card per
+	// id): the identity relations the turns in the read scope record
+	// (alias, true name, disguise; a reroll or an edit takes its turn's
+	// away), with the user's merges, join names into one person. Read
+	// before the pregnancy awareness, so a memory about her merged name is hers.
+	merged, err := d.bodyPeople(jobs)
+	if err != nil {
+		return nil, err
+	}
+	canon := func(id string) string {
+		id = strings.TrimSpace(id)
+		if k, ok := merged[id]; ok {
+			return k
+		}
+		return id
+	}
 	// a pregnancy confirmed in a turn also takes the awareness the turns
 	// record on that turn's memories of the pregnancy (1.7 RP2: the critic
 	// may write who knows on the memory, not the body event; a later turn's
 	// knows on the same memory tells it)
-	if err := d.pregnancyAwareness(jobs, turnOf, func(job int64, who string, add []body.Aware) {
+	if err := d.pregnancyAwareness(jobs, turnOf, canon, func(job int64, who string, add []body.Aware) {
 		for i := range rows {
-			if rows[i].job == job && rows[i].rec.Kind == "pregnancy_confirmed" && rows[i].profile == nil && (who == "" || strings.TrimSpace(rows[i].who) == who) {
+			if rows[i].job == job && rows[i].rec.Kind == "pregnancy_confirmed" && rows[i].profile == nil && (who == "" || canon(rows[i].who) == who) {
 				rows[i].rec.Aware = addAware(rows[i].rec.Aware, add)
 			}
 		}
@@ -683,24 +706,6 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	seed, err := d.bodySeed(chatKey)
 	if err != nil {
 		return nil, err
-	}
-	// merged names (the user's alias relations, as the memory readers read
-	// them, an attached past's included): a person, a partner and a parent
-	// candidate are read as the name kept, so one person's facts are one
-	// state (1.1); undoing a merge reads them apart again
-	// one person under several names is one body (1.1; AC1 kept a card per
-	// id): the identity relations the turns in the read scope record
-	// (alias, true name, disguise; a reroll or an edit takes its turn's
-	// away), with the user's merges, join names into one person
-	merged, err := d.bodyPeople(jobs)
-	if err != nil {
-		return nil, err
-	}
-	canon := func(id string) string {
-		if k, ok := merged[id]; ok {
-			return k
-		}
-		return id
 	}
 	canonList := func(ids []string) []string {
 		var out []string
@@ -1048,11 +1053,16 @@ var pregnancyTerms = []string{"임신", "회임", "태아", "pregnan"}
 // the event they are at): knows, unaware and hide_from, each dated on its
 // job's turn, in story order. A later turn's row on the same memory is
 // given too, so telling someone later reaches the pregnancy it was kept
-// about (1.7 RP2-P1/P2). A job that confirms the pregnancies of more than
-// one person gives each of them only the memories about her (about is her,
-// or the body names her), with who set; a job that confirms one gives all
-// its pregnancy memories with who empty, as before.
-func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(job int64, who string, rows []body.Aware)) error {
+// about (1.7 RP2-P1/P2). A memory belongs to a confirmed woman only when
+// its about is her (or one part of a joint about) or its body names her on
+// a name boundary (mentionsBodyName); one confirmation or several, the same
+// rule. A job that confirms more than one gives each of them her memories
+// with who set; a job that confirms one gives hers with who empty.
+//
+// Persons are read as their merged names (canon). A memory of the job about
+// someone else, about no one, or naming only a longer name that starts with
+// hers is not hers: it never tells anyone of her pregnancy.
+func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, canon func(string) string, give func(job int64, who string, rows []body.Aware)) error {
 	if len(jobs) == 0 {
 		return nil
 	}
@@ -1069,19 +1079,16 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(
 			confirming = append(confirming, j)
 			whos[j] = nil
 		}
-		if who = strings.TrimSpace(who); who != "" && !slices.Contains(whos[j], who) {
+		if who = canon(who); who != "" && !slices.Contains(whos[j], who) {
 			whos[j] = append(whos[j], who)
 		}
 		return nil
 	}); err != nil || len(confirming) == 0 {
 		return err
 	}
-	// the stored names of the persons a job confirms with others
+	// the stored names of the persons the jobs confirm
 	named := map[string]string{}
 	for _, j := range confirming {
-		if len(whos[j]) < 2 {
-			continue
-		}
 		for _, who := range whos[j] {
 			if _, ok := named[who]; ok || !strings.HasPrefix(who, "N") {
 				continue
@@ -1097,12 +1104,39 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(
 			named[who] = strings.ToLower(strings.TrimSpace(n))
 		}
 	}
+	// every name the read jobs introduce: a longer name starting where a
+	// woman's name is found is that other name, not hers
+	var allNames []string
+	if err := d.each(`SELECT name FROM names WHERE job_id IN `+in, args, func(r *sql.Rows) error {
+		var n string
+		if err := r.Scan(&n); err != nil {
+			return err
+		}
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" && !slices.Contains(allNames, n) {
+			allNames = append(allNames, n)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// the memory is hers: about is her (or one part of a joint about), or
+	// the body names her on a name boundary
+	hers := func(about, text, who string) bool {
+		return aboutMatches(about, who, canon) || (named[who] != "" && mentionsBodyName(text, named[who], allNames))
+	}
 	type key struct {
 		job int64  // the confirming job
 		who string // the person, when the job confirms more than one
 	}
 	cin, cargs := inJobs(confirming)
 	owner := map[string][]key{} // a memory (or the event it is at) -> its pregnancies
+	addOwner := func(target string, keys []key) {
+		for _, k := range keys {
+			if !slices.Contains(owner[target], k) {
+				owner[target] = append(owner[target], k)
+			}
+		}
+	}
 	if err := d.each(`SELECT id, job_id, about, body, detail FROM memories WHERE job_id IN `+cin+` ORDER BY id`, cargs, func(r *sql.Rows) error {
 		var id, job int64
 		var about, text, detail string
@@ -1114,28 +1148,34 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(
 			return nil
 		}
 		var keys []key
-		if len(whos[job]) < 2 {
+		switch len(whos[job]) {
+		case 0:
+			keys = []key{{job, ""}} // no person read: the job's pregnancy, as before
+		case 1:
+			// the one confirmed woman owns it only by about or by her name
+			if !hers(about, text, whos[job][0]) {
+				return nil
+			}
 			keys = []key{{job, ""}}
-		} else {
-			about = strings.TrimSpace(about)
+		default:
 			for _, who := range whos[job] {
-				if about == who || (named[who] != "" && strings.Contains(low, named[who])) {
+				if hers(about, text, who) {
 					keys = append(keys, key{job, who})
 				}
 			}
-			if len(keys) == 0 {
-				return nil // about none of them by name: given to no one
-			}
 		}
-		owner["M"+strconv.FormatInt(id, 10)] = keys
+		if len(keys) == 0 {
+			return nil // about none of them by name: given to no one
+		}
+		addOwner("M"+strconv.FormatInt(id, 10), keys)
 		var m struct {
 			At string `json:"at"`
 		}
 		if json.Unmarshal([]byte(detail), &m) == nil {
-			if at := strings.TrimSpace(m.At); at != "" {
-				if _, ok := owner[at]; !ok {
-					owner[at] = keys
-				}
+			// an effect's event is the event itself; an event shared by two
+			// confirmations gives each of them its rows
+			if at, _, _ := strings.Cut(strings.TrimSpace(m.At), "."); at != "" {
+				addOwner(at, keys)
 			}
 		}
 		return nil
@@ -1187,6 +1227,105 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, give func(
 		}
 	}
 	return nil
+}
+
+// aboutMatches reports whether a memory's about is who: the merged about is
+// who, or one merged part of a joint about (a+b, a,b) is.
+func aboutMatches(about, who string, canon func(string) string) bool {
+	if who == "" || strings.TrimSpace(about) == "" {
+		return false
+	}
+	if canon(strings.TrimSpace(about)) == who {
+		return true
+	}
+	for _, part := range strings.FieldsFunc(about, func(r rune) bool { return r == '+' || r == ',' }) {
+		if part = strings.TrimSpace(part); part != "" && canon(part) == who {
+			return true
+		}
+	}
+	return false
+}
+
+// koreanParticles may follow a name directly ("리나가", "소연의", "Ana가"),
+// honorifics ("리나씨의") and the 이 a consonant-final name takes ("소연이가").
+// Particles stack ("리나와의", "리나께서는"); a chain counts only when a word
+// boundary follows it ("수도 임신" names 수, "수도권" does not).
+var koreanParticles = []string{
+	"은", "는", "이", "가", "을", "를", "의", "와", "과", "도", "에", "에겐", "에게", "에게서",
+	"한테", "한텐", "한테서", "께", "께서", "에서", "로", "으로", "만", "부터", "까지",
+	"처럼", "보다", "랑", "이랑", "야", "아", "씨", "님", "라고", "이라고", "였다", "이었다"}
+
+// koreanParticleAt reports whether rest starts with a chain of Korean
+// particles (at most four) that ends on a word boundary (the end, or no
+// letter or digit after it).
+func koreanParticleAt(rest string) bool {
+	return koreanParticleAtDepth(rest, 0)
+}
+
+func koreanParticleAtDepth(rest string, depth int) bool {
+	return slices.ContainsFunc(koreanParticles, func(p string) bool {
+		if !strings.HasPrefix(rest, p) {
+			return false
+		}
+		after := rest[len(p):]
+		r, n := utf8.DecodeRuneInString(after)
+		if n == 0 || !(unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return true
+		}
+		return depth < 3 && koreanParticleAtDepth(after, depth+1)
+	})
+}
+
+// mentionsBodyName reports whether text names name on a name boundary
+// (case-insensitive): no letter or digit just before it; after it, the end,
+// a non-letter or a Korean particle ending on a word boundary (for a Hangul,
+// Latin or digit name alike: "Ana가", "리나씨의"); otherwise a name ending in
+// a Hangul syllable, another alphabetic letter or a digit needs no letter or
+// digit after it (so "Ana" is not in "Anastasia" but is in "Ana's"), while a
+// Han or kana name needs no boundary. An occurrence where a longer name of
+// allNames starts is that name, not this one ("리" is not in "리나가" when
+// 리나 is a person of the chat).
+func mentionsBodyName(text, name string, allNames []string) bool {
+	text, name = strings.ToLower(text), strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(name)
+	hangul := unicode.Is(unicode.Hangul, last)
+	strict := !hangul && (unicode.IsDigit(last) || (unicode.IsLetter(last) && !unicode.In(last, unicode.Han, unicode.Hiragana, unicode.Katakana)))
+	letter := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	for from := 0; from < len(text); {
+		i := strings.Index(text[from:], name)
+		if i < 0 {
+			return false
+		}
+		i += from
+		from = i + len(name)
+		if prev, n := utf8.DecodeLastRuneInString(text[:i]); n > 0 && letter(prev) {
+			continue
+		}
+		if slices.ContainsFunc(allNames, func(o string) bool {
+			o = strings.ToLower(strings.TrimSpace(o))
+			return len(o) > len(name) && strings.HasPrefix(text[i:], o)
+		}) {
+			continue
+		}
+		rest := text[from:]
+		next, n := utf8.DecodeRuneInString(rest)
+		switch {
+		case n == 0 || !letter(next):
+			return true
+		case (hangul || strict) && unicode.Is(unicode.Hangul, next):
+			if koreanParticleAt(rest) {
+				return true
+			}
+		case hangul:
+			// a Hangul name followed by another script's letter: not a boundary
+		case !strict:
+			return true // a Han or kana name: no word boundary after it
+		}
+	}
+	return false
 }
 
 // bodyLink is an identity relation between two names: name is the same

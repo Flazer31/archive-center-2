@@ -12,8 +12,41 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
+
+func TestEmbeddingClientsRejectRedirects(t *testing.T) {
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	ctx := context.Background()
+	for _, id := range []string{"openai", "gemini", "voyageai"} {
+		t.Run(id, func(t *testing.T) {
+			e, err := NewEmbedder(EmbedConfig{Provider: id, URL: source.URL, Model: "test", Key: "synthetic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Embed(ctx, []string{"example"}, "document"); err == nil {
+				t.Fatal("redirect was accepted")
+			}
+		})
+	}
+	voyage := Voyage{URL: source.URL, Model: "test", Key: "synthetic", HTTP: source.Client()}
+	if _, err := voyage.EmbedGroups(ctx, [][]string{{"example"}}, "document"); err == nil {
+		t.Fatal("contextual Voyage redirect was accepted")
+	}
+	if redirected.Load() != 0 {
+		t.Fatal("an embedding request reached the redirect target")
+	}
+}
 
 // embedFake answers the embedding requests of AC1's six providers by path,
 // as the services do, and records every request; an unknown path fails.

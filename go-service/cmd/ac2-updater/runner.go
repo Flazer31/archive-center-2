@@ -4,10 +4,12 @@ package main
 // managed parent's Job; it waits for that parent's DB shutdown and exit before
 // replacing either installed executable.
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -43,76 +45,133 @@ func supervise(root string, args []string, book *startupLog) error {
 	if err != nil {
 		return err
 	}
+	unpin, err := packageupdate.PinRunner(root, runner)
+	if err != nil {
+		return err
+	}
+	defer unpin()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	for {
-		log.Print("[시작] 보류된 업데이트 확인")
-		applied, applyErr := packageupdate.ApplyPendingFromRunner(root, runner)
-		if applyErr != nil {
-			// ApplyPending already restores every journaled program file when an
-			// apply fails. Keep its diagnostic and run the restored installation.
-			log.Printf("업데이트 적용 실패: %v", applyErr)
-			if _, err := packageupdate.Rollback(root); err != nil {
-				return err
-			}
+		err := runBackend(ctx, root, data, runner, args, book)
+		if exitCode(err) != updateapi.ApplyExitCode {
+			return err
 		}
-		cmd, done, startErr := startManaged(root, args, book)
-		if applied.HealthRequired {
-			if startErr == nil {
-				startErr = waitReady(ctx, data, args, applied.TargetVersion, done)
-			}
-			if startErr == nil {
-				_, startErr = packageupdate.Commit(root)
-				if startErr != nil {
-					// Commit first persists the committed state, then removes its
-					// backup. A cleanup error cannot undo that durable decision.
-					state, stateErr := packageupdate.Status(root)
-					if stateErr == nil && state.Status == "committed" {
-						log.Printf("업데이트 확정 후 정리 보류: %v", startErr)
-						startErr = nil
-					}
-				}
-				if startErr == nil {
-					log.Printf("업데이트 확정: %s", applied.TargetVersion)
-				}
-			}
-			if startErr != nil {
-				if cmd != nil {
-					stopManaged(root, data, cmd, done, book)
-				}
-				if _, err := packageupdate.Rollback(root); err != nil {
-					return fmt.Errorf("update failed (%v); rollback: %w", startErr, err)
-				}
-				log.Printf("새 버전 시작 실패 (%v). 이전 프로그램 복원: %s", startErr, applied.CurrentVersion)
-				if ctx.Err() != nil {
-					return nil
-				}
-				cmd, done, err = startManaged(root, args, book)
-				if err != nil {
-					return err
-				}
-				if err := waitReady(ctx, data, args, applied.CurrentVersion, done); err != nil {
-					stopManaged(root, data, cmd, done, book)
-					return fmt.Errorf("restored backend readiness: %w", err)
-				}
-				log.Print("이전 버전 재시작 확인 완료")
-			}
-		} else if startErr != nil {
-			return startErr
+		// Wait completed after DB shutdown and both install locks were released.
+	}
+}
+
+func runBackend(ctx context.Context, root, data, runner string, args []string, book *startupLog) error {
+	unlock, err := packageupdate.LockLauncherShared(root)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
 		}
-		select {
-		case <-ctx.Done():
+	}()
+
+	needsMutation, err := packageupdate.NeedsMutation(root)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	var done chan error
+	if needsMutation {
+		unlock()
+		var share func() error
+		share, unlock, err = packageupdate.LockLauncherForUpdate(root)
+		if packageupdate.IsLauncherBusy(err) {
+			return packageupdate.ErrBackendBusy
+		}
+		if err != nil {
+			return err
+		}
+		cmd, done, err = launchWithPendingUpdate(ctx, root, data, runner, args, book)
+		if err != nil || cmd == nil {
+			return err
+		}
+		if err := share(); err != nil {
 			stopManaged(root, data, cmd, done, book)
-			return nil
-		case err := <-done:
-			if exitCode(err) == updateapi.ApplyExitCode {
-				// Wait completed after runManaged's deferred SQL SHUTDOWN,
-				// install lock release and Windows Job teardown.
-				continue
-			}
+			return err
+		}
+	} else {
+		cmd, done, err = startManaged(root, args, book)
+		if err != nil {
 			return err
 		}
 	}
+	select {
+	case <-ctx.Done():
+		stopManaged(root, data, cmd, done, book)
+		return nil
+	case err := <-done:
+		return err
+	}
+}
+
+func launchWithPendingUpdate(ctx context.Context, root, data, runner string, args []string, book *startupLog) (*exec.Cmd, chan error, error) {
+	log.Print("[시작] 보류된 업데이트 확인")
+	// Apply owns backend.lock only while changing files. The supervisor
+	// keeps launcher.lock through the child's startup and health decision.
+	applied, applyErr := packageupdate.ApplyPendingFromRunner(root, runner)
+	if errors.Is(applyErr, packageupdate.ErrBackendBusy) {
+		return nil, nil, applyErr
+	}
+	if applyErr != nil {
+		// ApplyPending already restores journaled files after an apply failure.
+		log.Printf("업데이트 적용 실패: %v", applyErr)
+		if _, err := packageupdate.Rollback(root); err != nil {
+			return nil, nil, err
+		}
+	}
+	cmd, done, startErr := startManaged(root, args, book)
+	if !applied.HealthRequired {
+		return cmd, done, startErr
+	}
+
+	// The update still owns the journal until the new backend is verified
+	// and the package is committed or restored.
+	if startErr == nil {
+		startErr = waitReady(ctx, data, args, applied.TargetVersion, done)
+	}
+	if startErr == nil {
+		_, startErr = packageupdate.Commit(root)
+		if startErr != nil {
+			// A cleanup failure can follow a durable commit.
+			state, stateErr := packageupdate.Status(root)
+			if stateErr == nil && state.Status == "committed" {
+				log.Printf("업데이트 확정 후 정리 보류: %v", startErr)
+				startErr = nil
+			}
+		}
+		if startErr == nil {
+			log.Printf("업데이트 확정: %s", applied.TargetVersion)
+			return cmd, done, nil
+		}
+	}
+	if cmd != nil {
+		stopManaged(root, data, cmd, done, book)
+	}
+	// Rollback re-acquires backend.lock after the failed child has exited.
+	if _, err := packageupdate.Rollback(root); err != nil {
+		return nil, nil, fmt.Errorf("update failed (%v); rollback: %w", startErr, err)
+	}
+	log.Printf("새 버전 시작 실패 (%v). 이전 프로그램 복원: %s", startErr, applied.CurrentVersion)
+	if ctx.Err() != nil {
+		return nil, nil, nil
+	}
+	cmd, done, err := startManaged(root, args, book)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := waitReady(ctx, data, args, applied.CurrentVersion, done); err != nil {
+		stopManaged(root, data, cmd, done, book)
+		return nil, nil, fmt.Errorf("restored backend readiness: %w", err)
+	}
+	log.Print("이전 버전 재시작 확인 완료")
+	return cmd, done, nil
 }
 
 func startManaged(root string, args []string, book *startupLog) (*exec.Cmd, chan error, error) {
@@ -195,23 +254,66 @@ func argumentValue(args []string, name, fallback string) string {
 	return fallback
 }
 
+func readinessTimeout(args []string) time.Duration {
+	managed := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		key, value, explicit := strings.Cut(arg, "=")
+		if key == "-managed" || key == "--managed" {
+			if explicit {
+				managed, _ = strconv.ParseBool(value)
+			} else {
+				managed = true
+			}
+		}
+	}
+	if managed {
+		return 210 * time.Second
+	}
+	return time.Minute
+}
+
 func waitReady(ctx context.Context, data string, args []string, expected string, done chan error) error {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second) // AC1 launcher health window
+	ctx, cancel := context.WithTimeout(ctx, readinessTimeout(args))
 	defer cancel()
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	defer client.CloseIdleConnections()
 	cert := argumentValue(args, "tls-cert", "")
 	if cert != "" {
-		pem, err := os.ReadFile(cert)
+		certPEM, err := os.ReadFile(cert)
 		if err != nil {
 			return err
 		}
-		pool, err := x509.SystemCertPool()
-		if err != nil {
-			pool = x509.NewCertPool()
+		var leaf *pem.Block
+		for len(certPEM) != 0 {
+			leaf, certPEM = pem.Decode(certPEM)
+			if leaf == nil || leaf.Type == "CERTIFICATE" {
+				break
+			}
 		}
-		pool.AppendCertsFromPEM(pem)
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}
+		if leaf == nil {
+			return errors.New("readiness TLS certificate has no PEM certificate")
+		}
+		certificate, err := x509.ParseCertificate(leaf.Bytes)
+		if err != nil {
+			return fmt.Errorf("readiness TLS certificate: %w", err)
+		}
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{
+			// The configured leaf can be DNS-only while this probe dials loopback.
+			// Require the exact certificate configured for this backend.
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 || !bytes.Equal(rawCerts[0], certificate.Raw) {
+					return errors.New("readiness TLS leaf differs from the configured certificate")
+				}
+				return nil
+			},
+		}}
 	}
 	for {
 		// the last probe's reason goes into the log with the failure

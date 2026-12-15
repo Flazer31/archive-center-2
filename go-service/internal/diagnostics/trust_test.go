@@ -16,7 +16,7 @@ import (
 func TestPackageTrustListsFilesAndMarks(t *testing.T) {
 	root := t.TempDir()
 	data := filepath.Join(root, "data")
-	for name, body := range map[string]string{"bin/ac2.exe": "exe body", "bin/start.ps1": "script", "README.txt": "not a program", "data/logs/x.exe": "in data"} {
+	for name, body := range map[string]string{"bin/ac2.exe": "exe body", "bin/start.ps1": "script", "README.txt": "not a program", "data/logs/x.exe": "in data", ".updates/runner/ac2-old/ac2-updater.exe": "old updater"} {
 		p := filepath.Join(root, filepath.FromSlash(name))
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {

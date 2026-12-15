@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -80,7 +82,7 @@ func (m *models) critic(s store.ModelSettings) (provider.Config, string) {
 // embedding is the embedding connection in effect and where its key comes
 // from: the saved provider (Voyage until one is saved, with the
 // -embed-model flag), its saved model or the provider's default, and the
-// saved key, else VOYAGE_API_KEY for Voyage.
+// saved key, else VOYAGE_API_KEY for the official Voyage origin.
 func (m *models) embedding(s store.ModelSettings) (provider.EmbedConfig, string) {
 	c := provider.EmbedConfig{Provider: s.EmbedProvider, Model: s.EmbedModel, URL: s.EmbedURL, Key: s.EmbedKey}
 	if c.Provider == "" {
@@ -93,12 +95,15 @@ func (m *models) embedding(s store.ModelSettings) (provider.EmbedConfig, string)
 			c.Model = p.DefaultModel
 		}
 	}
-	switch {
-	case c.Key != "":
+	if c.Key != "" {
 		return c, "saved"
-	case c.Provider == "voyageai" && m.envKey != "":
-		c.Key = m.envKey
-		return c, "env"
+	}
+	if c.Provider == "voyageai" && m.envKey != "" {
+		p, _ := provider.FindEmbed(c.Provider)
+		if endpointOrigin(c.URL, p.DefaultURL) == endpointOrigin(p.DefaultURL, "") {
+			c.Key = m.envKey
+			return c, "env"
+		}
 	}
 	return c, "none"
 }
@@ -270,9 +275,9 @@ func (m *models) handler() http.HandlerFunc {
 				s.RequestConcurrency = concurrencyMode(*req.RequestConcurrency)
 			}
 			if c := req.Critic; c != nil {
-				// a key belongs to its provider: another provider starts
-				// without one
-				if c.Provider != s.Provider {
+				originChanged := c.Provider == s.Provider && chatEndpointOriginChanged(s.Provider, s.URL, c.URL)
+				previousKey := s.Key
+				if c.Provider != s.Provider || originChanged {
 					s.Key = ""
 				}
 				s.CriticSet = true
@@ -296,6 +301,10 @@ func (m *models) handler() http.HandlerFunc {
 				}
 				if s.Provider != "" {
 					cfg, _ := m.critic(s)
+					// Validate the other settings when an endpoint change removes the saved key.
+					if originChanged && cfg.Key == "" {
+						cfg.Key = previousKey
+					}
 					if err := cfg.Check(); err != nil {
 						modelsError(w, http.StatusBadRequest, err.Error())
 						return
@@ -316,9 +325,7 @@ func (m *models) handler() http.HandlerFunc {
 					modelsError(w, http.StatusBadRequest, "url_required")
 					return
 				}
-				// a key belongs to its provider: another provider starts
-				// without one
-				if e.Provider != cur.Provider {
+				if e.Provider != cur.Provider || endpointOrigin(cur.URL, p.DefaultURL) != endpointOrigin(e.URL, p.DefaultURL) {
 					s.EmbedKey = ""
 				}
 				s.EmbedProvider, s.EmbedModel, s.EmbedURL = e.Provider, strings.TrimSpace(e.Model), strings.TrimSpace(e.URL)
@@ -366,6 +373,33 @@ func (m *models) llmGate() *provider.LLMGate {
 	}
 	return m.gate
 }
+func endpointOrigin(endpoint, fallback string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		endpoint = fallback
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return endpoint
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if scheme == "https" && port == "443" || scheme == "http" && port == "80" {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host
+}
+
+func chatEndpointOriginChanged(id, old, next string) bool {
+	p, _ := provider.Find(id)
+	return endpointOrigin(old, p.DefaultURL) != endpointOrigin(next, p.DefaultURL)
+}
+
 func serializeChat(mode string, cfg provider.Config) bool {
 	endpoint := strings.TrimSpace(cfg.URL)
 	if endpoint == "" {

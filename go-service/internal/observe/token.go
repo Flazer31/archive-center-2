@@ -8,6 +8,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -121,6 +123,9 @@ func (t *Token) Rotate() (string, time.Time, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.closeClaimLocked("rotated", time.Now()); err != nil {
+		return "", time.Time{}, err
+	}
 	if t.path != "" {
 		if err := secret.WriteFile(t.path, []byte(v+"\n")); err != nil {
 			return "", time.Time{}, err
@@ -176,9 +181,30 @@ func (t *Token) SetChecked(on bool) error {
 	return nil
 }
 
-func (t *Token) match(s string) bool {
-	v := t.Value()
-	return v != "" && subtle.ConstantTimeCompare([]byte(s), []byte(v)) == 1
+func (t *Token) authenticate(value, address string, now func() time.Time) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	valid := t.value != "" && subtle.ConstantTimeCompare([]byte(value), []byte(t.value)) == 1
+	if valid && t.claimOpen {
+		return true, t.closeClaimLocked(address, now())
+	}
+	return valid || t.off, nil
+}
+
+func (t *Token) closeClaimLocked(address string, now time.Time) error {
+	if !t.claimOpen {
+		return nil
+	}
+	assignment := tokenAssignment{Closed: true, At: now.UTC().Format(time.RFC3339), Address: address}
+	raw, err := json.Marshal(assignment)
+	if err == nil {
+		err = secret.WriteFile(t.claimPath(), raw)
+	}
+	if err != nil {
+		return err
+	}
+	t.claim, t.claimOpen = assignment, false
+	return nil
 }
 
 // requireToken checks the token on every request except the browser's
@@ -192,21 +218,58 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.Method == http.MethodOptions || (s.Token != nil && !s.Token.Checked()) {
+		if r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
 			return
 		}
 		got := r.Header.Get(TokenHeader)
+		if s.Token != nil {
+			valid, err := s.Token.authenticate(got, r.RemoteAddr, s.now)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, CodeStoreWriteFailed, err.Error())
+				return
+			}
+			if valid {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if got == "" {
 			writeError(w, http.StatusUnauthorized, CodeTokenRequired, "access token required")
 			return
 		}
-		if s.Token == nil || !s.Token.match(got) {
-			writeError(w, http.StatusUnauthorized, CodeTokenInvalid, "access token does not match")
-			return
-		}
-		next.ServeHTTP(w, r)
+		writeError(w, http.StatusUnauthorized, CodeTokenInvalid, "access token does not match")
 	})
+}
+
+var claimCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+func isTrustedClaimOrigin(origin string) bool {
+	switch origin {
+	case "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "capacitor://localhost", "app://localhost":
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != origin {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || claimCGNAT.Contains(addr)
+	}
+	switch {
+	case host == "localhost":
+		return true
+	case u.Scheme == "https" && (u.Port() == "" || u.Port() == "443"):
+		return host == "risuai.xyz" || strings.HasSuffix(host, ".risuai.xyz") ||
+			host == "risuai.net" || strings.HasSuffix(host, ".risuai.net")
+	default:
+		return false
+	}
 }
 
 // tokenClaim hands the first token to one connecting device. The same lock
@@ -216,6 +279,10 @@ func (s *Server) tokenClaim(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "POST only")
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "no-cors") {
+		writeError(w, http.StatusForbidden, "forbidden", "no-cors token claim is forbidden")
 		return
 	}
 	t := s.Token
@@ -229,16 +296,11 @@ func (s *Server) tokenClaim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"code": CodeTokenClaimClosed, "closed": true, "claimed_at": t.claim.At, "address": t.claim.Address})
 		return
 	}
-	assignment := tokenAssignment{Closed: true, At: s.now().UTC().Format(time.RFC3339), Address: r.RemoteAddr}
-	raw, err := json.Marshal(assignment)
-	if err == nil {
-		err = secret.WriteFile(t.claimPath(), raw)
-	}
-	if err != nil {
+	if err := t.closeClaimLocked(r.RemoteAddr, s.now()); err != nil {
 		writeError(w, http.StatusInternalServerError, CodeStoreWriteFailed, err.Error())
 		return
 	}
-	t.claim, t.claimOpen = assignment, false
+	assignment := t.claim
 	log.Printf("첫 토큰이 %s에 할당됨, %s", assignment.Address, assignment.At)
 	writeJSON(w, http.StatusOK, map[string]any{"token": t.value, "checked": true, "closed": true, "claimed_at": assignment.At, "address": assignment.Address})
 }

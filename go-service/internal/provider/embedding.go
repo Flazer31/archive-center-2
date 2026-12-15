@@ -178,7 +178,7 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 		if e.c.Key != "" {
 			headers["Authorization"] = "Bearer " + e.c.Key
 		}
-		_, raw, err := doJSON(ctx, endpoint, headers, map[string]any{"model": e.c.Model, "input": text}, e.c.Key)
+		_, raw, err := embeddingJSON(ctx, endpoint, headers, map[string]any{"model": e.c.Model, "input": text}, e.c.Key)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -199,7 +199,7 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 	if e.c.Key != "" {
 		headers["Authorization"] = "Bearer " + e.c.Key
 	}
-	_, raw, err := doJSON(ctx, openAIEmbedEndpoint(e.base), headers, map[string]any{"model": e.c.Model, "input": text}, e.c.Key)
+	_, raw, err := embeddingJSON(ctx, openAIEmbedEndpoint(e.base), headers, map[string]any{"model": e.c.Model, "input": text}, e.c.Key)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -222,7 +222,7 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 
 // gemini posts Gemini's embedContent request (Gemini and Vertex).
 func (e *Embedder) gemini(ctx context.Context, endpoint string, headers map[string]string, text string) ([]float32, int, error) {
-	status, raw, err := doJSON(ctx, endpoint, headers, map[string]any{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}, e.c.Key)
+	status, raw, err := embeddingJSON(ctx, endpoint, headers, map[string]any{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}, e.c.Key)
 	if status == http.StatusUnauthorized && e.vertex != nil {
 		e.vertex.forgetToken(strings.TrimPrefix(headers["Authorization"], "Bearer "))
 		if err != nil {
@@ -241,6 +241,12 @@ func (e *Embedder) gemini(ctx context.Context, endpoint string, headers map[stri
 		return nil, 0, fmt.Errorf("%s embedding: %v", e.c.Provider, err)
 	}
 	return res.Embedding.Values, 0, nil
+}
+
+func embeddingJSON(ctx context.Context, endpoint string, headers map[string]string, body any, key string) (int, []byte, error) {
+	client := *httpClient
+	client.CheckRedirect = noRedirect
+	return doJSONClient(ctx, &client, endpoint, headers, body, key)
 }
 
 // openAIEmbedEndpoint completes an OpenAI-style address as AC1 does

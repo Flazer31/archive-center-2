@@ -188,7 +188,7 @@ func TestColdStartAsksEditedConfirmedTurnWithoutMemories(t *testing.T) {
 	runUntilMade(t, db, worker, own[2].Source)
 }
 
-// Astra 1.6 defect #6: a granted turn already on its way (being made,
+// A granted turn already on its way (being made,
 // waiting to retry, held after a failed call) is left out before the order
 // and the turn limit, so in recent-1 mode it does not take the slot of the
 // turn before it that was never made.

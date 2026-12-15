@@ -52,15 +52,30 @@ type installConfig struct {
 }
 
 func freePort(preferred int) (int, error) {
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(preferred)))
-	if err != nil && preferred != 0 {
-		l, err = net.Listen("tcp", "127.0.0.1:0")
+	return freePortExcept(preferred, 0)
+}
+
+func freePortExcept(preferred, excluded int) (int, error) {
+	if preferred == excluded {
+		preferred = 0
 	}
-	if err != nil {
-		return 0, err
+	for {
+		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(preferred)))
+		if err != nil {
+			if preferred == 0 {
+				return 0, err
+			}
+			preferred = 0
+			continue
+		}
+		defer l.Close()
+		port := l.Addr().(*net.TCPAddr).Port
+		if port != excluded {
+			return port, nil
+		}
+		// Keep the excluded port bound until the next allocation completes.
+		preferred = 0
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 func installSettings(data string, port int) (installConfig, error) {
@@ -71,10 +86,14 @@ func installSettings(data string, port int) (installConfig, error) {
 		if err = json.Unmarshal(b, &c); err != nil {
 			return c, err
 		}
-		if c.BackendPort == port {
+		dbPort, err := freePortExcept(c.DatabasePort, port)
+		if err != nil {
+			return c, fmt.Errorf("MariaDB 포트 충돌: %d 포트와 대체 포트를 열 수 없습니다: %w", c.DatabasePort, err)
+		}
+		if c.BackendPort == port && c.DatabasePort == dbPort {
 			return c, nil
 		}
-		c.BackendPort = port
+		c.BackendPort, c.DatabasePort = port, dbPort
 		b, err = json.MarshalIndent(c, "", "  ")
 		if err == nil {
 			err = secret.WriteFile(name, b)
@@ -85,8 +104,8 @@ func installSettings(data string, port int) (installConfig, error) {
 		return c, err
 	}
 	c.BackendPort = port
-	if c.DatabasePort, err = freePort(0); err != nil {
-		return c, err
+	if c.DatabasePort, err = freePortExcept(0, port); err != nil {
+		return c, fmt.Errorf("MariaDB에 사용할 로컬 포트를 열 수 없습니다: %w", err)
 	}
 	for _, dst := range []*string{&c.RootPassword, &c.AppPassword} {
 		b := make([]byte, 32)
@@ -227,7 +246,16 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		socket = filepath.Join(os.TempDir(), "ac2-"+hex.EncodeToString(h[:12])+".sock")
 		defer os.Remove(socket)
 	}
-	args := managedMariaDBArgs(c.DatabasePort, dbData, pool, initSQL, base, socket)
+	pidFile, err := os.CreateTemp(data, "mariadb-*.pid")
+	if err != nil {
+		return err
+	}
+	dbPIDPath := pidFile.Name()
+	defer os.Remove(dbPIDPath)
+	if err = pidFile.Close(); err != nil {
+		return err
+	}
+	args := append(managedMariaDBArgs(c.DatabasePort, dbData, pool, initSQL, base, socket), "--pid-file="+dbPIDPath)
 	logPath := filepath.Join(data, "mariadb.log")
 	if err = secret.WriteFile(logPath, nil); err != nil {
 		return err
@@ -252,32 +280,49 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		return err
 	}
 	defer admin.Close()
+	verified := false
 	defer func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		admin.ExecContext(shutdown, "SHUTDOWN")
+		// A bootstrap error may quote an SQL statement in the server log.
+		defer func() {
+			dbLog.Close()
+			if b, e := os.ReadFile(logPath); e == nil {
+				secret.WriteFile(logPath, []byte(scrubInstallLog(string(b), c)))
+			}
+		}()
 		select {
 		case <-dbDone:
-		case <-shutdown.Done():
+		default:
+			if verified {
+				shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if requestManagedDBShutdown(shutdown, admin, dbPIDPath, dbCmd.Process.Pid) == nil {
+					select {
+					case <-dbDone:
+						return
+					case <-shutdown.Done():
+					}
+				}
+			}
 			dbCmd.Process.Kill()
 			<-dbDone
-		}
-		// A bootstrap error may quote an SQL statement in the server log.
-		dbLog.Close()
-		if b, e := os.ReadFile(logPath); e == nil {
-			secret.WriteFile(logPath, []byte(scrubInstallLog(string(b), c)))
 		}
 	}()
 	ready, cancelReady := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancelReady()
 	for {
-		if err = admin.PingContext(ready); err == nil {
+		conn, err := managedDBConnection(ready, admin, dbPIDPath, dbCmd.Process.Pid)
+		if err == nil {
+			conn.Close()
+			verified = true
 			break
 		}
 		select {
 		case e := <-dbDone:
 			// Keep one completion for the shutdown owner above.
 			dbDone <- e
+			if port, err := freePort(c.DatabasePort); err != nil || port != c.DatabasePort {
+				return fmt.Errorf("MariaDB 포트 충돌: 127.0.0.1:%d 포트가 이미 사용 중입니다", c.DatabasePort)
+			}
 			return fmt.Errorf("MariaDB가 시작되지 않았습니다. %s 로그를 확인해 주세요. 처음 실행이 중간에 끊겼다면 data 안 mariadb 폴더를 다른 이름으로 옮긴 뒤 다시 실행해 주세요", logPath)
 		case <-ready.Done():
 			return errors.New("MariaDB 연결 시간 초과. 시작 창과 data/mariadb.log를 확인해 주세요")
@@ -327,6 +372,61 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		<-done
 		return errors.New("MariaDB가 종료되었습니다. 시작 파일로 다시 실행해 주세요")
 	}
+}
+
+func requestManagedDBShutdown(ctx context.Context, admin *sql.DB, pidPath string, pid int) error {
+	conn, err := managedDBConnection(ctx, admin, pidPath, pid)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// MariaDB can close the connection before acknowledging SHUTDOWN.
+	_, _ = conn.ExecContext(ctx, "SHUTDOWN")
+	return nil
+}
+
+// Verify the specific connection used for shutdown. A replacement listener
+// on the same port cannot receive a command on this connection.
+func managedDBConnection(ctx context.Context, admin *sql.DB, pidPath string, pid int) (*sql.Conn, error) {
+	conn, err := admin.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var reported string
+	err = conn.QueryRowContext(ctx, "SELECT @@pid_file").Scan(&reported)
+	if err == nil {
+		if sameManagedPIDFile(pidPath, reported) {
+			b, readErr := os.ReadFile(pidPath)
+			if readErr == nil && strings.TrimSpace(string(b)) == strconv.Itoa(pid) {
+				return conn, nil
+			}
+		}
+		err = errors.New("MariaDB listener does not match the managed process")
+	}
+	conn.Close()
+	return nil, err
+}
+
+func sameManagedPIDFile(expected, reported string) bool {
+	if !filepath.IsAbs(expected) || !filepath.IsAbs(reported) {
+		return false
+	}
+	expectedInfo, expectedErr := os.Stat(expected)
+	reportedInfo, reportedErr := os.Stat(reported)
+	if expectedErr == nil && reportedErr == nil {
+		return os.SameFile(expectedInfo, reportedInfo)
+	}
+	if resolved, err := filepath.EvalSymlinks(expected); err == nil {
+		expected = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(reported); err == nil {
+		reported = resolved
+	}
+	expected, reported = filepath.Clean(expected), filepath.Clean(reported)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(expected, reported)
+	}
+	return expected == reported
 }
 
 // systemMariaDBVersion is the version "mariadbd --version" reports

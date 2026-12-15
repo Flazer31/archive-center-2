@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +21,120 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 )
+
+func TestInstallSettingsRepicksOccupiedDatabasePort(t *testing.T) {
+	data := t.TempDir()
+	first, err := installSettings(data, 28190)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", first.DatabasePort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	next, err := installSettings(data, first.BackendPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.DatabasePort == first.DatabasePort || next.AppPassword != first.AppPassword || next.RootPassword != first.RootPassword {
+		t.Fatal("the port should change and the installation credentials should be preserved")
+	}
+	raw, err := os.ReadFile(filepath.Join(data, "install.json"))
+	var saved installConfig
+	if err != nil || json.Unmarshal(raw, &saved) != nil || saved != next {
+		t.Fatal("the new port was not persisted")
+	}
+}
+
+func TestInstallSettingsExcludesRequestedBackendPortFromDatabase(t *testing.T) {
+	data := t.TempDir()
+	first, err := installSettings(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := installSettings(data, first.DatabasePort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BackendPort != first.DatabasePort || got.DatabasePort == first.DatabasePort ||
+		got.RootPassword != first.RootPassword || got.AppPassword != first.AppPassword {
+		t.Fatal("the new backend port must be excluded without changing credentials")
+	}
+}
+
+func TestManagedDBShutdownRefusesWrongPIDFile(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "관리.pid")
+	other := filepath.Join(dir, "other.pid")
+	for _, name := range []string{managed, other} {
+		if err := os.WriteFile(name, []byte("4321\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, reported := range []string{other, managed} {
+		conn := &managedPIDTestConn{reported: reported}
+		db := sql.OpenDB(conn)
+		err := requestManagedDBShutdown(context.Background(), db, managed, 4321)
+		db.Close()
+		if conn.query != "SELECT @@pid_file" {
+			t.Fatalf("ownership query: %q", conn.query)
+		}
+		if reported == other {
+			if err == nil || conn.command != "" {
+				t.Fatalf("wrong DB ownership: err=%v, SQL command=%q", err, conn.command)
+			}
+		} else if err != nil || conn.command != "SHUTDOWN" {
+			t.Fatalf("managed DB ownership: err=%v, SQL command=%q", err, conn.command)
+		}
+	}
+}
+
+func TestManagedPIDFileMatchesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "managed.pid")
+	if err := os.WriteFile(pidFile, []byte("4321\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pid")
+	if err := os.Symlink(pidFile, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if !sameManagedPIDFile(pidFile, link) || !sameManagedPIDFile(link, pidFile) {
+		t.Fatal("symlink and target should identify the same PID file")
+	}
+}
+
+type managedPIDTestConn struct {
+	driver.Conn
+	reported, query, command string
+}
+
+func (c *managedPIDTestConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *managedPIDTestConn) Driver() driver.Driver                        { return nil }
+func (c *managedPIDTestConn) Close() error                                 { return nil }
+
+func (c *managedPIDTestConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.query = query
+	return &managedPIDTestRow{reported: c.reported}, nil
+}
+
+func (c *managedPIDTestConn) ExecContext(_ context.Context, command string, _ []driver.NamedValue) (driver.Result, error) {
+	c.command = command
+	return driver.RowsAffected(0), nil
+}
+
+type managedPIDTestRow struct{ reported string }
+
+func (r *managedPIDTestRow) Columns() []string { return []string{"@@pid_file"} }
+func (r *managedPIDTestRow) Close() error      { return nil }
+func (r *managedPIDTestRow) Next(dest []driver.Value) error {
+	if r.reported == "" {
+		return io.EOF
+	}
+	dest[0], r.reported = r.reported, ""
+	return nil
+}
 
 func TestManagedMariaDBPacketConfiguration(t *testing.T) {
 	want := []string{

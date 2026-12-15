@@ -453,11 +453,15 @@ type awarenessPath map[string]bool
 
 func (b *AwarenessBook) protectWas(id string, own []memory.KnownAwareness, path awarenessPath) []memory.KnownAwareness {
 	m := b.byID[id]
-	if m == nil || len(m.Was) == 0 {
+	if m == nil {
+		return nil
+	}
+	was := memoryWasIDs(m)
+	if len(was) == 0 {
 		return nil
 	}
 	var prior []memory.KnownAwareness
-	for _, ref := range m.Was {
+	for _, ref := range was {
 		prior = b.wasSource(ref, m.Turn, m, path, prior)
 	}
 	return b.replacementBoundaries(id, own, prior)
@@ -502,10 +506,31 @@ func (b *AwarenessBook) wasSource(ref string, before int, current *memory.KnownM
 	}
 	basis := b.basisProtection(m, path, false)
 	rows = append(rows, basis.rows...)
-	for _, previous := range m.Was {
+	rows = append(rows, b.obligationProtection(m, path)...)
+	// follow the record's own was and its effects' was alike (hotfix 1.8.3:
+	// a chain through an effect lost the first secret's boundary)
+	for _, previous := range memoryWasIDs(m) {
 		rows = b.wasSource(previous, m.Turn, current, path, rows)
 	}
 	return rows
+}
+
+// memoryWasIDs lists the records a memory replaces: its own was, then each
+// effect's was, without repeats. An effect that replaces a value also
+// carries the earlier value's boundary.
+func memoryWasIDs(m *memory.KnownMemory) []string {
+	if m == nil {
+		return nil
+	}
+	was := slices.Clone(m.Was)
+	for _, e := range m.Effects {
+		for _, ref := range e.Was {
+			if !slices.Contains(was, ref) {
+				was = append(was, ref)
+			}
+		}
+	}
+	return was
 }
 
 func isStateSlot(slot string) bool {
@@ -598,7 +623,20 @@ func (b *AwarenessBook) basisSource(ref string, before int, path awarenessPath) 
 	path[key] = true
 	defer delete(path, key)
 	if source == nil {
-		return b.retiredProtection(id, before, path, false, nil)
+		// A live non-memory record (a secret name relation R<id>) carries its
+		// own boundary; a retired record carries what it had before.
+		var live []memory.KnownAwareness
+		relation := strings.HasPrefix(id, "R") && b.secret[id]
+		if relation {
+			live = slices.Clone(b.aware[id])
+		}
+		retired, secret := b.retiredProtection(id, before, path, false, nil)
+		for _, a := range retired {
+			if !slices.Contains(live, a) {
+				live = append(live, a)
+			}
+		}
+		return live, secret || relation
 	}
 	rows, secret := b.protect(b.carried[key], nil, false)
 	rows, secret = b.protectObject(source, rows, secret)
@@ -721,8 +759,10 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 		rows, secret = b.protectAt(p.Completes, rows, secret, path)
 	case p.Pinned:
 		rows, secret = b.protectAt(base, rows, secret, path)
-	case !p.AlongsideParent:
+	default:
 		// An independent line retains its event's labels and general budget.
+		// A line shown alongside its parent keeps them too: the parent may go
+		// to the secret block while this line would otherwise go out bare.
 		rows, inherited = b.protectAt(base, rows, false, path)
 	}
 	if m.Kind == "event" {
@@ -844,7 +884,7 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 		if len(rows) > 0 {
 			subjectID := resolveID(sec.About)
 			jobs[sec.Job] = append(jobs[sec.Job], boundary{
-				id: sec.ID, subjectID: cmp.Or(publicIDs[subjectID], subjectID), entity: entities[sec.About], body: sec.Body,
+				id: sec.ID, subjectID: cmp.Or(publicIDs[subjectID], subjectID), entity: entities[subjectID], body: sec.Body,
 				pregnancy: pregnancyTopic(sec.Body), rows: rows,
 			})
 		}
@@ -882,7 +922,7 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 			if m.ID == b.id {
 				continue
 			}
-			forward := b.entity.ID != "" && (m.About == b.entity.ID || strings.Contains(m.Body, b.entity.Name))
+			forward := b.entity.ID != "" && (aboutID == b.entity.ID || strings.Contains(m.Body, b.entity.Name))
 			reverse := m.Kind == "fact" && isObject && mentions(b.body, strings.TrimSpace(object.Name))
 			ownerView := sourceJob == m.Job && m.Kind == "view" && b.subjectID != "" && ownerID == b.subjectID
 			if !forward && !reverse && !ownerView {

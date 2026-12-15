@@ -26,6 +26,7 @@ import (
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/outbounddns"
+	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/pipeline"
 	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/secret"
@@ -94,11 +95,24 @@ func runBackend() int {
 	if *updateRepo == "off" {
 		*updateRepo = ""
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		log.Print(err)
+		return 1
+	}
+	packageRoot := filepath.Dir(filepath.Dir(executable))
+	unlockBackend, err := lockInstalledBackend(packageRoot, executable, *updateAware)
+	if err != nil {
+		log.Printf("백엔드 설치 잠금: %v", err)
+		return 1
+	}
+	if unlockBackend != nil {
+		defer unlockBackend()
+	}
 	base, err := os.Getwd()
 	if *managed {
-		var executable string
-		executable, err = os.Executable()
 		base = filepath.Dir(executable)
+		err = nil
 	}
 	if err == nil {
 		*dataDir, err = datapath.Resolve(*dataDir, base)
@@ -307,12 +321,7 @@ func runBackend() int {
 	}
 	server.Token = tok
 	shutdown := make(chan int, 1)
-	executable, err := os.Executable()
-	if err != nil {
-		log.Print(err)
-		return 1
-	}
-	updates := updateapi.Config{Root: filepath.Dir(filepath.Dir(executable)), Repository: *updateRepo, APIBase: *updateAPI, CurrentVersion: observe.MachineVersion}
+	updates := updateapi.Config{Root: packageRoot, Repository: *updateRepo, APIBase: *updateAPI, CurrentVersion: observe.MachineVersion}
 	if *updateAware {
 		updates.RequestShutdown = func(code int) {
 			select {
@@ -384,6 +393,24 @@ func runBackend() int {
 		log.Print(err)
 		return 1
 	}
+}
+
+func lockInstalledBackend(root, executable string, updateAware bool) (func(), error) {
+	installed := updateAware
+	for _, marker := range []string{packageupdate.ManifestName, ".updates"} {
+		if _, err := os.Lstat(filepath.Join(root, marker)); !errors.Is(err, os.ErrNotExist) {
+			installed = true
+		}
+	}
+	if !installed && !strings.EqualFold(filepath.Base(filepath.Dir(executable)), "bin") {
+		return nil, nil
+	}
+	unlock, err := packageupdate.LockBackendShared(root)
+	if err != nil && !installed && !packageupdate.IsLauncherBusy(err) {
+		// A development binary under bin can run from a read-only tree.
+		return nil, nil
+	}
+	return unlock, err
 }
 
 // withGeneration adds the generation counts to the lifecycle diagnostics.

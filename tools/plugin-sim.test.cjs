@@ -18,7 +18,10 @@ function makeHost(state) {
   const handlers = { input: [], beforeRequest: [], afterRequest: [], output: [] };
   const storeData = state.storeData;
   const api = {
-    getArgument: async (k) => ({ ...ARG_START, ac2_url: "http://backend", ...(state.captureOff ? { ac2_hash_only: 1 } : {}) })[k],
+    getArgument: async (k) => {
+      if (k === "ac2_hash_only" && state.rejectCaptureSetting) throw new Error("argument unavailable");
+      return ({ ...ARG_START, ac2_url: "http://backend", ...(state.captureOff ? { ac2_hash_only: 1 } : {}) })[k];
+    },
     getLocalPluginStorage: async () => ({
       getItem: async (k) => (k in storeData ? JSON.parse(JSON.stringify(storeData[k])) : null),
       setItem: async (k, v) => {
@@ -75,6 +78,10 @@ function makeHost(state) {
       if (state.gate) await state.gate;
       if (!state.backendUp) throw new Error("connect refused");
       // the backend failing to write observations (Issue 7): its 500 answer
+      if (state.observeReject && url.endsWith("/observe")) {
+        const failure = state.observeReject(state.calls.at(-1).body);
+        if (failure) return { ok: false, status: failure.status, text: async () => JSON.stringify(failure) };
+      }
       if (state.observeFail && url.endsWith("/observe")) return { ok: false, status: 500, text: async () => JSON.stringify(state.observeFail) };
       const reply = state.resendNext ? '{"status":"ok","resend_text":true}' : '{"status":"ok"}';
       state.resendNext = false;
@@ -101,8 +108,8 @@ async function loadPlugin(state) {
   state.maps = [];
   class TrackedMap extends Map { constructor(...a) { super(...a); state.maps.push(this); } }
   // browsers have TextEncoder; withoutTextEncoder exercises the fallback
-  const ctx = vm.createContext({ Risuai: host.api, console: { warn() {}, log() {}, info: (...args) => { (state.diagnostics = state.diagnostics || []).push(args); } }, setTimeout: st, clearTimeout: ct, AbortController, Date, Math, JSON, Promise, Map: TrackedMap, ...(state.withoutTextEncoder ? {} : { TextEncoder }) });
-  await vm.runInContext(SRC, ctx);
+  const ctx = vm.createContext({ URL, Risuai: host.api, console: { warn() {}, log() {}, info: (...args) => { (state.diagnostics = state.diagnostics || []).push(args); } }, setTimeout: st, clearTimeout: ct, AbortController, Date, Math, JSON, Promise, Map: TrackedMap, ...(state.withoutTextEncoder ? {} : { TextEncoder }) });
+  await vm.runInContext(state.eventLimit ? SRC.replace("const MAX_EVENT_BYTES = 256 << 20;", "const MAX_EVENT_BYTES = " + state.eventLimit + ";") : SRC, ctx);
   await tick(20);
   return host.handlers;
 }
@@ -302,6 +309,61 @@ test("PDF lanes keep protected selected memory outside Google and Yumi PDFs", as
     assert.strictEqual(secretOnly[1].content, "<pm-pdf>\n\n</pm-pdf>");
     assert.strictEqual(secretOnly[2].content, retained);
   } finally { await state.unload(); }
+});
+
+test("poison observations are removed from the durable outbox and later events continue", async () => {
+  for (const status of [400, 401, 429, 500, 0]) {
+    const poison = { boot_id: "prior", seq: 1, hook: "load", payload: "p".repeat(1200) };
+    const good = { boot_id: "prior", seq: 2, hook: "load" };
+    const state = {
+      storeData: { ac2_outbox_v1: { queue: [poison, good], dropped: 0, attempted: ["prior:1"] } },
+      calls: [], longTimers: [], backendUp: true, rereadChat: chat([]),
+      eventLimit: status === 0 ? 1024 : undefined,
+      observeReject: (batch) => status && batch.events.some((e) => e.boot_id === "prior" && e.seq === 1)
+        ? { status, code: "bad_request", detail: "invalid json" } : null,
+    };
+    await loadPlugin(state);
+    const sends = state.calls.filter((c) => c.url.endsWith("/observe")).map((c) => c.body);
+    if (status === 0 || status === 400) {
+      assert.ok(!state.storeData.ac2_outbox_v1.queue.some((e) => e.boot_id === "prior"), "poison and later event must leave the outbox");
+      assert.ok(state.calls.some((c) => c.url.endsWith("/observe") && c.body.dropped_before === 1 &&
+        c.body.events.some((e) => e.boot_id === "prior" && e.seq === 2)), "later event carries the drop count");
+      if (!status) assert.ok(!sends.some((b) => b.events.some((e) => e.boot_id === "prior" && e.seq === 1)));
+    } else {
+      assert.deepStrictEqual(state.storeData.ac2_outbox_v1.queue.slice(0, 2), [poison, good]);
+      assert.strictEqual(state.storeData.ac2_outbox_v1.dropped, 0);
+    }
+    await state.unload();
+  }
+});
+
+test("contract mismatch and body-read errors keep the three queued observations", async () => {
+  for (const failure of [
+    { status: 400, code: "unsupported_contract" },
+    { status: 400, code: "bad_request", detail: "body unreadable or too large" },
+  ]) {
+    const state = {
+      storeData: {}, calls: [], longTimers: [], backendUp: true, rereadChat: chat([]),
+    };
+    const hooks = await loadPlugin(state);
+    try {
+      state.observeReject = () => failure;
+      await hooks.input[0]("first queued input");
+      await hooks.input[0]("second queued input");
+      await hooks.input[0]("third queued input");
+      await tick(20);
+      state.longTimers[0]();
+      await tick(20);
+      const { queue, dropped } = state.storeData.ac2_outbox_v1;
+      assert.strictEqual(queue.length, 3);
+      assert.strictEqual(dropped, 0);
+      const retry = state.calls.filter((c) => c.url.endsWith("/observe")).at(-1).body;
+      assert.deepStrictEqual(retry.events, queue);
+      assert.deepStrictEqual(queue.map((e) => e.content.text), ["first queued input", "second queued input", "third queued input"]);
+    } finally {
+      await state.unload();
+    }
+  }
 });
 
 test("unsent observations survive backend outage and reload, then go out in order", async () => {
@@ -633,6 +695,22 @@ test("with text capture off the input text is not sent for delivery", async () =
   assert.strictEqual(state.injects.length, 1);
   assert.strictEqual(state.injects[0].input, "", "input text sent with capture off");
   assert.ok(!JSON.stringify(state.injects[0]).includes("private words"));
+  await state.unload();
+});
+
+test("capture fails closed after a successful plaintext setting read", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  await h.beforeRequest[0]([{ role: "user", content: "first plaintext input" }], "model");
+  assert.strictEqual(state.injects.at(-1).input, "first plaintext input");
+  state.rejectCaptureSetting = true;
+  await h.beforeRequest[0]([{ role: "user", content: "second private input" }], "model");
+  await tick(20);
+  assert.strictEqual(state.injects.at(-1).input, "");
+  assert.ok(!JSON.stringify(state.calls).includes("second private input"));
+  state.rejectCaptureSetting = false;
+  await h.beforeRequest[0]([{ role: "user", content: "explicit plaintext capture" }], "model");
+  assert.strictEqual(state.injects.at(-1).input, "explicit plaintext capture");
   await state.unload();
 });
 
@@ -1473,7 +1551,7 @@ test("the connection tab connects by itself, on opening and after typing stops; 
   let stored = { url: "http://b", token: GOOD };
   const timers = [];
   const code = SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)"));
-  const ctx = vm.createContext({ document: { createElement: (t) => new E(t), body: new E("body") },
+  const ctx = vm.createContext({ URL, document: { createElement: (t) => new E(t), body: new E("body") },
     setTimeout: (fn, ms) => { const h = { fn, ms }; timers.push(h); return h; }, clearTimeout: (h) => { if (h) h.cleared = true; },
     conn: async () => ({ ...stored }), saveConn: async (n) => { saved.push(n); stored = { ...n }; return true; },
     bridge: async (u, i, c) => {
@@ -1489,7 +1567,6 @@ test("the connection tab connects by itself, on opening and after typing stops; 
   await tick(10);
   const f = (id) => all(body).find((e) => e.id === id);
   const status = () => all(body).find((e) => e.role === "status");
-  assert.ok(!all(body).some((e) => e.tag === "button" && text(e).includes("연결 확인")), "no separate check button");
   assert.deepStrictEqual(asks[0], ["/version", GOOD], "checked on opening");
   assert.ok(text(status()).includes("연결됨") && !status().hidden, text(status()));
   assert.strictEqual(saved.length, 0, "the same values are not written again");
@@ -1515,6 +1592,16 @@ test("the connection tab connects by itself, on opening and after typing stops; 
   assert.strictEqual(JSON.stringify(saved), JSON.stringify([{ url: "http://b", token: GOOD }]));
   assert.ok(text(status()).includes("연결됨"), text(status()));
 
+  const check = all(body).find((e) => e.tag === "button" && text(e) === "연결 시험");
+  const before = asks.length;
+  f("ac2-url").value = "http://other";
+  f("ac2-url").listeners.input();
+  await timers.filter((h) => h.ms === 800 && !h.cleared).pop().fn();
+  assert.strictEqual(asks.length, before, "typing a different origin sent the original token");
+  await check.listeners.click();
+  assert.deepStrictEqual(asks[before], ["/version", GOOD], "explicit test may use the entered token");
+  f("ac2-url").value = stored.url = "http://b";
+
   // the token check (on by default) turned off: an empty token connects;
   // turned on again, this device keeps the token handed back
   await tick(10);
@@ -1538,7 +1625,7 @@ test("the connection tab connects by itself, on opening and after typing stops; 
 
 // Run the real connection tab, bridge, conn and saveConn. Only DOM and
 // RisuAI storage/nativeFetch are external boundaries here.
-async function firstConnectionUI({ closed, checked = true, savedToken = "", shared = {}, local = {}, databaseMessage, connection } = {}) {
+async function firstConnectionUI({ closed, checked = true, savedToken = "", shared = {}, local = {}, databaseMessage, connection, claimGate } = {}) {
   class E {
     constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; }
     setAttribute(k, v) { if (k === "value") this.value = v; else this[k] = String(v); }
@@ -1561,11 +1648,16 @@ async function firstConnectionUI({ closed, checked = true, savedToken = "", shar
       setItem: async (k, v) => { writes.push(["local", k]); local[k] = v; },
     },
     nativeFetch: async (u, init) => {
-      const path = u.slice(url.length), sent = init.headers["X-AC2-Token"];
+      const target = new URL(u);
+      const path = target.pathname, sent = init.headers["X-AC2-Token"];
+      if (target.origin === "http://second-backend") {
+        return sent === "second-token" ? reply(200, { version: "second", status: "ready" }) : reply(401, { code: "token_required" });
+      }
       asks.push({ path, token: sent });
       if (path === "/settings/token/claim") {
         assert.strictEqual(init.method, "POST");
         assert.strictEqual(sent, "", "assignment asks without a token");
+        if (claimGate) await claimGate;
         return closed ? reply(409, { code: "token_claim_closed", closed: true, ...closed }) : reply(200, { token: value, checked: true });
       }
       assert.ok(["/version", "/ready", "/settings/token"].includes(path), "unexpected backend call " + path);
@@ -1582,7 +1674,7 @@ async function firstConnectionUI({ closed, checked = true, savedToken = "", shar
   const code = SRC.slice(SRC.indexOf("  const CONN_KEY"), SRC.indexOf("  // Short content fingerprint"))
     + SRC.slice(SRC.indexOf("  async function bridge("), SRC.indexOf("  // Sending never blocks"))
     + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)"));
-  const ctx = vm.createContext({ api, store, arg: async (k, fallback) => (await api.getArgument(k)) || fallback,
+  const ctx = vm.createContext({ URL, api, store, arg: async (k, fallback) => (await api.getArgument(k)) || fallback,
     FETCH_TIMEOUT_MS: 8000, AbortController, setTimeout, clearTimeout,
     document: { createElement: (t) => new E(t), body: new E("body") } });
   vm.runInContext(code + "\nthis.run = connTab; this.readConn = conn; this.call = bridge;", ctx);
@@ -1591,6 +1683,43 @@ async function firstConnectionUI({ closed, checked = true, savedToken = "", shar
   await tick(20);
   return { asks, writes, shared, local, value, ctx, body, elements: all(body), text: text(body) };
 }
+
+test("a delayed token claim cannot overwrite the explicitly connected backend", async () => {
+  let finishClaim;
+  const claimGate = new Promise((resolve) => { finishClaim = resolve; });
+  const ui = await firstConnectionUI({ claimGate });
+  assert.strictEqual(ui.asks.at(-1).path, "/settings/token/claim");
+  const url = ui.elements.find((e) => e.id === "ac2-url");
+  const token = ui.elements.find((e) => e.id === "ac2-token");
+  url.value = "http://second-backend";
+  token.value = "second-token";
+  url.listeners.input();
+  const check = ui.elements.find((e) => e.tag === "button" && e.children.includes("연결 시험"));
+  await check.listeners.click();
+  finishClaim();
+  await tick(20);
+  assert.strictEqual(ui.shared.ac2_token_v1, "second-token");
+  assert.deepStrictEqual(JSON.parse(ui.local.ac2_conn_v1), { url: url.value, token: token.value });
+  assert.strictEqual((await ui.ctx.readConn()).url, "http://second-backend");
+});
+
+test("a delayed token claim is saved after typing a different URL on the same origin", async () => {
+  let finishClaim;
+  const claimGate = new Promise((resolve) => { finishClaim = resolve; });
+  const ui = await firstConnectionUI({ claimGate });
+  assert.strictEqual(ui.asks.at(-1).path, "/settings/token/claim");
+  const url = ui.elements.find((e) => e.id === "ac2-url");
+  url.value = "http://FRESH-backend:80/";
+  url.listeners.input();
+  finishClaim();
+  await tick(20);
+  assert.strictEqual(ui.shared.ac2_token_v1, ui.value);
+  assert.deepStrictEqual(JSON.parse(ui.local.ac2_conn_v1), { url: "http://fresh-backend", token: ui.value });
+  assert.strictEqual((await ui.ctx.readConn()).token, ui.value);
+  const check = ui.elements.find((e) => e.tag === "button" && e.children.includes("연결 시험"));
+  await check.listeners.click();
+  assert.strictEqual(ui.asks.filter((a) => a.path === "/settings/token/claim").length, 1);
+});
 
 test("first connection automatically claims and saves the token in both stores, then uses it on later requests", async () => {
   const ui = await firstConnectionUI();
@@ -3330,6 +3459,24 @@ test("memories: a row edits and deletes in place; several are chosen and deleted
   await s.btn("삭제", s.confirm()).listeners.click();
   assert.deepStrictEqual(s.posts("/memory/delete").at(-1), { chat_id: "A", ids: ["M1", "M2"] });
   uiNoNull(s.body);
+});
+
+test("changing a memory selection invalidates an open bulk deletion", async () => {
+  const memories = [{ id: "M1", turn: 1, kind: "fact", body: "첫 기억" }, { id: "M2", turn: 2, kind: "fact", body: "둘째 기억" }];
+  const s = uiSim([["/memory/list", OK({ total: 2, memories })], ["/memory/delete", OK({ remade: [] })]]);
+  s.ctx.setSub("list");
+  await s.ctx.memoriesTab(s.body);
+  await s.btn("여러 개 고르기").listeners.click(); await tick(5);
+  const picks = s.items().map((row) => uiAll(row).find((e) => e.type === "checkbox"));
+  picks[0].checked = true;
+  picks[0].listeners.change();
+  await s.btn("고른 기억 1개 지우기").listeners.click();
+  const stale = s.btn("삭제", s.confirm());
+  picks[1].checked = true;
+  picks[1].listeners.change();
+  assert.strictEqual(s.confirm(), undefined);
+  await stale.listeners.click();
+  assert.ok(!s.calls.some((c) => c.path === "/memory/delete"));
 });
 
 test("bugfix C #1: bulk deletion reloads the list with HTMLCollection-shaped children", async () => {
@@ -5088,7 +5235,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   await start();
   assert.strictEqual(posts.length, postsBefore, "POST /memory/backfill was sent while this chat's snapshot waits in the outbox");
   assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요") && /ac2-err/.test(msg().className) && !text(msg()).includes("기억을 만들기 시작했어요"), text(msg()));
-  // Astra R2-B2: the load sent, only a beforeRequest (event_chat) or an
+  // After load is sent, only a beforeRequest (event_chat) or an
   // output (reread_chat) snapshot of this chat still waits: Start is held too
   const loadEv = ctx.queue.pop();
   for (const ev of [{ hook: "beforeRequest", event_chat: { chat_id: "chat-1" } }, { hook: "output", event_chat: { chat_id: "chat-1" }, reread_chat: { chat_id: "chat-1" } }, { hook: "output", reread_chat: { chat_id: "chat-1" } }]) {
@@ -5121,7 +5268,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   await start();
   assert.strictEqual(posts.length, postsResend + 1, "only the first ask went out");
   assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요"), text(msg()));
-  // Astra R3-B1: texts asked again but the chat cannot be read again and
+  // The backend asks for texts again, but the chat cannot be reread and
   // nothing waits in the outbox: no second ask without the texts (observation: null)
   ctx.queue.length = 0;
   snaps = 0;
@@ -5135,7 +5282,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   assert.ok(posts.slice(postsB1).every((p) => p.body.observation !== null), "observation: null was sent");
   assert.ok(text(msg()).includes("채팅 원문을 다시 읽지 못해 콜드 스타트를 시작할 수 없어요") && /ac2-err/.test(msg().className), text(msg()));
   assert.ok(!text(msg()).includes("만들 지난 턴이 없어요") && !/ac2-ok/.test(msg().className), text(msg()));
-  // Astra R3-B2: the texts went again and the backend still asks for them:
+  // The backend still asks for texts after they were resent:
   // told as an error, never as nothing to make
   snaps = 0;
   ctx.__snap = async () => { snaps++; return { contract: "observation.v1", events: [{ hook: "load" }] }; };
@@ -5223,7 +5370,7 @@ test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start a
   assert.strictEqual(await ctx.snap("chat-1", true), null);
   assert.strictEqual(queue.length, 2, "the full-text snapshot asked again was not queued");
   assert.strictEqual(queue[1].stored_chat.rows[0].data.text, cur.text);
-  // Astra R2-B2: [load(A), beforeRequest(B)] waiting, the chat reverted to A:
+  // With [load(A), beforeRequest(B)] waiting, the chat reverted to A:
   // A is compared with the newest (B), not the older load, and queued after B
   queue.length = 0;
   ctx.lastSent.clear();

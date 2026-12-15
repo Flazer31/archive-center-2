@@ -994,6 +994,18 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 		// of earlier history the user asked to make (Backfill)
 		ready := t.Confirmed || (!t.Inherited && grants[src.Turn])
 		key := src.Key()
+		if ready && !t.Confirmed && !done[key] && src.Readable() {
+			// a turn ready only by a grant reads the grants again first: a
+			// backfill cancelled while this run went on stops here
+			fresh, gerr := w.st.Grants(session)
+			if gerr != nil {
+				w.record(false, gerr)
+				w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+				return
+			}
+			grants = fresh
+			ready = grants[src.Turn]
+		}
 		var held *Answer
 		if ready && src.Readable() && (!done[key] || grants[src.Turn]) {
 			j, e := w.st.JobFor(src)
@@ -1310,7 +1322,7 @@ type remaker interface {
 
 // jobReader reads a source's active job without creating one (store.DB.
 // ActiveJob: SELECT only), so the cold start's choice and its preview write
-// nothing (Astra 1.7 라 BLOCK #2: JobFor's INSERT IGNORE).
+// nothing and avoid JobFor's INSERT IGNORE.
 type jobReader interface {
 	ActiveJob(src memory.Source) (store.Job, bool, error)
 }
@@ -1537,7 +1549,7 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 			// a turn already granted whose job is being made, waits to
 			// retry or is held after a failed call is left out before the
 			// order and the limit: it is on its way and must not take the
-			// place of a turn never made (Astra 1.6 defect #6). A confirmed
+			// place of a turn never made. A confirmed
 			// turn needs no grant to be made, so it is on its way once its
 			// job was called; a confirmed turn without memories whose job
 			// was never called (its reply edited after it was made: the

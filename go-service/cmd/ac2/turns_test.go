@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +19,24 @@ import (
 	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/store"
 )
+
+func TestTurnsHandlerRejectsUnregisteredMethodAndPath(t *testing.T) {
+	h := turnsHandler(nil, nil, nil, nil)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/chats/turns"},
+		{http.MethodPost, "/chats/turns/remake"},
+		{http.MethodPost, "/memory/turn/unknown"},
+		{http.MethodGet, "/memory/turn/clear"},
+		{http.MethodGet, "/memory/turn/remake"},
+		{http.MethodDelete, "/chats/turns"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"chat_id":"a","turn":1}`)))
+		if w.Code != http.StatusMethodNotAllowed || !strings.Contains(w.Body.String(), "method_not_allowed") {
+			t.Errorf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
+		}
+	}
+}
 
 func u3Fixture(t *testing.T) (*store.DB, *pipeline.Pipeline, []memory.Source) {
 	t.Helper()

@@ -2,12 +2,15 @@ package packageupdate
 
 import (
 	"archive/zip"
+	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -518,6 +521,296 @@ func TestExplicitRollbackAndCommit(t *testing.T) {
 	})
 }
 
+func TestLauncherLockExcludesOtherHandlesAndReleasesOnUnlock(t *testing.T) {
+	root := t.TempDir()
+	unlock, err := LockLauncher(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherUnlock, err := LockLauncher(root)
+	if otherUnlock != nil {
+		otherUnlock()
+	}
+	unlock()
+	if !errors.Is(err, errLauncherBusy) {
+		t.Fatalf("second handle returned %v", err)
+	}
+	unlock, err = LockLauncher(root)
+	if err != nil {
+		t.Fatalf("lock failed after release: %v", err)
+	}
+	unlock()
+}
+
+func TestSurvivingBackendBlocksApplyRecoveryAndRollback(t *testing.T) {
+	root := newFixture(t, map[string]string{"bin/app.exe": "old"}, map[string]string{"bin/app.exe": "new"}, nil)
+	updates := filepath.Join(root, ".updates")
+	backup := "backups/interrupted/bin/app.exe"
+	mustWrite(t, filepath.Join(updates, filepath.FromSlash(backup)), "old")
+	installed := filepath.Join(root, "bin", "app.exe")
+	mustWrite(t, installed, "interrupted")
+	state := filepath.Join(updates, "update-state.json")
+	writeJSON(t, state, State{
+		ContractVersion: StateContract, Status: "applying", CurrentVersion: "1", TargetVersion: "2",
+		BackupDir: "backups/interrupted", Journal: []JournalEntry{{Path: "bin/app.exe", Existed: true, BackupPath: backup}},
+	})
+	for _, path := range []string{state, filepath.Join(updates, "pending-update.json"), installed} {
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { assertFile(t, path, string(before)) }()
+	}
+
+	for i := 0; i < 2; i++ {
+		release, err := LockBackendShared(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	releaseLauncher, err := LockLauncher(root)
+	if err != nil {
+		t.Fatalf("surviving backend prevented the launcher lock: %v", err)
+	}
+	defer releaseLauncher()
+	for _, mutate := range []func(string) (Result, error){ApplyPending, Rollback} {
+		if _, err := mutate(root); !errors.Is(err, ErrBackendBusy) {
+			t.Fatalf("mutation did not report backend lock contention: %v", err)
+		}
+	}
+}
+
+func TestLauncherLockAllowsExistingFileWithoutOwner(t *testing.T) {
+	root := t.TempDir()
+	lockFile := filepath.Join(root, ".updates", "launcher.lock")
+	mustWrite(t, lockFile, "previous launcher")
+	unlock, err := LockLauncher(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if got, err := os.ReadFile(lockFile); err != nil || string(got) != "previous launcher" {
+		t.Fatalf("lock file was changed or removed: %q, %v", got, err)
+	}
+}
+
+func TestLauncherUpdateLockSwitchesToShared(t *testing.T) {
+	root := t.TempDir()
+	share, release, err := LockLauncherForUpdate(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if unlock, err := LockLauncherShared(root); !IsLauncherBusy(err) {
+		if unlock != nil {
+			unlock()
+		}
+		t.Fatalf("shared lock during update: %v", err)
+	}
+	if err := share(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := LockLauncherShared(root)
+	if err != nil {
+		t.Fatalf("second shared lock: %v", err)
+	}
+	defer second()
+	if unlock, err := LockLauncher(root); !IsLauncherBusy(err) {
+		if unlock != nil {
+			unlock()
+		}
+		t.Fatalf("exclusive lock during shared ownership: %v", err)
+	}
+}
+
+func TestNeedsMutationRecognizesUnfinishedBackupCleanup(t *testing.T) {
+	for _, status := range []string{"committed", "rolled_back"} {
+		t.Run(status, func(t *testing.T) {
+			root := t.TempDir()
+			updates := filepath.Join(root, ".updates")
+			backup := filepath.Join(updates, "backups", "interrupted")
+			mustWrite(t, filepath.Join(backup, "old-backend"), "backup")
+			writeJSON(t, filepath.Join(updates, "update-state.json.previous"), State{
+				ContractVersion: StateContract,
+				Status:          status,
+				BackupDir:       "backups/interrupted",
+			})
+			if needed, err := NeedsMutation(root); err != nil || !needed {
+				t.Fatalf("interrupted cleanup: needed=%t, err=%v", needed, err)
+			}
+			if _, err := ApplyPending(root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("backup remains after recovery: %v", err)
+			}
+			if needed, err := NeedsMutation(root); err != nil || needed {
+				t.Fatalf("after cleanup: needed=%t, err=%v", needed, err)
+			}
+		})
+	}
+}
+
+func TestPrepareRunnerSkipsPruningWhileBackendHoldsSharedLock(t *testing.T) {
+	rel := "bin/ac2-updater"
+	if runtime.GOOS == "windows" {
+		rel += ".exe"
+	}
+	root := newFixture(t, map[string]string{rel: "installed updater"}, map[string]string{rel: "candidate updater"}, nil)
+	if err := os.Chmod(filepath.Join(root, filepath.FromSlash(rel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(root, ".updates", "runner", "ac2-stale", "updater")
+	mustWrite(t, stale, "stale runner")
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Dir(stale), old, old); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := LockLauncherShared(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	first, err := PrepareRunner(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := PrepareRunner(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatalf("both launches got the same runner: %s", first)
+	}
+	assertFile(t, first, "installed updater")
+	assertFile(t, second, "installed updater")
+	assertFile(t, stale, "stale runner")
+}
+
+func TestLauncherLockIsReleasedWhenOwnerIsKilled(t *testing.T) {
+	const childRoot = "AC2_TEST_LAUNCHER_LOCK_ROOT"
+	if root := os.Getenv(childRoot); root != "" {
+		unlock, err := LockLauncher(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		fmt.Println("locked")
+		time.Sleep(time.Minute)
+		return
+	}
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLauncherLockIsReleasedWhenOwnerIsKilled$")
+	cmd.Env = append(os.Environ(), childRoot+"="+root)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || strings.TrimSpace(line) != "locked" {
+		t.Fatalf("owner did not acquire its lock: %q, %v", line, err)
+	}
+	unlock, err := LockLauncher(root)
+	if unlock != nil {
+		unlock()
+	}
+	if !errors.Is(err, errLauncherBusy) {
+		t.Fatalf("child did not exclude parent: %v", err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	unlock, err = LockLauncher(root)
+	if err != nil {
+		t.Fatalf("killed owner still blocks recovery: %v", err)
+	}
+	unlock()
+}
+
+func TestRunningPOSIXLauncherCopySurvivesPruning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows protects running executables itself")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, ".updates", "runner", "ac2-live-fixture")
+	runner := filepath.Join(dir, "ac2-updater")
+	mustWrite(t, runner, "runner fixture")
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "package-link")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(root, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, paths := range [][2]string{{root, runner}, {alias, runner}, {root, filepath.Join(alias, rel)}} {
+		unpin, err := PinRunner(paths[0], paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		pruneRunners(root, "")
+		_, pinnedErr := os.Stat(runner)
+		unpin()
+		if pinnedErr != nil {
+			t.Fatalf("live runner copy was pruned for %q: %v", paths, pinnedErr)
+		}
+	}
+	pruneRunners(root, "")
+	if _, err := os.Stat(runner); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale copy was not pruned after exit: %v", err)
+	}
+}
+
+func TestCommitRemovesConsumedArchiveAndPrunesStaleRunners(t *testing.T) {
+	root := newFixture(t, map[string]string{"bin/app.exe": "old"}, map[string]string{"bin/app.exe": "new"}, nil)
+	asset := filepath.Join(root, filepath.FromSlash(mustPending(t, root).AssetPath))
+	runner := filepath.Join(root, ".updates", "runner", "ac2-owned", "ac2-updater")
+	stale := filepath.Join(root, ".updates", "runner", "ac2-stale", "ac2-updater")
+	recent := filepath.Join(root, ".updates", "runner", "ac2-recent", "ac2-updater")
+	for _, name := range []string{runner, stale, recent} {
+		mustWrite(t, name, "runner")
+	}
+	old := time.Now().Add(-time.Hour)
+	for _, name := range []string{runner, stale} {
+		dir := filepath.Dir(name)
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(dir); err != nil || time.Since(info.ModTime()) < 30*time.Minute {
+			t.Fatalf("could not age %s: %v", dir, err)
+		}
+	}
+	if _, err := ApplyPendingFromRunner(root, runner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{asset, filepath.Dir(stale)} {
+		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was not removed: %v", name, err)
+		}
+	}
+	assertFile(t, runner, "runner")
+	assertFile(t, recent, "runner")
+}
+
 func TestCommittedStateDoesNotDiscardNextPendingUpdate(t *testing.T) {
 	root := newFixture(t, map[string]string{"bin/app.exe": "one"}, map[string]string{"bin/app.exe": "two"}, nil)
 	if _, err := ApplyPending(root); err != nil {
@@ -580,6 +873,51 @@ func TestApplyPendingBindsPreservedRunnerIdentityToState(t *testing.T) {
 	_, err = ApplyPendingFromRunner(otherRoot, outside)
 	assertUpdateCode(t, err, "runner_identity_invalid")
 	assertFile(t, filepath.Join(otherRoot, "bin/app.exe"), "one")
+}
+
+func TestApplyPendingBindsRunnerThroughSymlinkedInstallRoot(t *testing.T) {
+	for _, absolute := range []bool{false, true} {
+		name := "relative asset path"
+		if absolute {
+			name = "absolute asset path"
+		}
+		t.Run(name, func(t *testing.T) {
+			testApplyPendingBindsRunnerThroughSymlinkedInstallRoot(t, absolute)
+		})
+	}
+}
+
+func testApplyPendingBindsRunnerThroughSymlinkedInstallRoot(t *testing.T, absoluteAssetPath bool) {
+	root := newFixture(t, map[string]string{"bin/app.exe": "old"}, map[string]string{"bin/app.exe": "new"}, nil)
+	if absoluteAssetPath {
+		pending := mustPending(t, root)
+		pending.AssetPath = filepath.Join(root, filepath.FromSlash(pending.AssetPath))
+		writeJSON(t, filepath.Join(root, ".updates", "pending-update.json"), pending)
+	}
+	rel := ".updates/runner/ac2-fixture/ac2-updater"
+	runner := filepath.Join(root, filepath.FromSlash(rel))
+	mustWrite(t, runner, "preserved runner")
+	alias := filepath.Join(t.TempDir(), "package")
+	if runtime.GOOS == "windows" {
+		// Exercise NTFS junction resolution even when symlinks are available.
+		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+			"New-Item -ItemType Junction -Path $env:AC2_TEST_ROOT_ALIAS -Target $env:AC2_TEST_REAL_ROOT -ErrorAction Stop")
+		cmd.Env = append(os.Environ(), "AC2_TEST_ROOT_ALIAS="+alias, "AC2_TEST_REAL_ROOT="+root)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create install-root junction: %v\n%s", err, output)
+		}
+	} else if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveRunnerIdentity(root, filepath.Join(alias, filepath.FromSlash(rel))); err != nil || got != rel {
+		t.Fatalf("runner through root symlink = %q, %v", got, err)
+	}
+	if result, err := ApplyPendingFromRunner(alias, runner); err != nil || result.Status != "applied_pending_health" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if state := mustState(t, root); state.RunnerPath != rel {
+		t.Fatalf("runner path = %q, want %q", state.RunnerPath, rel)
+	}
 }
 
 func TestApplyPendingAllowsDatabaseMigrationChanges(t *testing.T) {

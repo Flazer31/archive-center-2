@@ -98,10 +98,12 @@ func sourceWithBodyDate(src memory.Source) memory.Source {
 			date = dates[len(dates)-1]
 		}
 	}
-	for _, m := range src.Members {
+	// a date in a reply's hidden reasoning is not the story's date
+	shown := memory.SourceWithoutReasoning(src)
+	for _, m := range shown.Members {
 		read(m.Data)
 	}
-	for _, r := range src.Responses {
+	for _, r := range shown.Responses {
 		read(r.Data)
 	}
 	if date != "" {
