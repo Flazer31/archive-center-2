@@ -270,22 +270,6 @@ func (b *AwarenessBook) aboutKeys(about string) []string {
 	return nil
 }
 
-// compositeAbout accepts a list only when every token identifies a named entity.
-func compositeAbout(about string, entities map[string]string) []string {
-	if !strings.Contains(about, ",") {
-		return nil
-	}
-	parts := strings.Split(about, ",")
-	for i, part := range parts {
-		id := strings.TrimSpace(part)
-		if id == "" || strings.TrimSpace(entities[id]) == "" {
-			return nil
-		}
-		parts[i] = id
-	}
-	return parts
-}
-
 type knowledgeCoordinate struct{ target, who string }
 
 // fullKnowledgeTurns indexes the latest full knowledge by record and person.
@@ -1476,12 +1460,12 @@ func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAware
 
 func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectProtector {
 	entities := map[string]memory.KnownName{}
-	knownNames := map[string]memory.KnownName{}
+	knownNames := map[string]string{}
 	idsByName := map[string]string{}
 	publicNames := map[string][]string{}
 	for _, e := range k.Names {
 		name := strings.TrimSpace(e.Name)
-		knownNames[e.ID] = e
+		knownNames[e.ID] = name
 		if id, ok := idsByName[name]; ok && id != e.ID {
 			idsByName[name] = "" // A literal name must identify a single entity.
 		} else {
@@ -1503,12 +1487,12 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 		return idsByName[ref]
 	}
 	type boundary struct {
-		id        string
-		subjectID string
-		entity    memory.KnownName
-		body      string
-		pregnancy bool
-		rows      []memory.KnownAwareness
+		id         string
+		subjectIDs []string
+		objectIDs  []string
+		body       string
+		pregnancy  bool
+		rows       []memory.KnownAwareness
 	}
 	jobs := map[int64][]boundary{}
 	memoryJobs := make(map[string]int64, len(k.Memories))
@@ -1525,9 +1509,22 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 			}
 		}
 		if len(rows) > 0 {
-			subjectID := resolveID(sec.About)
+			objectIDs := compositeAbout(sec.About, knownNames)
+			var subjectIDs []string
+			if len(objectIDs) == 0 {
+				subjectID := resolveID(sec.About)
+				subjectIDs = []string{cmp.Or(publicIDs[subjectID], subjectID)}
+				// the entity is looked up by the resolved id, as a name
+				// about reads (hotfix 1.8.3)
+				objectIDs = []string{subjectID}
+			} else {
+				subjectIDs = make([]string, 0, len(objectIDs))
+				for _, id := range objectIDs {
+					subjectIDs = append(subjectIDs, cmp.Or(publicIDs[id], id))
+				}
+			}
 			jobs[sec.Job] = append(jobs[sec.Job], boundary{
-				id: sec.ID, subjectID: cmp.Or(publicIDs[subjectID], subjectID), entity: entities[subjectID], body: sec.Body,
+				id: sec.ID, subjectIDs: subjectIDs, objectIDs: objectIDs, body: sec.Body,
 				pregnancy: pregnancyTopic(sec.Body), rows: rows,
 			})
 		}
@@ -1544,7 +1541,7 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 				}
 			}
 			if len(rows) > 0 {
-				jobs[body.Job] = append(jobs[body.Job], boundary{subjectID: subject, pregnancy: true, rows: rows})
+				jobs[body.Job] = append(jobs[body.Job], boundary{subjectIDs: []string{subject}, pregnancy: true, rows: rows})
 			}
 		}
 	}
@@ -1553,28 +1550,40 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 		if len(boundaries) == 0 {
 			return own, secret
 		}
-		aboutID := resolveID(m.About)
+		compositeIDs := compositeAbout(m.About, knownNames)
+		aboutIDs := compositeIDs
+		if len(aboutIDs) == 0 {
+			aboutIDs = []string{resolveID(m.About)}
+		}
+		targets := func(who string) bool {
+			return slices.ContainsFunc(aboutIDs, func(id string) bool { return id != "" && whoKey(id) == who })
+		}
 		ownerID := resolveID(m.Owner)
 		ownerID = cmp.Or(publicIDs[ownerID], ownerID)
 		aboutBase, _, _ := strings.Cut(strings.TrimSpace(m.About), ".")
 		aboutJob, aboutMemory := memoryJobs[aboutBase]
-		selfOrSameJob := (aboutID != "" && whoKey(aboutID) == ownerID) || (aboutMemory && aboutJob == m.Job)
-		object, isObject := entities[aboutID]
+		selfOrSameJob := targets(ownerID) || (aboutMemory && aboutJob == m.Job)
 		turns := fullKnowledgeTurns(aware[m.ID], whoKey)
 		for _, b := range boundaries {
 			if m.ID == b.id {
 				continue
 			}
-			forward := b.entity.ID != "" && (aboutID == b.entity.ID || strings.Contains(m.Body, b.entity.Name))
-			reverse := m.Kind == "fact" && isObject && mentions(b.body, strings.TrimSpace(object.Name))
-			ownerView := sourceJob == m.Job && m.Kind == "view" && b.subjectID != "" && ownerID == b.subjectID
+			forward := slices.ContainsFunc(b.objectIDs, func(id string) bool {
+				object, ok := entities[id]
+				return ok && id != "" && (slices.Contains(aboutIDs, id) || strings.Contains(m.Body, object.Name))
+			})
+			reverse := m.Kind == "fact" && slices.ContainsFunc(aboutIDs, func(id string) bool {
+				object, ok := entities[id]
+				return ok && mentions(b.body, strings.TrimSpace(object.Name))
+			})
+			ownerView := sourceJob == m.Job && m.Kind == "view" && ownerID != "" && slices.Contains(b.subjectIDs, ownerID)
 			if !forward && !reverse && !ownerView {
 				continue
 			}
 			for _, a := range b.rows {
 				viewer := whoKey(a.Who)
 				if !forward && !reverse {
-					targetsViewer := aboutID != "" && whoKey(aboutID) == viewer
+					targetsViewer := targets(viewer)
 					mentionsViewer := slices.ContainsFunc(publicNames[viewer], func(name string) bool {
 						return mentions(m.Body, name)
 					})

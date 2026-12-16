@@ -188,7 +188,7 @@ func TestT10SidePathIsolation(t *testing.T) {
 	}
 }
 
-// S4: a body load dated after the turn places no fact the user
+// S4 (review):a body load dated after the turn places no fact the user
 // recorded: another person's fact dated between them does not come into the
 // turn and split it, so the child's name reaches the birth with and without
 // the load.
@@ -217,7 +217,7 @@ func TestT10FutureLoadKeepsTurn(t *testing.T) {
 	}
 }
 
-// A girl by her profile stays excluded with observations: no
+// review C2:a girl by her profile stays excluded with observations: no
 // cycle, no tendency, no settings kept.
 func TestT10ChildProfileObservationsExcluded(t *testing.T) {
 	db := testDB(t)

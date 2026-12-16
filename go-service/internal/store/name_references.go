@@ -19,6 +19,10 @@ func memoryReferenceSlots(m *memory.Memory, visit func(string, *string)) {
 	}{
 		{"ref", &m.Ref}, {"at", &m.At}, {"scene", &m.Scene}, {"about", &m.About}, {"owner", &m.Owner},
 	} {
+		if v.path == "about" {
+			aboutSlots(v.path, v.p, visit)
+			continue
+		}
 		visit(v.path, v.p)
 	}
 	list := func(path string, xs []string) {
@@ -40,7 +44,7 @@ func memoryReferenceSlots(m *memory.Memory, visit func(string, *string)) {
 	for i := range m.Effects {
 		e := &m.Effects[i]
 		prefix := fmt.Sprintf("effects.%d", i+1)
-		visit(prefix+".about", &e.About)
+		aboutSlots(prefix+".about", &e.About, visit)
 		list(prefix+".was", e.Was)
 	}
 	if b := m.Basis; b != nil {
@@ -71,6 +75,20 @@ func memoryReferenceSlots(m *memory.Memory, visit func(string, *string)) {
 		visit(prefix+".from", &k.From)
 		visit(prefix+".ref", &k.Ref)
 	}
+}
+
+// aboutSlots visits an about: a single one keeps its path ("about"); several
+// subjects ("N10,N11", "N10+N11") are one slot each ("about.0", "about.1"),
+// so each merge rewrites and each unmerge restores only its own part.
+func aboutSlots(path string, p *string, visit func(string, *string)) {
+	if !memory.CompositeAbout(*p) {
+		visit(path, p)
+		return
+	}
+	*p = memory.MapAboutParts(*p, func(i int, part string) string {
+		visit(fmt.Sprintf("%s.%d", path, i), &part)
+		return part
+	})
 }
 
 type refOrigin struct{ origin, after string }

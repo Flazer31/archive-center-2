@@ -61,19 +61,39 @@ func basisSubjectKey(m memory.Memory) string {
 }
 
 func originKeyOn(tx *sql.Tx, m memory.Memory) (string, error) {
-	for _, p := range []*string{&m.About, &m.Owner} {
-		if !strings.HasPrefix(*p, "N") {
-			continue
+	var err error
+	nameOf := func(id string) string {
+		if err != nil || !strings.HasPrefix(id, "N") {
+			return id
 		}
 		var name string
-		err := tx.QueryRow(`SELECT name FROM names WHERE id=?`, strings.TrimPrefix(*p, "N")).Scan(&name)
-		if err == nil {
-			*p = name
-		} else if err != sql.ErrNoRows {
-			return "", err
+		e := tx.QueryRow(`SELECT name FROM names WHERE id=?`, strings.TrimPrefix(id, "N")).Scan(&name)
+		if e == nil {
+			return name
 		}
+		if e != sql.ErrNoRows {
+			err = e
+		}
+		return id
+	}
+	// a composite about ("N2,N3") reads each subject's name, as one does
+	m.About = memory.MapAbout(m.About, nameOf)
+	m.Owner = nameOf(m.Owner)
+	if err != nil {
+		return "", err
 	}
 	return originKey(m), nil
+}
+
+// aboutByName reads each subject of an about by its name where names has
+// it; a single about is looked up whole, as before.
+func aboutByName(about string, names map[string]string) string {
+	return memory.MapAbout(about, func(id string) string {
+		if name, ok := names[id]; ok {
+			return name
+		}
+		return id
+	})
 }
 
 func revisionParent(tx *sql.Tx, job int64) (sql.NullInt64, error) {
@@ -147,9 +167,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 		}
 		subject := basisSubjectKey(m)
 		if key == "" || key == originKey(m) {
-			if name, ok := names[m.About]; ok {
-				m.About = name
-			}
+			m.About = aboutByName(m.About, names)
 			if name, ok := names[m.Owner]; ok {
 				m.Owner = name
 			}
@@ -244,9 +262,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 			break
 		}
 		if key == "" || key == originKey(m) {
-			if name, ok := names[m.About]; ok {
-				m.About = name
-			}
+			m.About = aboutByName(m.About, names)
 			if name, ok := names[m.Owner]; ok {
 				m.Owner = name
 			}

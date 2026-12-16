@@ -221,7 +221,7 @@ func TestHooksWithoutChatGiveNoSnapshot(t *testing.T) {
 }
 
 // ---- ingest counterexamples (late original, load), kept as regressions ----
-func TestAstra16IngestLateYumiOriginalKeepsCompletedGeneration(t *testing.T) {
+func TestIngestLateYumiOriginalKeepsCompletedGeneration(t *testing.T) {
 	raw := json.RawMessage(`{"hook":"output","listener":{"character_index":0,"chat_index":0,"message_index":1},"event_chat":{"chat_id":"c","rows":[{"i":0,"role":"user","chat_id":"u","data":{"text":"input"}},{"i":1,"role":"char","chat_id":"a","generation_id":"g1","data":{"text":"<!-- yumi-tr:v1:abc:start -->translation<!-- yumi-tr:v1:abc:end -->"}}]},"reread_chat":{"chat_id":"c","rows":[{"i":0,"role":"user","chat_id":"u","data":{"text":"input"}},{"i":1,"role":"char","chat_id":"a","generation_id":"g1","data":{"text":"<!-- yumi-tr:v1:abc:start -->translation<!-- yumi-tr:v1:abc:end -->"}}],"scriptstate":{"$__yumi_tr.abc":{"translation_record":true,"text":"u:{\"model\":\"original\"}"}}}}`)
 	res, err := FromEvent(raw, nil)
 	if err != nil || len(res) != 2 {
@@ -244,7 +244,7 @@ func TestAstra16IngestLateYumiOriginalKeepsCompletedGeneration(t *testing.T) {
 	}
 }
 
-func TestAstra16IngestLoadSnapshotIsConsumed(t *testing.T) {
+func TestIngestLoadSnapshotIsConsumed(t *testing.T) {
 	res, err := FromEvent(json.RawMessage(`{"hook":"load","stored_chat":{"chat_id":"c","rows":[{"i":0,"role":"user","chat_id":"u","data":{"text":"q"}}]}}`), nil)
 	if err != nil || len(res) != 1 || res[0].Snapshot.Source != lifecycle.SourceLoad {
 		t.Fatalf("load snapshot results=%d error=%v", len(res), err)
@@ -264,7 +264,7 @@ func TestUnknownTranslationRecordAsksForResend(t *testing.T) {
 
 // "Aa"/"B@" collided under the old 32-bit fingerprint; the 64-bit
 // one separates them, and a changed body is never filled with the old text.
-func TestAstra18EqualLengthHashCollision(t *testing.T) {
+func TestEqualLengthHashCollision(t *testing.T) {
 	a, b := "Aa", "B@"
 	if na, ha := Fingerprint(a); true {
 		if nb, hb := Fingerprint(b); na == nb && ha == hb {

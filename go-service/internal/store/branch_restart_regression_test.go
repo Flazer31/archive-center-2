@@ -11,7 +11,7 @@ import (
 )
 
 // Recheck counterexamples through the real store, kept as regressions.
-func TestAstra18BranchParentSurvivesRestart(t *testing.T) {
+func TestBranchParentSurvivesRestart(t *testing.T) {
 	db := testDB(t)
 	p := pipeline.New(db)
 	raw := `{"boot_id":"b18","seq":1,"hook":"load","stored_chat":{"chat_id":"C","rows":[{"i":0,"role":"user","chat_id":"u1","data":{"text":"q"}},{"i":1,"role":"char","chat_id":"m","disabled":true,"is_comment":true,"data":{"text":"{{specialcomment::branchedfrom::A::name::a1::}}"}}]}}`
@@ -27,7 +27,7 @@ func TestAstra18BranchParentSurvivesRestart(t *testing.T) {
 		t.Fatalf("branch parent lost after DB restore: %v", s.BranchOf)
 	}
 }
-func TestAstra18HTTPRetryDuplicatesRevisionHistory(t *testing.T) {
+func TestHTTPRetryDuplicatesRevisionHistory(t *testing.T) {
 	db := testDB(t)
 	srv := observe.NewServer(RawSink{DB: db})
 	srv.After = pipeline.New(db)
@@ -54,7 +54,7 @@ func TestAstra18HTTPRetryDuplicatesRevisionHistory(t *testing.T) {
 		t.Fatal("raw exactly once does not imply lifecycle exactly once")
 	}
 }
-func TestAstra18ProgressPersistsPerChat(t *testing.T) {
+func TestProgressPersistsPerChat(t *testing.T) {
 	db := testDB(t)
 	p := pipeline.New(db)
 	raw := func(chat, body string, seq int) observe.Record {

@@ -153,6 +153,10 @@ func inJobs(jobs []int64) (string, []any) {
 
 // ItemsOf reads everything the given jobs stored, in insertion order.
 func (d *DB) ItemsOf(jobs []int64) (Items, error) {
+	return d.itemsOf(jobs, true)
+}
+
+func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 	var it Items
 	in, args := inJobs(jobs)
 	err := d.each(`SELECT id, job_id, name, type, q FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
@@ -206,16 +210,18 @@ func (d *DB) ItemsOf(jobs []int64) (Items, error) {
 	if err != nil {
 		return it, err
 	}
-	err = d.each(`SELECT job_id, target, q FROM mentions WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
-		var m StoredMention
-		if err := rows.Scan(&m.Job, &m.Target, &m.Q); err != nil {
-			return err
+	if mentions {
+		err = d.each(`SELECT job_id, target, q FROM mentions WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+			var m StoredMention
+			if err := rows.Scan(&m.Job, &m.Target, &m.Q); err != nil {
+				return err
+			}
+			it.Mentions = append(it.Mentions, m)
+			return nil
+		})
+		if err != nil {
+			return it, err
 		}
-		it.Mentions = append(it.Mentions, m)
-		return nil
-	})
-	if err != nil {
-		return it, err
 	}
 	err = d.each(`SELECT job_id, target, kind, who, via, from_who, extent, part, ref, q FROM awareness WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 		var a StoredAwareness
@@ -276,15 +282,29 @@ func (d *DB) KnownOf(jobs []int64) (memory.Known, error) {
 // read scope's story order, where a branch's copied parent turns keep the
 // parent's turn numbers).
 func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64, pendingDay body.Day) (memory.Known, error) {
-	var k memory.Known
-	it, err := d.ItemsOf(jobs)
-	if err != nil {
-		return k, err
-	}
 	turn, date, err := d.jobDates(jobs, at, scopeDates, first)
 	if err != nil {
+		return memory.Known{}, err
+	}
+	return d.knownOfWithDates(jobs, turn, date, pendingDay)
+}
+
+func (d *DB) knownOfWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day) (memory.Known, error) {
+	return d.readKnownWithDates(jobs, turn, date, pendingDay, true)
+}
+
+func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool) (memory.Known, error) {
+	var k memory.Known
+	it, err := d.itemsOf(jobs, mentions)
+	if err != nil {
 		return k, err
 	}
+	k.Names = slices.Grow(k.Names, len(it.Names))
+	k.Relations = slices.Grow(k.Relations, len(it.Relations))
+	k.Memories = slices.Grow(k.Memories, len(it.Memories))
+	k.Awareness = slices.Grow(k.Awareness, len(it.Awareness))
+	k.Links = slices.Grow(k.Links, len(it.Links))
+	k.Scenes = slices.Grow(k.Scenes, len(it.Scenes))
 	for _, n := range it.Names {
 		k.Names = append(k.Names, memory.KnownName{ID: n.ID, Name: n.Name, Type: n.Type, Q: n.Q, Turn: turn[n.Job]})
 	}

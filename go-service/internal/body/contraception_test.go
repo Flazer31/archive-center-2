@@ -12,7 +12,7 @@ import (
 // exposure without it would not have had.
 func TestContraceptionScalesTheChance(t *testing.T) {
 	s := DefaultSpec()
-	// 1.8 ⑥ per-act factors by contraceptive method (D5).
+	// 1.8 ⑥ per-act factors (D5, review B8)
 	for method, f := range map[string]float64{"condom": 0.028, "pill": 0.015, "withdrawal": 0.10, "iud": 0.002, "implant": 0.0003, "injection": 0.008, "patch": 0.015, "magic": 0, "other": 0.03} {
 		without, with := 0, 0
 		// enough seeds that the lower bound below holds a condom's factor

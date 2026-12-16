@@ -279,7 +279,7 @@ func s6Excluded(t *testing.T, db *store.DB, chat, name string, x bodyPerson, ok 
 	}
 }
 
-// S6 #1: a woman with no fact set to tracking off stays on the
+// S6 #1 (review B1):a woman with no fact set to tracking off stays on the
 // screen, so tracking can be turned back on; delivery leaves her out.
 func TestS6TrackingOffStaysOnScreen(t *testing.T) {
 	db := modelsDB(t)
@@ -311,7 +311,7 @@ func TestS6TrackingOffStaysOnScreen(t *testing.T) {
 	}
 }
 
-// S6 #1 and #3: a stage child with no fact, a newborn with no
+// S6 #1 (review #1) and #3: a stage child with no fact, a newborn with no
 // row of her own and a stage child with one fact are on the screen as not
 // tracked (no intensity drawn), delivery reads none of the first two, a
 // save of another field keeps her intensity none, and tracking on tracks
@@ -564,7 +564,7 @@ func TestS6ExcludedWirePendingReply(t *testing.T) {
 	}
 }
 
-// S6 #2: an edit from a screen with a stale spec changes only
+// S6 #2 (review #2):an edit from a screen with a stale spec changes only
 // the fields it names; another screen's saved cycle setting is kept.
 func TestS6StaleSpecDoesNotOverwrite(t *testing.T) {
 	db := modelsDB(t)
@@ -605,7 +605,7 @@ func TestS6StaleSpecDoesNotOverwrite(t *testing.T) {
 	}
 }
 
-// A 1.7 edit (a kept value off the draw, nothing pinned) is kept
+// review N5: a 1.7 edit (a kept value off the draw, nothing pinned) is kept
 // over the story, and saving a pin on another intensity field pins it too.
 func TestT12LegacyEditSurvivesFirstPin(t *testing.T) {
 	db := modelsDB(t)

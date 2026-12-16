@@ -450,7 +450,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if refreshed[i] || retained[i] {
 			m.Effects = append([]memory.Effect(nil), m.Effects...)
 			for k := range m.Effects {
-				m.Effects[k].About = r.ref(m.Effects[k].About)
+				m.Effects[k].About = memory.MapAbout(m.Effects[k].About, r.ref)
 			}
 			m, err = stableRevisionEffects(tx, memIDs[i], m, m.ID, &r, retained[i])
 			if err != nil {
@@ -743,10 +743,11 @@ func (r *resolver) awareness(a memory.Awareness) memory.Awareness {
 func (r *resolver) memory(m memory.Memory) memory.Memory {
 	m.Time = memory.CleanDate(m.Time)
 	m.Ref, m.At, m.Scene = r.ref(m.Ref), r.ref(m.At), r.ref(m.Scene)
-	m.About, m.Owner = r.ref(m.About), r.ref(m.Owner)
+	m.About, m.Owner = memory.MapAbout(m.About, r.ref), r.ref(m.Owner)
 	m.To = r.list(m.To)
 	m.Was = r.list(m.Was)
 	m.SeenBy = r.list(m.SeenBy)
+	m.Unlike = r.list(m.Unlike)
 	if m.Roles != nil {
 		ro := *m.Roles
 		ro.Actor, ro.Target, ro.Object = r.list(ro.Actor), r.list(ro.Target), r.list(ro.Object)
@@ -756,7 +757,7 @@ func (r *resolver) memory(m memory.Memory) memory.Memory {
 	if len(m.Effects) > 0 {
 		eff := make([]memory.Effect, len(m.Effects))
 		for i, e := range m.Effects {
-			e.About, e.Was = r.ref(e.About), r.list(e.Was)
+			e.About, e.Was = memory.MapAbout(e.About, r.ref), r.list(e.Was)
 			eff[i] = e
 		}
 		m.Effects = eff

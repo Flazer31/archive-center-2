@@ -17,8 +17,9 @@ import (
 // and to the latest turn plus recency, summed as places) let the long event
 // lines of recent turns fill the 2,000 chars and pushed older memories the
 // scene needed past the ceiling. The general lane now starts from the
-// scene's anchors (and Select's candidates) and takes the kinds of memory in turn (Archive Center 1's
-// lanes), each kind in order of similarity to the input with a weak recency
+// scene's anchors (and Select's candidates). With query similarities the
+// lanes compete after scene priorities and one diversity pass. Without
+// similarities the lanes take turns. Ranking uses a weak recency
 // (Archive Center 1: halves every 32 turns, never below 0.2). What no
 // anchor reaches is not delivered; the ceiling only cuts. The secret lane
 // keeps the single rank (measured 2026-11-15: anchored secrets filled the
@@ -47,6 +48,7 @@ var openModes = map[string]bool{"의무": true, "공동 목표": true, "질문·
 type sceneAnchors struct {
 	resolve   func(string, int) string   // stored reference at its record's turn
 	kind      map[string]string          // entity -> person, place, thing, group
+	names     map[string]string          // entity ID -> trimmed name
 	inside    map[string]map[string]bool // place -> places named inside it (itself too)
 	called    map[string]bool
 	inputs    []string            // entities the input names, in id order
@@ -69,11 +71,14 @@ type sceneAnchors struct {
 // their average length in words, and the words said (the input's, and the
 // latest shown turn's rarer ones; never a person's or group's name).
 type lexicon struct {
-	df     map[string]int
-	docs   int
-	avgLen float64
-	words  map[string]bool
-	dates  bool // date tokens only affect month/year queries
+	df       map[string]int
+	docs     int
+	avgLen   float64
+	words    map[string]bool
+	dates    bool // date tokens only affect month/year queries
+	base     map[string][]string
+	calendar map[string][]string
+	scores   map[string]float64
 }
 
 var lexCalendar = regexp.MustCompile(`\b(\d{4})[-/](\d{2})(?:[-/](\d{2}))?\b`)
@@ -97,10 +102,14 @@ func dateQueryWord(w string) bool {
 // documentWords adds each calendar token once, including the turn's date
 // and relative times resolved against it at their original precision.
 func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.IndexEntry {
-	ws := memory.MemoryWords(m)
+	return l.withCalendar(memory.MemoryWords(m), m.Time, dates...)
+}
+
+func (l *lexicon) withCalendar(ws []memory.IndexEntry, recordTime string, dates ...string) []memory.IndexEntry {
 	if !l.dates {
 		return ws
 	}
+	ws = ws[:len(ws):len(ws)] // date additions leave the base projection intact
 	seen := map[string]bool{}
 	for _, w := range ws {
 		seen[w.Value] = true
@@ -111,10 +120,15 @@ func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.Index
 			seen[w] = true
 		}
 	}
+	addCalendarWords(recordTime, dates, addDateWord)
+	return ws
+}
+
+func addCalendarWords(recordTime string, dates []string, addDateWord func(string)) {
 	turnDates := strings.Join(dates, "; ")
-	texts := []string{turnDates, m.Time}
+	texts := []string{turnDates, recordTime}
 	if turnDay, ok := turnCalendar(turnDates); ok {
-		if d, ok := memory.RelativeDay(m.Time, turnDay); ok {
+		if d, ok := memory.RelativeDay(recordTime, turnDay); ok {
 			resolved := memory.DayText(d)
 			if len(resolved) == 4 && d.Year() >= 1000 {
 				addDateWord(resolved)
@@ -141,11 +155,20 @@ func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.Index
 			}
 		}
 	}
-	return ws
 }
 
 func newLexicon(k memory.Known, input, last string) *lexicon {
-	l := &lexicon{df: map[string]int{}, docs: len(k.Memories), words: map[string]bool{}}
+	l := &lexicon{docs: len(k.Memories), words: map[string]bool{},
+		base: make(map[string][]string, len(k.Memories)), scores: map[string]float64{}}
+	// Stored IDs are unique within a delivery. A synthetic corpus with
+	// repeated IDs uses per-record tokenization instead of sharing words.
+	for _, m := range k.Memories {
+		if _, exists := l.base[m.ID]; exists {
+			l.base = nil
+			break
+		}
+		l.base[m.ID] = memory.MemoryWordValues(m.Memory)
+	}
 	var peopleNames []string
 	for _, nm := range k.Names {
 		if nm.Type == "person" || nm.Type == "group" {
@@ -157,14 +180,14 @@ func newLexicon(k memory.Known, input, last string) *lexicon {
 		// memory must not make it common across the corpus.
 		l.df = map[string]int{}
 		total := 0
-		for _, m := range k.Memories {
-			ws := l.documentWords(m.Memory, m.Date)
+		seen := map[string]int{}
+		for i, m := range k.Memories {
+			ws := l.wordsOf(&m)
 			total += len(ws)
-			seen := map[string]bool{}
-			for _, w := range ws {
-				if !seen[w.Value] {
-					l.df[w.Value]++
-					seen[w.Value] = true
+			for _, word := range ws {
+				if seen[word] != i+1 {
+					l.df[word]++
+					seen[word] = i + 1
 				}
 			}
 		}
@@ -187,11 +210,49 @@ func newLexicon(k memory.Known, input, last string) *lexicon {
 	for w := range l.words {
 		if dateQueryWord(w) {
 			l.dates = true
+			if l.base != nil {
+				l.calendar = make(map[string][]string, len(l.base))
+				for _, m := range k.Memories {
+					l.calendar[m.ID] = l.calendarValues(l.base[m.ID], m.Time, m.Date)
+				}
+			}
 			count()
 			break
 		}
 	}
 	return l
+}
+
+func (l *lexicon) baseWords(m *memory.KnownMemory) []string {
+	if ws, ok := l.base[m.ID]; ok {
+		return ws
+	}
+	return memory.MemoryWordValues(m.Memory)
+}
+
+func (l *lexicon) wordsOf(m *memory.KnownMemory) []string {
+	if ws, ok := l.calendar[m.ID]; ok {
+		return ws
+	}
+	return l.calendarValues(l.baseWords(m), m.Time, m.Date)
+}
+
+func (l *lexicon) calendarValues(words []string, recordTime string, dates ...string) []string {
+	if !l.dates {
+		return words
+	}
+	words = words[:len(words):len(words)]
+	seen := make(map[string]bool, len(words))
+	for _, word := range words {
+		seen[word] = true
+	}
+	addCalendarWords(recordTime, dates, func(word string) {
+		if !seen[word] {
+			words = append(words, word)
+			seen[word] = true
+		}
+	})
+	return words
 }
 
 // bm25 is a record's sparse word score against the said words (BM25, k1 1.2,
@@ -200,12 +261,15 @@ func (l *lexicon) bm25(m *memory.Memory, dates ...string) float64 {
 	if l == nil || len(l.words) == 0 || l.avgLen == 0 {
 		return 0
 	}
+	return l.scoreWords(l.calendarValues(memory.MemoryWordValues(*m), m.Time, dates...))
+}
+
+func (l *lexicon) scoreWords(ws []string) float64 {
 	const k1, b = 1.2, 0.75
-	ws := l.documentWords(*m, dates...)
 	tf := map[string]int{}
 	for _, w := range ws {
-		if l.words[w.Value] {
-			tf[w.Value]++
+		if l.words[w] {
+			tf[w]++
 		}
 	}
 	var s float64
@@ -265,9 +329,19 @@ func rrfFuse(base, lexical map[string]float64) map[string]float64 {
 
 // lexical gives the records with a positive sparse word score, or nil.
 func (l *lexicon) lexical(cs []candidate) map[string]float64 {
+	if l == nil || len(l.words) == 0 || l.avgLen == 0 {
+		return nil
+	}
 	var out map[string]float64
 	for _, c := range cs {
-		if s := l.bm25(&c.mem.Memory, c.mem.Date); s > 0 {
+		s, scored := l.scores[c.id]
+		if !scored {
+			s = l.scoreWords(l.wordsOf(c.mem))
+			if _, known := l.base[c.id]; known {
+				l.scores[c.id] = s
+			}
+		}
+		if s > 0 {
 			if out == nil {
 				out = map[string]float64{}
 			}
@@ -277,14 +351,15 @@ func (l *lexicon) lexical(cs []candidate) map[string]float64 {
 	return out
 }
 
-func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string, lex *lexicon) sceneAnchors {
-	a := sceneAnchors{kind: map[string]string{}, inside: map[string]map[string]bool{}, called: map[string]bool{},
+func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string, lex *lexicon, texts []string) sceneAnchors {
+	a := sceneAnchors{kind: map[string]string{}, names: map[string]string{}, inside: map[string]map[string]bool{}, called: map[string]bool{},
 		roster: map[string]bool{}, here: map[string]bool{}, returning: map[string]bool{},
 		segment: map[string]map[int]bool{}, entities: map[string]map[string]bool{}}
 	same := map[string]string{}
 	for _, nm := range k.Names {
 		same[nm.ID] = nm.ID
 		a.kind[nm.ID] = nm.Type
+		a.names[nm.ID] = strings.TrimSpace(nm.Name)
 	}
 	root := func(id string) string {
 		r := id
@@ -380,7 +455,11 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 	}
 	last := ""
 	if n > 0 && n-1 >= cut {
-		last = memory.TurnText(scope[n-1].Source)
+		if texts == nil {
+			last = memory.TurnText(scope[n-1].Source)
+		} else {
+			last = texts[len(texts)-1]
+		}
 	}
 	a.said = []string{input, last}
 	if lex == nil {
@@ -407,9 +486,10 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 	}
 	// entities the input names that a shown turn's text does not name (their
 	// facts come first, as 1.1's enteringFirst puts them first)
-	var texts []string
-	for p := cut; p < n; p++ {
-		texts = append(texts, memory.TurnText(scope[p].Source))
+	if texts == nil {
+		for p := cut; p < n; p++ {
+			texts = append(texts, memory.TurnText(scope[p].Source))
+		}
 	}
 	a.entering = map[string]bool{}
 	a.absent = map[string][]string{}
@@ -489,6 +569,19 @@ func newSceneAnchors(k memory.Known, place map[int64]int, scope []memory.ScopedT
 	return a
 }
 
+func (a sceneAnchors) aboutEntityIDs(about string) []string {
+	if parts := compositeAbout(about, a.names); len(parts) > 0 {
+		return parts
+	}
+	return []string{about}
+}
+
+func (a sceneAnchors) aboutHere(m *memory.KnownMemory) bool {
+	return slices.ContainsFunc(a.aboutEntityIDs(m.About), func(id string) bool {
+		return a.here[a.resolve(id, m.Turn)]
+	})
+}
+
 // entitiesOf are the entities a record is about, owned by, addressed to or
 // has in a role.
 func (a sceneAnchors) entitiesOf(m *memory.KnownMemory) map[string]bool {
@@ -498,7 +591,9 @@ func (a sceneAnchors) entitiesOf(m *memory.KnownMemory) map[string]bool {
 			e[a.resolve(id, m.Turn)] = true
 		}
 	}
-	add(m.About)
+	for _, id := range a.aboutEntityIDs(m.About) {
+		add(id)
+	}
 	add(m.Owner)
 	for _, w := range m.To {
 		add(w)
@@ -541,7 +636,7 @@ func (a sceneAnchors) reaches(m *memory.KnownMemory, p int) bool {
 			}
 		}
 	}
-	return m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)]
+	return m.Kind == "fact" && m.Mode == "세계 규칙" && a.aboutHere(m)
 }
 
 // The end of a connection (UP10). A past event a person's name alone
@@ -561,7 +656,7 @@ func (a sceneAnchors) reaches(m *memory.KnownMemory, p int) bool {
 // turn. A person the shown turns show reaches the whole of their past by
 // name; that is what ends here.
 func (a sceneAnchors) byNameOnly(m *memory.KnownMemory, p int) bool {
-	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)] {
+	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.aboutHere(m) {
 		return false
 	}
 	e := a.entities[m.ID]
@@ -586,8 +681,8 @@ func (a sceneAnchors) sharesWords(m *memory.KnownMemory) bool {
 	if len(a.saidWords) == 0 {
 		return false
 	}
-	for _, w := range memory.MemoryWords(m.Memory) {
-		if a.saidWords[w.Value] {
+	for _, w := range a.lex.baseWords(m) {
+		if a.saidWords[w] {
 			return true
 		}
 	}
@@ -652,9 +747,9 @@ func (a sceneAnchors) refersToAbsent(m *memory.KnownMemory) bool {
 		return r != nil && (slices.ContainsFunc(r.Actor, match) || slices.ContainsFunc(r.Target, match) ||
 			slices.ContainsFunc(r.Object, match) || slices.ContainsFunc(r.Place, match))
 	case "view":
-		return match(m.Owner) || match(m.About)
+		return match(m.Owner) || slices.ContainsFunc(a.aboutEntityIDs(m.About), match)
 	case "fact":
-		if match(m.About) || slices.ContainsFunc(m.To, match) {
+		if slices.ContainsFunc(a.aboutEntityIDs(m.About), match) || slices.ContainsFunc(m.To, match) {
 			return true
 		}
 		if m.Scope != "" || m.Terms != "" {
@@ -680,6 +775,18 @@ func generalLane(m *memory.KnownMemory) int {
 		return laneRule
 	case openModes[m.Mode]:
 		return laneOpen
+	}
+	return laneFact
+}
+
+// recordLane is a lane record's lane: an obligation, shared goal or question
+// holds the open lane only while current (CurrentFacts reads it as open).
+// One a later turn closed reaches the lane only by Select's recall and then
+// competes as a fact, with its terms and closing status (1.9: fulfilled
+// promises filled the open slot).
+func recordLane(m *memory.KnownMemory, current map[string]bool) int {
+	if l := generalLane(m); l != laneOpen || current[m.ID] {
+		return l
 	}
 	return laneFact
 }
@@ -713,6 +820,7 @@ func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn
 type generalOptions struct {
 	nearby func(ids []string) map[string]float64
 	lex    *lexicon
+	texts  []string
 	parent map[string]string // completing facts cannot enter as vector roots
 }
 
@@ -774,7 +882,7 @@ func upTenBar(pool []candidate, ending map[string]bool, sim map[string]float64, 
 func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
 	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
 	similar func(ids []string) (map[string]float64, []float64, int, error), opt generalOptions) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
-	a := newSceneAnchors(k, place, scope, cut, n, input, opt.lex)
+	a := newSceneAnchors(k, place, scope, cut, n, input, opt.lex, opt.texts)
 	lane := map[string]int{}
 	var pool []candidate
 	// outside: records the lane may hold but no anchor or Select reached
@@ -796,7 +904,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		if secretLine(m) {
 			continue
 		}
-		lane[m.ID] = generalLane(m)
+		lane[m.ID] = recordLane(m, current)
 		pool = append(pool, candidate{id: m.ID, pos: p, mem: m})
 	}
 	// UP10, the end of a connection: an event only a name reaches
@@ -818,8 +926,9 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		case !byName || selected[c.id] && c.mem.Kind != "fact" || lane[c.id] == laneOpen:
 			// what the scene reaches by more than a name (Select finds an
 			// event or view by the open scene, rare words or links; a fact
-			// by a name), or an open obligation. A record a name alone
-			// reaches is held for itself and leads to nothing further.
+			// by a name), or a current open obligation. A record a name alone
+			// reaches (a closed obligation Select recalled among them) is
+			// held for itself and leads to nothing further.
 			scene[c.id] = true
 		}
 	}
@@ -889,7 +998,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		for _, c := range outside {
 			if v, ok := near[c.id]; ok && bar.passes(v) {
 				entered[c.id] = true
-				lane[c.id] = generalLane(c.mem)
+				lane[c.id] = recordLane(c.mem, current)
 				pool = append(pool, c)
 			}
 		}
@@ -908,7 +1017,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		// entered record never moves it (it would pull the center toward
 		// itself and push the records the scene reached to contrast <= 0).
 		// Its similarity is the one nearby read.
-		if count > 0 {
+		if count > 0 && len(ids) != before {
 			if sim, sum, count, err = similar(ids); err != nil {
 				return nil, nil, nil, nil, unitSum{}, a, err
 			}
@@ -920,8 +1029,12 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 			sim[id] = near[id]
 		}
 	}
+	recencyWeight := 0.15
+	if len(sim) > 0 {
+		recencyWeight = 0.06
+	}
 	value := func(c candidate) float64 {
-		return 0.6*score(sim, c.id) + 0.15*math.Max(0.2, math.Pow(0.5, float64(n-1-c.pos)/32))
+		return 0.6*score(sim, c.id) + recencyWeight*math.Max(0.2, math.Pow(0.5, float64(n-1-c.pos)/32))
 	}
 	sort.SliceStable(pool, func(x, y int) bool { return value(pool[x]) > value(pool[y]) })
 	// the value rank fused (RRF) with the sparse word rank of the records
@@ -941,8 +1054,9 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		fused := rrfFuse(values, lexical)
 		sort.SliceStable(pool, func(x, y int) bool { return fused[pool[x].id] > fused[pool[y].id] })
 	}
-	// one fact per entity the input names: an entering entity's first, then
-	// in the pool's order
+	// one current fact per entity the input names: an entering entity's
+	// first, then in the pool's order (a closed obligation Select recalled
+	// keeps its place in the fact lane but never stands for the entity)
 	type pick struct {
 		entering bool
 		at       int
@@ -952,10 +1066,13 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 	var picks []pick
 	for _, x := range a.inputs {
 		for i, c := range pool {
-			if c.mem.Kind != "fact" || taken[c.id] {
+			if c.mem.Kind != "fact" || !current[c.id] || taken[c.id] {
 				continue
 			}
-			subject := map[string]bool{a.resolve(c.mem.About, c.mem.Turn): true}
+			subject := map[string]bool{}
+			for _, w := range a.aboutEntityIDs(c.mem.About) {
+				subject[a.resolve(w, c.mem.Turn)] = true
+			}
 			for _, w := range c.mem.To {
 				subject[a.resolve(w, c.mem.Turn)] = true
 			}
@@ -996,9 +1113,18 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 			}
 		}
 	}
-	for l, cs := range first {
-		byLane[l] = append(cs, byLane[l]...)
+	if len(sim) == 0 {
+		for l, cs := range first {
+			byLane[l] = append(cs, byLane[l]...)
+		}
+		order = appendGeneralRounds(order, byLane)
+	} else {
+		order = relevanceLaneOrder(order, first, byLane, taken, why, current, sim, avg, baseCount, cut < n)
 	}
+	return order, lane, why, sim, unitSum{sum, count}, a, nil
+}
+
+func appendGeneralRounds(order []candidate, byLane map[int][]candidate) []candidate {
 	next := map[int]int{}
 	for more := true; more; {
 		more = false
@@ -1010,7 +1136,68 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 			}
 		}
 	}
-	return order, lane, why, sim, unitSum{sum, count}, a, nil
+	return order
+}
+
+func relevanceLaneOrder(order []candidate, first, byLane map[int][]candidate, taken map[string]bool,
+	why map[string]string, current map[string]bool, sim map[string]float64, avg float64, baseCount int, active bool) []candidate {
+	const relevanceBand = 0.025
+	start := len(order)
+	order = appendGeneralRounds(order, first)
+	for _, c := range order[start:] {
+		taken[c.id] = true
+	}
+	sceneProtected := func(c candidate, l int) bool {
+		return (l == laneOpen && current[c.id]) || why[c.id] == WhyHere
+	}
+	next := map[int]int{}
+	protectedCount := map[int]int{}
+	for more := true; more; {
+		more = false
+		for _, l := range generalRound {
+			// An emission can change the strongest waiting head for the next slot.
+			var bestSim float64
+			hasBest := false
+			for lane, cs := range byLane {
+				i := next[lane]
+				for i < len(cs) && taken[cs[i].id] {
+					i++
+				}
+				next[lane] = i
+				if i < len(cs) {
+					if s := sim[cs[i].id]; !hasBest || s > bestSim {
+						bestSim, hasBest = s, true
+					}
+				}
+			}
+			i := next[l]
+			if i >= len(byLane[l]) {
+				continue
+			}
+			head := byLane[l][i]
+			prot := active && sceneProtected(head, l) && protectedCount[l] < 2
+			s := sim[head.id]
+			rel := (baseCount == 0 || s >= avg) && (!hasBest || bestSim-s <= relevanceBand)
+			if prot || rel {
+				order = append(order, head)
+				taken[head.id] = true
+				next[l]++
+				if prot {
+					protectedCount[l]++
+				}
+				more = true
+			}
+		}
+	}
+	tail := map[int][]candidate{}
+	for l, cs := range byLane {
+		for _, c := range cs[next[l]:] {
+			if !taken[c.id] {
+				tail[l] = append(tail[l], c)
+			}
+		}
+	}
+	return appendGeneralRounds(order, tail)
 }
 
 // orderEventTransitions keeps the original positions of pins, input facts,
@@ -1153,7 +1340,7 @@ func (a sceneAnchors) why(m *memory.KnownMemory, p int, selected bool) string {
 			}
 		}
 	}
-	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.here[a.resolve(m.About, m.Turn)] {
+	if m.Kind == "fact" && m.Mode == "세계 규칙" && a.aboutHere(m) {
 		return WhyHere
 	}
 	for x := range e {

@@ -92,14 +92,14 @@ func TestU5AdvancedRequests(t *testing.T) {
 func TestU5OptionsReasoningAndMerge(t *testing.T) {
 	for _, tc := range []struct {
 		provider, model, path, reasoning, key string
-		temp                                  bool
+		maxTokens                             int
 	}{
-		{"openai", "gpt-5", "/v1", "high", "max_completion_tokens", false},
-		{"openai", "o3", "/v1", "high", "max_completion_tokens", false},
-		{"openrouter", "gpt-5", "/v1", "high", "max_tokens", false},
-		{"custom", "gpt-5", "/responses", "high", "max_output_tokens", false},
-		{"claude", "claude-sonnet-4-6", "", "high", "max_tokens", false},
-		{"claude", "claude-sonnet-4-5", "", "high", "max_tokens", false},
+		{"openai", "gpt-5", "/v1", "high", "max_completion_tokens", 48000},
+		{"openai", "o3", "/v1", "high", "max_completion_tokens", 48000},
+		{"openrouter", "gpt-5", "/v1", "high", "max_tokens", 48000},
+		{"custom", "gpt-5", "/responses", "high", "max_output_tokens", 48000},
+		{"claude", "claude-sonnet-4-6", "", "high", "max_tokens", 48000},
+		{"claude", "claude-sonnet-4-5", "", "high", "max_tokens", 48000},
 	} {
 		t.Run(tc.provider+tc.path+tc.model, func(t *testing.T) {
 			var body map[string]any
@@ -115,7 +115,7 @@ func TestU5OptionsReasoningAndMerge(t *testing.T) {
 			if _, err = c.Chat(context.Background(), "test"); err != nil {
 				t.Fatal(err)
 			}
-			if body[tc.key] != float64(48000) || body["temperature"] != nil {
+			if body[tc.key] != float64(tc.maxTokens) || body["temperature"] != nil {
 				t.Fatal("AC1 reasoning sampling/token mapping")
 			}
 		})
@@ -132,6 +132,79 @@ func TestU5OptionsReasoningAndMerge(t *testing.T) {
 	if g["temperature"] != 0.2 || g["topP"] != 0.7 || g["thinkingConfig"] == nil {
 		t.Fatal("nested merge lost existing fields")
 	}
+}
+
+func TestClaudeThinkingMaxTokens(t *testing.T) {
+	const outputTokens = 8192
+	type request struct {
+		MaxTokens int `json:"max_tokens"`
+		Thinking  struct {
+			Type         string `json:"type"`
+			BudgetTokens int    `json:"budget_tokens"`
+		}
+	}
+	got := make(chan request, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body request
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		got <- body
+		w.Write([]byte(`{"content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer srv.Close()
+	check := func(t *testing.T, model, reasoning, extra, thinking string, configuredTokens, budget, maxTokens int) {
+		t.Helper()
+		c, err := New(Config{Provider: "claude", Model: model, Reasoning: reasoning, URL: srv.URL, Key: "fake",
+			Options: Options{MaxTokens: u5ptr(configuredTokens), ExtraBodyJSON: extra}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Chat(context.Background(), "scan"); err != nil {
+			t.Fatal(err)
+		}
+		body := <-got
+		if body.Thinking.Type != thinking || body.Thinking.BudgetTokens != budget || body.MaxTokens != maxTokens || body.MaxTokens <= budget {
+			t.Fatalf("sent %+v, want thinking=%q budget=%d max_tokens=%d above budget", body, thinking, budget, maxTokens)
+		}
+	}
+	for _, model := range []string{"claude-sonnet-4-5", "claude-3-7-sonnet"} {
+		for _, tc := range []struct {
+			reasoning         string
+			budget, maxTokens int
+		}{
+			{"low", 2048, 8192},
+			{"medium", 8192, 16384},
+			{"high", 16384, 24576},
+			{"max", 32000, 40192},
+		} {
+			t.Run(model+"/"+tc.reasoning, func(t *testing.T) {
+				check(t, model, tc.reasoning, "", "enabled", outputTokens, tc.budget, tc.maxTokens)
+			})
+		}
+	}
+	t.Run("configured ceiling above budget", func(t *testing.T) {
+		check(t, "claude-sonnet-4-5", "high", "", "enabled", 48000, 16384, 48000)
+	})
+	t.Run("off", func(t *testing.T) {
+		check(t, "claude-sonnet-4-5", "off", "", "", outputTokens, 0, outputTokens)
+	})
+	t.Run("non-thinking model", func(t *testing.T) {
+		check(t, "claude-3-5-sonnet", "high", "", "", outputTokens, 0, outputTokens)
+	})
+	t.Run("adaptive", func(t *testing.T) {
+		check(t, "claude-sonnet-4-6", "high", "", "adaptive", outputTokens, 0, outputTokens)
+	})
+	t.Run("custom budget", func(t *testing.T) {
+		check(t, "claude-sonnet-4-5", "low", `{"thinking":{"budget_tokens":12000}}`, "enabled", outputTokens, 12000, 20192)
+	})
+	t.Run("custom thinking", func(t *testing.T) {
+		check(t, "claude-sonnet-4-5", "off", `{"thinking":{"type":"enabled","budget_tokens":12000}}`, "enabled", outputTokens, 12000, 20192)
+	})
+	t.Run("explicit extra ceiling", func(t *testing.T) {
+		check(t, "claude-sonnet-4-5", "low", `{"thinking":{"budget_tokens":12000}," max_tokens ":16000}`, "enabled", outputTokens, 12000, 16000)
+	})
 }
 
 func TestU5TimeoutAndJSON(t *testing.T) {

@@ -25,6 +25,28 @@ func DocText(m KnownMemory, names map[string]string) string {
 		}
 		return id
 	}
+	// a composite about ("N2,N3") reads each subject's name; a single one,
+	// or text whose parts are no ids ("the king, the queen"), is read whole
+	// as before
+	aboutName := func(about string) string {
+		parts := aboutParts(about)
+		// split only when every part is an id; one plain part ("N1,unknown")
+		// keeps the whole text as written
+		ids := len(parts) > 0
+		for _, p := range parts {
+			ids = ids && (ReferenceName(names, p) != p || recordID.MatchString(p))
+		}
+		if !ids {
+			return name(about)
+		}
+		var ns []string
+		for _, p := range parts {
+			if n := name(p); n != "" {
+				ns = append(ns, n)
+			}
+		}
+		return strings.Join(ns, ",")
+	}
 	var b []string
 	add := func(s string) {
 		if s = strings.TrimSpace(s); s != "" {
@@ -53,7 +75,7 @@ func DocText(m KnownMemory, names map[string]string) string {
 	if n := name(m.Owner); n != "" {
 		add(n + ":")
 	}
-	add(name(m.About))
+	add(aboutName(m.About))
 	if m.Slot != "" {
 		add(m.Slot + ":")
 	}
@@ -75,7 +97,7 @@ func DocText(m KnownMemory, names map[string]string) string {
 	}
 	for _, e := range m.Effects {
 		var parts []string
-		if n := name(e.About); n != "" {
+		if n := aboutName(e.About); n != "" {
 			parts = append(parts, n)
 		}
 		if e.Slot != "" {

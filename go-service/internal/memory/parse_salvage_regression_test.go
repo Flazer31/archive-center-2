@@ -211,9 +211,9 @@ func TestSelectWithinLeavesOutByOrder(t *testing.T) {
 		t.Fatalf("without a ceiling shown %s", got)
 	}
 	// from any ceiling down to 1, what is left out is a prefix of this
-	// order (linked, recalled, named fact, scene record), and the open
+	// order (linked, plain named fact, recalled, scene record), and the open
 	// obligation M4 always stays; at the full size nothing goes
-	order := []string{"M1", "M3", "M2", "M5"}
+	order := []string{"M1", "M2", "M3", "M5"}
 	size := len([]rune(RenderKnown(full, sup)))
 	if sel, n := SelectWithin(k, text, nil, size); n != 0 || shown(sel) != "M1,M2,M3,M4,M5" {
 		t.Fatalf("at the full size left out %d", n)

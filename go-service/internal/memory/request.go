@@ -19,8 +19,8 @@ Steps:
    - something known that changed: write the new record with "was": "<KNOWN id>" (or a list of ids)
    - A new record with "was" replaces that KNOWN record whole: the KNOWN record is no longer shown. When only part of it changed, write in the new record every detail of the KNOWN record that is still true (names, aliases, conditions, steps, who and where), and the change.
 2. For each new thing choose one kind: "event" (what happened), "fact" (what stays true), "view" (what one person thinks or feels).
-3. Do not leave out conditions, negation, who was involved, when, who told whom, and who knows or must not know.
-   Look for what the text shows someone hides, does not know or is wrong about (a hidden thing or origin, a false identity, a lie or excuse told, a mistaken belief) and the reasons the text gives.
+3. Keep who was involved, when, who told whom, who knows or must not know, and the reasons the text gives.
+   Write the shortest complete body. Preserve explicit negation and its scope ("never", "not A but B", "hasn't yet", "no longer"), conditions, exceptions, exact values and versions. Distinguish what was proposed, attempted and actually done. Omit filler and commentary.
    When the text explains a plan, item, ability or rule, keep its stated conditions, limits, exceptions and what they allow in the record that describes it, even before anyone uses it. For a proposal, keep who proposed it.
    Keep the concrete details the text gives that tell an item, document, rule or secret apart (material, color, numbers and amounts, seals or marks, exact passwords or codes) in its body, not only a general summary.
    In the record of an instruction, keep where or when it applies and what it expressly requires or forbids. If the speaker forbids one choice and gives another, name both.
@@ -49,19 +49,15 @@ Rules:
   - A request or demand the other has not accepted: a view of the asker (aspect goal), not an obligation of the one asked.
   - 경계 (fact): a limit someone sets on their own body, things or privacy, or a rule on what others may do; it holds without the other's agreement. A request to come or to do something is not a limit.
   - One person's own plan or decision: a view of that person (aspect goal or intent). A plan several people agree on: a fact (mode 공동 목표).
-- An obligation done or broken: write it in "closed" (below). Do it once. A repeating obligation stays open after one round.
 - Names: one entity per new name. "B of A", "B in A", a building in a place, or a grade of a thing is not the same identity. Write location and kind as facts. Do not put quantities or states in a name.
   - When the text first identifies a person or group, use its description to write who they are as 정체 (their stated role, affiliation or lasting identifying features). What someone is wearing or holding just now follows the state and event rules.
 - Scenes: KNOWN shows the current scene. If this turn goes on in it or ends it, write {"ref": "<current scene id>", "change": "continue"} or "close". Write {"id": "s1", "change": "open"} only when a new scene starts.
 - same_as only when the text says two names are the same one (alias, disguise, true name).
 - When it matters who can recognize someone, say in the encounter who saw whom and which name or title the text shows each person heard or used for them. Seeing a face or hearing a cover name does not by itself reveal the identity behind it.
-- For a secret, who knows, who does not know and who must not be told go in "boundaries" (below), naming only the people the text shows.
-- A secret the text shows: write the true thing once, on one item; who does not know it or is kept from it goes in "boundaries". Do not copy it into another item.
 - If a view would restate a secret in THIS TURN or KNOWN, including a view that someone does not know it, set "basis.ref" to the record that states the secret and keep the view in the person's own perspective.
 - Something false that someone says (a lie, an excuse, a cover story): an event with speaker and listener, the body saying what was said, and "differs": "yes". A belief or view the text shows to be wrong: "differs": "yes".
 - Reasons: when the text says why someone believes, feels or decides something, write that reason in the view's body.
 - fact status: active, fulfilled, partial, missed, paused, resumed, cancelled, impossible, refused, changed (질문·위험: active, resolved, changed). expressed: 속으로만, 행동으로, 고백, 억누름.
-- A personal goal is a view (aspect goal); a goal several people agreed on is a fact (mode 공동 목표).
 - Every view has an owner: the one person whose thought, belief or feeling it is (not the person it is about).
 - about, owner, to and each role entry hold ONE id or name. For several, write several items or list them in roles; a feeling or change the text gives to several people is one view for each of them.
 - When the text or KNOWN gives the user's character a name, write that name or its id, never "USER".
@@ -70,7 +66,7 @@ JSON shape (all arrays optional, fields optional unless needed):
 {"elapsed_days":0,"story_date":"","entities":[{"id":"n1","name":"","type":"person|place|thing|group","q":"","same_as":"","how":"alias|disguise|true_name"}],
  "memories":[
   {"id":"m1","kind":"event","body":"","q":"","imp":0-10,"roles":{"actor":[],"target":[],"object":[],"place":[],"speaker":[],"listener":[]},"time":"","effects":[{"about":"","slot":"","before":"","value":"","delta":"","was":"","status":""}],"outcome":"attempt|success|partial|failed|interrupted|cancelled","setting":"","seen_by":[],"differs":"yes|no|unknown"},
-  {"id":"m2","kind":"fact","about":"","slot":"","mode":"","body":"","q":"","to":"","scope":"","terms":"","status":"","at":"","was":""},
+  {"id":"m2","kind":"fact","about":"","slot":"","mode":"","body":"","q":"","to":"","scope":"","terms":"","status":"","standing":false,"at":"","was":""},
   {"id":"m3","kind":"view","owner":"","about":"","aspect":"","body":"","q":"","basis":{"via":"경험|전언|추론|소문|기억|내면 서술","from":"","ref":"","confidence":""},"affect":{"intensity":"","persistence":"순간|남음|누적 태도"},"expressed":"","differs":"yes|no|unknown","unlike":""},
   {"ref":"M12","q":""}],
  "scenes":[{"id":"s1","change":"open|continue|close","q":""}],
@@ -85,16 +81,17 @@ const StructureRules = `
 Structure (these come after the rules above and decide where they differ):
 - 정체 (fact mode): what someone or something is and stays: true nature or species, the group or side they belong to, a title or role, a cover name or disguise and whose it is, what someone usually wears or keeps with them, what a thing is for and who holds it. One fact for each point. A change of state never replaces it; change it only by naming it in "was".
 - Where a place is (정체, "slot":"위치"): for each place THIS TURN shows inside or part of another place (a room in a building, a building or quarter in a town, a floor of a tomb, a village in a region) or gives its direction and distance from another place, write one fact: "about" the place, "to" the place it is in or measured from, the body saying how they are joined (direction and distance, in the REPLY's language). Write it once; a place that moves or is renamed is changed by naming the fact in "was". What happens at a place now (a fight, a fire, who is there) is its 상태, not this.
-- 상태 (fact mode): the current state of a person, place or thing, one fact for each aspect, with "slot" "지금/위치" (where they are now and what they are doing), "지금/몸" (body and condition now) or "지금/차림·소지" (what they have on or in hand right now). Write an aspect when THIS TURN shows it or changes it; an aspect not written stays as KNOWN shows it. Never put identity, group or names in it. Never put in it what stays beyond this moment (usual clothes, a mask or disguise worn as a role, things kept or owned, what a thing is for, a standing role or purpose) or what happened in THIS TURN: the first is a 정체 fact of its own, one for each point; the second belongs in the event's body. Do not write "was" for the earlier state of the same aspect; it is replaced for you. Counted values (money, numbers) stay in effects as before.
-- "boundaries" (top-level array): one entry for each SECRET, not for each item. After writing the memories ask once: does THIS TURN show something someone hides, lies about, pretends, or does not know or is wrong about, that matters later (a true identity or nature, a disguise or false name, a cover story, a hidden plan or aim, a hidden act, a mistaken belief about these)? For each such secret that BOUNDARIES in KNOWN does not show yet, add one entry:
+- 상태 (fact mode): the current state of a person, place or thing, one fact for each aspect, with "slot" "지금/위치" (where they are now and what they are doing), "지금/몸" (body and condition now) or "지금/차림·소지" (what they have on or in hand right now). Write an aspect when THIS TURN shows it or changes it; an aspect not written stays as KNOWN shows it. Never put identity, group or names in it. Never put in it what stays beyond this moment (usual clothes, a mask or disguise worn as a role, things kept or owned, what a thing is for, a standing role or purpose) or what happened in THIS TURN: the first is a 정체 fact of its own, one for each point; the second belongs in the event's body. An earlier "지금/위치" is replaced for you by a new "지금/위치"; do not write "was" for it. "지금/몸" and "지금/차림·소지" keep every ongoing condition or carried item together: write "was" only for the earlier "지금/몸" or "지금/차림·소지" fact that changed, healed, was taken off or was replaced, and leave unrelated ones untouched. Counted values (money, numbers) stay in effects as before.
+- "boundaries" (top-level array): use only for a consequential hidden truth, deception, or knowledge gap supported by THIS TURN's text. Ordinary mistakes, self-corrections, casual observations, openly known or public traits, and mere absence do not establish a boundary. Keep ordinary mistaken beliefs as views with "differs":"yes". Never mark a person unaware of their own openly known trait or a public fact unless THIS TURN shows they do not know it. A consequential fact about oneself can be unknown, such as an act lost to amnesia, hidden lineage, a secret curse, or an unknown pregnancy. For each such secret that BOUNDARIES in KNOWN does not show yet, add one entry:
   {"on":"<id of the ONE item or name that states the secret: m1, n1, M12, N3, R2>","what":"","whose":"","knows":[],"unaware":[],"hide_from":[],"q":""}
-  - Put it on the one item that says the secret itself, never on the other events, views or states that happen under it. Things said where only some people are present are not a secret by that alone: write an entry only when the text shows someone is kept from it, deceived about it, or does not know it.
+  - Record the truth once and put its boundary on the item that states it. Avoid copying it into other events, views or states that happen under it.
   - When other items of THIS TURN state the same secret again (where a hidden thing is kept, as in 차림·소지; a password or rule that opens it, as in 세계 규칙; a duty not to tell someone, as in 의무; a hidden state), add an entry with the same unaware and hide_from for each of them as well, not only for one.
   - No item states it: leave "on" empty, write "what" (the secret, one sentence) and "whose" (the id of whom it is about).
   - A secret BOUNDARIES in KNOWN already shows: write nothing, unless THIS TURN shows someone new kept from it or deceived about it, or someone learning it; then add an entry for that KNOWN item ("on":"M12") naming only those people (unaware, hide_from or knows).
   - knows: only the people the text shows knowing it when that matters (who was told, an accomplice); do not list everyone else.
   - knows, unaware and hide_from hold ids of people or groups. A group the text names ("the townspeople", "outsiders", "the guards") is one entry: add it to entities with type group when it is new. unaware: does not know. hide_from: must not be told. Name only whom the text shows.
-- "closed" (top-level array). Read every line under OPEN in KNOWN and ask whether it still stands after THIS TURN. Close it when THIS TURN shows it done, cancelled, replaced or no longer possible, and also when it ended without being done in so many words: the story has gone past it (what was planned, ordered or waited for was overtaken by what happened instead; the scene only moving on to other things, or the work not being shown again, is not this), the time it was limited to has passed or the condition that ends it has been met ("until the report comes", "before dawn", "during this operation", "in this talk"), someone else or another event did it, or its result is now reported. Add {"ref":"<its id>","status":"fulfilled|missed|cancelled|changed|impossible|resolved","how":"<how it ended, one sentence>","q":""}: fulfilled when its aim was reached in any way, changed when another plan replaced it, missed when a one-time promise or task was left undone past its time, impossible when it can no longer be done. A line with several parts (buy food and find an inn; repair the gate and post guards) ends only when every part has ended; while a part is still to do, leave it open. A condition that starts or triggers it ("when the report comes, escort the messenger") being met does not end it. A standing rule, policy, role, duty, limit or long-term goal (how someone must address, behave, keep, hide or treat something from now on; what someone means to reach over time) does not end when someone breaks it, keeps it, carries it out once or reaches part of it, or when another arrangement is made beside it; it stays open until THIS TURN shows it lifted, replaced or no longer needed. Never close a line only because it is old or not mentioned in THIS TURN. Leave out the ones this turn does not end.
+- For an obligation (의무) set "standing":true when it records a standing rule, policy, role or recurring duty.
+- "closed" (top-level array). Read every line under OPEN in KNOWN and ask whether it still stands after THIS TURN. Record each actual end once, when THIS TURN shows it done, cancelled, replaced or no longer possible, and also when it ended without being done in so many words: the story has gone past it (what was planned, ordered or waited for was overtaken by what happened instead; the scene only moving on to other things, or the work not being shown again, is not this), the time it was limited to has passed or the condition that ends it has been met ("until the report comes", "before dawn", "during this operation", "in this talk"), someone else or another event did it, or its result is now reported. Add {"ref":"<its id>","status":"fulfilled|missed|cancelled|changed|impossible|resolved","how":"<how it ended, one sentence>","q":""}: fulfilled when a one-time aim was reached in any way, changed when another plan replaced it, missed when a one-time promise or task was left undone past its time, impossible when it can no longer be done. A line with several parts (buy food and find an inn; repair the gate and post guards) ends only when every part has ended; while a part is still to do, leave it open. A condition that starts or triggers it ("when the report comes, escort the messenger") being met does not end it. A standing obligation does not end when someone breaks it, keeps it, carries it out once or reaches part of it, or when another arrangement is made beside it. Never mark a standing obligation fulfilled or missed. Close it only when THIS TURN lifts, replaces or ends the rule itself, using cancelled, changed, impossible or resolved. Never close a line only because it is old or not mentioned in THIS TURN. Leave out the ones this turn does not end.
 - Views of the same event. When two or more people take part in an event, ask: did they take it the same way? When the text shows they did not (one misreads the other, has a reason they hide, wants something else), write a view for each of them whose body says what this person thinks, wants or misreads that the other does not, and add "unlike":"<id of the other person's view, or of the event or fact it departs from>". A view says the person's own reading, reason or aim; do not only retell the event under their name.`
 
 // RenderKnown writes the selection for the model, each line with its id.
@@ -103,6 +100,18 @@ Structure (these come after the rules above and decide where they differ):
 // Quotes of memories are left out; a name shows the quote Select kept (the
 // one that tells two same-named entities apart).
 func RenderKnown(sel Selection, superseded map[string]bool) string {
+	for _, m := range sel.Memories {
+		if standingObligation(m.Memory) && !sel.Standing[m.ID] {
+			standing := StandingTargets(Known{Memories: sel.Memories})
+			for id, yes := range sel.Standing {
+				if yes {
+					standing[id] = true
+				}
+			}
+			sel.Standing = standing
+			break
+		}
+	}
 	var b strings.Builder
 	field := func(name, v string) {
 		if v != "" {
@@ -172,7 +181,13 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 		list("seen_by", m.SeenBy)
 		field("scope", m.Scope)
 		field("terms", m.Terms)
-		field("status", m.Status)
+		standing := standingObligation(m.Memory)
+		if !rejectsStandingStatus(standing, m.Status) {
+			field("status", m.Status)
+		}
+		if standing {
+			field("standing", "yes")
+		}
 		if bs := m.Basis; bs != nil {
 			field("basis", strings.TrimSpace(strings.Join([]string{bs.Via, prefixed("from ", bs.From), prefixed("ref ", bs.Ref), bs.Confidence}, " ")))
 		}
@@ -192,7 +207,9 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 		}
 		b.WriteString("\n")
 		for k, e := range m.Effects {
-			writeEffect(&b, fmt.Sprintf("%s.%d", m.ID, k+1), 0, e, "", superseded)
+			if e, keep := sel.knownEffect(e); keep {
+				writeEffect(&b, fmt.Sprintf("%s.%d", m.ID, k+1), 0, e, "", superseded)
+			}
 		}
 	}
 	for _, m := range sel.Memories {
@@ -210,7 +227,9 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 		}
 	}
 	for _, e := range sel.Effects {
-		writeEffect(&b, e.Ref, e.Turn, e.Effect, e.Subject, superseded)
+		if effect, keep := sel.knownEffect(e.Effect); keep {
+			writeEffect(&b, e.Ref, e.Turn, effect, e.Subject, superseded)
+		}
 	}
 	for _, l := range sel.Links {
 		fmt.Fprintf(&b, "[%s] T%d %s %s %s\n", l.ID, l.Turn, l.From, l.Rel, l.To)
@@ -321,8 +340,8 @@ func PromptWithText(src Source, known, instructions, text string) string {
 	return instructions + "\n\nKNOWN:\n" + known + date + "\nTHIS TURN (T" + fmt.Sprint(src.Turn) + "):\n" + text
 }
 
-// PromptWithReminder is PromptWithText with a language reminder
-// (ReplyLanguageReminder) after THIS TURN, outside the text Select reads;
+// PromptWithReminder is PromptWithText with reminders after THIS TURN,
+// outside the text Select reads;
 // an empty reminder leaves the request as PromptWithText writes it.
 func PromptWithReminder(src Source, known, instructions, text, reminder string) string {
 	p := PromptWithText(src, known, instructions, text)
@@ -404,7 +423,7 @@ At the top level you may add "body_events":[{"kind":"","who":"","stage":"","when
 - kind is one of period_start, pregnancy_confirmed, pregnancy_ended, recovery_started, recovery_ended, conception_exposure, emergency_contraception, child_named, paternity_learned, profile, constitution, body_load. who is the person's name id (an id from KNOWN or this answer's entities).
 - profile: a named person's sex and species now, {"kind":"profile","who":"","sex":"female|male|other","species":"","stage":"child|adult","q":""} (no when or scope). stage: child only when the text states the person is actually a child or infant (not a nickname for an adult); adult only when it states a child has grown up; empty otherwise.
   Write only what KNOWN's "body" for that person does not show yet, or what THIS TURN corrects.
-  sex: she/her/그녀 referring to the person means female, he/him male; a name, clothes or speech style alone does not. species: what the person really is, only a non-human kind the text states (elf, demon, dragon) — never the kind a disguise, a transformation or a cover story shows; empty for a human, but write "human" when THIS TURN shows a kind KNOWN shows was wrong.
+  sex: write it whenever THIS TURN establishes it for the person, by a pronoun (she/her/그녀 female, he/him/그 male, 그 only as the personal pronoun standing for the person: 그는, 그가, 그의) or by a sex-marked word for the person in the story's language — a gendered noun, kinship term, title or role (woman, girl, mother, wife, daughter, sister, queen, female student, 여자, 여성, 소녀, 여학생, 어머니, 아내, 딸, 누나, 언니 female; man, boy, father, husband, son, brother, king, male student, 남자, 남성, 소년, 남학생, 아버지, 남편, 아들, 형, 오빠 male), also when no pronoun stands next to the name. A name, clothes, speech style or a sex-neutral role (doctor, nurse, student, 의사, 간호사, 학생) alone does not, nor does 그 as the word "that" before a noun (그 의사, 그 간호사, 그 학생, 그 사람), which marks no sex. species: what the person really is, only a non-human kind the text states (elf, demon, dragon) — never the kind a disguise, a transformation or a cover story shows; empty for a human, but write "human" when THIS TURN shows a kind KNOWN shows was wrong.
 - period_start: a period starts in the text. pregnancy_confirmed: the text establishes a pregnancy. pregnancy_ended: birth, loss or end of a pregnancy. recovery_started / recovery_ended: recovery after it.
 - conception_exposure: an act that could cause pregnancy happens in the text. partners are the other people's name ids. exposure.classification is potentially_conceiving, not_potentially_conceiving or unknown; partner_compatibility is compatible, incompatible or unknown (when the text does not say); contraception is present only when the text says it is used, else none; with present, exposure.method is condom, pill, withdrawal, iud, implant, injection, patch (a patch or a vaginal ring), magic (a spell, potion or other magical or supernatural way the story has) or other, empty when the text does not say which. When the text says the contraception failed (a torn condom, a missed pill, a slipped ring), contraception is none.
 - constitution: only when THIS TURN states a person's recurring body trait (never from one passing moment; not for every person): {"kind":"constitution","who":"","trait":"","level":"","q":""} (no when or scope); trait cramps, premenstrual, nausea (pregnancy nausea) or pregnancy_discomfort with level none, mild, moderate or severe; recovery_speed with fast, usual or slow; fertility (the person's own established fertility) with usual, subfertile or infertile; fragility (a frail or sickly body) with none, mild or marked.
@@ -418,3 +437,23 @@ At the top level you may add "body_events":[{"kind":"","who":"","stage":"","when
 - visibility: public when other people in the scene openly know it, else private. A body fact never means anyone knows it.
 - Never write probabilities, cycle days or due dates. Do not infer a pregnancy or a period from a delay, desire, mood or repetition. Do not invent symptoms or a birth.
 - q is a short exact quote from THIS TURN.`
+
+// BodyReminder repeats the body event check at the end of a critic request.
+const BodyReminder = `Before closing JSON, check top-level "body_events".
+Named person, new/corrected sex, non-human species or stage vs KNOWN "body": {"kind":"profile","who":"<id>","sex":"female|male|other","species":"","stage":"child|adult","q":"<quote>"} (omit empty fields).
+Female: she/her/그녀, 여자/여성/소녀/여학생/어머니/아내/딸/누나/언니/woman/girl/mother/female student.
+Male: he/him/그는/그가/그의, 남자/남성/소년/남학생/아버지/남편/아들/형/오빠/man/boy/father/male student.
+No inference: name/clothes/speech style/neutral roles (의사/간호사/학생/doctor/nurse/student)/determiner 그 (그 의사/그 간호사/그 학생/그 사람).
+Emit stated period_start/pregnancy_confirmed/pregnancy_ended/recovery_started/recovery_ended/conception_exposure/emergency_contraception/child_named/paternity_learned/constitution/body_load.
+Omit only if THIS TURN has no new/corrected profile or body event.`
+
+// JoinReminders joins non-empty trimmed reminders in prompt order.
+func JoinReminders(parts ...string) string {
+	var reminders []string
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			reminders = append(reminders, part)
+		}
+	}
+	return strings.Join(reminders, "\n")
+}

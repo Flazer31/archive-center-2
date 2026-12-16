@@ -183,7 +183,7 @@ func TestColdStartPreviewPartialLoad(t *testing.T) {
 	}
 }
 
-// The preview is strictly read-only even with a real
+// review BLOCK #1: the preview is strictly read-only even with a real
 // observation server and an "observation" in its POST body: nothing is
 // stored, the worker is not told, no grant and no job is made. Start with
 // the same body still applies it.
@@ -265,7 +265,7 @@ func (c *jobForCounter) JobFor(src memory.Source) (store.Job, error) {
 	return c.DB.JobFor(src)
 }
 
-// The cold start's choice reads failed and retrying turns'
+// review BLOCK #2: the cold start's choice reads failed and retrying turns'
 // jobs with a SELECT: the preview never runs JobFor's INSERT IGNORE.
 func TestColdStartPreviewFailedTurnsNoWrite(t *testing.T) {
 	db := modelsDB(t)

@@ -97,8 +97,12 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 		var chats []string
 		seen := map[string]bool{}
 		for _, c := range req.Chats {
-			if c == "" || c == req.ChatID {
+			if c == "" {
 				settingsError(w, http.StatusBadRequest, "bad_request")
+				return
+			}
+			if c == req.ChatID {
+				settingsError(w, http.StatusBadRequest, "past_cycle")
 				return
 			}
 			if !seen[c] {
@@ -128,6 +132,11 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 					past = append(past, memory.PastOf(src)...)
 				}
 				past = memory.UniquePast(past)
+				// a past reading this chat itself, directly or through another
+				// chat's attached past, is refused (dry run too)
+				if opErr = db.CheckPastCycle(s.Key, past); opErr != nil {
+					return
+				}
 				next := *s
 				next.Past = past
 				if out, opErr = count(&next); opErr != nil || req.Dry {
@@ -152,6 +161,8 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 		switch {
 		case missing:
 			settingsError(w, http.StatusNotFound, "chat_not_found")
+		case err == nil && errors.Is(opErr, store.ErrPastCycle):
+			settingsError(w, http.StatusBadRequest, "past_cycle")
 		case err != nil || opErr != nil:
 			storeFailed(w, http.StatusInternalServerError, errors.Join(err, opErr))
 		default:

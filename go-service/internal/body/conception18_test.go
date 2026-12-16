@@ -31,7 +31,7 @@ func TestT6TraitPrecedence(t *testing.T) {
 }
 
 // T6: intensity as read: pinned > observed > drawn; a 1.7 kept value that
-// differs from the draw is read as pinned.
+// differs from the draw is read as pinned (review B7).
 func TestT6IntensityPrecedence(t *testing.T) {
 	drawn := DrawIntensity("seed", "N1")
 	if got := EffectiveIntensity("seed", "N1", Person{Who: "N1"}); got != drawn {
@@ -460,7 +460,7 @@ func TestT11PauseDeliveryBoundary(t *testing.T) {
 			t.Fatalf("+%d twins: resumes Day %d, want %d (ordinal 1)", move, got, 301+move+draw(1))
 		}
 	}
-	// S3: an exposure between the births with a frozen implanted
+	// S3 (review):an exposure between the births with a frozen implanted
 	// result is a modeled pregnancy: the Day 301 birth is the second delivery
 	// in Births and in the pause alike; stopped by emergency contraception it
 	// is not, and the births stay twins

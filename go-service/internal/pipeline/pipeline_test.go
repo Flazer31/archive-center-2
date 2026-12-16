@@ -104,7 +104,7 @@ func TestFailedSaveReloadsLastSavedState(t *testing.T) {
 }
 
 // ---- counterexample, kept as a regression ----
-func TestAstra16ResentOldObservationDoesNotRevertCurrentBody(t *testing.T) {
+func TestResentOldObservationDoesNotRevertCurrentBody(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	record := func(seq, body string) observe.Record {
@@ -188,41 +188,8 @@ func TestProcessAsksForResendOnlyWhenTextUnknown(t *testing.T) {
 	}
 }
 
-func TestIssue9AuxiliarySwipeBackRequestsFullTextBeforeConfirmation(t *testing.T) {
-	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
-	p := New(st)
-	u1 := row(0, "user", "u1", "", "first")
-	a := row(1, "char", "a1", "g1", "reply A")
-	b := row(1, "char", "a1", "g2", "reply B")
-	u2 := row(2, "user", "u2", "", "next")
-	process := func(rec observe.Record, wantResend bool) {
-		t.Helper()
-		if resend, err := p.Process([]observe.Record{rec}); err != nil || resend != wantResend {
-			t.Fatalf("resend_text=%t, want %t, err=%v", resend, wantResend, err)
-		}
-	}
-	process(ev(1, `"hook":"load","stored_chat":`+chatJSON("A", u1, a)), false)
-	process(ev(2, `"hook":"output","event_chat":`+chatJSON("A", u1, b)), false)
-	process(ev(3, `"hook":"beforeRequest","type":"otherAx","stored_chat":`+chatJSON("A", u1, a)), true)
-	turns := st.saved["chat:A"]
-	if st.saves != 2 || st.loads != 1 || len(turns) != 1 || st.progress["chat:A"]["b"] != 8 {
-		t.Fatalf("auxiliary request changed lifecycle state: saves=%d loads=%d turns=%d progress=%v", st.saves, st.loads, len(turns), st.progress)
-	}
-	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply B" || rev.Confirmed || turns[0].Confirmed {
-		t.Fatalf("unexpected revision before the main request: %+v", rev)
-	}
-	process(ev(4, `"hook":"beforeRequest","type":"model","stored_chat":`+chatJSON("A", u1, a, u2)), false)
-	turns = st.saved["chat:A"]
-	if len(turns) != 2 || turns[0].ID != 1 || !turns[0].Confirmed {
-		t.Fatalf("main request did not confirm turn 1: %+v", turns)
-	}
-	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply A" || !rev.Confirmed {
-		t.Fatalf("main request confirmed the wrong revision: %+v", rev)
-	}
-}
-
 // ---- recheck counterexamples, kept as regressions ----
-func TestAstra17FailedSaveRetryWithPluginIdentity(t *testing.T) {
+func TestFailedSaveRetryWithPluginIdentity(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	r := beforeRequest(r1)
@@ -238,7 +205,7 @@ func TestAstra17FailedSaveRetryWithPluginIdentity(t *testing.T) {
 		t.Fatalf("failed seq marked applied: saves=%d diag=%v", st.saves, p.Diagnostics())
 	}
 }
-func TestAstra17LaterNonSnapshotDoesNotSuppressUnseenOutput(t *testing.T) {
+func TestLaterNonSnapshotDoesNotSuppressUnseenOutput(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	p.Process([]observe.Record{{Event: json.RawMessage(`{"boot_id":"b","seq":2,"hook":"input"}`)}})
@@ -247,7 +214,7 @@ func TestAstra17LaterNonSnapshotDoesNotSuppressUnseenOutput(t *testing.T) {
 		t.Fatalf("first-delivery output suppressed as resend: %v", p.Diagnostics())
 	}
 }
-func TestAstra17FailedNextInputSaveKeepsCompletion(t *testing.T) {
+func TestFailedNextInputSaveKeepsCompletion(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	out := `{"chat_id":"A","rows":` + r1 + `}`
@@ -322,7 +289,7 @@ func a18current(st *memStore) string {
 	}
 	return r.Revisions[len(r.Revisions)-1].Data
 }
-func TestAstra18InflightReturnToAcknowledgedCandidate(t *testing.T) {
+func TestInflightReturnToAcknowledgedCandidate(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	p.Process([]observe.Record{a18rec(1, "load", "candidate A", true, "")})
@@ -333,7 +300,7 @@ func TestAstra18InflightReturnToAcknowledgedCandidate(t *testing.T) {
 		t.Fatal("current selected candidate lost; later hook is not guaranteed")
 	}
 }
-func TestAstra18ExactOutputReplayDoesNotAddRevisions(t *testing.T) {
+func TestExactOutputReplayDoesNotAddRevisions(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	r := a18rec(1, "output", "event body", true, "")
@@ -354,7 +321,7 @@ func TestAstra18ExactOutputReplayDoesNotAddRevisions(t *testing.T) {
 		t.Fatalf("same boot+seq response-loss retry changed the texts %s -> %s", n, got)
 	}
 }
-func TestAstra18RestartFingerprintMissingThenDeleteLosesRevision(t *testing.T) {
+func TestRestartFingerprintMissingThenDeleteLosesRevision(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	p.Process([]observe.Record{a18rec(1, "load", "A", true, "")})
@@ -378,7 +345,7 @@ func TestAstra18RestartFingerprintMissingThenDeleteLosesRevision(t *testing.T) {
 	}
 }
 
-func TestAstra18ExactRetryComparison(t *testing.T) {
+func TestExactRetryComparison(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
 	p := New(st)
 	r := observe.Record{Event: json.RawMessage(`{"boot_id":"b18","seq":1,"hook":"output","event_chat":{"chat_id":"A","rows":[{"i":0,"role":"user","chat_id":"u","data":{"text":"q"}},{"i":1,"role":"char","chat_id":"a","data":{"text":"event"}}]},"reread_chat":{"chat_id":"A","rows":[{"i":0,"role":"user","chat_id":"u","data":{"text":"q"}},{"i":1,"role":"char","chat_id":"a","data":{"text":"reread"}}]}}`)}
@@ -435,5 +402,38 @@ func TestBranchCopiesRecordedAtTheFirstObservation(t *testing.T) {
 	p.Process([]observe.Record{ev(3, `"hook":"beforeRequest","stored_chat":`+chatJSON("B", row(0, "user", "xb", "", "입력"), row(1, "char", "yb", "g1", "고친 응답"), mk, row(3, "user", "zb", "", "분기 첫 입력")))})
 	if b.Copies[1] != first {
 		t.Fatalf("copies recorded again: %+v", b.Copies)
+	}
+}
+
+func TestIssue9AuxiliarySwipeBackRequestsFullTextBeforeConfirmation(t *testing.T) {
+	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
+	p := New(st)
+	u1 := row(0, "user", "u1", "", "first")
+	a := row(1, "char", "a1", "g1", "reply A")
+	b := row(1, "char", "a1", "g2", "reply B")
+	u2 := row(2, "user", "u2", "", "next")
+	process := func(rec observe.Record, wantResend bool) {
+		t.Helper()
+		if resend, err := p.Process([]observe.Record{rec}); err != nil || resend != wantResend {
+			t.Fatalf("resend_text=%t, want %t, err=%v", resend, wantResend, err)
+		}
+	}
+	process(ev(1, `"hook":"load","stored_chat":`+chatJSON("A", u1, a)), false)
+	process(ev(2, `"hook":"output","event_chat":`+chatJSON("A", u1, b)), false)
+	process(ev(3, `"hook":"beforeRequest","type":"otherAx","stored_chat":`+chatJSON("A", u1, a)), true)
+	turns := st.saved["chat:A"]
+	if st.saves != 2 || st.loads != 1 || len(turns) != 1 || st.progress["chat:A"]["b"] != 8 {
+		t.Fatalf("auxiliary request changed lifecycle state: saves=%d loads=%d turns=%d progress=%v", st.saves, st.loads, len(turns), st.progress)
+	}
+	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply B" || rev.Confirmed || turns[0].Confirmed {
+		t.Fatalf("unexpected revision before the main request: %+v", rev)
+	}
+	process(ev(4, `"hook":"beforeRequest","type":"model","stored_chat":`+chatJSON("A", u1, a, u2)), false)
+	turns = st.saved["chat:A"]
+	if len(turns) != 2 || turns[0].ID != 1 || !turns[0].Confirmed {
+		t.Fatalf("main request did not confirm turn 1: %+v", turns)
+	}
+	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply A" || !rev.Confirmed {
+		t.Fatalf("main request confirmed the wrong revision: %+v", rev)
 	}
 }

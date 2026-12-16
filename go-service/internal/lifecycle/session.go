@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -136,13 +137,25 @@ type group struct {
 // are deleted); such keys are marked unverified.
 func rowKeys(rows []Row) []obsRow {
 	out := make([]obsRow, 0, len(rows))
-	seenFallback := map[string]int{}
+	type fallbackKey struct {
+		role string
+		time int64
+		hash uint32
+	}
+	seenFallback := make(map[fallbackKey]int, len(rows))
+	h := fnv.New32a()
+	buf := make([]byte, 0, 64)
 	for _, r := range rows {
-		h := fnv.New32a()
+		h.Reset()
 		_, _ = h.Write([]byte(r.Data))
-		base := fmt.Sprintf("f:%s:%d:%x", r.Role, r.Time, h.Sum32())
-		seenFallback[base]++
-		fb := fmt.Sprintf("%s#%d", base, seenFallback[base])
+		k := fallbackKey{r.Role, r.Time, h.Sum32()}
+		seenFallback[k]++
+		buf = append(buf[:0], "f:"...)
+		buf = append(buf, r.Role...)
+		buf = strconv.AppendInt(append(buf, ':'), r.Time, 10)
+		buf = strconv.AppendUint(append(buf, ':'), uint64(k.hash), 16)
+		buf = strconv.AppendInt(append(buf, '#'), int64(seenFallback[k]), 10)
+		fb := string(buf)
 		if r.ChatID != "" {
 			out = append(out, obsRow{Row: r, key: "c:" + r.ChatID, stable: true, fallback: fb})
 			continue

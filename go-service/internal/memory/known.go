@@ -236,7 +236,13 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 			out[w] = true
 		}
 		for _, e := range m.Effects {
+			target := byID[e.About]
+			rejected := target != nil && standingObligation(target.Memory) &&
+				rejectsStandingStatus(true, e.Status) && !hasEffectValueChange(e)
 			for _, w := range e.Was {
+				if rejected && w == e.About {
+					continue
+				}
 				t := byID[w]
 				switch {
 				case otherSlot(t, e.Slot):
@@ -283,9 +289,65 @@ func obligationMode(m Memory) bool {
 	return m.Kind == "fact" && (m.Mode == "의무" || m.Mode == "질문·위험" || m.Mode == "공동 목표")
 }
 
+func standingObligation(m Memory) bool {
+	return bool(m.Standing) && m.Kind == "fact" && m.Mode == "의무"
+}
+
+func rejectsStandingStatus(standing bool, status string) bool {
+	return standing && (status == "fulfilled" || status == "missed")
+}
+
+// StandingTargets identifies the standing obligations in a stored snapshot.
+func StandingTargets(k Known) map[string]bool {
+	standing := map[string]bool{}
+	for _, m := range k.Memories {
+		if standingObligation(m.Memory) {
+			standing[m.ID] = true
+		}
+	}
+	return standing
+}
+
+func hasEffectValueChange(e Effect) bool {
+	return e.Before != "" || e.Value != "" || e.Delta != ""
+}
+
+// FilterStandingEffect hides occurrence-only statuses and their folded placeholders while retaining any value change.
+func FilterStandingEffect(standing map[string]bool, e Effect) (Effect, bool) {
+	if standing[e.About] && e.Status == "" && !hasEffectValueChange(e) {
+		return e, false
+	}
+	if rejectsStandingStatus(standing[e.About], e.Status) {
+		e.Status = ""
+		return e, hasEffectValueChange(e)
+	}
+	return e, true
+}
+
+// VisibleStandingMemory projects a record for display without changing stored fields.
+// Callers that render numbered effects should filter by their original index.
+func VisibleStandingMemory(standing map[string]bool, m KnownMemory) KnownMemory {
+	if rejectsStandingStatus(standingObligation(m.Memory), m.Status) {
+		m.Status = ""
+	}
+	if len(standing) > 0 && len(m.Effects) > 0 {
+		effects := make([]Effect, 0, len(m.Effects))
+		for _, e := range m.Effects {
+			if e, keep := FilterStandingEffect(standing, e); keep {
+				effects = append(effects, e)
+			}
+		}
+		m.Effects = effects
+	}
+	return m
+}
+
 func openObligation(m Memory) bool {
 	if !obligationMode(m) {
 		return false
+	}
+	if rejectsStandingStatus(standingObligation(m), m.Status) {
+		return true
 	}
 	switch m.Status {
 	case "fulfilled", "missed", "cancelled", "impossible", "refused", "resolved":
@@ -308,16 +370,23 @@ type StatusEffect struct {
 // protection of the effect that set it (1.4: a closed promise was
 // delivered as active).
 func StatusEffects(k Known) map[string]StatusEffect {
-	mode := map[string]bool{}
-	for _, m := range k.Memories {
-		mode[m.ID] = obligationMode(m.Memory)
+	byID := make(map[string]*Memory, len(k.Memories))
+	for i := range k.Memories {
+		m := &k.Memories[i]
+		byID[m.ID] = &m.Memory
 	}
 	status := map[string]StatusEffect{}
-	byTurn := append([]KnownMemory(nil), k.Memories...)
+	var byTurn []*KnownMemory
+	for i := range k.Memories {
+		if len(k.Memories[i].Effects) != 0 {
+			byTurn = append(byTurn, &k.Memories[i])
+		}
+	}
 	sort.SliceStable(byTurn, func(i, j int) bool { return byTurn[i].Turn < byTurn[j].Turn })
 	for _, m := range byTurn {
 		for i, e := range m.Effects {
-			if e.Status != "" && mode[e.About] {
+			target := byID[e.About]
+			if e.Status != "" && target != nil && obligationMode(*target) && !rejectsStandingStatus(standingObligation(*target), e.Status) {
 				status[e.About] = StatusEffect{e.Status, m.ID + "." + strconv.Itoa(i+1)}
 			}
 		}
@@ -329,8 +398,10 @@ func StatusEffects(k Known) map[string]StatusEffect {
 // explicitly recalled old value still uses Select's separate recall path.
 // Returned records keep their stored text; effects decide eligibility only.
 func CurrentFacts(k Known) []KnownMemory {
-	sup := Superseded(k)
-	status := StatusEffects(k)
+	return currentFacts(k, Superseded(k), StatusEffects(k))
+}
+
+func currentFacts(k Known, sup map[string]bool, status map[string]StatusEffect) []KnownMemory {
 	var out []KnownMemory
 	for _, m := range k.Memories {
 		now := m.Memory
@@ -349,6 +420,24 @@ func CurrentFacts(k Known) []KnownMemory {
 	return out
 }
 
+// KnownProjection holds the current-state reading of a single immutable Known.
+type KnownProjection struct {
+	known         Known
+	Superseded    map[string]bool
+	PartlyChanged map[string][]string
+	CurrentFacts  []KnownMemory
+}
+
+func ProjectKnown(k Known, status map[string]StatusEffect) KnownProjection {
+	sup, partly := replaced(k)
+	return KnownProjection{k, sup, partly, currentFacts(k, sup, status)}
+}
+
+func (p KnownProjection) Select(text string, earlier []string) Selection {
+	sel, _ := selectProjected(p, text, earlier, nil, nil, true, false)
+	return sel
+}
+
 // Selection is the part of Known shown to the model for one turn.
 type Selection struct {
 	Names     []KnownName
@@ -364,6 +453,14 @@ type Selection struct {
 	Sections bool
 	Open     map[string]bool // shown obligations, shared goals and questions still open
 	Present  []string        // name ids of the people in the open scene's events, in stored order
+
+	Standing map[string]bool // standing obligation targets, including those outside the selection
+}
+
+// knownEffect hides occurrence-only statuses while retaining any value change
+// on the same line. The caller keeps the original effect number.
+func (sel Selection) knownEffect(e Effect) (Effect, bool) {
+	return FilterStandingEffect(sel.Standing, e)
 }
 
 // KnownSections turns the sections of a generation call's KNOWN on (1.3).
@@ -387,11 +484,12 @@ func Select(k Known, text string, earlier []string) Selection {
 // What a record is shown for, from what goes last when the reading range
 // is over its ceiling to what always stays.
 const (
-	shownKept   = iota // an open obligation, a record kept from someone (hide_from, unaware)
-	shownScene         // in the open scene
-	shownByName        // a current fact of a name in the turn
-	shownRecall        // recalled by the turn's words
-	shownLinked        // pointed to by a shown record or a meaning link
+	shownKept      = iota // an open obligation, a record kept from someone (hide_from, unaware)
+	shownScene            // in the open scene
+	shownRecall           // recalled by the turn's words
+	shownByName           // a current fact of a name in the turn
+	shownOldRecall        // a superseded record recalled by the turn's words
+	shownLinked           // pointed to by a shown record or a meaning link
 )
 
 // SelectWithin is what a generation call reads: Select under a ceiling on
@@ -401,7 +499,7 @@ const (
 // as an id; the event is still shown when it is in the open scene or
 // recalled; 11-01: the source events were 17% of what the model read).
 // Still over, whole records are left out, linked ones first, then recalled
-// ones, then facts of named people, then records of the open scene (a
+// earlier values, facts shown only by name, other recalls and open-scene records (a
 // scene that never closes would otherwise hold everything), the oldest
 // first in each; open obligations, records kept from someone (hide_from,
 // unaware: their protection), names and current values always stay. A
@@ -439,18 +537,19 @@ func SelectWithin(k Known, text string, earlier []string, max int) (Selection, i
 		shown[m.ID] = true
 	}
 	noShorter := func(m KnownMemory) bool {
-		var alone Selection
+		alone := Selection{Standing: full.Standing}
 		for i, e := range m.Effects {
+			e, keep := full.knownEffect(e)
 			ref := m.ID + "." + strconv.Itoa(i+1)
 			about := strings.SplitN(e.About, ".", 2)[0] // a name, or a shown record whose value it changes
-			if !sup[ref] && (e.Value != "" || e.Status != "") && shown[about] {
+			if keep && !sup[ref] && (e.Value != "" || e.Status != "") && shown[about] {
 				alone.Effects = append(alone.Effects, KnownEffect{Ref: ref, Turn: m.Turn, Effect: e})
 			}
 		}
 		if len(alone.Effects) == 0 {
 			return false
 		}
-		whole := Selection{Memories: []KnownMemory{m}}
+		whole := Selection{Memories: []KnownMemory{m}, Standing: full.Standing}
 		return len([]rune(RenderKnown(alone, sup))) >= len([]rune(RenderKnown(whole, sup)))
 	}
 	pin := map[string]bool{}
@@ -514,7 +613,12 @@ func SelectWithin(k Known, text string, earlier []string, max int) (Selection, i
 // what a shown record cites when cite (a generation call); it also gives
 // what each shown record is shown for.
 func selectKnown(k Known, text string, earlier []string, exclude, pin map[string]bool, followAt, cite bool) (Selection, map[string]int) {
-	var sel Selection
+	return selectProjected(ProjectKnown(k, StatusEffects(k)), text, earlier, exclude, pin, followAt, cite)
+}
+
+func selectProjected(p KnownProjection, text string, earlier []string, exclude, pin map[string]bool, followAt, cite bool) (Selection, map[string]int) {
+	k := p.known
+	sel := Selection{Standing: StandingTargets(k)}
 	why := map[string]int{}
 	ids := map[string]bool{}
 	named := nameInText(text)
@@ -538,7 +642,7 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 			ids[r.ID] = true
 		}
 	}
-	sup, partly := replaced(k)
+	sup, partly := p.Superseded, p.PartlyChanged
 	sceneID, sceneStart := openScene(k.Scenes)
 	// a record names its scene when the model wrote one; otherwise it belongs
 	// to the scene open when it was written
@@ -555,8 +659,9 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 	for _, n := range k.Names {
 		names = append(names, n.Name)
 	}
-	byID := map[string]KnownMemory{}
-	for _, m := range k.Memories {
+	byID := make(map[string]*KnownMemory, len(k.Memories))
+	for i := range k.Memories {
+		m := &k.Memories[i]
 		byID[m.ID] = m
 	}
 	// whose value an effect changes: an effect may name the record it
@@ -599,7 +704,7 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 		return about
 	}
 	involves := func(m Memory) bool {
-		if ids[m.About] || ids[m.Owner] {
+		if ids[m.About] || ids[m.Owner] || aboutIn(ids, m.About) {
 			return true
 		}
 		for _, s := range m.To {
@@ -622,7 +727,7 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 			}
 		}
 		for _, e := range m.Effects {
-			if ids[e.About] || ids[subject(e.About)] {
+			if ids[e.About] || ids[subject(e.About)] || aboutIn(ids, e.About) {
 				return true
 			}
 		}
@@ -634,13 +739,14 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 	// one
 	words := map[string][]string{}
 	var all []string
+	nameWord := memoizedNames(names)
 	for _, m := range k.Memories {
 		ws := m.BodyWords
 		if ws == nil {
 			ws = Words(m.Body)
 		}
 		for _, w := range ws {
-			if !isName(w, names) {
+			if !nameWord(w) {
 				words[m.ID] = append(words[m.ID], w)
 			}
 		}
@@ -706,8 +812,8 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 		}
 		return score >= 1
 	}
-	currentFacts := map[string]bool{}
-	for _, m := range CurrentFacts(k) {
+	currentFacts := make(map[string]bool, len(p.CurrentFacts))
+	for _, m := range p.CurrentFacts {
 		currentFacts[m.ID] = true
 	}
 	// an obligation still open, and a record someone must not be told of
@@ -741,13 +847,16 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 			picked[m.ID], why[m.ID] = true, shownKept
 		case show && inScene(m):
 			picked[m.ID], why[m.ID] = true, shownScene
-		case show:
-			picked[m.ID], why[m.ID] = true, shownByName
 		case recalls(m):
 			picked[m.ID], why[m.ID] = true, shownRecall
+			if !current {
+				why[m.ID] = shownOldRecall
+			}
 			if openNow(m) || guarded[m.ID] {
 				why[m.ID] = shownKept
 			}
+		case show:
+			picked[m.ID], why[m.ID] = true, shownByName
 		}
 	}
 	// records the shown ones point to (where a fact came from when followAt,
@@ -766,7 +875,7 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 			id := strings.SplitN(ref, ".", 2)[0]
 			if m, ok := byID[id]; ok && !picked[id] && !exclude[id] {
 				picked[id], why[id] = true, shownLinked
-				if openNow(m) || guarded[id] {
+				if openNow(*m) || guarded[id] {
 					why[id] = shownKept
 				}
 				changed = true
@@ -778,11 +887,17 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 				add(m.At)
 			}
 			add(m.About)
+			for _, a := range aboutParts(m.About) {
+				add(a)
+			}
 			if m.Basis != nil {
 				add(m.Basis.Ref)
 			}
 			for _, e := range m.Effects {
 				add(e.About)
+				for _, a := range aboutParts(e.About) {
+					add(a)
+				}
 			}
 		}
 		for _, l := range k.Links {
@@ -814,8 +929,9 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 		// an event not shown whole still gives the current values it set and
 		// the status it gave a shown obligation; its awareness comes with them
 		for i, e := range m.Effects {
+			e, keep := sel.knownEffect(e)
 			ref := m.ID + "." + strconv.Itoa(i+1)
-			if sup[ref] || !(((ids[e.About] || ids[subject(e.About)]) && e.Value != "") || (picked[e.About] && e.Status != "")) {
+			if !keep || sup[ref] || !(((ids[e.About] || ids[subject(e.About)]) && e.Value != "") || (picked[e.About] && e.Status != "")) {
 				continue
 			}
 			ke := KnownEffect{Ref: ref, Turn: m.Turn, Effect: e}
@@ -840,6 +956,9 @@ func selectKnown(k Known, text string, earlier []string, exclude, pin map[string
 	}
 	for _, e := range sel.Effects {
 		ids[e.About], ids[e.Subject] = true, true
+		for _, a := range aboutParts(e.About) {
+			ids[a] = true
+		}
 	}
 	// awareness on what is shown, with the names of who knows or must not
 	// be told; for a generation call also on a record a shown one cites only
@@ -1038,9 +1157,33 @@ func openScene(marks []KnownScene) (string, int) {
 	return id, start
 }
 
-// refsOf lists the ids a memory refers to (names and records).
+// aboutParts lists the subjects of a composite about; nil for a single one
+// (which callers already use whole).
+func aboutParts(about string) []string {
+	if !CompositeAbout(about) {
+		return nil
+	}
+	return SplitAbout(about)
+}
+
+// aboutIn reports whether a composite about names one of ids.
+func aboutIn(ids map[string]bool, about string) bool {
+	for _, a := range aboutParts(about) {
+		if ids[a] {
+			return true
+		}
+	}
+	return false
+}
+
+// refsOf lists the ids a memory refers to (names and records); a composite
+// about gives each subject it names.
 func refsOf(m Memory) []string {
-	out := []string{m.About, m.Owner, m.At}
+	out := []string{m.About}
+	if parts := aboutParts(m.About); parts != nil {
+		out = parts
+	}
+	out = append(out, m.Owner, m.At)
 	out = append(out, m.To...)
 	out = append(out, m.SeenBy...)
 	if m.Roles != nil {
@@ -1049,7 +1192,11 @@ func refsOf(m Memory) []string {
 		}
 	}
 	for _, e := range m.Effects {
-		out = append(out, e.About)
+		if parts := aboutParts(e.About); parts != nil {
+			out = append(out, parts...)
+		} else {
+			out = append(out, e.About)
+		}
 	}
 	if m.Basis != nil {
 		out = append(out, SourceParts(m.Basis.From)...)
@@ -1083,6 +1230,18 @@ func contentWords(body string, names []string) []string {
 		}
 	}
 	return out
+}
+
+func memoizedNames(names []string) func(string) bool {
+	seen := map[string]bool{}
+	return func(word string) bool {
+		match, ok := seen[word]
+		if !ok {
+			match = isName(word, names)
+			seen[word] = match
+		}
+		return match
+	}
 }
 
 func isName(s string, names []string) bool {

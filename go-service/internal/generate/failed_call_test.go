@@ -199,13 +199,30 @@ func TestHoldFromStore(t *testing.T) {
 	t.Run("broken part answer", func(t *testing.T) {
 		m := &fakeModel{}
 		db, w, s := start(t, "chat:HSpart", m)
-		failTurn1(t, db, s, ErrUnreadable.Error()+" (part 2 of 2)")
-		runFor(t, w)
-		if _, err := w.Backfill(s.Key, memory.Own(s), 0, false); err != nil {
+		turns := memory.Own(s)
+		if err := db.Grant(s.Key, []memory.Source{turns[0].Source, turns[1].Source, turns[2].Source}); err != nil {
 			t.Fatal(err)
 		}
-		if !waitFor(t, func() bool { return len(bodies(t, db, s)) == 2 }) {
+		failTurn1(t, db, s, ErrUnreadable.Error()+" (part 2 of 2)")
+		runFor(t, w)
+		// Notify runs the grants with the stored failure still in place.
+		w.Notify(s.Key, turns)
+		if !waitFor(t, func() bool {
+			made := bodies(t, db, s)
+			return len(made[2]) > 0 && len(made[3]) > 0
+		}) {
 			t.Fatalf("later turns after a broken answer: made %v, calls %d", bodies(t, db, s), m.calls())
+		}
+		time.Sleep(150 * time.Millisecond)
+		if made, calls := bodies(t, db, s), m.calls(); len(made[1]) != 0 || calls != 2 {
+			t.Fatalf("want only turns 2 and 3 made in two calls, got %v, calls %d", made, calls)
+		}
+		job, found, err := db.ActiveJob(turns[0].Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found || job.State != "failed" || job.Attempts != 1 {
+			t.Fatalf("turn 1: want the stored failure with one attempt, found %t, state %q, attempts %d", found, job.State, job.Attempts)
 		}
 	})
 	t.Run("named broken", func(t *testing.T) {

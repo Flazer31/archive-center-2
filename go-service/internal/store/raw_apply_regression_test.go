@@ -27,7 +27,7 @@ func (f *fail17) SaveSession(s *lifecycle.Session, e []lifecycle.Event, r []life
 	}
 	return f.DB.SaveSession(s, e, r)
 }
-func TestAstra17RawCommitThenFailedApply(t *testing.T) {
+func TestRawCommitThenFailedApply(t *testing.T) {
 	db := testDB(t)
 	st := &fail17{DB: db, fail: true}
 	p := pipeline.New(st)
@@ -52,7 +52,7 @@ func TestAstra17RawCommitThenFailedApply(t *testing.T) {
 		t.Fatalf("raw=%d state missing after retry+restart; diag=%v", len(raw), p.Diagnostics())
 	}
 }
-func TestAstra17RenameAfterRestart(t *testing.T) {
+func TestRenameAfterRestart(t *testing.T) {
 	db := testDB(t)
 	s := lifecycle.NewSession("chat:A")
 	s.Apply(lsnap(lifecycle.SourceLoad, lifecycle.Row{Role: "user", Time: 7, Data: "q"}, lifecycle.Row{Role: "char", Data: "r"}))
@@ -86,7 +86,7 @@ func (p *pause17) Process(r []observe.Record) (bool, error) {
 	return p.p.Process(r)
 }
 func (p *pause17) Diagnostics() map[string]any { return p.p.Diagnostics() }
-func TestAstra17RawOrderVersusProcessOrder(t *testing.T) {
+func TestRawOrderVersusProcessOrder(t *testing.T) {
 	db := testDB(t)
 	p := pipeline.New(db)
 	// Pause only the first dispatch after its raw transaction committed.

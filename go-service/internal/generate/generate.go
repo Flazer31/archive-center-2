@@ -187,6 +187,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		}
 		// body tracking (1.0 E09/E10): its rules only while it is on, after
 		// the instructions (an edited critic prompt keeps them)
+		bodyOn := false
 		if bt, ok := st.(interface {
 			BodyTracking() (body.Toggles, error)
 		}); ok {
@@ -195,6 +196,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				return r, err
 			}
 			if on.Any() {
+				bodyOn = true
 				instructions += "\n" + memory.BodyRules
 			}
 		}
@@ -202,13 +204,14 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		if Structure {
 			instructions += "\n" + memory.StructureRules
 		}
-		// a reminder of the REPLY's language after THIS TURN, only when the
-		// USER lines or the stored prose are in another script, and only
-		// under the default instructions (an edited prompt keeps its own
-		// language rule); the same for every part of a long reply
+		// An edited prompt keeps its own language rule. Every reply part
+		// gets the same reminders, including the body check while enabled.
 		reminder := ""
 		if !customPrompt {
 			reminder = memory.ReplyLanguageReminder(read, memory.KnownProse(known))
+		}
+		if bodyOn {
+			reminder = memory.JoinReminders(reminder, memory.BodyReminder)
 		}
 		// the ceiling is on the whole request: what the stored memory may
 		// take is what the instructions, the turn's text and its date
@@ -1322,7 +1325,7 @@ type remaker interface {
 
 // jobReader reads a source's active job without creating one (store.DB.
 // ActiveJob: SELECT only), so the cold start's choice and its preview write
-// nothing and avoid JobFor's INSERT IGNORE.
+// nothing (1.7 라 review BLOCK #2: JobFor's INSERT IGNORE).
 type jobReader interface {
 	ActiveJob(src memory.Source) (store.Job, bool, error)
 }
@@ -1549,7 +1552,7 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 			// a turn already granted whose job is being made, waits to
 			// retry or is held after a failed call is left out before the
 			// order and the limit: it is on its way and must not take the
-			// place of a turn never made. A confirmed
+			// place of a turn never made (1.6 review defect #6). A confirmed
 			// turn needs no grant to be made, so it is on its way once its
 			// job was called; a confirmed turn without memories whose job
 			// was never called (its reply edited after it was made: the
@@ -1657,10 +1660,12 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 			customPrompt = true
 		}
 	}
+	bodyOn := false
 	if bt, ok := w.st.(interface {
 		BodyTracking() (body.Toggles, error)
 	}); ok {
 		if on, err := bt.BodyTracking(); err == nil && on.Any() {
+			bodyOn = true
 			instructions += "\n" + memory.BodyRules
 		}
 	}
@@ -1676,6 +1681,9 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 		reminder := ""
 		if !customPrompt {
 			reminder = memory.ReplyLanguageReminder(read, knownProse)
+		}
+		if bodyOn {
+			reminder = memory.JoinReminders(reminder, memory.BodyReminder)
 		}
 		bare := memory.PromptWithReminder(read, "", instructions, memory.TurnText(read), reminder)
 		bareChars := len([]rune(bare))

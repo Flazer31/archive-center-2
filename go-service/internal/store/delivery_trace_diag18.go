@@ -87,6 +87,14 @@ func (d *DB) DeliveryTraceChanges(session string, limit int) (DeliveryChanges, e
 		limit = deliveryTracesKept
 	}
 	limit = min(max(limit, 1), deliveryTracesKept)
+	deliveries, err := d.deliveryChangeRows(session, limit)
+	if err != nil {
+		return DeliveryChanges{}, err
+	}
+	return compareDeliveryChanges(deliveries, limit), nil
+}
+
+func (d *DB) deliveryChangeRows(session string, limit int) ([]deliveryChangeRow, error) {
 	rows, err := d.sql.Query(`SELECT d.id, d.at,
 		CASE WHEN COALESCE(j.n, 1) = 1 THEN d.locator END,
 		CASE WHEN COALESCE(j.n, 1) = 1 THEN d.ids END,
@@ -108,7 +116,7 @@ func (d *DB) DeliveryTraceChanges(session string, limit int) (DeliveryChanges, e
 		)) AS j ON TRUE
 		ORDER BY d.id DESC, j.n`, session, limit)
 	if err != nil {
-		return DeliveryChanges{}, err
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -119,7 +127,7 @@ func (d *DB) DeliveryTraceChanges(session string, limit int) (DeliveryChanges, e
 		var locator, ids, prepRan, candidate, result sql.NullString
 		var prepRemoved, prepAdded sql.NullInt64
 		if err := rows.Scan(&id, &at, &locator, &ids, &prepRan, &prepRemoved, &prepAdded, &candidate, &result); err != nil {
-			return DeliveryChanges{}, err
+			return nil, err
 		}
 		if len(deliveries) == 0 || deliveries[len(deliveries)-1].DeliveryID != id {
 			row := deliveryChangeRow{
@@ -131,12 +139,12 @@ func (d *DB) DeliveryTraceChanges(session string, limit int) (DeliveryChanges, e
 			}
 			if locator.Valid {
 				if err := json.Unmarshal([]byte(locator.String), &row.Locator); err != nil {
-					return DeliveryChanges{}, err
+					return nil, err
 				}
 			}
 			if ids.Valid {
 				if err := json.Unmarshal([]byte(ids.String), &row.IDs); err != nil {
-					return DeliveryChanges{}, err
+					return nil, err
 				}
 			}
 			deliveries = append(deliveries, row)
@@ -146,10 +154,71 @@ func (d *DB) DeliveryTraceChanges(session string, limit int) (DeliveryChanges, e
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return DeliveryChanges{}, err
+		return nil, err
 	}
 	slices.Reverse(deliveries)
-	return compareDeliveryChanges(deliveries, limit), nil
+	return deliveries, nil
+}
+
+type DeliveryCandidateStats struct {
+	SeenCount             int            `json:"seen_count"`
+	SelectedCount         int            `json:"selected_count"`
+	LastResult            string         `json:"last_result"`
+	Reasons               map[string]int `json:"reasons"`
+	NeverSelectedInWindow bool           `json:"never_selected_in_window"`
+}
+
+type DeliveryCandidateWindow struct {
+	WindowLimit int                                `json:"window_limit"`
+	Deliveries  int                                `json:"deliveries"`
+	Candidates  map[string]*DeliveryCandidateStats `json:"candidates"`
+}
+
+// DeliveryTraceCandidateWindow reads only the compact projection of the
+// retained deliveries. Each attempt counts separately, even on one turn.
+func (d *DB) DeliveryTraceCandidateWindow(session string) (DeliveryCandidateWindow, error) {
+	rows, err := d.deliveryChangeRows(session, deliveryTracesKept)
+	if err != nil {
+		return DeliveryCandidateWindow{}, err
+	}
+	out := DeliveryCandidateWindow{deliveryTracesKept, len(rows), map[string]*DeliveryCandidateStats{}}
+	counts := map[string]int{}
+	for _, row := range rows {
+		selected := make(map[string]bool, len(row.IDs))
+		for _, id := range row.IDs {
+			if !selected[id] {
+				counts[id]++
+				selected[id] = true
+			}
+		}
+		for id, result := range row.results {
+			if id == "" {
+				continue
+			}
+			candidate := out.Candidates[id]
+			if candidate == nil {
+				candidate = &DeliveryCandidateStats{Reasons: map[string]int{}}
+				out.Candidates[id] = candidate
+			}
+			if selected[id] {
+				result = "taken"
+			} else if result == "taken" {
+				result = "not_chosen"
+			}
+			candidate.SeenCount++
+			candidate.LastResult = "unknown"
+			switch result {
+			case "over_ceiling", "contrast_removed", "parent_not_taken", "not_chosen", "taken":
+				candidate.Reasons[result]++
+				candidate.LastResult = result
+			}
+		}
+	}
+	for id, candidate := range out.Candidates {
+		candidate.SelectedCount = counts[id]
+		candidate.NeverSelectedInWindow = candidate.SelectedCount == 0
+	}
+	return out, nil
 }
 
 // compareDeliveryChanges takes chronological rows from one chat. The stable

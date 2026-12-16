@@ -418,7 +418,26 @@ func (d *DB) bodyPersonAs(chatKey, who string, canon map[string]string) (body.Pe
 // BodyOwner is the name a person's settings are kept under in a chat's
 // read scope: their own, or a name merged into or linked to them (as
 // BodyStates reads them), without reading or keeping a state.
+// The name is first read as the name kept (1.9 W1-Fix-B, review N-04): a
+// save under a merged-away name reaches the settings the screen and delivery
+// read, even when that name keeps a row of its own.
 func (d *DB) BodyOwner(chatKey string, scope []memory.ScopedTurn, who string) (string, error) {
+	jobs, err := d.scopeJobs(scope)
+	if err != nil {
+		return "", err
+	}
+	merged, err := d.bodyPeople(jobs)
+	if err != nil {
+		return "", err
+	}
+	who = canonicalBodyID(who, merged)
+	_, owner, err := d.bodyPersonAs(chatKey, who, merged)
+	return owner, err
+}
+
+// scopeJobs are the current jobs of a read scope's turns (a turn set off
+// left out, an attached past included), in story order.
+func (d *DB) scopeJobs(scope []memory.ScopedTurn) ([]int64, error) {
 	var jobs []int64
 	for _, t := range scope {
 		if t.Off {
@@ -426,16 +445,97 @@ func (d *DB) BodyOwner(chatKey string, scope []memory.ScopedTurn, who string) (s
 		}
 		js, _, err := d.turnJobs(t)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		jobs = append(jobs, js...)
 	}
+	return jobs, nil
+}
+
+// scopePersonIDs are the people (names of type person) the jobs record, each
+// read as the name kept (merged and linked names joined), in the order first
+// recorded, with the set of them (1.9 W1-Fix-B: the people a chat's read
+// scope holds now; a reroll, a turn set off or a past detached takes its
+// people away).
+func (d *DB) scopePersonIDs(jobs []int64, merged map[string]string) ([]string, map[string]bool, error) {
+	set := map[string]bool{}
+	var ids []string
+	if len(jobs) == 0 {
+		return ids, set, nil
+	}
+	in, args := inJobs(jobs)
+	err := d.each(`SELECT id FROM names WHERE job_id IN `+in+` AND LOWER(TRIM(type))='person' ORDER BY id`, args, func(r *sql.Rows) error {
+		var id int64
+		if err := r.Scan(&id); err != nil {
+			return err
+		}
+		who := "N" + strconv.FormatInt(id, 10)
+		if k, ok := merged[who]; ok {
+			who = k
+		}
+		if !set[who] {
+			set[who] = true
+			ids = append(ids, who)
+		}
+		return nil
+	})
+	return ids, set, err
+}
+
+func canonicalBodyID(id string, merged map[string]string) string {
+	id = strings.TrimSpace(id)
+	if k, ok := merged[id]; ok {
+		return k
+	}
+	return id
+}
+
+// BodyPersonInScope reports whether the current turns name who as a person
+// or in a body event, including a child named by a birth or naming event.
+func (d *DB) BodyPersonInScope(_ string, scope []memory.ScopedTurn, who string) (bool, error) {
+	jobs, err := d.scopeJobs(scope)
+	if err != nil {
+		return false, err
+	}
 	merged, err := d.bodyPeople(jobs)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	_, owner, err := d.bodyPersonAs(chatKey, who, merged)
-	return owner, err
+	who = canonicalBodyID(who, merged)
+	if who == "" {
+		return false, nil
+	}
+	people, err := d.bodyPeopleInScope(jobs, merged)
+	return people[who], err
+}
+
+// bodyPeopleInScope is the shared eligibility check for enabling and applying
+// manual tracking. Only turn jobs can establish eligibility.
+func (d *DB) bodyPeopleInScope(jobs []int64, merged map[string]string) (map[string]bool, error) {
+	_, people, err := d.scopePersonIDs(jobs, merged)
+	if err != nil || len(jobs) == 0 {
+		return people, err
+	}
+	in, args := inJobs(jobs)
+	err = d.each(`SELECT who, kind, detail FROM body_events WHERE job_id IN `+in, args, func(r *sql.Rows) error {
+		var who, kind, detail string
+		if err := r.Scan(&who, &kind, &detail); err != nil {
+			return err
+		}
+		if who = canonicalBodyID(who, merged); who != "" {
+			people[who] = true
+		}
+		if kind == "pregnancy_ended" || kind == "child_named" {
+			var e memory.BodyEvent
+			if json.Unmarshal([]byte(detail), &e) == nil {
+				if child := canonicalBodyID(e.Child, merged); child != "" {
+					people[child] = true
+				}
+			}
+		}
+		return nil
+	})
+	return people, err
 }
 
 // BodySettings is the settings a person of the chat is read with, merged
@@ -488,9 +588,94 @@ func (d *DB) SetBodyPerson(chatKey string, p body.Person) error {
 	return err
 }
 
+// manualTracking are the names a chat keeps settings with tracking on under
+// (the screen's choice, 1.9), sorted; a row with tracking empty, auto or off
+// adds no one.
+func (d *DB) manualTracking(chatKey string) ([]string, error) {
+	var out []string
+	err := d.each(`SELECT who, spec FROM body_settings WHERE session_key=? AND who<>'' ORDER BY who`, []any{chatKey}, func(r *sql.Rows) error {
+		var who, raw string
+		if err := r.Scan(&who, &raw); err != nil {
+			return err
+		}
+		var v bodyPerson
+		if json.Unmarshal([]byte(raw), &v) == nil && v.Traits != nil && v.Traits.Tracking == "on" {
+			out = append(out, who)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// BodyCandidate is a person of the chat the body screen can add to tracking.
+type BodyCandidate struct {
+	Who  string `json:"who"`
+	Name string `json:"name"`
+}
+
+// UntrackedBodyPeople are the people (names of type person) the current jobs
+// of a chat's read scope record, read as the name kept (merged and linked
+// names joined, as BodyStates reads them), except those listed (the people
+// the body screen shows), in the order first recorded (1.9: a person the
+// critic gave no body fact or profile can be added by hand). A person whose
+// latest profile states a child is not offered (1.9 W1-Fix-B, review N3 /
+// N-05): adding her would turn her tracking on in one click.
+func (d *DB) UntrackedBodyPeople(chatKey string, scope []memory.ScopedTurn, listed []string) ([]BodyCandidate, error) {
+	out := []BodyCandidate{}
+	jobs, err := d.scopeJobs(scope)
+	if err != nil {
+		return nil, err
+	}
+	if len(jobs) == 0 {
+		return out, nil
+	}
+	merged, err := d.bodyPeople(jobs)
+	if err != nil {
+		return nil, err
+	}
+	canon := func(id string) string {
+		if k, ok := merged[id]; ok {
+			return k
+		}
+		return id
+	}
+	seen := map[string]bool{}
+	for _, id := range listed {
+		seen[canon(id)] = true
+	}
+	rows, err := d.bodyProfiles(jobs)
+	if err != nil {
+		return nil, err
+	}
+	profile := personProfiles(rows, canon)
+	all, _, err := d.scopePersonIDs(jobs, merged)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, who := range all {
+		if !seen[who] && profile[who].stage != "child" {
+			ids = append(ids, who)
+		}
+	}
+	names, err := d.NamesByID(ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, who := range ids {
+		n := names[who]
+		if n == "" {
+			n = who
+		}
+		out = append(out, BodyCandidate{who, n})
+	}
+	return out, nil
+}
+
 // BodyStates reads the body of every person with a body event in a chat's
 // read scope (its turns' current jobs, an attached past included, and the
-// events the user recorded) on the story's latest known day. Each event's
+// events the user recorded), and of every person the screen turned tracking
+// on for (1.9: with no fact of her own too), on the story's latest known day. Each event's
 // day is on the stored days (body.EventDay: its turn's day, a calendar date
 // or days before or after it); a result frozen on a day read the old way
 // keeps that day. A model start chosen and pregnancy results
@@ -661,11 +846,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		return nil, err
 	}
 	canon := func(id string) string {
-		id = strings.TrimSpace(id)
-		if k, ok := merged[id]; ok {
-			return k
-		}
-		return id
+		return canonicalBodyID(id, merged)
 	}
 	// a pregnancy confirmed in a turn also takes the awareness the turns
 	// record on that turn's memories of the pregnancy (1.7 RP2: the critic
@@ -700,7 +881,13 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		}
 		rows = append(rows[:at], append([]row{u}, rows[at:]...)...)
 	}
-	if len(rows) == 0 {
+	// the people the user turned tracking on for (1.9): tracked with no fact
+	// or profile of their own
+	manual, err := d.manualTracking(chatKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 && len(manual) == 0 {
 		return nil, nil
 	}
 	seed, err := d.bodySeed(chatKey)
@@ -819,6 +1006,29 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		tracked[r.who] = true
 		byWho[r.who] = append(byWho[r.who], r.rec)
 	}
+	// a person added on the screen (tracking on, 1.9) is a candidate though
+	// the story records nothing of her body yet, while she is a person of the
+	// read scope now (1.9 W1-Fix-B, review B-04): a reroll, a turn set off or
+	// a past detached takes her away; her settings are kept, so the scope
+	// holding her again restores her. A child born in the scope counts too.
+	added := map[string]bool{}
+	var present map[string]bool
+	if len(manual) > 0 {
+		if present, err = d.bodyPeopleInScope(jobs, merged); err != nil {
+			return nil, err
+		}
+	}
+	for _, who := range manual {
+		who = canon(who)
+		if !present[who] {
+			continue
+		}
+		added[who] = true
+		if _, ok := byWho[who]; !ok {
+			order = append(order, who)
+			byWho[who] = nil
+		}
+	}
 	// two phases (1.8 ⑤): every candidate is first read on her observed
 	// facts only (no cycle, no pregnancy model, nothing drawn or kept); only
 	// then, with the children known, are the people tracked modeled and
@@ -831,7 +1041,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	}
 	var cands []assessed
 	for _, who := range order {
-		if !tracked[who] && profile[who].sex != "female" {
+		if !tracked[who] && profile[who].sex != "female" && !added[who] {
 			continue
 		}
 		// settings kept under a merged-away name serve the name kept when it
@@ -839,6 +1049,9 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		p, owner, err := d.bodyPersonAs(chatKey, who, merged)
 		if err != nil {
 			return nil, err
+		}
+		if !tracked[who] && profile[who].sex != "female" && p.Traits.Tracking != "on" {
+			continue // added only by a merged name's row her own settings turn off
 		}
 		facts := p
 		facts.Ref, facts.Intensity = body.Day{}, nil
@@ -1440,12 +1653,127 @@ func (d *DB) RecordBodyFact(chatKey, who, kind, day string) (int64, error) {
 	if !userKinds[kind] || !body.DayOf(day).Known() {
 		return 0, ErrBodyFact
 	}
+	if ok, err := d.bodyFactPersonVisible(chatKey, who); err != nil {
+		return 0, err
+	} else if !ok {
+		return 0, ErrBodyFact
+	}
 	b, _ := json.Marshal(memory.BodyEvent{Kind: kind, Who: who, Visibility: "private"})
 	res, err := d.sql.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail, day_text) VALUES (?,0,0,?,?,?,?)`, chatKey, kind, who, string(b), body.DayOf(day).Text())
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// bodyFactChats are the chats whose people a chat sees: itself, the chats its
+// attached past reads (session_past) and the chat it branched from or copies
+// (session_branch), followed through those chats too.
+func (d *DB) bodyFactChats(chatKey string) (map[string]bool, error) {
+	seen := map[string]bool{chatKey: true}
+	queue := []string{chatKey}
+	for len(queue) > 0 && len(seen) < 1000 {
+		key := queue[0]
+		queue = queue[1:]
+		next := []string{}
+		if err := d.each(`SELECT from_chat, COALESCE(source_chat,''), COALESCE(own_chat,'') FROM session_past WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
+			var a, b, c string
+			if err := rows.Scan(&a, &b, &c); err != nil {
+				return err
+			}
+			next = append(next, a, b, c)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := d.each(`SELECT parent_chat, COALESCE(copies_chat,'') FROM session_branch WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
+			var a, b string
+			if err := rows.Scan(&a, &b); err != nil {
+				return err
+			}
+			next = append(next, a, b)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		for _, k := range next {
+			if k != "" && !seen[k] {
+				seen[k] = true
+				queue = append(queue, k)
+			}
+		}
+	}
+	return seen, nil
+}
+
+// bodyFactPersonVisible reports whether a person a user records a fact for
+// belongs to the chat (D2-7): a name of the chat or of a chat it reads, one
+// merged with such a name, or a person the chat already keeps body records or
+// settings for. A stored name of an unrelated chat is refused; a who that
+// names no stored person is left as before.
+func (d *DB) bodyFactPersonVisible(chatKey, who string) (bool, error) {
+	who = strings.TrimSpace(who)
+	n, isName := detailID(who, 'N')
+	if !isName {
+		return true, nil
+	}
+	var owner string
+	err := d.sql.QueryRow(`SELECT session_key FROM names WHERE id=?`, n).Scan(&owner)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	chats, err := d.bodyFactChats(chatKey)
+	if err != nil {
+		return false, err
+	}
+	if chats[owner] {
+		return true, nil
+	}
+	var kept int
+	if err := d.sql.QueryRow(`SELECT (SELECT COUNT(*) FROM body_events WHERE session_key=? AND who=?)+(SELECT COUNT(*) FROM body_settings WHERE session_key=? AND who=?)`, chatKey, who, chatKey, who).Scan(&kept); err != nil {
+		return false, err
+	}
+	if kept > 0 {
+		return true, nil
+	}
+	// a name merged with one of the chat's (user_alias, either way)
+	canon, err := d.userAliases()
+	if err != nil {
+		return false, err
+	}
+	root := canonicalBodyID(who, canon)
+	group := []any{}
+	for id := range canon {
+		if canonicalBodyID(id, canon) == root && id != who {
+			if k, ok := detailID(id, 'N'); ok {
+				group = append(group, k)
+			}
+		}
+	}
+	if k, ok := detailID(root, 'N'); ok && root != who {
+		group = append(group, k)
+	}
+	for start := 0; start < len(group); start += 250 {
+		part := group[start:min(start+250, len(group))]
+		found := false
+		if err := d.each(`SELECT session_key FROM names WHERE id IN (`+placeholders(len(part))+`)`, part, func(rows *sql.Rows) error {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				return err
+			}
+			found = found || chats[s]
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // DeleteBodyFact removes a fact the user recorded in the chat; a fact read

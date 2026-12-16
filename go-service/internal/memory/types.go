@@ -133,6 +133,22 @@ func (d *ElapsedDays) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// StandingFlag marks an obligation that survives individual occurrences.
+type StandingFlag bool
+
+func (s *StandingFlag) UnmarshalJSON(b []byte) error {
+	var enabled bool
+	if json.Unmarshal(b, &enabled) != nil {
+		var word string
+		if json.Unmarshal(b, &word) == nil {
+			word = strings.ToLower(strings.TrimSpace(word))
+			enabled = word == "true" || word == "yes"
+		}
+	}
+	*s = StandingFlag(enabled)
+	return nil
+}
+
 // Awareness is who knows what, and what may be disclosed to whom. It can be
 // attached to any memory, name, identity relation or link. unaware is
 // knowledge (someone does not know); hide_from is a disclosure policy; they
@@ -232,13 +248,14 @@ type Memory struct {
 	SeenBy  Who      `json:"seen_by,omitempty"`
 
 	// fact
-	About  string `json:"about,omitempty"`
-	Slot   string `json:"slot,omitempty"`
-	Mode   string `json:"mode,omitempty"`
-	To     Who    `json:"to,omitempty"` // one or several (a shared goal's members)
-	Scope  string `json:"scope,omitempty"`
-	Terms  string `json:"terms,omitempty"`
-	Status string `json:"status,omitempty"`
+	About    string       `json:"about,omitempty"`
+	Slot     string       `json:"slot,omitempty"`
+	Mode     string       `json:"mode,omitempty"`
+	To       Who          `json:"to,omitempty"` // one or several (a shared goal's members)
+	Scope    string       `json:"scope,omitempty"`
+	Terms    string       `json:"terms,omitempty"`
+	Status   string       `json:"status,omitempty"`
+	Standing StandingFlag `json:"standing,omitempty"`
 
 	// view (About is shared with fact)
 	Owner     string  `json:"owner,omitempty"`
@@ -362,6 +379,70 @@ func MapSource(from string, f func(string) string) string {
 		}
 	}
 	return strings.Join(parts, ",")
+}
+
+// aboutSeparators join the several subjects one about may name ("N2,N3",
+// "N2+N3").
+const aboutSeparators = ",+"
+
+// CompositeAbout reports whether about names several subjects.
+func CompositeAbout(about string) bool {
+	return strings.ContainsAny(about, aboutSeparators)
+}
+
+// SplitAbout lists the subjects an about names: a composite about gives each
+// trimmed, non-empty part; a single one (or "") is returned as written.
+func SplitAbout(about string) []string {
+	if !CompositeAbout(about) {
+		if about == "" {
+			return nil
+		}
+		return []string{about}
+	}
+	var out []string
+	for _, p := range strings.FieldsFunc(about, func(r rune) bool { return strings.ContainsRune(aboutSeparators, r) }) {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// MapAboutParts applies f to each part of a composite about, giving the
+// part's position among the raw segments, and keeps the separators and the
+// space around each part as written. A single about is not split: f gets
+// it whole at position -1.
+func MapAboutParts(about string, f func(i int, part string) string) string {
+	if !CompositeAbout(about) {
+		if about == "" {
+			return about
+		}
+		return f(-1, about)
+	}
+	var b strings.Builder
+	start, i := 0, 0
+	emit := func(seg string) {
+		if t := strings.TrimSpace(seg); t != "" {
+			seg = strings.Replace(seg, t, f(i, t), 1)
+		}
+		b.WriteString(seg)
+		i++
+	}
+	for k, r := range about {
+		if strings.ContainsRune(aboutSeparators, r) {
+			emit(about[start:k])
+			b.WriteRune(r)
+			start = k + len(string(r))
+		}
+	}
+	emit(about[start:])
+	return b.String()
+}
+
+// MapAbout applies f to each subject an about names (MapSource for about):
+// a single about is f(about), a composite one keeps its separators.
+func MapAbout(about string, f func(string) string) string {
+	return MapAboutParts(about, func(_ int, p string) string { return f(p) })
 }
 
 type Affect struct {

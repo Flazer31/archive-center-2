@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.8.4
+//@display-name Archive Center 2 1.9.0
 //@api 3.0
-//@version 1.8.4
+//@version 1.9.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.8.4";
+  const PLUGIN_VERSION = "1.9.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -984,6 +984,10 @@
     empty_body: "본문을 비울 수는 없어요.",
     bad_importance: "중요도는 0~10이에요.",
     chat_required: "열린 채팅을 읽지 못했어요.",
+    body_tracking_off: "주기 추적 또는 자동 임신을 켜 주세요.",
+    critic_not_configured: "여성 인물을 찾으려면 평론가 연결을 설정해 주세요.",
+    body_scan_in_progress: "이 채팅에서 여성 인물을 찾는 중이에요. 끝난 뒤 다시 눌러 주세요.",
+    body_scan_failed: "여성 인물 자동 찾기에 실패했어요. 모델 설정이나 연결을 확인해 주세요.",
     pick_name: "남길 이름을 골라 주세요.",
     store_write_failed: "채팅 원문을 DB에 저장하지 못했어요.",
     apply_failed: "채팅 원문을 반영하지 못했어요.",
@@ -3032,6 +3036,56 @@
       list.replaceChildren();
       if (!v.people.length) list.append(el("div", { class: "ac2-item" }, el("div", { class: "ac2-help" },
         v.cycle_tracking_enabled || v.automatic_pregnancy_enabled ? "아직 신체 일이 기록된 인물이 없어요. 대화에 나오면 그 인물부터 추적해요." : "꺼져 있어요.")));
+      if (chatId && (v.cycle_tracking_enabled || v.automatic_pregnancy_enabled)) {
+        const scan = sbtn("대화에서 여성 인물 자동 찾기", async () => {
+          if (writing) return;
+          scan.disabled = true;
+          const notice = "대화 내역에서 여성 인물을 찾고 있어요...";
+          try {
+            const res = await oneWrite(async () => {
+              note.show(notice, true);
+              showWrite(notice, true);
+              try {
+                const response = await bridge("/body/scan", { method: "POST", body: JSON.stringify({ chat_id: chatId }), timeoutMs: 120000 });
+                if (response.ok && (!response.json || response.json.status !== "ok" || !Array.isArray(response.json.added) || !Number.isInteger(response.json.scanned))) {
+                  return { ...response, ok: false, code: response.code || (response.json && response.json.code) || "body_scan_failed" };
+                }
+                return response;
+              } catch (error) {
+                recordPluginError(error);
+                return { ok: false, code: "body_scan_failed" };
+              }
+            }, box, note.node);
+            if (!res.ok) return note.show(errText(res), false);
+            await refreshShown();
+            const { added, scanned, remaining } = res.json;
+            let message = added.length
+              ? "여성 인물 " + added.length + "명을 자동으로 추가했어요: " + added.join(", ")
+              : scanned > 0
+                ? "대화에서 새로 확인된 여성 인물이 없어요. 명시적 성별 표현이 없는 인물은 직접 추가해 주세요."
+                : "새로 확인할 미등록 인물이 없어요.";
+            if (remaining > 0) message += " (아직 확인하지 못한 인물 " + remaining + "명이 남아 있어요.)";
+            if (note.node.isConnected) note.show(message, true);
+            else if (!writing) showWrite(message, true);
+          } finally {
+            scan.disabled = false;
+          }
+        });
+        list.append(el("div", { class: "ac2-item ac2-acts" }, scan));
+      }
+      // a person of the chat Go lists as not tracked yet, added by tracking on (1.9)
+      if ((v.cycle_tracking_enabled || v.automatic_pregnancy_enabled) && Array.isArray(v.available_people) && v.available_people.length) {
+        const slot = el("div");
+        const pick = el("select", { "aria-label": "추가할 인물" }, ...v.available_people.map((c) => el("option", { value: c.who }, c.name)));
+        const add = () => write(slot, async () => {
+          const who = pick.value, key = chatId + "|" + who + "|traits.tracking", before = bodyDrafts.get(key);
+          const r = await bridge("/body/person", { method: "POST", body: JSON.stringify({ chat_id: chatId, who, spec: v.default_spec, traits: { tracking: "on" }, changed: ["tracking"] }) });
+          if (r.ok && bodyDrafts.get(key) === before) bodyDrafts.delete(key);
+          return r;
+        }, "추적에 추가했어요.");
+        list.append(el("div", { class: "ac2-item" }, el("div", { class: "ac2-help" }, "인물 직접 추가 · 신체 일이 기록되지 않은 인물을 추적에 넣어요(카드 상단의 '추적에서 제외'로 뺄 수 있어요)."),
+          el("div", { class: "ac2-acts" }, pick, sbtn("추적에 추가", add)), slot));
+      }
       for (const p of v.people) {
         const slot = el("div");
         const facts = el("div", { class: "ac2-field" }, ...p.facts.map((f) => {
@@ -3082,6 +3136,18 @@
           if (r.ok) keys.forEach((d, i) => { if (bodyDrafts.get(d) === before[i]) bodyDrafts.delete(d); });
           return r;
         }, "되돌렸어요.");
+        let headerAction = null;
+        if (!p.excluded) {
+          const exclude = () => write(slot, async () => {
+            const key = draftKey("traits.tracking"), before = bodyDrafts.get(key);
+            const r = await bridge("/body/person", { method: "POST", body: JSON.stringify({ chat_id: chatId, who: p.who, spec: p.spec, traits: { tracking: "off" }, changed: ["tracking"] }) });
+            if (r.ok && bodyDrafts.get(key) === before) bodyDrafts.delete(key);
+            return r;
+          }, "추적에서 제외했어요.");
+          headerAction = sbtn("추적에서 제외", exclude);
+        } else if (shown.tracking === "off") {
+          headerAction = sbtn("자동 추적으로 되돌리기", () => reset("tracking"));
+        }
         const resetBtn = (k, label) => src[k] === "manual" ? el("button", { type: "button", class: "ac2-sbtn", "aria-label": label + " 초기화", on: { click: () => reset(k) } }, "초기화") : null;
         const field = (k, label, control) => el("label", { class: "ac2-field" }, el("span", { class: "ac2-help" }, label + (src[k] ? " · " + bodySource(src[k]) : "")), control, resetBtn(k, label));
         const saveSpec = () => {
@@ -3114,10 +3180,16 @@
         const kind = el("select", { "aria-label": "기록할 일" }, ...["period_start", "pregnancy_confirmed", "pregnancy_ended", "recovery_started", "recovery_ended", "emergency_contraception"].map((k) => el("option", { value: k }, BODY_KIND[k])));
         const day = el("input", { type: "text", placeholder: "2026/01/02 또는 Day 12", "aria-label": "작중 날" });
         const record = () => write(slot, () => bridge("/body/record", { method: "POST", body: JSON.stringify({ chat_id: chatId, who: p.who, kind: kind.value, day: day.value.trim() }) }), "기록했어요.");
+        let emptyState = "계산할 수 있는 상태가 아직 없어요(작중 날짜를 모르거나 꺼져 있음).";
+        if (!p.state.lines.length && p.excluded) {
+          const hasFacts = Array.isArray(p.facts) && p.facts.length > 0;
+          const exclusion = shown.tracking === "off" ? "추적에서 제외되어 있어요." : "자동 추적 제외 대상이에요.";
+          emptyState = exclusion + (hasFacts ? " 주기·자동 임신 추적과 몸 변화 경향에서는 빠지며, 기록된 사실과 그 진행 정보는 프롬프트에 남을 수 있어요." : " 주기·자동 임신 추적과 프롬프트 주입에 들어가지 않아요.");
+        }
         list.append(el("div", { class: "ac2-item" },
-          el("div", { class: "ac2-title2" }, p.name),
+          el("div", { class: "ac2-top", style: "align-items:center" }, el("div", { class: "ac2-main ac2-title2" }, p.name), headerAction),
           p.also && p.also.length ? el("div", { class: "ac2-help" }, "같은 사람으로 읽은 이름: " + p.also.join(", ")) : null,
-          ...(p.state.lines.length ? p.state.lines.filter((l) => !l.startsWith("[")).map((l) => el("div", { class: "ac2-meta" }, l.replace(/^- body [^\[]*/, ""))) : [el("div", { class: "ac2-help" }, "계산할 수 있는 상태가 아직 없어요(작중 날짜를 모르거나 꺼져 있음).")]),
+          ...(p.state.lines.length ? p.state.lines.filter((l) => !l.startsWith("[")).map((l) => el("div", { class: "ac2-meta" }, l.replace(/^- body [^\[]*/, ""))) : [el("div", { class: "ac2-help" }, emptyState)]),
           el("details", { class: "ac2-ver" }, el("summary", {}, "기록된 일 " + p.facts.length + "개"), facts),
           el("details", { class: "ac2-ver" }, el("summary", {}, "사실 직접 기록"), el("div", { class: "ac2-acts" }, kind, day, sbtn("기록", record))),
           el("details", { class: "ac2-ver" }, el("summary", {}, "설정"), el("div", { class: "ac2-grid" }, ...BODY_SPEC.map(([k, label], i) => field(k, label, inputs[i]))),

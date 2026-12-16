@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
 // DeliveryLocator is an observation for browsing, never a lifecycle identity.
@@ -38,6 +39,8 @@ type DeliverySummary struct {
 	CharsMax        int              `json:"chars_max"`
 	SecretChars     int              `json:"secret_chars"`
 	SecretMax       int              `json:"secret_max"`
+	BlockChars      *int             `json:"block_chars,omitempty"`
+	BodyChars       int              `json:"body_chars,omitempty"`
 	IDs             []string         `json:"ids"`
 	SecretIDs       []string         `json:"secret_ids"`
 	Warning         string           `json:"warning,omitempty"`
@@ -66,6 +69,16 @@ type DeliveryTrace struct {
 	Summary DeliverySummary `json:"summary"`
 	Block   string          `json:"block"`
 	Trace   []TraceRow      `json:"trace"`
+}
+
+// BlockCharCount includes the persisted block's title, labels and newlines.
+// Older snapshots can be measured when their original block is available.
+func (t DeliveryTrace) BlockCharCount() *int {
+	if t.Summary.BlockChars != nil || t.Block == "" {
+		return t.Summary.BlockChars
+	}
+	n := utf8.RuneCountInString(t.Block)
+	return &n
 }
 
 // SaveDeliveryTrace keeps one delivery of a chat and drops the chat's older

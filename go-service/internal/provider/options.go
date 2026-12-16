@@ -164,6 +164,25 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 		return err
 	}
 	mergeBody(body, extra, true)
+	if transport == "claude" && c.MaxTokens != nil {
+		// A typed output override sets an int; extra JSON can replace it
+		// with its own ceiling. Use the thinking budget after the merge.
+		if output, ok := body["max_tokens"].(int); ok {
+			thinking, _ := body["thinking"].(map[string]any)
+			var budget int64
+			switch n := thinking["budget_tokens"].(type) {
+			case int:
+				budget = int64(n)
+			case json.Number:
+				if value, err := n.Int64(); err == nil {
+					budget = value
+				}
+			}
+			if budget > 0 && int64(output) <= budget {
+				body["max_tokens"] = int64(output) + budget
+			}
+		}
+	}
 	h, err := objectJSON(c.ExtraHeadersJSON, "bad_extra_headers_json")
 	if err != nil {
 		return err

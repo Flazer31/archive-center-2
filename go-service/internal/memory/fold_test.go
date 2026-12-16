@@ -104,9 +104,12 @@ func TestFoldStateReplacesEarlierState(t *testing.T) {
 	}
 }
 
-// 1.4: a state is written per aspect; a new aspect replaces the same aspect
-// and an earlier whole state, never another aspect (L-085: the clothes were
-// lost when the place changed).
+// 1.4: a state is written per aspect; a new aspect never replaces another
+// aspect (L-085: the clothes were lost when the place changed).
+// 1.9 migration: only a place state ("지금/위치") replaces an earlier whole
+// state on its own; a body state no longer does, and a whole state replaces
+// only an earlier whole state, never an aspect (a sleep update wiped an
+// injury and a carried key).
 func TestFoldStateReplacesSameAspect(t *testing.T) {
 	k := Known{Memories: []KnownMemory{
 		{ID: "M1", Turn: 1, Memory: Memory{Kind: "fact", Mode: "상태", Slot: "지금/위치", About: "N1", Body: "가람은 성문 앞에 있다."}},
@@ -122,14 +125,14 @@ func TestFoldStateReplacesSameAspect(t *testing.T) {
 	if got.Memories[1].Mode != "상태" {
 		t.Fatalf("an aspect slot without a mode was not read as a state: %q", got.Memories[1].Mode)
 	}
-	if w := got.Memories[1].Was; len(w) != 1 || w[0] != "M3" {
-		t.Fatalf("an aspect state names %v, want the earlier whole state", w)
+	if w := got.Memories[1].Was; len(w) != 0 {
+		t.Fatalf("a body state names %v on its own, want nothing (1.9)", w)
 	}
-	// a whole state still replaces every aspect
+	// 1.9: a whole state no longer replaces the aspects
 	out, _ = Parse(`{"memories":[{"id":"m1","kind":"fact","mode":"상태","slot":"지금","about":"N1","body":"가람은 잠들었다."}]}`)
 	got, _ = Fold(out, k)
-	if w := got.Memories[0].Was; len(w) != 2 {
-		t.Fatalf("a whole state names %v, want both aspects", w)
+	if w := got.Memories[0].Was; len(w) != 0 {
+		t.Fatalf("a whole state names %v, want no aspect (1.9)", w)
 	}
 }
 
@@ -179,7 +182,10 @@ func TestFoldSameTurnBodyStates(t *testing.T) {
 		for _, m := range folded.Memories {
 			k.Memories = append(k.Memories, KnownMemory{ID: m.ID, Turn: 5, Memory: m})
 		}
-		if sup := Superseded(k); !sup["M1"] || sup["m1"] != explicit || sup["m2"] {
+		// 1.9 migration: a new body state no longer replaces the earlier
+		// one on its own (M1 stays; the answer names it under "was" when it
+		// changed)
+		if sup := Superseded(k); sup["M1"] || sup["m1"] != explicit || sup["m2"] {
 			t.Fatalf("explicit=%t, superseded %v", explicit, sup)
 		}
 	}

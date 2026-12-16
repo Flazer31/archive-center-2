@@ -93,12 +93,7 @@ func (p *Pipeline) Process(records []observe.Record) (resendText bool, err error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, rec := range records {
-		var head struct {
-			BootID string `json:"boot_id"`
-			Seq    int64  `json:"seq"`
-		}
-		_ = json.Unmarshal(rec.Event, &head)
-		results, err := ingest.FromEvent(rec.Event, p.texts)
+		results, boot, seq, err := ingest.FromEventWithProgress(rec.Event, p.texts)
 		if err != nil {
 			// an undecodable event will not decode on a resend either
 			p.fail(err)
@@ -110,7 +105,7 @@ func (p *Pipeline) Process(records []observe.Record) (resendText bool, err error
 				continue
 			}
 			p.label(res)
-			if err := p.apply(res.Snapshot, head.BootID, progressMark(head.Seq, part)); err != nil {
+			if err := p.apply(res.Snapshot, boot, progressMark(seq, part)); err != nil {
 				p.fail(err)
 				return resendText, err
 			}

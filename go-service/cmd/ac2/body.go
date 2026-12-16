@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -61,7 +62,8 @@ type bodyFact struct {
 
 // bodyHandler is the body screen (1.0 E09/E10, AC1's 주기·임신 panel):
 //   - GET /body?chat_id= : the switches and every tracked person's state,
-//     settings and facts
+//     settings and facts; available_people are the chat's other people,
+//     added by a save of tracking on (1.9)
 //   - POST /body/settings {"cycle_tracking_enabled","automatic_pregnancy_enabled"}
 //   - POST /body/person {"chat_id","who","spec","intensity","traits",
 //     "changed","reset"} : a person's model settings, body-change intensity
@@ -160,7 +162,19 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				}
 				people = append(people, out)
 			}
-			reply(map[string]any{"cycle_tracking_enabled": on.Cycle, "automatic_pregnancy_enabled": on.Pregnancy, "wait_for_latest_reply": on.WaitLatest, "budget": body.Budget, "tendency_budget": body.TendencyBudget, "default_spec": body.DefaultSpec(), "people": people})
+			// the people of the chat not on the screen, to add by hand (1.9)
+			available := []store.BodyCandidate{}
+			if on.Any() {
+				var listed []string
+				for _, x := range people {
+					listed = append(listed, x.Who)
+				}
+				if available, err = db.UntrackedBodyPeople("chat:"+chat, scope, listed); err != nil {
+					storeFailed(w, 500, err)
+					return
+				}
+			}
+			reply(map[string]any{"cycle_tracking_enabled": on.Cycle, "automatic_pregnancy_enabled": on.Pregnancy, "wait_for_latest_reply": on.WaitLatest, "budget": body.Budget, "tendency_budget": body.TendencyBudget, "default_spec": body.DefaultSpec(), "people": people, "available_people": available})
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -183,7 +197,7 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			var req struct {
 				ChatID    string          `json:"chat_id"`
 				Who       string          `json:"who"`
-				Spec      body.Spec       `json:"spec"`
+				Spec      json.RawMessage `json:"spec"`      // omitted, or a whole valid spec (1.9 W1-Fix-B)
 				Intensity *body.Intensity `json:"intensity"` // omitted: the one kept
 				Traits    *body.Traits    `json:"traits"`    // omitted: the ones kept (1.8)
 				// Changed are the fields edited on the screen (1.8 ⑫): each is
@@ -202,7 +216,28 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			known := func(fs []string) bool {
 				return !slices.ContainsFunc(fs, func(f string) bool { return !slices.Contains(body.TraitFields, f) })
 			}
-			if !req.Spec.Valid() || (req.Intensity != nil && !req.Intensity.Valid()) || (req.Traits != nil && !req.Traits.Valid()) || !known(req.Changed) || !known(req.Reset) {
+			// an edit that changes no cycle setting reads none from spec (it
+			// starts from the ones kept): spec may be omitted then (1.9: the
+			// screen's tracking on for a person added by hand)
+			isSpec := func(f string) bool {
+				var s body.Spec
+				return body.CopySpecField(&s, s, f)
+			}
+			specRead := (req.Changed == nil && req.Reset == nil) || slices.ContainsFunc(req.Changed, isSpec)
+			// a spec given, even one the edit does not read, is a whole valid
+			// one: {}, null or a spec describing no cycle is refused (1.9
+			// W1-Fix-B, review B-06); omitted, the edit reads none from it
+			var spec body.Spec
+			if raw := bytes.TrimSpace(req.Spec); len(raw) == 0 {
+				if specRead {
+					settingsError(w, 400, "invalid_body_settings")
+					return
+				}
+			} else if bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &spec) != nil || !spec.Valid() {
+				settingsError(w, 400, "invalid_body_settings")
+				return
+			}
+			if (req.Intensity != nil && !req.Intensity.Valid()) || (req.Traits != nil && !req.Traits.Valid()) || !known(req.Changed) || !known(req.Reset) {
 				settingsError(w, 400, "invalid_body_settings")
 				return
 			}
@@ -215,6 +250,22 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			if err := pipe.WithSession(chatKey, func(s *lifecycle.Session) { scope = memory.ScopeOf(s) }); err != nil {
 				settingsError(w, 500, "store_failed")
 				return
+			}
+			// tracking on is kept only for a person of the chat's read scope
+			// now (a person name its turns record, or one its body events
+			// name), read as the name kept: an id of no one, of a place, a
+			// thing or a group, or of another chat is refused (1.9 W1-Fix-B,
+			// review B-05)
+			if req.Traits != nil && req.Traits.Tracking == "on" {
+				ok, err := db.BodyPersonInScope(chatKey, scope, req.Who)
+				if err != nil {
+					settingsError(w, 500, "store_failed")
+					return
+				}
+				if !ok {
+					settingsError(w, 400, "invalid_body_settings")
+					return
+				}
 			}
 			owner, err := db.BodyOwner(chatKey, scope, req.Who)
 			if err != nil {
@@ -231,7 +282,7 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				settingsError(w, 500, "store_failed")
 				return
 			}
-			person := body.Person{Who: owner, Spec: req.Spec, Ref: old.Ref, Intensity: old.Intensity, Traits: old.Traits}
+			person := body.Person{Who: owner, Spec: spec, Ref: old.Ref, Intensity: old.Intensity, Traits: old.Traits}
 			if req.Changed == nil && req.Reset == nil {
 				// a whole save: what is given replaces what is kept; traits
 				// omitted (or given empty) are the ones kept, "pinned":[] is
@@ -242,13 +293,13 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				if req.Traits != nil && store.TraitsGiven(*req.Traits) {
 					person.Traits = *req.Traits
 				}
-			} else if person.Spec = old.Spec; !editBody(&person, seed, req.Spec, req.Intensity, req.Traits, req.Changed, req.Reset) {
+			} else if person.Spec = old.Spec; !editBody(&person, seed, spec, req.Intensity, req.Traits, req.Changed, req.Reset) {
 				// an edit starts from the cycle settings kept, not the spec
-				// submitted, preserving another screen's saved edit.
+				// given (review S6 #2: another screen's edit is not overwritten)
 				settingsError(w, 400, "invalid_body_settings")
 				return
 			}
-			// A 1.7 edit is read as pinned only while no intensity
+			// review N5: a 1.7 edit is read as pinned only while no intensity
 			// field is; once one is pinned, the edits kept unchanged are
 			// pinned too, so they are not read as drawn or observed
 			if person.Intensity != nil && slices.ContainsFunc(person.Traits.Pinned, func(f string) bool { return slices.Contains(body.IntensityFields, f) }) {

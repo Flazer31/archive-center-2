@@ -2,10 +2,11 @@ package store
 
 import (
 	"os"
+	"strconv"
 	"testing"
 )
 
-func TestDefaultMemoryBudget18(t *testing.T) {
+func TestDefaultMemoryBudget19PreservesUserSetting(t *testing.T) {
 	db := testDB(t)
 	dsn := os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true"
 	t.Cleanup(func() { db.Close() })
@@ -28,117 +29,87 @@ func TestDefaultMemoryBudget18(t *testing.T) {
 			t.Fatalf("MemoryBudgets() = %d, %d, %v; want %d, %d, nil", memory, secret, err, wantMemory, wantSecret)
 		}
 	}
-	checkMark := func(t *testing.T) {
+	checkSetting := func(t *testing.T, name, want string) {
 		t.Helper()
-		var mark string
-		err := db.sql.QueryRow(`SELECT value FROM settings WHERE name=?`, defaultMemoryBudget18Mark).Scan(&mark)
-		if err != nil || mark != "1" {
-			t.Fatalf("migration marker = %q, %v; want 1", mark, err)
+		var got string
+		err := db.sql.QueryRow(`SELECT value FROM settings WHERE name=?`, name).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	reset := func(t *testing.T) {
+		t.Helper()
+		if err := db.ResetData(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setBudgets := func(t *testing.T, memory, secret int) {
+		t.Helper()
+		if err := db.SetMemoryBudgets(memory, secret); err != nil {
+			t.Fatal(err)
 		}
 	}
 
 	t.Run("fresh", func(t *testing.T) {
-		checkBudgets(t, 3000, 4000)
-		checkMark(t)
-		var count int
-		err := db.sql.QueryRow(`SELECT COUNT(*) FROM settings WHERE name IN ('memory_chars', 'secret_chars')`).Scan(&count)
-		if err != nil || count != 0 {
-			t.Fatalf("stored budget rows = %d, %v; want 0", count, err)
+		checkDefaults := func() {
+			t.Helper()
+			checkBudgets(t, 3000, 4000)
+			var count int
+			err := db.sql.QueryRow(`SELECT COUNT(*) FROM settings WHERE name IN ('memory_chars', 'secret_chars', 'memory_chars_default_18_migrated')`).Scan(&count)
+			if err != nil || count != 0 {
+				t.Fatalf("stored budget or migration rows = %d, %v; want 0", count, err)
+			}
 		}
+		checkDefaults()
+		reset(t)
+		reopen(t)
+		checkDefaults()
 	})
 
-	for _, legacy := range []struct {
-		name         string
-		memory, want int
-	}{
-		{"legacy_default", 2000, 3000},
-		{"legacy_custom", 1500, 3000},
-		{"legacy_zero_preserved", 0, 0},
-		{"legacy_at_default_preserved", 3000, 3000},
-		{"legacy_high_preserved", 4500, 4500},
-	} {
-		t.Run(legacy.name, func(t *testing.T) {
-			if _, err := db.sql.Exec(`DELETE FROM settings WHERE name=?`, defaultMemoryBudget18Mark); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.SetMemoryBudgets(legacy.memory, 3500); err != nil {
-				t.Fatal(err)
-			}
+	for _, budget := range []int{0, 1200, 2000, 3000, 5000} {
+		raw := strconv.Itoa(budget)
+		t.Run(raw, func(t *testing.T) {
+			setBudgets(t, budget, 3500)
 			for range 2 {
 				reopen(t)
-				checkBudgets(t, legacy.want, 3500)
-				checkMark(t)
+				checkBudgets(t, budget, 3500)
+				checkSetting(t, "memory_chars", raw)
 			}
+			reset(t)
+			checkBudgets(t, budget, 3500)
+			checkSetting(t, "memory_chars", raw)
+			reopen(t)
+			checkBudgets(t, budget, 3500)
+			checkSetting(t, "memory_chars", raw)
 		})
 	}
 
 	t.Run("legacy_raw_values", func(t *testing.T) {
-		for _, tc := range []struct{ raw, want string }{
-			{" 2999 ", "3000"},
-			{" 3000 ", " 3000 "},
-			{"-1", "-1"},
-			{" invalid ", " invalid "},
-		} {
-			if _, err := db.sql.Exec(`DELETE FROM settings WHERE name=?`, defaultMemoryBudget18Mark); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.sql.Exec(`UPDATE settings SET value=? WHERE name='memory_chars'`, tc.raw); err != nil {
+		for _, raw := range []string{" 2999 ", " 3000 ", "-1", " invalid "} {
+			if _, err := db.sql.Exec(`UPDATE settings SET value=? WHERE name='memory_chars'`, raw); err != nil {
 				t.Fatal(err)
 			}
 			reopen(t)
-			checkMark(t)
-			var got string
-			err := db.sql.QueryRow(`SELECT value FROM settings WHERE name='memory_chars'`).Scan(&got)
-			if err != nil || got != tc.want {
-				t.Fatalf("migrating %q: stored value = %q, %v; want %q", tc.raw, got, err, tc.want)
-			}
+			checkSetting(t, "memory_chars", raw)
+			reset(t)
+			checkSetting(t, "memory_chars", raw)
 		}
 	})
 
-	t.Run("legacy_unrelated_setting_preserved", func(t *testing.T) {
-		if _, err := db.sql.Exec(`DELETE FROM settings WHERE name=?`, defaultMemoryBudget18Mark); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.SetMemoryBudgets(2000, 3500); err != nil {
-			t.Fatal(err)
-		}
-		const placement = "before_latest_user"
-		if _, err := db.sql.Exec(`INSERT INTO settings (name, value) VALUES ('memory_placement', ?)`, placement); err != nil {
+	t.Run("leftover_migration_marker", func(t *testing.T) {
+		const marker = "memory_chars_default_18_migrated"
+		setBudgets(t, 2000, 3500)
+		if _, err := db.sql.Exec(`INSERT INTO settings (name, value) VALUES (?, '1')`, marker); err != nil {
 			t.Fatal(err)
 		}
 		reopen(t)
-		checkBudgets(t, 3000, 3500)
-		checkMark(t)
-		var got string
-		err := db.sql.QueryRow(`SELECT value FROM settings WHERE name='memory_placement'`).Scan(&got)
-		if err != nil || got != placement {
-			t.Fatalf("memory_placement = %q, %v; want %q", got, err, placement)
-		}
+		checkBudgets(t, 2000, 3500)
+		setBudgets(t, 1200, 4500)
+		reset(t)
+		checkBudgets(t, 1200, 4500)
+		reopen(t)
+		checkBudgets(t, 1200, 4500)
+		checkSetting(t, "memory_chars", "1200")
+		checkSetting(t, marker, "1")
 	})
-
-	for _, custom := range []struct {
-		name           string
-		memory, secret int
-	}{
-		{"restored_old_default", 2000, 3500},
-		{"custom_budget", 1800, 5000},
-		{"zero_budget", 0, 4000},
-	} {
-		t.Run(custom.name, func(t *testing.T) {
-			if err := db.SetMemoryBudgets(custom.memory, custom.secret); err != nil {
-				t.Fatal(err)
-			}
-			for range 2 {
-				reopen(t)
-				checkBudgets(t, custom.memory, custom.secret)
-				checkMark(t)
-			}
-			if err := db.ResetData(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			checkMark(t)
-			reopen(t)
-			checkBudgets(t, custom.memory, custom.secret)
-		})
-	}
 }

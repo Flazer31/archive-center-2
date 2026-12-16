@@ -256,6 +256,7 @@ func runBackend() int {
 			"/chats/move":                chatOpsHandler(pipe, db, worker, st),
 			"/chats/attach":              attachHandler(pipe, db, worker),
 			"/body":                      bodyHandler(pipe, db),
+			"/body/scan":                 bodyScanHandler(pipe, db, mods),
 			"/body/settings":             bodyHandler(pipe, db),
 			"/body/person":               bodyHandler(pipe, db),
 			"/body/record":               bodyHandler(pipe, db),

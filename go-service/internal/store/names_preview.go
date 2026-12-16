@@ -32,13 +32,22 @@ type NameMergePreview struct {
 // not indexed by MemoryRefs. JSON containment is applied only to typed slots,
 // never body, q, slot, terms or arbitrary text that happens to contain an ID.
 // A basis naming several sources keeps them joined ("N1,N2"): each one is
-// found too. The one id is bound once.
-const mergeMemoryRefs = `EXISTS (SELECT 1 FROM (SELECT ? AS r) q WHERE JSON_CONTAINS(JSON_EXTRACT(detail,
+// found too. So is each subject of a composite about ("N1,N2", "N1+N2"), the
+// memory's or an effect's: their JSON list text is flattened to one set. The
+// one id is bound once.
+var mergeMemoryRefs = `EXISTS (SELECT 1 FROM (SELECT ? AS r) q WHERE JSON_CONTAINS(JSON_EXTRACT(detail,
 	'$.ref','$.at','$.scene','$.about','$.owner','$.to','$.was','$.seen_by',
 	'$.roles.actor','$.roles.target','$.roles.object','$.roles.place','$.roles.speaker','$.roles.listener',
 	'$.effects[*].about','$.effects[*].was','$.basis.from','$.basis.ref',
 	'$.unaware','$.hide_from','$.allow_to','$.knows[*].who','$.knows[*].from','$.knows[*].ref'), JSON_QUOTE(q.r))=1
-	OR FIND_IN_SET(q.r, REPLACE(JSON_UNQUOTE(JSON_EXTRACT(detail,'$.basis.from')),' ',''))>0)`
+	OR FIND_IN_SET(q.r, REPLACE(JSON_UNQUOTE(JSON_EXTRACT(detail,'$.basis.from')),' ',''))>0
+	OR FIND_IN_SET(q.r, ` + compositeAboutSet(`JSON_EXTRACT(detail,'$.about','$.effects[*].about')`) + `)>0)`
+
+// compositeAboutSet flattens a JSON value holding abouts into one comma set
+// for FIND_IN_SET: ["N1,N2","N3+N4"] -> N1,N2,N3,N4.
+func compositeAboutSet(expr string) string {
+	return `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(` + expr + `,' ',''),'"',''),'[',''),']',''),'+',',')`
+}
 
 func previewValue(n int64) PreviewCount { return PreviewCount{Count: &n, Status: "available"} }
 
@@ -78,7 +87,7 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 		count("memories_"+kind, `SELECT COUNT(*) FROM memories WHERE kind=? AND `+mergeMemoryRefs, kind, merge)
 	}
 	count("memories", `SELECT COUNT(*) FROM memories WHERE `+mergeMemoryRefs, merge)
-	count("effects", `SELECT COUNT(*) FROM memories m JOIN JSON_TABLE(m.detail, '$.effects[*]' COLUMNS (value JSON PATH '$')) e WHERE JSON_CONTAINS(JSON_EXTRACT(e.value,'$.about','$.was'),JSON_QUOTE(?))=1`, merge)
+	count("effects", `SELECT COUNT(*) FROM memories m JOIN JSON_TABLE(m.detail, '$.effects[*]' COLUMNS (value JSON PATH '$')) e CROSS JOIN (SELECT ? AS r) q WHERE JSON_CONTAINS(JSON_EXTRACT(e.value,'$.about','$.was'),JSON_QUOTE(q.r))=1 OR FIND_IN_SET(q.r, `+compositeAboutSet(`JSON_EXTRACT(e.value,'$.about')`)+`)>0`, merge)
 	count("links", `SELECT COUNT(*) FROM links WHERE from_ref=? OR to_ref=?`, merge, merge)
 	count("awareness", `SELECT COUNT(*) FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?`, merge, merge, merge, merge)
 	count("relations", `SELECT COUNT(*) FROM name_relations WHERE name_ref=? OR same_as=?`, merge, merge)

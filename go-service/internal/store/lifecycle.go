@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"archivecenter2/goservice/internal/lifecycle"
@@ -36,33 +37,62 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 			}
 		}
 	}
+	var maxPacket int
+	if err := tx.QueryRow("SELECT @@session.max_allowed_packet").Scan(&maxPacket); err != nil {
+		return fmt.Errorf("session packet size: %w", err)
+	}
+	batchBytes := min(sessionBatchArgumentBytes, maxPacket/2)
+	turn := newSessionBatch(tx, batchBytes, "turn",
+		`INSERT INTO logical_turns (session_key, turn_id, greeting, confirmed, inactive, off, dates) VALUES `, "(?,?,?,?,?,?,?)",
+		` ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), inactive=VALUES(inactive), off=VALUES(off), dates=VALUES(dates)`)
 	for _, t := range s.Turns {
-		if err := exec(`INSERT INTO logical_turns (session_key, turn_id, greeting, confirmed, inactive, off, dates) VALUES (?,?,?,?,?,?,?)
-			ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), inactive=VALUES(inactive), off=VALUES(off), dates=VALUES(dates)`,
-			s.Key, t.ID, t.Greeting, t.Confirmed, t.Inactive, t.Off, datesJSON(t.Dates)); err != nil {
-			return fmt.Errorf("turn: %w", err)
+		if err := turn.add(s.Key, t.ID, t.Greeting, t.Confirmed, t.Inactive, t.Off, datesJSON(t.Dates)); err != nil {
+			return err
 		}
+	}
+	if err := turn.flush(); err != nil {
+		return err
+	}
+	member := newSessionBatch(tx, batchBytes, "member",
+		`INSERT INTO turn_members (session_key, member_key, turn_id, ord, data, state, cut) VALUES `, "(?,?,?,?,?,?,?)",
+		` ON DUPLICATE KEY UPDATE data=VALUES(data), state=VALUES(state), cut=VALUES(cut)`)
+	for _, t := range s.Turns {
 		for i, m := range t.Members {
-			if err := exec(`INSERT INTO turn_members (session_key, member_key, turn_id, ord, data, state, cut) VALUES (?,?,?,?,?,?,?)
-				ON DUPLICATE KEY UPDATE data=VALUES(data), state=VALUES(state), cut=VALUES(cut)`,
-				s.Key, m.Key, t.ID, i, m.Data, string(m.State), m.Cut); err != nil {
-				return fmt.Errorf("member: %w", err)
+			if err := member.add(s.Key, m.Key, t.ID, i, m.Data, string(m.State), m.Cut); err != nil {
+				return err
 			}
 		}
+	}
+	if err := member.flush(); err != nil {
+		return err
+	}
+	response := newSessionBatch(tx, batchBytes, "response",
+		`INSERT INTO response_rows (session_key, row_key, turn_id, ord, state, generation_id, awaiting_replacement, off, cut) VALUES `, "(?,?,?,?,?,?,?,?,?)",
+		` ON DUPLICATE KEY UPDATE ord=VALUES(ord), state=VALUES(state), generation_id=VALUES(generation_id), awaiting_replacement=VALUES(awaiting_replacement), off=VALUES(off), cut=VALUES(cut)`)
+	for _, t := range s.Turns {
 		for i, r := range t.Responses {
-			if err := exec(`INSERT INTO response_rows (session_key, row_key, turn_id, ord, state, generation_id, awaiting_replacement, off, cut) VALUES (?,?,?,?,?,?,?,?,?)
-				ON DUPLICATE KEY UPDATE ord=VALUES(ord), state=VALUES(state), generation_id=VALUES(generation_id), awaiting_replacement=VALUES(awaiting_replacement), off=VALUES(off), cut=VALUES(cut)`,
-				s.Key, r.Key, t.ID, i, string(r.State), r.Gen, r.AwaitingReplacement, r.Off, r.Cut); err != nil {
-				return fmt.Errorf("response: %w", err)
+			if err := response.add(s.Key, r.Key, t.ID, i, string(r.State), r.Gen, r.AwaitingReplacement, r.Off, r.Cut); err != nil {
+				return err
 			}
+		}
+	}
+	if err := response.flush(); err != nil {
+		return err
+	}
+	revision := newSessionBatch(tx, batchBytes, "revision",
+		`INSERT INTO revisions (session_key, row_key, seq, data, generation_id, source, confirmed) VALUES `, "(?,?,?,?,?,?,?)",
+		` ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), generation_id=VALUES(generation_id)`)
+	for _, t := range s.Turns {
+		for _, r := range t.Responses {
 			for _, rev := range r.Revisions {
-				if err := exec(`INSERT INTO revisions (session_key, row_key, seq, data, generation_id, source, confirmed) VALUES (?,?,?,?,?,?,?)
-					ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), generation_id=VALUES(generation_id)`,
-					s.Key, r.Key, rev.Seq, rev.Data, rev.GenerationID, string(rev.Source), rev.Confirmed); err != nil {
-					return fmt.Errorf("revision: %w", err)
+				if err := revision.add(s.Key, r.Key, rev.Seq, rev.Data, rev.GenerationID, string(rev.Source), rev.Confirmed); err != nil {
+					return err
 				}
 			}
 		}
+	}
+	if err := revision.flush(); err != nil {
+		return err
 	}
 	// what the session forgot (a failed save drops the session; the reload
 	// reads the last good state, so nothing is lost twice)
@@ -94,10 +124,15 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 		if err := exec(`DELETE FROM branch_copies WHERE session_key=?`, s.Key); err != nil {
 			return fmt.Errorf("copies: %w", err)
 		}
+		copies := newSessionBatch(tx, batchBytes, "copies",
+			`INSERT INTO branch_copies (session_key, turn_id, own_key, source) VALUES `, "(?,?,?,?)", "")
 		for id, c := range s.Copies {
-			if err := exec(`INSERT INTO branch_copies (session_key, turn_id, own_key, source) VALUES (?,?,?,?)`, s.Key, id, c.Own, c.Source); err != nil {
-				return fmt.Errorf("copies: %w", err)
+			if err := copies.add(s.Key, id, c.Own, c.Source); err != nil {
+				return err
 			}
+		}
+		if err := copies.flush(); err != nil {
+			return err
 		}
 	}
 	for b, q := range s.Progress {
@@ -329,6 +364,9 @@ func (d *DB) SetPast(key string, past []lifecycle.PastTurn) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := pastCycle(tx, key, past); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM session_past WHERE session_key=?`, key); err != nil {
 		return err
 	}
@@ -347,6 +385,70 @@ func (d *DB) SetPast(key string, past []lifecycle.PastTurn) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// ErrPastCycle is an attached past that would read the chat itself: a past
+// naming the chat (A -> A), or one naming a chat whose attached past already
+// reads it (B -> A -> B).
+var ErrPastCycle = errors.New("attached past cycle")
+
+// pastChats are the chats an attached past reads: each turn's chat, its
+// source's and its own source's.
+func pastChats(past []lifecycle.PastTurn) []string {
+	var out []string
+	for _, p := range past {
+		var src, own memory.Source
+		json.Unmarshal([]byte(p.Source), &src)
+		if p.Own != "" {
+			json.Unmarshal([]byte(p.Own), &own)
+		}
+		for _, c := range []string{p.From, src.Session, own.Session} {
+			if c != "" {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// pastCycle refuses a past that reaches key, directly or through the pasts
+// the chats it reads have attached (session_past, followed to the end).
+func pastCycle(q querier, key string, past []lifecycle.PastTurn) error {
+	seen := map[string]bool{}
+	queue := pastChats(past)
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		if c == key {
+			return ErrPastCycle
+		}
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		err := eachOn(q, `SELECT from_chat, COALESCE(source_chat,''), COALESCE(own_chat,'') FROM session_past WHERE session_key=?`, []any{c}, func(rows *sql.Rows) error {
+			var a, b, o string
+			if err := rows.Scan(&a, &b, &o); err != nil {
+				return err
+			}
+			for _, n := range []string{a, b, o} {
+				if n != "" && !seen[n] {
+					queue = append(queue, n)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckPastCycle reports ErrPastCycle when attaching past to key would read
+// key itself (a dry run checks it too).
+func (d *DB) CheckPastCycle(key string, past []lifecycle.PastTurn) error {
+	return pastCycle(d.sql, key, past)
 }
 
 func (d *DB) each(q string, args []any, fn func(*sql.Rows) error) error {

@@ -320,7 +320,7 @@ func TestNamesDedupApplyStoreErrorIsNotPlanChange(t *testing.T) {
 	}
 }
 
-// B5: a branch whose copies are recorded reads its parent's turns as
+// A branch whose copies are recorded reads its parent's turns as
 // inherited. The branch's own job for turn 2 reads inherited turn 1 but never
 // the inherited parent turn 3 (its own place is after turn 2): neither its
 // names nor its memory IDs.
@@ -369,7 +369,7 @@ func TestNamesDedupBranchInheritedFutureTurn(t *testing.T) {
 	}
 }
 
-// B4: a protected group and every case suggestion touching a protected name
+// A protected group and every case suggestion touching a protected name
 // serialize no name surface.
 func TestNamesDedupProtectedPrivacy(t *testing.T) {
 	db := testDB(t)

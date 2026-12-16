@@ -131,9 +131,6 @@ func migrate(migDSN string) error {
 	if err := finish16(migDB); err != nil {
 		return err
 	}
-	if err := migrateDefaultMemoryBudget18(migDB); err != nil {
-		return err
-	}
 	log.Printf("[시작] DB 스키마 1.6 완료 (%d ms)", time.Since(start).Milliseconds())
 	return nil
 }
@@ -273,24 +270,19 @@ func (s RawSink) Write(records []observe.Record) ([]observe.Record, error) {
 	defer stmt.Close()
 	var stored []observe.Record
 	for _, r := range records {
-		var head struct {
-			BootID *string `json:"boot_id"`
-			Seq    *int64  `json:"seq"`
-			Hook   string  `json:"hook"`
-		}
-		_ = json.Unmarshal(r.Event, &head)
+		boot, seq, hook, ids := ingest.RawEventFields(r.Event)
 		at, err := time.Parse(time.RFC3339Nano, r.ReceivedAt)
 		if err != nil {
 			return nil, fmt.Errorf("received_at: %w", err)
 		}
 		var chat, chat2 *string
-		if ids := ingest.ChatsOf(r.Event); len(ids) > 0 {
+		if len(ids) > 0 {
 			chat = &ids[0]
 			if len(ids) > 1 {
 				chat2 = &ids[1]
 			}
 		}
-		res, err := stmt.Exec(at, r.ReceiveSeq, r.PluginVersion, head.BootID, head.Seq, head.Hook, chat, chat2, string(r.Event))
+		res, err := stmt.Exec(at, r.ReceiveSeq, r.PluginVersion, boot, seq, hook, chat, chat2, string(r.Event))
 		if err != nil {
 			limit := s.DB.MaxAllowedPacket()
 			var my *mysql.MySQLError

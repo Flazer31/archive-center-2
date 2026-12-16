@@ -166,11 +166,19 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		if t := currentInput(scope); t != "" {
 			input = t
 		}
+		chars, secret, err := db.MemoryBudgets()
+		if err != nil {
+			log.Printf("memory delivery: chat %s failed at budgets: %s", req.ChatID, diagnostics.ErrorSummary(err.Error()))
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		toggles, trackingErr := db.BodyTracking()
 		// the same request sent again by the host (1.4 I081). When it came
 		// back with the very messages of the answer kept for this chat (its
 		// block or PDF parts, guide and improved input), at the same turn and
-		// input, that answer goes again, placed in this request as it is now
-		// and without its input improvement (the request holds it); any other
+		// input and with the same delivery settings, that answer goes again,
+		// placed in this request as it is now and without its input
+		// improvement (the request holds it); any other
 		// request is answered anew, as is one whose observation had something
 		// to tell (texts to resend, an observation not applied). This is no
 		// gate: not reusing only means choosing as before.
@@ -186,11 +194,14 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		}
 		holdsRewrite := len(heldRewrite) > 0
 		at := ""
-		if locator != nil {
-			at = fmt.Sprintf("%d\x00%s", locator.TurnID, locator.SourceKey)
+		if trackingErr == nil {
+			at = fmt.Sprintf("%d\x00%d\x00%t\x00%t\x00", chars, secret, toggles.Cycle, toggles.Pregnancy)
+			if locator != nil {
+				at += fmt.Sprintf("%d\x00%s", locator.TurnID, locator.SourceKey)
+			}
+			at += "\x00" + input
 		}
-		at += "\x00" + input
-		if handedBack && !resend && applyWarning == "" {
+		if at != "" && handedBack && !resend && applyWarning == "" {
 			history.mu.Lock()
 			a := entry.answer
 			history.mu.Unlock()
@@ -206,12 +217,6 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				w.Write(a.again(memory.ResolvePlacement(req.PlacementMessages, mode, marker), marker))
 				return
 			}
-		}
-		chars, secret, err := db.MemoryBudgets()
-		if err != nil {
-			log.Printf("memory delivery: chat %s failed at budgets: %s", req.ChatID, diagnostics.ErrorSummary(err.Error()))
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
 		}
 		dr := store.DeliveryRequest{Input: input, Payload: req.Payload, Chars: chars, Secret: secret}
 		warning := ""
@@ -322,7 +327,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// considered, so it can be checked after a restart (10-29); a failed
 		// write is logged and never fails the delivery
 		sum := store.DeliverySummary{Locator: locator, Input: input, Window: d.Window, WindowFrom: d.WindowFrom, Ranked: d.Ranked, RecentQueryUsed: &d.RecentQueryUsed, Candidates: d.Candidates,
-			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, EmptyReason: empty, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
+			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, BlockChars: &d.BlockChars, BodyChars: d.BodyChars, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, EmptyReason: empty, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
 		for _, id := range d.IDs {
 			if d.SecretIDs[id] {
 				sum.SecretIDs = append(sum.SecretIDs, id)
@@ -457,7 +462,7 @@ func titlePrint(text, title string) string {
 }
 
 // sentAnswer is a chat's last /memory/inject answer as sent, the turn and
-// input it was made for, and its messages' fingerprints (1.4 I081).
+// input and settings it was made for, and its messages' fingerprints (1.4 I081).
 type sentAnswer struct {
 	at     string
 	prints [][]string

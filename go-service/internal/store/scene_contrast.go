@@ -15,15 +15,19 @@ import (
 // Two streamed passes avoid retaining a dimension-sized vector per memory.
 // Missing vectors have no score and keep the baseline delivery decision.
 func (d *DB) sceneContrast(k memory.Known, req DeliveryRequest) (map[string]float64, error) {
-	q := unitContrastQuery(req.Query)
-	if len(q) == 0 || len(k.Memories) <= 1 {
-		return map[string]float64{}, nil
-	}
-	sum := make([]float64, len(q))
 	ids := make([]string, len(k.Memories))
 	for i, m := range k.Memories {
 		ids[i] = m.ID
 	}
+	return d.sceneContrastIDs(ids, req)
+}
+
+func (d *DB) sceneContrastIDs(ids []string, req DeliveryRequest) (map[string]float64, error) {
+	q := unitContrastQuery(req.Query)
+	if len(q) == 0 || len(ids) <= 1 {
+		return map[string]float64{}, nil
+	}
+	sum := make([]float64, len(q))
 	count := 0
 	if err := d.unitVectors(req.Model, len(q), ids, func(_ string, v []float64) {
 		count++
@@ -137,21 +141,57 @@ func (d *DB) leaveOneOutContrast(model string, q, sum []float64, count int, ids 
 // that have one. Both are computed from the stored values in the same order
 // as those two, so the numbers are theirs.
 func (d *DB) similaritiesWithSum(model string, query []float32, ids []string) (map[string]float64, []float64, int, error) {
-	dim := len(query)
-	sim, sum, count := map[string]float64{}, make([]float64, dim), 0
-	q := make([]float64, dim)
+	q, norm, err := similarityQuery(query)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	sim, _, sum, count, err := d.scoreVectors(model, ids, q, norm, nil, 0, true)
+	return sim, sum, count, err
+}
+
+func similarityQuery(query []float32) ([]float64, float64, error) {
+	q := make([]float64, len(query))
 	var qnorm float64
 	for i, v := range query {
 		q[i] = float64(v)
 		if math.IsNaN(q[i]) || math.IsInf(q[i], 0) {
-			return nil, nil, 0, fmt.Errorf("query vector is not finite")
+			return nil, 0, fmt.Errorf("query vector is not finite")
 		}
 		qnorm += q[i] * q[i]
 	}
-	if qnorm == 0 {
-		return sim, sum, 0, nil
+	return q, math.Sqrt(qnorm), nil
+}
+
+// deliverySimilarities shares the vector stream when both queries read the
+// same rows. Different dimensions retain their own table read.
+func (d *DB) deliverySimilarities(model string, query, recent []float32, ids []string) (primary, secondary map[string]float64, primaryErr, recentErr error) {
+	q, norm, err := similarityQuery(query)
+	if err != nil {
+		return nil, nil, err, nil
 	}
-	qnorm = math.Sqrt(qnorm)
+	if len(recent) != len(query) || norm == 0 {
+		primary, _, _, _, primaryErr = d.scoreVectors(model, ids, q, norm, nil, 0, false)
+		if primaryErr == nil && len(recent) != 0 {
+			secondary, recentErr = d.similarities(model, recent, ids)
+		}
+		return primary, secondary, primaryErr, recentErr
+	}
+	r, recentNorm, recentErr := similarityQuery(recent)
+	primary, secondary, _, _, primaryErr = d.scoreVectors(model, ids, q, norm, r, recentNorm, false)
+	return primary, secondary, primaryErr, recentErr
+}
+
+func (d *DB) scoreVectors(model string, ids []string, q []float64, qnorm float64, recentQuery []float64, recentNorm float64, withSum bool) (map[string]float64, map[string]float64, []float64, int, error) {
+	dim := len(q)
+	sim, recent := map[string]float64{}, map[string]float64{}
+	var sum []float64
+	count := 0
+	if withSum {
+		sum = make([]float64, dim)
+	}
+	if qnorm == 0 {
+		return sim, recent, sum, 0, nil
+	}
 	raw := make([]float64, dim)
 	for start := 0; start < len(ids); start += 500 {
 		part := ids[start:min(start+500, len(ids))]
@@ -165,34 +205,44 @@ func (d *DB) similaritiesWithSum(model string, query []float32, ids []string) (m
 		rows, err := d.sql.Query(stmt, args...)
 		if err != nil {
 			if strings.Contains(err.Error(), "doesn't exist") {
-				return sim, sum, count, nil
+				return sim, recent, sum, count, nil
 			}
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		for rows.Next() {
 			var id int64
 			var data sql.RawBytes
 			if err := rows.Scan(&id, &data); err != nil {
 				rows.Close()
-				return nil, nil, 0, err
+				return nil, nil, nil, 0, err
 			}
 			if len(data) != dim*4 {
 				continue
 			}
-			var dot, norm float64
+			var dot, norm, recentDot float64
 			for i := 0; i < dim; i++ {
 				raw[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(data[4*i:])))
 				dot += raw[i] * q[i]
 				norm += raw[i] * raw[i]
 			}
-			key := "M" + strconv.FormatInt(id, 10)
-			if s := dot / (math.Sqrt(norm) * qnorm); norm != 0 && !math.IsNaN(s) && !math.IsInf(s, 0) {
-				sim[key] = s
-			}
-			if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
-				continue
+			if recentNorm != 0 {
+				for i, v := range raw {
+					recentDot += v * recentQuery[i]
+				}
 			}
 			length := math.Sqrt(norm)
+			key := "M" + strconv.FormatInt(id, 10)
+			if s := dot / (length * qnorm); norm != 0 && !math.IsNaN(s) && !math.IsInf(s, 0) {
+				sim[key] = s
+			}
+			if recentNorm != 0 {
+				if s := recentDot / (length * recentNorm); norm != 0 && !math.IsNaN(s) && !math.IsInf(s, 0) {
+					recent[key] = s
+				}
+			}
+			if !withSum || norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+				continue
+			}
 			for i := range sum {
 				sum[i] += raw[i] / length
 			}
@@ -201,8 +251,8 @@ func (d *DB) similaritiesWithSum(model string, query []float32, ids []string) (m
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 	}
-	return sim, sum, count, nil
+	return sim, recent, sum, count, nil
 }

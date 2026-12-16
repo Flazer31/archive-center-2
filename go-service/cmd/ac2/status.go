@@ -39,6 +39,8 @@ type injection struct {
 	Chars           int       `json:"chars"`
 	CharsMax        int       `json:"chars_max"`
 	SecretChars     int       `json:"secret_chars"`
+	BlockChars      *int      `json:"block_chars,omitempty"`
+	BodyChars       int       `json:"body_chars,omitempty"`
 	SecretMax       int       `json:"secret_max"`
 	Ranked          string    `json:"ranked"`
 	RecentQueryUsed *bool     `json:"recent_query_used,omitempty"`
@@ -174,7 +176,7 @@ func (s *status) injected(chat string, d store.Delivery, warning string, charsMa
 
 // injectedWhy is injected with the reason no record went (emptyReason).
 func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, scope ...memory.ScopedTurn) *injection {
-	in := &injection{At: s.now(), Chat: chat, Items: len(d.IDs), Chars: d.Chars, CharsMax: charsMax, SecretChars: d.SecretChars, SecretMax: secretMax, Ranked: d.Ranked, Warning: warning, TotalMS: ms, Stages: stages,
+	in := &injection{At: s.now(), Chat: chat, Items: len(d.IDs), Chars: d.Chars, CharsMax: charsMax, SecretChars: d.SecretChars, SecretMax: secretMax, BlockChars: &d.BlockChars, BodyChars: d.BodyChars, Ranked: d.Ranked, Warning: warning, TotalMS: ms, Stages: stages,
 		WindowFrom: d.WindowFrom, EmptyReason: empty}
 	in.RecentQueryUsed = &d.RecentQueryUsed
 	if d.Preprocess != nil {

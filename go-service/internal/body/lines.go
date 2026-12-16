@@ -157,135 +157,237 @@ func constitutionLine(st State, who string) string {
 	return fmt.Sprintf("- body %s [story fact, private]: constitution: %s", who, strings.Join(parts, "; "))
 }
 
+// The kinds of a person's body line. The states now (a pregnancy, a
+// recovery, a cycle) come before the history (births, constitution) when
+// the budget is short (1.9).
+const (
+	linePregnancy = iota
+	lineRecovery
+	lineCycle
+	lineBirth
+	lineConstitution
+)
+
+type bodyLine struct {
+	text string
+	kind int
+}
+
 // Lines writes each person's body as delivered lines, in the order given,
 // up to Budget chars: a story fact keeps its visibility; a calculated cycle
 // and the pregnancy model are private and known to no one (AC1).
+//
+// When every line fits, all are written in the order given. When they do
+// not, no person's long history starves the next people (1.9): first every
+// person gets one line of their state now (a pregnancy, else a recovery,
+// else a cycle), then every person with none of them the latest birth or
+// the constitution, then the other states now one person at a time, then the history one
+// person at a time (births latest first, then the constitution). A line is
+// written whole or not at all; the kept lines stay in the order given.
 func Lines(states []State, name func(string) string) []string {
 	var out []string
 	used := len([]rune(Header)) + 1 // the section's header is inside the budget
-	add := func(line string) bool {
-		if used+len([]rune(line))+1 > Budget {
-			return false
-		}
-		out = append(out, line)
-		used += len([]rune(line)) + 1
-		return true
-	}
+	fits := func(line string) bool { return used+len([]rune(line))+1 <= Budget }
 	for _, st := range states {
 		if st.Pending {
-			if !add(PendingLine) {
+			if !fits(PendingLine) {
 				return out
 			}
+			out = append(out, PendingLine)
+			used += len([]rune(PendingLine)) + 1
 			break
 		}
 	}
-	for _, st := range states {
-		who := name(st.Who)
-		if p := st.Pregnancy; p != nil {
-			var line string
-			if p.Observed {
-				line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s", who, visibility(p.Visibility), p.Since.Text())
-				// the configured term is the model's, never an observed birth (AC1)
-				switch {
-				case p.Stage == "modeled_birth_completed":
-					line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s; modeled term reached %s (no birth observed, modeled, not known to anyone)", who, visibility(p.Visibility), p.Since.Text(), p.BirthDay.Text())
-				default:
-					if p.BirthDay.Known() {
-						line += fmt.Sprintf("; modeled term ends %s (modeled, not known to anyone)", p.BirthDay.Text())
-					}
-					// the time: a modeled start's week, tagged as the model's;
-					// else the weeks since the confirmation, a story fact
-					if w, ok := GestWeek(*p, st.Now); ok {
-						line += fmt.Sprintf("; gestational week %d, %s trimester (modeled, not known to anyone)", w, Trimester(w))
-					} else if !p.startModeled && p.Since.Same(st.Now) && st.Now.N >= p.Since.N {
-						if w := (st.Now.N - p.Since.N) / 7; w > 0 {
-							line += "; confirmed " + weeksAgo(w)
-						}
-					}
-				}
-			} else {
-				line = fmt.Sprintf("- body %s [modeled, private, not known to anyone]: %s since %s, modeled birth %s", who,
-					map[string]string{"modeled_implanted_pregnancy": "pregnancy", "modeled_birth_completed": "modeled term reached (no birth observed)"}[p.Stage],
-					p.Since.Text(), p.BirthDay.Text())
-				if w, ok := GestWeek(*p, st.Now); ok && p.Stage != "modeled_birth_completed" {
-					line += fmt.Sprintf(", gestational week %d, %s trimester", w, Trimester(w))
+	people := make([][]bodyLine, len(states))
+	taken := make([][]bool, len(states))
+	for i, st := range states {
+		people[i] = personLines(st, name)
+		taken[i] = make([]bool, len(people[i]))
+	}
+	// take keeps line j of person i if it is not kept yet and fits; a line
+	// that does not fit never fits later (used only grows)
+	take := func(i, j int) bool {
+		if taken[i][j] || !fits(people[i][j].text) {
+			return false
+		}
+		taken[i][j] = true
+		used += len([]rune(people[i][j].text)) + 1
+		return true
+	}
+	// of lists the indexes of person i's lines of the kinds, kind by kind
+	// and in the order given within a kind
+	of := func(i int, kinds ...int) []int {
+		var at []int
+		for _, k := range kinds {
+			for j, l := range people[i] {
+				if l.kind == k {
+					at = append(at, j)
 				}
 			}
+		}
+		return at
+	}
+	// one line of each person in turn, until none of them has a line that
+	// fits
+	byTurns := func(kinds ...int) {
+		queues := make([][]int, len(people))
+		for i := range people {
+			queues[i] = of(i, kinds...)
+		}
+		for more := true; more; {
+			more = false
+			for i := range queues {
+				for len(queues[i]) > 0 {
+					j := queues[i][0]
+					queues[i] = queues[i][1:]
+					if take(i, j) {
+						more = true
+						break
+					}
+				}
+			}
+		}
+	}
+	// every person's first line: the highest state now that fits, for every
+	// person before anyone's history; then, for a person with no state now,
+	// the latest birth or the constitution
+	first := func(i int, core []int) {
+		for _, j := range core {
+			if take(i, j) {
+				return
+			}
+		}
+	}
+	for i := range people {
+		first(i, of(i, linePregnancy, lineRecovery, lineCycle))
+	}
+	for i := range people {
+		if len(of(i, linePregnancy, lineRecovery, lineCycle)) > 0 {
+			continue
+		}
+		var core []int
+		if births := of(i, lineBirth); len(births) > 0 {
+			core = births[:1]
+		}
+		first(i, append(core, of(i, lineConstitution)...))
+	}
+	byTurns(linePregnancy, lineRecovery, lineCycle)
+	byTurns(lineBirth, lineConstitution)
+	for i := range people {
+		for j, l := range people[i] {
+			if taken[i][j] {
+				out = append(out, l.text)
+			}
+		}
+	}
+	return out
+}
+
+// personLines writes one person's body lines in the order they are
+// delivered: the pregnancy, the recovery, the births latest first, the
+// constitution, the cycle.
+func personLines(st State, name func(string) string) []bodyLine {
+	var out []bodyLine
+	add := func(line string, kind int) { out = append(out, bodyLine{line, kind}) }
+	who := name(st.Who)
+	if p := st.Pregnancy; p != nil {
+		var line string
+		if p.Observed {
+			line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s", who, visibility(p.Visibility), p.Since.Text())
+			// the configured term is the model's, never an observed birth (AC1)
 			switch {
-			case p.ModeledParent && p.Paternity == "modeled_link":
-				// a link the model gave a confirmed pregnancy stays the model's
-				// (AC1 basis modeled_exposure, private, not known)
-				line += "; modeled partner: " + names(p.Candidates, name) + " (modeled, not known to anyone, not a confirmed father)"
-			case p.ModeledParent:
-				line += "; modeled parent candidates: " + names(p.Candidates, name) + " (modeled, not known to anyone, not confirmed)"
-			case p.Paternity == "confirmed":
-				line += "; parent established: " + names(p.Candidates, name) + unawareOf(p.Unaware, name)
-			case p.Paternity == "modeled_link":
-				line += "; modeled partner: " + names(p.Candidates, name) + " (not a confirmed father)"
-			case p.Paternity == "candidates":
-				line += "; parent candidates: " + names(p.Candidates, name) + unawareOf(p.Unaware, name)
-			}
-			if p.Observed {
-				// who knows of the pregnancy itself, as delivery writes a boundary
-				if len(p.KnownBy) > 0 {
-					line += " | knows: " + names(p.KnownBy, name)
+			case p.Stage == "modeled_birth_completed":
+				line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s; modeled term reached %s (no birth observed, modeled, not known to anyone)", who, visibility(p.Visibility), p.Since.Text(), p.BirthDay.Text())
+			default:
+				if p.BirthDay.Known() {
+					line += fmt.Sprintf("; modeled term ends %s (modeled, not known to anyone)", p.BirthDay.Text())
 				}
-				if len(p.HiddenFrom) > 0 {
-					line += " | unaware, hide from: " + names(p.HiddenFrom, name)
+				// the time: a modeled start's week, tagged as the model's;
+				// else the weeks since the confirmation, a story fact
+				if w, ok := GestWeek(*p, st.Now); ok {
+					line += fmt.Sprintf("; gestational week %d, %s trimester (modeled, not known to anyone)", w, Trimester(w))
+				} else if !p.startModeled && p.Since.Same(st.Now) && st.Now.N >= p.Since.N {
+					if w := (st.Now.N - p.Since.N) / 7; w > 0 {
+						line += "; confirmed " + weeksAgo(w)
+					}
 				}
 			}
-			if !add(line) {
-				return out
+		} else {
+			line = fmt.Sprintf("- body %s [modeled, private, not known to anyone]: %s since %s, modeled birth %s", who,
+				map[string]string{"modeled_implanted_pregnancy": "pregnancy", "modeled_birth_completed": "modeled term reached (no birth observed)"}[p.Stage],
+				p.Since.Text(), p.BirthDay.Text())
+			if w, ok := GestWeek(*p, st.Now); ok && p.Stage != "modeled_birth_completed" {
+				line += fmt.Sprintf(", gestational week %d, %s trimester", w, Trimester(w))
 			}
 		}
-		if st.Recovery && !add(recoveryLine(st, who)) {
-			return out
+		switch {
+		case p.ModeledParent && p.Paternity == "modeled_link":
+			// a link the model gave a confirmed pregnancy stays the model's
+			// (AC1 basis modeled_exposure, private, not known)
+			line += "; modeled partner: " + names(p.Candidates, name) + " (modeled, not known to anyone, not a confirmed father)"
+		case p.ModeledParent:
+			line += "; modeled parent candidates: " + names(p.Candidates, name) + " (modeled, not known to anyone, not confirmed)"
+		case p.Paternity == "confirmed":
+			line += "; parent established: " + names(p.Candidates, name) + unawareOf(p.Unaware, name)
+		case p.Paternity == "modeled_link":
+			line += "; modeled partner: " + names(p.Candidates, name) + " (not a confirmed father)"
+		case p.Paternity == "candidates":
+			line += "; parent candidates: " + names(p.Candidates, name) + unawareOf(p.Unaware, name)
 		}
-		// the children she bore, the latest first (1.1: the mother and
-		// the father stay after a birth; a father the mother does not
-		// know is a secret)
-		for i := len(st.Births) - 1; i >= 0; i-- {
-			b := st.Births[i]
-			line := fmt.Sprintf("- body %s [story fact, %s]: gave birth %s", who, visibility(b.Visibility), b.Day.Text())
-			if b.Child != "" {
-				line += "; child " + name(b.Child)
+		if p.Observed {
+			// who knows of the pregnancy itself, as delivery writes a boundary
+			if len(p.KnownBy) > 0 {
+				line += " | knows: " + names(p.KnownBy, name)
 			}
-			line += "; mother " + who + "; father " + fatherOf(b, who, name)
-			if !add(line) {
-				return out
-			}
-		}
-		if line := constitutionLine(st, who); line != "" && !add(line) {
-			return out
-		}
-		if c := st.Cycle; c != nil && c.Status == "estimated" {
-			ref := "model start"
-			if st.RefKind == "observed_period_start" {
-				ref = "period started " + st.CycleRef.Text()
-			}
-			// the species is the critic's record, private like the calculation
-			kind := ""
-			if st.Species != "" {
-				kind = "species " + st.Species + "; "
-			}
-			line := fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
-				who, kind, st.Now.Text(), span(c.CycleDay), ref,
-				map[bool]string{true: "now", false: map[bool]string{true: "possible", false: "no"}[c.MenstruationPossible]}[c.Menstruation],
-				yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
-			if c.PeriodDays > 0 {
-				// one drawn cycle: its days, so the main model can place a
-				// scene a day or two on
-				line += fmt.Sprintf("; fertile window %s, ovulation %s", dayRange(st.Now.Axis, c.Fertile), Day{st.Now.Axis, c.Fertile.Max}.Text())
-				// its phase, as the tendencies read it (1.8 ②)
-				d := c.CycleDay.Min
-				start := st.Now.N - d + 1
-				phase, _ := phaseOf(c.PeriodDays, c.NextPeriod.Min-start, c.Ovulation.Min-start+1, d)
-				line += "; phase " + phase
-			}
-			if !add(line) {
-				return out
+			if len(p.HiddenFrom) > 0 {
+				line += " | unaware, hide from: " + names(p.HiddenFrom, name)
 			}
 		}
+		add(line, linePregnancy)
+	}
+	if st.Recovery {
+		add(recoveryLine(st, who), lineRecovery)
+	}
+	// the children she bore, the latest first (1.1: the mother and the
+	// father stay after a birth; a father the mother does not know is a
+	// secret)
+	for i := len(st.Births) - 1; i >= 0; i-- {
+		b := st.Births[i]
+		line := fmt.Sprintf("- body %s [story fact, %s]: gave birth %s", who, visibility(b.Visibility), b.Day.Text())
+		if b.Child != "" {
+			line += "; child " + name(b.Child)
+		}
+		line += "; mother " + who + "; father " + fatherOf(b, who, name)
+		add(line, lineBirth)
+	}
+	if line := constitutionLine(st, who); line != "" {
+		add(line, lineConstitution)
+	}
+	if c := st.Cycle; c != nil && c.Status == "estimated" {
+		ref := "model start"
+		if st.RefKind == "observed_period_start" {
+			ref = "period started " + st.CycleRef.Text()
+		}
+		// the species is the critic's record, private like the calculation
+		kind := ""
+		if st.Species != "" {
+			kind = "species " + st.Species + "; "
+		}
+		line := fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
+			who, kind, st.Now.Text(), span(c.CycleDay), ref,
+			map[bool]string{true: "now", false: map[bool]string{true: "possible", false: "no"}[c.MenstruationPossible]}[c.Menstruation],
+			yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
+		if c.PeriodDays > 0 {
+			// one drawn cycle: its days, so the main model can place a
+			// scene a day or two on
+			line += fmt.Sprintf("; fertile window %s, ovulation %s", dayRange(st.Now.Axis, c.Fertile), Day{st.Now.Axis, c.Fertile.Max}.Text())
+			// its phase, as the tendencies read it (1.8 ②)
+			d := c.CycleDay.Min
+			start := st.Now.N - d + 1
+			phase, _ := phaseOf(c.PeriodDays, c.NextPeriod.Min-start, c.Ovulation.Min-start+1, d)
+			line += "; phase " + phase
+		}
+		add(line, lineCycle)
 	}
 	return out
 }

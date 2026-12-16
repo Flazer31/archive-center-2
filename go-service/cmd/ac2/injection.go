@@ -43,7 +43,7 @@ func (s *status) injectionHandler() http.HandlerFunc {
 				}
 				if page != nil {
 					t := page.Summary
-					in = &injection{DeliveryID: page.ID, At: page.At, Chat: chat, Items: len(t.IDs), Chars: t.Chars, CharsMax: t.CharsMax, SecretChars: t.SecretChars, SecretMax: t.SecretMax,
+					in = &injection{DeliveryID: page.ID, At: page.At, Chat: chat, Items: len(t.IDs), Chars: t.Chars, CharsMax: t.CharsMax, SecretChars: t.SecretChars, SecretMax: t.SecretMax, BlockChars: page.BlockCharCount(), BodyChars: t.BodyChars,
 						Ranked: t.Ranked, RecentQueryUsed: t.RecentQueryUsed, Warning: t.Warning, WindowFrom: t.WindowFrom, EmptyReason: t.EmptyReason, TotalMS: t.TotalMS, Stages: t.Stages, Prefix: t.Prefix, Block: page.Block, Memories: t.Memories}
 					if in.Memories == nil {
 						in.Memories = []store.InjectedMemory{}
@@ -134,10 +134,20 @@ func (s *status) traceHandler() http.HandlerFunc {
 				settingsError(w, http.StatusNotFound, "delivery_not_found")
 				return
 			}
+			page.Summary.BlockChars = page.BlockCharCount()
 			json.NewEncoder(w).Encode(map[string]any{"chat": chat, "delivery": page})
 			return
 		}
 		view := r.URL.Query().Get("view")
+		if r.URL.Query().Get("summary") == "never_selected" {
+			window, err := s.db.DeliveryTraceCandidateWindow("chat:" + chat)
+			if err != nil {
+				storeFailed(w, http.StatusInternalServerError, err)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"chat": chat, "window_candidates": window})
+			return
+		}
 		if view == "changes" {
 			changes, err := s.db.DeliveryTraceChanges("chat:"+chat, limit)
 			if err != nil {
@@ -163,6 +173,9 @@ func (s *status) traceHandler() http.HandlerFunc {
 		if err != nil {
 			storeFailed(w, http.StatusInternalServerError, err)
 			return
+		}
+		for i := range traces {
+			traces[i].Summary.BlockChars = traces[i].BlockCharCount()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"chat": chat, "deliveries": traces})

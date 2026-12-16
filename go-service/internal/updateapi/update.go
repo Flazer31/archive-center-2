@@ -2,6 +2,8 @@ package updateapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +36,12 @@ type Config struct {
 	MaxDownloadBytes int64
 }
 
-type Server struct{ Cfg Config }
+type Server struct {
+	Cfg          Config
+	assetLock    chan struct{}
+	verified     map[string]updateCacheMetadata // Accessed only while holding assetLock.
+	writePending func(string, pendingPackageUpdate) error
+}
 
 func New(cfg Config) *Server {
 	return newServer(cfg, time.Minute)
@@ -54,8 +61,24 @@ func newServer(cfg Config, idleTimeout time.Duration) *Server {
 	if strings.TrimSpace(cfg.APIBase) == "" {
 		cfg.APIBase = "https://api.github.com"
 	}
-	return &Server{Cfg: cfg}
+	return &Server{Cfg: cfg, assetLock: make(chan struct{}, 1), writePending: writePendingPackageUpdate}
 }
+
+// Serialize the check and staging transactions so they can share a single download.
+func (s *Server) lockUpdateAssets(ctx context.Context) error {
+	select {
+	case s.assetLock <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.unlockUpdateAssets()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) unlockUpdateAssets() { <-s.assetLock }
 
 // RoundTrip also runs for each redirect, including redirects followed while
 // checking release metadata. Keep the client's redirect limits and hooks.
@@ -146,12 +169,14 @@ type githubAssetRecord struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
 	ContentType        string `json:"content_type"`
+	Digest             string `json:"digest"`
 }
 
 type updateAssetInfo struct {
 	Name        string `json:"name"`
 	Size        int64  `json:"size"`
 	DownloadURL string `json:"download_url,omitempty"`
+	Digest      string `json:"-"`
 }
 
 type updateCheckResult struct {
@@ -291,6 +316,23 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "update_check_failed", err.Error())
 		return
 	}
+	if result.UpdateAvailable {
+		if err := s.preflightUpdateAsset(r.Context(), current, result.LatestVersion, *result.SelectedAsset); err != nil {
+			result.UpdateAvailable = false
+			result.CompatibilityStatus = updateCompatibilityStatus(err)
+			result.CompatibilityReason = err.Error()
+		} else {
+			result.CompatibilityStatus = "compatible"
+			result.CompatibilityReason = "candidate package passed direct-update preflight"
+		}
+	} else if result.CompatibilityStatus == "not_newer" {
+		if err := s.lockUpdateAssets(r.Context()); err == nil {
+			if root, err := s.updateStagingRoot(); err == nil {
+				_ = s.pruneUpdateCache(root)
+			}
+			s.unlockUpdateAssets()
+		}
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -342,7 +384,7 @@ func (s *Server) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	staged, err := s.downloadAndStageUpdateAsset(r.Context(), current, result.LatestVersion, *asset)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "update_download_failed", err.Error())
+		writeUpdateDownloadError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, staged)
@@ -402,7 +444,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	staged, err := s.downloadAndStageUpdateAsset(r.Context(), current, result.LatestVersion, *asset)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "update_download_failed", err.Error())
+		writeUpdateDownloadError(w, err)
 		return
 	}
 	staged["status"] = "accepted"
@@ -486,14 +528,8 @@ func (s *Server) resolveLatestUpdate(ctx context.Context, currentVersion, platfo
 		result.CompatibilityReason = err.Error()
 		return result, nil
 	}
-	if err := s.preflightUpdateAsset(ctx, filepath.Dir(root), strings.TrimSpace(currentVersion), latest, *selected); err != nil {
-		result.CompatibilityStatus = updateCompatibilityStatus(err)
-		result.CompatibilityReason = err.Error()
-		return result, nil
-	}
+	// The handlers verify the archive before advertising compatibility or writing pending state.
 	result.UpdateAvailable = true
-	result.CompatibilityStatus = "compatible"
-	result.CompatibilityReason = "candidate package passed direct-update preflight"
 	return result, nil
 }
 
@@ -521,6 +557,17 @@ func updateCompatibilityStatus(err error) string {
 		return "preflight_" + strings.TrimSpace(updateErr.Code)
 	}
 	return "preflight_failed"
+}
+
+var errUpdateCacheFallback = errors.New("cached update fallback failed")
+
+func writeUpdateDownloadError(w http.ResponseWriter, err error) {
+	var updateErr *packageupdate.UpdateError
+	if !errors.Is(err, errUpdateCacheFallback) && errors.As(err, &updateErr) {
+		writeError(w, http.StatusConflict, updateCompatibilityStatus(err), err.Error())
+		return
+	}
+	writeError(w, http.StatusBadGateway, "update_download_failed", err.Error())
 }
 
 func (r *updateCheckResult) assetsForInternalUse() []updateAssetInfo {
@@ -579,6 +626,7 @@ func selectUpdateAsset(platform string, assets []githubAssetRecord) *updateAsset
 				Name:        asset.Name,
 				Size:        asset.Size,
 				DownloadURL: asset.BrowserDownloadURL,
+				Digest:      asset.Digest,
 			}
 		}
 	}
@@ -598,36 +646,24 @@ func comparableAssetName(name string) string {
 }
 
 func (s *Server) downloadAndStageUpdateAsset(ctx context.Context, currentVersion, latestVersion string, asset updateAssetInfo) (map[string]any, error) {
-	root, err := s.updateStagingRoot()
+	if err := s.lockUpdateAssets(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockUpdateAssets()
+	root, err := s.prepareStagingRoot()
 	if err != nil {
 		return nil, err
 	}
-	versionDir := sanitizePathSegment(latestVersion)
-	if versionDir == "" {
-		versionDir = "latest"
-	}
-	targetDir := filepath.Join(root, versionDir)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return nil, err
-	}
-	fileName := sanitizeAssetFileName(asset.Name)
-	if fileName == "" {
-		return nil, fmt.Errorf("invalid update asset filename")
-	}
-	target := filepath.Join(targetDir, fileName)
-	if !pathInside(target, root) {
-		return nil, fmt.Errorf("refusing to stage update outside staging directory")
-	}
-	n, err := s.downloadUpdateAsset(ctx, asset, target)
+	target, err := updateAssetPath(root, latestVersion, asset)
 	if err != nil {
 		return nil, err
 	}
-	// Verify the actual staged response too: the second download can differ.
-	if err := packageupdate.PreflightCandidate(filepath.Dir(root), packageupdate.Candidate{
-		CurrentVersion: currentVersion, TargetVersion: latestVersion,
-		AssetPath: target, RequiredFiles: RequiredPackageFiles(runtime.GOOS),
-	}); err != nil {
-		_ = os.Remove(target)
+	targetDir := filepath.Dir(target)
+	if err := ensureUpdateDirectory(targetDir); err != nil {
+		return nil, err
+	}
+	n, backup, err := s.stageUpdateAsset(ctx, root, currentVersion, latestVersion, asset, target)
+	if err != nil {
 		return nil, err
 	}
 	applySupported := updateApplyHelperAvailable(root)
@@ -641,10 +677,15 @@ func (s *Server) downloadAndStageUpdateAsset(ctx context.Context, currentVersion
 			RequiredFiles:   RequiredPackageFiles(runtime.GOOS),
 		}
 		pendingPath = filepath.Join(root, "pending-update.json")
-		if err := writePendingPackageUpdate(pendingPath, pending); err != nil {
-			return nil, err
+		if err := s.writePending(pendingPath, pending); err != nil {
+			return nil, errors.Join(err, restoreStagedUpdate(target, backup))
 		}
 	}
+	if backup != "" {
+		_ = os.Remove(backup)
+	}
+	// Staging has its own verified copy. Cache cleanup is best-effort.
+	_ = s.pruneUpdateCache(root)
 	return map[string]any{
 		"status":            "ok",
 		"policy_version":    "update-download.v1",
@@ -660,79 +701,403 @@ func (s *Server) downloadAndStageUpdateAsset(ctx context.Context, currentVersion
 	}, nil
 }
 
-func (s *Server) preflightUpdateAsset(ctx context.Context, packageRoot, currentVersion, targetVersion string, asset updateAssetInfo) error {
-	tempRoot, err := os.MkdirTemp("", "ac2-update-check-")
+type updateCacheMetadata struct {
+	Version     string `json:"version"`
+	AssetName   string `json:"asset_name"`
+	DownloadURL string `json:"download_url"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+}
+
+const updateCacheSidecar = "asset.json"
+
+func (m updateCacheMetadata) matches(version string, asset updateAssetInfo) bool {
+	return m.Version == version && m.AssetName == asset.Name && m.DownloadURL == asset.DownloadURL && m.Size == asset.Size
+}
+
+func (a updateAssetInfo) releaseSHA256() string {
+	digest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(a.Digest)), "sha256:")
+	if !ok || len(digest) != 2*sha256.Size {
+		return ""
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return ""
+	}
+	return digest
+}
+
+func (s *Server) pruneUpdateCache(root string) error {
+	s.verified = nil
+	if err := checkUpdateDirectory(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return os.RemoveAll(filepath.Join(root, "cache"))
+}
+
+func (s *Server) preflightUpdateAsset(ctx context.Context, currentVersion, targetVersion string, asset updateAssetInfo) error {
+	if err := s.lockUpdateAssets(ctx); err != nil {
+		return err
+	}
+	defer s.unlockUpdateAssets()
+	root, err := s.prepareStagingRoot()
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tempRoot)
-	fileName := sanitizeAssetFileName(asset.Name)
-	if fileName == "" {
-		return fmt.Errorf("invalid update asset filename")
-	}
-	target := filepath.Join(tempRoot, fileName)
-	_, err = s.downloadUpdateAsset(ctx, asset, target)
+	cache := filepath.Join(root, "cache")
+	target, err := updateAssetPath(cache, targetVersion, asset)
 	if err != nil {
 		return err
 	}
-	return packageupdate.PreflightCandidate(packageRoot, packageupdate.Candidate{
+	tmpDir, err := os.MkdirTemp(root, ".candidate-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	archive := filepath.Join(tmpDir, filepath.Base(target))
+	out, err := os.OpenFile(archive, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, cacheErr := s.verifyCachedUpdate(cache, target, targetVersion, asset, out)
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if cacheErr == nil {
+		if err := verifyUpdateCandidate(root, currentVersion, targetVersion, archive); err == nil {
+			return nil
+		}
+	}
+	// Keep only the current candidate. Publish the archive and sidecar together
+	// by renaming their temporary directory after verification.
+	if err := s.pruneUpdateCache(root); err != nil {
+		return err
+	}
+	if err := ensureUpdateDirectory(cache); err != nil {
+		return err
+	}
+	_, digest, err := s.downloadUpdateAsset(ctx, asset, archive)
+	if err != nil {
+		return err
+	}
+	if err := verifyUpdateCandidate(root, currentVersion, targetVersion, archive); err != nil {
+		return err
+	}
+	metadata := updateCacheMetadata{targetVersion, asset.Name, asset.DownloadURL, asset.Size, digest}
+	data, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, updateCacheSidecar), data, 0o600); err != nil {
+		return err
+	}
+	if err := osfile.Rename(tmpDir, filepath.Dir(target)); err != nil {
+		return err
+	}
+	s.verified = map[string]updateCacheMetadata{target: metadata}
+	return nil
+}
+
+func (s *Server) stageUpdateAsset(ctx context.Context, root, currentVersion, targetVersion string, asset updateAssetInfo, target string) (int64, string, error) {
+	cache := filepath.Join(root, "cache")
+	archive, err := updateAssetPath(cache, targetVersion, asset)
+	if err != nil {
+		return 0, "", err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".stage-*.zip")
+	if err != nil {
+		return 0, "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	n, cacheErr := s.verifyCachedUpdate(cache, archive, targetVersion, asset, tmp)
+	if err := tmp.Close(); err != nil {
+		return 0, "", err
+	}
+	verifyTemp := func() error {
+		return verifyUpdateCandidate(root, currentVersion, targetVersion, tmpPath)
+	}
+	if cacheErr == nil && verifyTemp() == nil {
+		backup, err := s.publishStagedUpdate(root, currentVersion, targetVersion, tmpPath, target)
+		return n, backup, err
+	}
+	// A previously verified candidate can be missing or damaged. A trusted
+	// release digest also lets a new server detect a bad on-disk cache entry.
+	fallback := s.verified[archive].matches(targetVersion, asset)
+	if !fallback && asset.releaseSHA256() != "" {
+		_, err := os.Lstat(archive)
+		fallback = !errors.Is(err, os.ErrNotExist)
+	}
+	n, _, err = s.downloadUpdateAsset(ctx, asset, tmpPath)
+	if err != nil {
+		return 0, "", errors.Join(err, s.pruneUpdateCache(root))
+	}
+	var backup string
+	if err = verifyTemp(); err == nil {
+		backup, err = s.publishStagedUpdate(root, currentVersion, targetVersion, tmpPath, target)
+	}
+	if err != nil {
+		err = errors.Join(err, s.pruneUpdateCache(root))
+		if fallback {
+			err = fmt.Errorf("%w: %w", errUpdateCacheFallback, err)
+		}
+	}
+	return n, backup, err
+}
+
+// publishStagedUpdate leaves the backup for the caller to finalize after
+// the pending manifest is written.
+func (s *Server) publishStagedUpdate(root, currentVersion, targetVersion, tmp, target string) (string, error) {
+	backup, err := s.backupStagedUpdate(target)
+	if err != nil {
+		return "", err
+	}
+	if err := osfile.Rename(tmp, target); err != nil {
+		if backup != "" {
+			_ = os.Remove(backup)
+		}
+		return "", err
+	}
+	if err := verifyUpdateCandidate(root, currentVersion, targetVersion, target); err != nil {
+		return "", errors.Join(err, restoreStagedUpdate(target, backup))
+	}
+	return backup, nil
+}
+
+func restoreStagedUpdate(target, backup string) error {
+	if backup == "" {
+		return os.Remove(target)
+	}
+	if err := osfile.Rename(backup, target); err != nil {
+		return errors.Join(fmt.Errorf("restore previous update from %s: %w", backup, err), os.Remove(target))
+	}
+	return nil
+}
+
+func (s *Server) backupStagedUpdate(target string) (string, error) {
+	maxBytes := s.maxDownloadBytes()
+	previous, err := openUpdateFile(target, maxBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer previous.Close()
+	backup, err := os.CreateTemp(filepath.Dir(target), ".previous-*.zip")
+	if err != nil {
+		return "", err
+	}
+	n, copyErr := io.Copy(backup, io.LimitReader(previous, maxBytes+1))
+	if err := errors.Join(copyErr, backup.Close(), validateUpdateAssetSize(n, maxBytes, 0)); err != nil {
+		_ = os.Remove(backup.Name())
+		return "", err
+	}
+	return backup.Name(), nil
+}
+
+func verifyUpdateCandidate(stagingRoot, currentVersion, targetVersion, archive string) error {
+	return packageupdate.PreflightCandidate(filepath.Dir(stagingRoot), packageupdate.Candidate{
 		CurrentVersion: currentVersion,
 		TargetVersion:  targetVersion,
-		AssetPath:      target,
+		AssetPath:      archive,
 		RequiredFiles:  RequiredPackageFiles(runtime.GOOS),
 	})
 }
 
-func (s *Server) downloadUpdateAsset(ctx context.Context, asset updateAssetInfo, target string) (int64, error) {
+func updateAssetPath(root, version string, asset updateAssetInfo) (string, error) {
 	if err := validateUpdateDownloadURL(asset.DownloadURL); err != nil {
+		return "", err
+	}
+	versionDir := sanitizePathSegment(version)
+	if versionDir == "" {
+		versionDir = "latest"
+	}
+	fileName := sanitizeAssetFileName(asset.Name)
+	target := filepath.Join(root, versionDir, fileName)
+	if !filepath.IsLocal(versionDir) || strings.EqualFold(versionDir, "cache") ||
+		!filepath.IsLocal(fileName) || strings.Contains(fileName, ":") ||
+		!strings.HasSuffix(strings.ToLower(fileName), ".zip") || !pathInside(target, root) {
+		return "", fmt.Errorf("invalid update asset path")
+	}
+	return target, nil
+}
+
+func (s *Server) prepareStagingRoot() (string, error) {
+	root, err := s.updateStagingRoot()
+	if err != nil {
+		return "", err
+	}
+	return root, ensureUpdateDirectory(root)
+}
+
+func ensureUpdateDirectory(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return checkUpdateDirectory(path)
+}
+
+func checkUpdateDirectory(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("unsafe update directory: %s", path)
+	}
+	return nil
+}
+
+func (s *Server) verifyCachedUpdate(cache, archive, version string, asset updateAssetInfo, dst io.Writer) (int64, error) {
+	expected := asset.releaseSHA256()
+	if expected == "" {
+		verified := s.verified[archive]
+		if !verified.matches(version, asset) || verified.SHA256 == "" {
+			return 0, fmt.Errorf("cached update has no trusted SHA-256")
+		}
+		expected = verified.SHA256
+	}
+	for _, dir := range []string{cache, filepath.Dir(archive)} {
+		if err := checkUpdateDirectory(dir); err != nil {
+			return 0, err
+		}
+	}
+	sidecar := filepath.Join(filepath.Dir(archive), updateCacheSidecar)
+	const metadataLimit = 4 << 10
+	metaFile, err := openUpdateFile(sidecar, metadataLimit)
+	if err != nil {
 		return 0, err
+	}
+	defer metaFile.Close()
+	data, err := io.ReadAll(io.LimitReader(metaFile, metadataLimit+1))
+	if err != nil {
+		return 0, err
+	}
+	var meta updateCacheMetadata
+	if len(data) > metadataLimit || json.Unmarshal(data, &meta) != nil ||
+		!meta.matches(version, asset) {
+		return 0, fmt.Errorf("cached update metadata does not match release asset")
+	}
+	n, digest, err := s.hashUpdateArchive(archive, asset, dst)
+	if err != nil {
+		return 0, err
+	}
+	if digest != meta.SHA256 || digest != expected {
+		return 0, fmt.Errorf("cached update SHA-256 mismatch")
+	}
+	return n, nil
+}
+
+func openUpdateFile(path string, maxBytes int64) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, fmt.Errorf("unsafe or oversized update file: %s", path)
+	}
+	// Windows resolves the identity of path-based file info lazily. Load it
+	// before opening the file so the later comparison uses that identity.
+	if runtime.GOOS == "windows" && !os.SameFile(info, info) {
+		return nil, fmt.Errorf("cannot identify update file: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err == nil && opened.Mode().IsRegular() && opened.Size() <= maxBytes && os.SameFile(info, opened) {
+		return f, nil
+	}
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("unsafe or changed update file: %s", path)
+}
+
+func (s *Server) hashUpdateArchive(path string, asset updateAssetInfo, dst io.Writer) (int64, string, error) {
+	maxBytes := s.maxDownloadBytes()
+	f, err := openUpdateFile(path, maxBytes)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, hash), io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return 0, "", err
+	}
+	if err := validateUpdateAssetSize(n, maxBytes, asset.Size); err != nil {
+		return 0, "", err
+	}
+	return n, fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+func (s *Server) downloadUpdateAsset(ctx context.Context, asset updateAssetInfo, target string) (int64, string, error) {
+	if err := validateUpdateDownloadURL(asset.DownloadURL); err != nil {
+		return 0, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.DownloadURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	req.Header.Set("User-Agent", "Archive-Center-2-Updater")
 	resp, err := s.Cfg.Client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return 0, fmt.Errorf("asset download returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 0, "", fmt.Errorf("asset download returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	maxBytes := s.Cfg.MaxDownloadBytes
-	if maxBytes <= 0 {
-		maxBytes = 1024 * 1024 * 1024
-	}
+	maxBytes := s.maxDownloadBytes()
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	tmp := target + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(target), ".asset-")
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, maxBytes+1))
+	defer os.Remove(out.Name())
+	hash := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, hash), io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmp)
-		return 0, copyErr
+		return 0, "", copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmp)
-		return 0, closeErr
+		return 0, "", closeErr
 	}
+	if err := validateUpdateAssetSize(n, maxBytes, asset.Size); err != nil {
+		return 0, "", err
+	}
+	digest := fmt.Sprintf("%x", hash.Sum(nil))
+	if expected := asset.releaseSHA256(); expected != "" && digest != expected {
+		return 0, "", fmt.Errorf("downloaded update SHA-256 does not match release digest")
+	}
+	return n, digest, osfile.Rename(out.Name(), target)
+}
+
+func (s *Server) maxDownloadBytes() int64 {
+	if s.Cfg.MaxDownloadBytes > 0 {
+		return s.Cfg.MaxDownloadBytes
+	}
+	return 1024 * 1024 * 1024
+}
+
+func validateUpdateAssetSize(n, maxBytes, expected int64) error {
 	if n > maxBytes {
-		_ = os.Remove(tmp)
-		return 0, fmt.Errorf("download exceeded configured limit")
+		return fmt.Errorf("download exceeded configured limit")
 	}
-	_ = os.Remove(target)
-	if err := osfile.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return 0, err
+	if expected > 0 && n != expected {
+		return fmt.Errorf("update asset size differs from release metadata: got %d, want %d", n, expected)
 	}
-	return n, nil
+	return nil
 }
 
 func RequiredPackageFiles(goos string) []string {
@@ -788,25 +1153,16 @@ func writePendingPackageUpdate(path string, pending pendingPackageUpdate) error 
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".pending-*.tmp")
+	if err != nil {
 		return err
 	}
-	previous := path + ".previous"
-	_ = os.Remove(previous)
-	if _, err := os.Stat(path); err == nil {
-		if err := osfile.Rename(path, previous); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
-	}
-	if err := osfile.Rename(tmp, path); err != nil {
-		_ = osfile.Rename(previous, path)
-		_ = os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
 		return err
 	}
-	_ = os.Remove(previous)
-	return nil
+	return osfile.Rename(tmp.Name(), path)
 }
 
 func isSafeGitHubRepo(repo string) bool {

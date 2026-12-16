@@ -85,9 +85,15 @@ type Result struct {
 //
 // cache fills texts the plugin sent as fingerprints; nil means no cache.
 func FromEvent(raw json.RawMessage, cache *TextCache) ([]Result, error) {
+	out, _, _, err := FromEventWithProgress(raw, cache)
+	return out, err
+}
+
+// FromEventWithProgress includes the boot and sequence from the same decode.
+func FromEventWithProgress(raw json.RawMessage, cache *TextCache) ([]Result, string, int64, error) {
 	var ev event
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		return nil, fmt.Errorf("decode event: %w", err)
+		return nil, "", 0, fmt.Errorf("decode event: %w", err)
 	}
 	var out []Result
 	add := func(c *eventChat, src lifecycle.Source, co eventCoords) {
@@ -104,9 +110,9 @@ func FromEvent(raw json.RawMessage, cache *TextCache) ([]Result, error) {
 			// The plugin can send these acknowledged texts as fingerprints
 			// in the next main request. A dropped body still needs full text.
 			if cache.learnEvent(ev) {
-				return []Result{{NeedText: true}}, nil
+				return []Result{{NeedText: true}}, ev.BootID, int64(ev.Seq), nil
 			}
-			return nil, nil
+			return nil, ev.BootID, int64(ev.Seq), nil
 		}
 		add(ev.StoredChat, lifecycle.SourceBeforeRequest, ev.Coords)
 	case "load":
@@ -115,7 +121,7 @@ func FromEvent(raw json.RawMessage, cache *TextCache) ([]Result, error) {
 		add(ev.EventChat, lifecycle.SourceOutputEvent, ev.Listener)
 		add(ev.RereadChat, lifecycle.SourceOutputReread, ev.Listener)
 	}
-	return out, nil
+	return out, ev.BootID, int64(ev.Seq), nil
 }
 
 // sessionKey uses the host chat.id; without it, the coordinates (unverified:
@@ -135,6 +141,12 @@ func sessionKey(c *eventChat, co eventCoords) string {
 }
 
 func disabledValue(raw json.RawMessage) string {
+	switch string(raw) {
+	case "true":
+		return "true"
+	case "false", "null", "":
+		return ""
+	}
 	var b bool
 	if json.Unmarshal(raw, &b) == nil {
 		if b {
@@ -172,6 +184,35 @@ func ChatsOf(raw json.RawMessage) []string {
 	if json.Unmarshal(raw, &ev) != nil {
 		return nil
 	}
+	return chatsOf(ev)
+}
+
+// RawEventFields extracts the nullable database header and chat IDs in one
+// decode. If a chat fails decoding, the sink still records the raw event with
+// the header it can read.
+func RawEventFields(raw json.RawMessage) (boot *string, seq *int64, hook string, chats []string) {
+	var decoded struct {
+		event
+		BootID *string `json:"boot_id"`
+		Seq    *int    `json:"seq"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		var head struct {
+			BootID *string `json:"boot_id"`
+			Seq    *int64  `json:"seq"`
+			Hook   string  `json:"hook"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		return head.BootID, head.Seq, head.Hook, nil
+	}
+	if decoded.Seq != nil {
+		value := int64(*decoded.Seq)
+		seq = &value
+	}
+	return decoded.BootID, seq, decoded.Hook, chatsOf(decoded.event)
+}
+
+func chatsOf(ev event) []string {
 	var out []string
 	for _, c := range []*eventChat{ev.StoredChat, ev.EventChat, ev.RereadChat} {
 		if c == nil || c.Missing || c.Error != "" {

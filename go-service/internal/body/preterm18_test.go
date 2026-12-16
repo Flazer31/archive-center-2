@@ -55,6 +55,24 @@ func loads(kind string, days ...int) []Load {
 
 var warnWords = regexp.MustCompile(`tightenings that come and go|needs to rest more`)
 
+func TestSameDeliveryDayBounds(t *testing.T) {
+	prev := Birth{Day: day(300)}
+	for _, tc := range []struct {
+		day  int
+		want bool
+	}{
+		{100, false},
+		{299, false},
+		{300, true},
+		{301, true},
+		{302, false},
+	} {
+		if got := sameDelivery(prev, Birth{Day: day(tc.day)}); got != tc.want {
+			t.Errorf("sameDelivery for day %d after day %d = %t, want %t", tc.day, prev.Day.N, got, tc.want)
+		}
+	}
+}
+
 // 1. The term weeks 37..42 by 10/20/30/25/12/3%, every day of 37w0d–42w6d.
 func TestT11TermDistribution(t *testing.T) {
 	want := map[int]float64{37: .10, 38: .20, 39: .30, 40: .25, 41: .12, 42: .03}
@@ -406,7 +424,7 @@ func TestT11PretermWarning(t *testing.T) {
 // 5b. Twins recorded one by one: the second child of the same delivery (the
 // same day or past midnight) keeps the delivery's preterm reading; the
 // recovery counts from the delivery's last child. A birth that is not the
-// same delivery is read on its own (P2-6).
+// same delivery is read on its own (P2-6, 6.3 ultra audit).
 func TestT11PretermTwinRecovery(t *testing.T) {
 	in := Intensity{2, 2, 2, 2, 2}
 	p := Person{Who: "N1", Spec: DefaultSpec(), Intensity: &in}

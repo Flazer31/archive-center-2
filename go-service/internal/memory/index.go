@@ -26,16 +26,32 @@ type IndexEntry struct{ Field, Value string }
 // MemoryWords are the words of a memory by field, for the search index.
 func MemoryWords(m Memory) []IndexEntry {
 	var out []IndexEntry
+	eachMemoryWord(m, func(field, word string) {
+		out = append(out, IndexEntry{field, word})
+	})
+	return out
+}
+
+// MemoryWordValues gives the same ordered occurrences without the field labels.
+func MemoryWordValues(m Memory) []string {
+	var out []string
+	eachMemoryWord(m, func(_, word string) {
+		out = append(out, word)
+	})
+	return out
+}
+
+func eachMemoryWord(m Memory, emit func(field, word string)) {
 	add := func(field, text string) {
 		for _, w := range Words(text) {
-			out = append(out, IndexEntry{field, w})
+			emit(field, w)
 		}
 	}
 	// a slot is also kept whole: it names what a value is ("돈", "호감"),
 	// often one word too short to be a word here
 	whole := func(field, text string) {
 		if t := strings.TrimSpace(text); t != "" {
-			out = append(out, IndexEntry{field, t})
+			emit(field, t)
 		}
 	}
 	add("body", m.Body)
@@ -50,7 +66,6 @@ func MemoryWords(m Memory) []IndexEntry {
 		whole("effect_slot", e.Slot)
 		add("effect", e.Slot+" "+e.Before+" "+e.Value)
 	}
-	return out
 }
 
 // MemoryRefs are the ids a memory refers to by field (names, records,
@@ -65,7 +80,7 @@ func MemoryRefs(m Memory) []IndexEntry {
 			}
 		}
 	}
-	add("about", m.About)
+	add("about", SplitAbout(m.About)...)
 	add("owner", m.Owner)
 	add("to", m.To...)
 	add("at", m.At)
@@ -79,8 +94,9 @@ func MemoryRefs(m Memory) []IndexEntry {
 		add("listener", m.Roles.Listener...)
 	}
 	add("was", m.Was...)
+	add("unlike", m.Unlike...)
 	for _, e := range m.Effects {
-		add("effect", e.About)
+		add("effect", SplitAbout(e.About)...)
 		add("effect_was", e.Was...)
 	}
 	if m.Basis != nil {

@@ -18,7 +18,7 @@ import (
 // chats without id. Events go through the production HTTP handler and
 // RawSink, as the plugin's do (an earlier version called Process directly,
 // which skips the raw store the recovery reads).
-func TestAstra19RestartObservationPreserved(t *testing.T) {
+func TestRestartObservationPreserved(t *testing.T) {
 	db := testDB(t)
 	for _, kind := range []string{"plain", "giga", "yumi", "no_row_id", "no_chat_id"} {
 		t.Run(kind, func(t *testing.T) {
@@ -149,12 +149,12 @@ func a20Current(t *testing.T, d *DB, key string) string {
 
 // An output event whose own chat (origin) differs from its re-read
 // (destination): the destination's texts are found after a restart.
-// testdata/astra20-mixed-chat-wire.json was produced by the real plugin.
-func TestAstra20MixedChatRawRecovery(t *testing.T) {
+// testdata/mixed-chat-wire-regression.json was produced by the real plugin.
+func TestMixedChatRawRecovery(t *testing.T) {
 	d := testDB(t)
 	s := observe.NewServer(RawSink{DB: d})
 	s.After = pipeline.New(d)
-	b, err := os.ReadFile("testdata/astra20-mixed-chat-wire.json")
+	b, err := os.ReadFile("testdata/mixed-chat-wire-regression.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestAstra20MixedChatRawRecovery(t *testing.T) {
 	}
 }
 
-func TestAstra20ChatIDDelimiterRecovery(t *testing.T) {
+func TestChatIDDelimiterRecovery(t *testing.T) {
 	d := testDB(t)
 	s := observe.NewServer(RawSink{DB: d})
 	s.After = pipeline.New(d)
@@ -186,7 +186,7 @@ func TestAstra20ChatIDDelimiterRecovery(t *testing.T) {
 }
 
 // ---- a row chatId containing "|" ----
-func TestAstra21RowDelimiterRecovery(t *testing.T) {
+func TestRowDelimiterRecovery(t *testing.T) {
 	d := testDB(t)
 	s := observe.NewServer(RawSink{DB: d})
 	s.After = pipeline.New(d)

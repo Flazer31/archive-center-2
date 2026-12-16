@@ -465,7 +465,7 @@ func TestOutputAndRetryDoNotConfirm(t *testing.T) {
 }
 
 // ---- counterexamples, kept as regressions ----
-func TestAstra15MissingIDEditKeepsLogicalID(t *testing.T) {
+func TestMissingIDEditKeepsLogicalID(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("", "first"), c("a1", "g1", "reply")))
 	id := s.ActiveTurns()[0].ID
@@ -477,7 +477,7 @@ func TestAstra15MissingIDEditKeepsLogicalID(t *testing.T) {
 	}
 }
 
-func TestAstra15ChangedMemberIDKeepsGroup(t *testing.T) {
+func TestChangedMemberIDKeepsGroup(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "first"), u("u2", "second"), c("a1", "g1", "reply")))
 	id := s.ActiveTurns()[0].ID
@@ -488,7 +488,7 @@ func TestAstra15ChangedMemberIDKeepsGroup(t *testing.T) {
 	}
 }
 
-func TestAstra15InsertedMemberUsesExistingGroup(t *testing.T) {
+func TestInsertedMemberUsesExistingGroup(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "first"), u("u2", "second"), c("a1", "g1", "reply")))
 	s.Apply(snap(SourceBeforeRequest, u("u1", "first"), u("ux", "inserted"), u("u2", "second"), c("a1", "g1", "reply")))
@@ -498,7 +498,7 @@ func TestAstra15InsertedMemberUsesExistingGroup(t *testing.T) {
 	}
 }
 
-func TestAstra15UserDeletionThenContinueKeepsResponseOwner(t *testing.T) {
+func TestUserDeletionThenContinueKeepsResponseOwner(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "r1"), u("u2", "two"), c("a2", "g2", "r2")))
 	owner := s.respTurn["c:a2"]
@@ -508,7 +508,7 @@ func TestAstra15UserDeletionThenContinueKeepsResponseOwner(t *testing.T) {
 	}
 }
 
-func TestAstra15DeletingComponentIsNotReplacement(t *testing.T) {
+func TestDeletingComponentIsNotReplacement(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "part1"), c("a2", "g2", "part2")))
 	s.Apply(snap(SourceBeforeRequest, u("u1", "one"), c("a1", "g1", "part1")))
@@ -517,7 +517,7 @@ func TestAstra15DeletingComponentIsNotReplacement(t *testing.T) {
 	}
 }
 
-func TestAstra15FreshLoadDoesNotFinalize(t *testing.T) {
+func TestFreshLoadDoesNotFinalize(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceLoad, u("u1", "one"), c("a1", "g1", "r1"), u("u2", "two"), c("a2", "g2", "r2")))
 	for _, turn := range s.Turns {
@@ -527,7 +527,7 @@ func TestAstra15FreshLoadDoesNotFinalize(t *testing.T) {
 	}
 }
 
-func TestAstra15RerollPartialDoesNotInheritConfirmation(t *testing.T) {
+func TestRerollPartialDoesNotInheritConfirmation(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "completed")))
 	goOn(s, u("u1", "one"), c("a1", "g1", "completed"))
@@ -537,7 +537,7 @@ func TestAstra15RerollPartialDoesNotInheritConfirmation(t *testing.T) {
 	}
 }
 
-func TestAstra15RestoredRowsAreActive(t *testing.T) {
+func TestRestoredRowsAreActive(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "reply")))
 	id := s.ActiveTurns()[0].ID
@@ -549,7 +549,7 @@ func TestAstra15RestoredRowsAreActive(t *testing.T) {
 	}
 }
 
-func TestAstra15RerollAndRegeneratePreserveID(t *testing.T) {
+func TestRerollAndRegeneratePreserveID(t *testing.T) {
 	for _, edit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "reroll", true: "edit_regenerate"}[edit], func(t *testing.T) {
 			s := NewSession("chat-1")
@@ -568,7 +568,7 @@ func TestAstra15RerollAndRegeneratePreserveID(t *testing.T) {
 	}
 }
 
-func TestAstra15MiddleDeletionKeepsLaterTurn(t *testing.T) {
+func TestMiddleDeletionKeepsLaterTurn(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "r1"), u("u2", "two"), c("a2", "g2", "r2"), u("u3", "three"), c("a3", "g3", "r3")))
 	last := s.respTurn["c:a3"]
@@ -579,7 +579,7 @@ func TestAstra15MiddleDeletionKeepsLaterTurn(t *testing.T) {
 	}
 }
 
-func TestAstra15PreparationFailureThenInput(t *testing.T) {
+func TestPreparationFailureThenInput(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceBeforeRequest, u("u1", "one")))
 	s.Apply(snap(SourceBeforeRequest, u("u1", "one"), u("u2", "two")))
@@ -732,7 +732,7 @@ func TestNewPartBesideActiveKeepsDeletedPart(t *testing.T) {
 }
 
 // ---- recheck counterexamples, kept as regressions ----
-func TestAstra16NoIDEditWithNewIdentifiedResponse(t *testing.T) {
+func TestNoIDEditWithNewIdentifiedResponse(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("", "before"), c("a1", "g1", "reply")))
 	id := s.ActiveTurns()[0].ID
@@ -743,7 +743,7 @@ func TestAstra16NoIDEditWithNewIdentifiedResponse(t *testing.T) {
 	}
 }
 
-func TestAstra16UnreadableMemberPreservesKnownText(t *testing.T) {
+func TestUnreadableMemberPreservesKnownText(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "original input"), c("a1", "g1", "reply")))
 	s.Apply(snap(SourceBeforeRequest, Row{ChatID: "u1", Role: "user", Unreadable: true}, c("a1", "g1", "reply")))
@@ -753,7 +753,7 @@ func TestAstra16UnreadableMemberPreservesKnownText(t *testing.T) {
 	}
 }
 
-func TestAstra16UnreadableNoIDResponsePreservesRow(t *testing.T) {
+func TestUnreadableNoIDResponsePreservesRow(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("", "g1", "original")))
 	goOn(s, u("u1", "input"), c("", "g1", "original"))
@@ -765,7 +765,7 @@ func TestAstra16UnreadableNoIDResponsePreservesRow(t *testing.T) {
 	}
 }
 
-func TestAstra16UnreadableNewGenerationClearsCompletion(t *testing.T) {
+func TestUnreadableNewGenerationClearsCompletion(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("a1", "g1", "complete")))
 	goOn(s, u("u1", "input"), c("a1", "g1", "complete"))
@@ -775,7 +775,7 @@ func TestAstra16UnreadableNewGenerationClearsCompletion(t *testing.T) {
 	}
 }
 
-func TestAstra16LateOriginalRetainsObservedOutputCompletion(t *testing.T) {
+func TestLateOriginalRetainsObservedOutputCompletion(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), Row{ChatID: "a1", Role: "char", GenerationID: "g1", Unreadable: true}))
 	goOn(s, u("u1", "input"), Row{ChatID: "a1", Role: "char", GenerationID: "g1", Unreadable: true})
@@ -788,7 +788,7 @@ func TestAstra16LateOriginalRetainsObservedOutputCompletion(t *testing.T) {
 	}
 }
 
-func TestAstra16MissingGenerationIsNotNewGeneration(t *testing.T) {
+func TestMissingGenerationIsNotNewGeneration(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("a1", "g1", "complete")))
 	goOn(s, u("u1", "input"), c("a1", "g1", "complete"))
@@ -798,7 +798,7 @@ func TestAstra16MissingGenerationIsNotNewGeneration(t *testing.T) {
 	}
 }
 
-func TestAstra16NoIDEditIsNotNextInput(t *testing.T) {
+func TestNoIDEditIsNotNextInput(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceLoad, u("", "old input"), c("a1", "g1", "reply1"), u("u2", "two"), c("a2", "g2", "reply2")))
 	s.Apply(snap(SourceBeforeRequest, u("", "edited input"), c("a1", "g1", "reply1"), u("u2", "two"), c("a2", "g2", "reply2")))
@@ -807,7 +807,7 @@ func TestAstra16NoIDEditIsNotNextInput(t *testing.T) {
 	}
 }
 
-func TestAstra16EmptyEditedResponseDoesNotKeepOldBody(t *testing.T) {
+func TestEmptyEditedResponseDoesNotKeepOldBody(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("a1", "g1", "old reply")))
 	s.Apply(snap(SourceBeforeRequest, u("u1", "input"), c("a1", "g1", "")))
@@ -817,7 +817,7 @@ func TestAstra16EmptyEditedResponseDoesNotKeepOldBody(t *testing.T) {
 	}
 }
 
-func TestAstra16SameGenerationCandidateControl(t *testing.T) {
+func TestSameGenerationCandidateControl(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("a1", "g1", "candidate1")))
 	goOn(s, u("u1", "input"), c("a1", "g1", "candidate1"))
@@ -863,7 +863,7 @@ func TestRepeatedSnapshotsDoNotRepeatNotes(t *testing.T) {
 }
 
 // ---- recheck counterexamples (2), kept as regressions ----
-func TestAstra17LoadEditThenAssignIDKeepsTurn(t *testing.T) {
+func TestLoadEditThenAssignIDKeepsTurn(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceLoad, Row{Role: "user", Time: 5, Data: "before"}, c("a1", "g1", "reply")))
 	id := s.ActiveTurns()[0].ID
@@ -873,7 +873,7 @@ func TestAstra17LoadEditThenAssignIDKeepsTurn(t *testing.T) {
 		t.Fatalf("same loaded user edit+regenerate: turn %d -> %d", id, got)
 	}
 }
-func TestAstra17DeletedFallbackCannotOwnNewID(t *testing.T) {
+func TestDeletedFallbackCannotOwnNewID(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceLoad, u("", "same"), c("a1", "g1", "old reply")))
 	old := s.ActiveTurns()[0].ID
@@ -883,7 +883,7 @@ func TestAstra17DeletedFallbackCannotOwnNewID(t *testing.T) {
 		t.Fatalf("new identified row resurrected deleted no-ID turn %d", old)
 	}
 }
-func TestAstra17NoIDUnreadableUserKeepsMember(t *testing.T) {
+func TestNoIDUnreadableUserKeepsMember(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceLoad, u("", "known input"), c("a1", "g1", "reply")))
 	tr := s.ActiveTurns()[0]
@@ -893,7 +893,7 @@ func TestAstra17NoIDUnreadableUserKeepsMember(t *testing.T) {
 		t.Fatalf("unreadable existing member: old=%s members=%d current=%q", old.State, len(tr.Members), tr.Members[len(tr.Members)-1].Data)
 	}
 }
-func TestAstra17NoIDLateOriginalKeepsCompletion(t *testing.T) {
+func TestNoIDLateOriginalKeepsCompletion(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), Row{Role: "char", GenerationID: "g1", Unreadable: true}))
 	goOn(s, u("u1", "input"), Row{Role: "char", GenerationID: "g1", Unreadable: true})
@@ -903,7 +903,7 @@ func TestAstra17NoIDLateOriginalKeepsCompletion(t *testing.T) {
 		t.Fatalf("same no-ID generation original arrival: rows=%d confirmed=%v", len(tr.Responses), tr.Confirmed)
 	}
 }
-func TestAstra17HistoricalPartDeletionNotReroll(t *testing.T) {
+func TestHistoricalPartDeletionNotReroll(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("p1", "g1", "part one"), c("p2", "g2", "part two")))
 	s.Apply(snap(SourceLoad, u("u1", "input"), c("p2", "g2", "part two")))
@@ -916,7 +916,7 @@ func TestAstra17HistoricalPartDeletionNotReroll(t *testing.T) {
 		t.Fatalf("independently deleted part rewritten to %s", s.respRow["c:p1"].State)
 	}
 }
-func TestAstra17MiddleUserDeletionAndRerollOwner(t *testing.T) {
+func TestMiddleUserDeletionAndRerollOwner(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "one"), c("a1", "g1", "one reply"), u("u2", "two"), c("a2", "g2", "two reply"), u("u3", "three"), c("a3", "g3", "three reply")))
 	owner := s.respTurn["c:a2"].ID
@@ -937,7 +937,7 @@ func a18snap(rows ...Row) Snapshot {
 	}
 	return Snapshot{SessionKey: "A", Source: SourceBeforeRequest, Rows: rows, TargetIndex: -1}
 }
-func TestAstra18PartialRestoreContinuation(t *testing.T) {
+func TestPartialRestoreContinuation(t *testing.T) {
 	s := NewSession("A")
 	u := Row{Role: "user", ChatID: "u", Data: "q"}
 	a := Row{Role: "char", ChatID: "a", Data: "A"}
@@ -954,7 +954,7 @@ func TestAstra18PartialRestoreContinuation(t *testing.T) {
 		t.Fatal("stale pending flag survives continuation")
 	}
 }
-func TestAstra18NoIDLateOriginalGainsID(t *testing.T) {
+func TestNoIDLateOriginalGainsID(t *testing.T) {
 	s := NewSession("A")
 	u := Row{Role: "user", ChatID: "u", Data: "q"}
 	unknown := Row{Role: "char", Unreadable: true, GenerationID: "g1"}

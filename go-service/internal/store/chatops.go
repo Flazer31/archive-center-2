@@ -362,6 +362,23 @@ func insertChatRow(tx *sql.Tx, table string, row chatRow, omit string) (int64, e
 	return r.LastInsertId()
 }
 
+// chatColumnRefs lists the references a copied column holds: a memory's
+// about may name several subjects ("N2,N3").
+func chatColumnRefs(col, v string) []string {
+	if col == "about" && memory.CompositeAbout(v) {
+		return memory.SplitAbout(v)
+	}
+	return []string{v}
+}
+
+// chatColumnRef remaps a copied column; a composite about part by part.
+func chatColumnRef(r *resolver, col, v string) string {
+	if col == "about" {
+		return memory.MapAbout(v, r.ref)
+	}
+	return r.ref(v)
+}
+
 type chatTable struct {
 	name, prefix string
 	refs         []string
@@ -595,9 +612,10 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	for _, spec := range chatItemTables {
 		for _, row := range rowsByTable[spec.name] {
 			for _, col := range spec.refs {
-				v := rowString(row[col])
-				if strings.HasPrefix(v, "N") {
-					needed[v] = true
+				for _, v := range chatColumnRefs(col, rowString(row[col])) {
+					if strings.HasPrefix(v, "N") {
+						needed[v] = true
+					}
 				}
 			}
 			if spec.name == "memories" {
@@ -606,8 +624,14 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 					return 0, 0, nil, err
 				}
 				for _, ref := range memory.MemoryRefs(m) {
-					if strings.HasPrefix(ref.Value, "N") {
+					if strings.HasPrefix(ref.Value, "N") && !memory.CompositeAbout(ref.Value) {
 						needed[ref.Value] = true
+					}
+				}
+				// each subject of a composite about ("N2,N3") is its own name
+				for _, ref := range memory.NameRefs(m) {
+					if strings.HasPrefix(ref, "N") && !memory.CompositeAbout(ref) {
+						needed[ref] = true
 					}
 				}
 			}
@@ -713,7 +737,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	for _, spec := range chatItemTables {
 		for _, row := range rowsByTable[spec.name] {
 			for _, col := range spec.refs {
-				row[col] = r.ref(rowString(row[col]))
+				row[col] = chatColumnRef(&r, col, rowString(row[col]))
 			}
 			if spec.name == "memories" {
 				var m memory.Memory
@@ -755,7 +779,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 			if table == "memory_was" {
 				row["target"] = r.ref(rowString(row["target"]))
 			} else {
-				row["about"] = r.ref(rowString(row["about"]))
+				row["about"] = memory.MapAbout(rowString(row["about"]), r.ref)
 				var was []string
 				json.Unmarshal([]byte(rowString(row["was"])), &was)
 				row["was"] = jsonList(r.list(was))
@@ -842,7 +866,7 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 				continue
 			} // copied index rows were remapped above
 			for _, col := range spec.refs {
-				row[col] = r.ref(rowString(row[col]))
+				row[col] = chatColumnRef(r, col, rowString(row[col]))
 			}
 			if spec.name == "memories" {
 				var m memory.Memory

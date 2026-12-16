@@ -3717,6 +3717,188 @@ test("memories: a child not tracked (no intensity) is saved without an intensity
   uiNoNull(s.body);
 });
 
+test("memories: the body screen offers the people Go lists as not tracked and adds one by tracking on (1.9)", async () => {
+  const spec = { cycle_days: 28, variation_days: 2, period_days: 5, luteal_min_days: 10, luteal_max_days: 16, viability: 0.4, peak: 0.7, gestation_days: 266, can_conceive: true, cycle_enabled: true };
+  let view = { cycle_tracking_enabled: true, automatic_pregnancy_enabled: false, wait_for_latest_reply: false, budget: 3000, tendency_budget: 3000, default_spec: spec, people: [],
+    available_people: [{ who: "N2", name: "미도리야" }, { who: "N3", name: "바쿠고" }] };
+  const s = uiSim([["/body", () => OK(JSON.parse(JSON.stringify(view)))], ["/body/person", (b) => {
+    view = { ...view, people: [{ who: b.who, name: "바쿠고", spec, intensity: null, traits: { tracking: "on" }, sources: {}, state: { lines: [] }, facts: [] }], available_people: [{ who: "N2", name: "미도리야" }] };
+    return OK({ status: "ok" });
+  }]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  assert.ok(uiText(s.body).includes("인물 직접 추가"), uiText(s.body));
+  const pick = () => uiAll(s.body).find((e) => e["aria-label"] === "추가할 인물");
+  assert.deepStrictEqual(uiAll(pick()).filter((e) => e.tag === "option").map((e) => [e.value, uiText(e)]), [["N2", "미도리야"], ["N3", "바쿠고"]]);
+  pick().value = "N3";
+  await s.btn("추적에 추가").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: "N3", spec, traits: { tracking: "on" }, changed: ["tracking"] }]);
+  // drawn again from Go: the person added is listed, the other still offered
+  const t = uiText(s.body);
+  assert.ok(t.includes("추적에 추가했어요.") && t.includes("바쿠고") && t.includes("미도리야"), t);
+  assert.deepStrictEqual(uiAll(pick()).filter((e) => e.tag === "option").map((e) => e.value), ["N2"]);
+  // nothing offered, or tracking off: no add row
+  view = { ...view, available_people: [] };
+  await s.btn("새로고침").listeners.click(); await tick(5);
+  assert.strictEqual(pick(), undefined);
+  view = { ...view, cycle_tracking_enabled: false, people: [], available_people: [{ who: "N2", name: "미도리야" }] };
+  await s.btn("새로고침").listeners.click(); await tick(5);
+  assert.strictEqual(pick(), undefined);
+  uiNoNull(s.body);
+});
+
+const bodyCard19Spec = { cycle_days: 28, variation_days: 2, period_days: 5, luteal_min_days: 10, luteal_max_days: 16, viability: 0.4, peak: 0.7, gestation_days: 266, can_conceive: true, cycle_enabled: true };
+const bodyCard19Person = { who: "N2", name: "미나", spec: bodyCard19Spec, facts: [], state: { lines: [] } };
+const bodyCard19View = (people) => ({ cycle_tracking_enabled: true, automatic_pregnancy_enabled: true, budget: 3000, tendency_budget: 3000, default_spec: bodyCard19Spec, available_people: [], people });
+
+test("memories: body scan locks writes, sends a long POST and refreshes with added names", async () => {
+  const label = "대화에서 여성 인물 자동 찾기";
+  let view = { ...bodyCard19View([]), available_people: [{ who: "N2", name: "미나" }] };
+  let finish;
+  const s = uiSim([["/body", () => OK(view)], ["/body/scan", () => new Promise((resolve) => {
+    finish = () => {
+      view = bodyCard19View([{ ...bodyCard19Person, traits: {}, sources: {} }]);
+      resolve(OK({ status: "ok", scanned: 2, profiles_saved: 2, added: ["미나"], remaining: 5 }));
+    };
+  })]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  assert.ok(s.btn("추적에 추가"));
+  const button = s.btn(label);
+  const pending = button.listeners.click();
+  await tick();
+  assert.ok(button.disabled);
+  assert.match(uiText(s.body), /대화 내역에서 여성 인물을 찾고 있어요/);
+  await button.listeners.click();
+  await s.btn("추적에 추가").listeners.click();
+  assert.deepStrictEqual(s.posts("/body/scan"), [{ chat_id: "A" }]);
+  assert.deepStrictEqual(s.posts("/body/person"), []);
+  assert.ok(s.calls.find((c) => c.path === "/body/scan").timeoutMs >= 60000);
+  finish(); await pending;
+  assert.strictEqual(s.calls.filter((c) => c.path === "/body?chat_id=A").length, 2);
+  assert.match(uiText(s.body), /여성 인물 1명을 자동으로 추가했어요: 미나/);
+  assert.match(uiText(s.body), /아직 확인하지 못한 인물 5명이 남아 있어요\./);
+  assert.ok(s.btn(label), "scan remains available when there are no manual candidates");
+});
+
+test("memories: body scan reports empty results, HTTP errors and timeout accurately", async () => {
+  const label = "대화에서 여성 인물 자동 찾기";
+  let view = bodyCard19View([]);
+  let response;
+  const s = uiSim([["/body", () => OK(view)], ["/body/scan", () => response]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  for (const [result, message] of [
+    [OK({ status: "ok", scanned: 0, added: [] }), "새로 확인할 미등록 인물이 없어요."],
+    [OK({ status: "ok", scanned: 2, added: [] }), "대화에서 새로 확인된 여성 인물이 없어요. 명시적 성별 표현이 없는 인물은 직접 추가해 주세요."],
+    [OK({ scanned: 0, added: [] }), "여성 인물 자동 찾기에 실패했어요. 모델 설정이나 연결을 확인해 주세요."],
+    [OK({ status: "error", code: "body_tracking_off", scanned: 2, added: ["미나"] }), "주기 추적 또는 자동 임신을 켜 주세요."],
+    [{ ok: false, status: 502, code: "body_scan_failed" }, "여성 인물 자동 찾기에 실패했어요. 모델 설정이나 연결을 확인해 주세요."],
+    [{ ok: false, status: 409, code: "body_scan_in_progress" }, "이 채팅에서 여성 인물을 찾는 중이에요."],
+    [{ ok: false, status: 400, code: "critic_not_configured" }, "평론가 연결을 설정해 주세요."],
+    [{ ok: false, status: 400, code: "body_tracking_off" }, "주기 추적 또는 자동 임신을 켜 주세요."],
+    [{ ok: false, kind: "timeout" }, "백엔드 응답 시간이 초과됐어요."],
+  ]) {
+    response = result;
+    const before = s.calls.filter((c) => c.method === "GET" && c.path.startsWith("/body?")).length;
+    await s.btn(label).listeners.click();
+    const displayed = uiText(s.body);
+    assert.ok(displayed.includes(message), displayed);
+    assert.ok(!displayed.includes("자동으로 추가했어요"), displayed);
+    const after = s.calls.filter((c) => c.method === "GET" && c.path.startsWith("/body?")).length;
+    assert.strictEqual(after - before, result.ok && result.json.status === "ok" ? 1 : 0);
+    assert.ok(!s.btn(label).disabled);
+  }
+  view = { ...view, cycle_tracking_enabled: false, automatic_pregnancy_enabled: false };
+  await s.btn("새로고침").listeners.click(); await tick(5);
+  assert.strictEqual(s.btn(label), undefined);
+  const noChat = uiSim([], { id: "", name: "", open: "", isOpen: false });
+  noChat.ctx.setSub("body"); await noChat.ctx.memoriesTab(noChat.body); await tick(5);
+  assert.strictEqual(noChat.btn(label), undefined);
+});
+
+test("memories: body card exclusion refreshes the list and only clears the tracking draft sent over", async () => {
+  const active = { ...bodyCard19Person, traits: { tracking: "on" } };
+  let view = bodyCard19View([active]), finish;
+  const s = uiSim([["/body", () => OK(view)], ["/body/person", (b) => {
+    if (b.traits.tracking === "on") {
+      view = bodyCard19View([active]);
+      return OK({ status: "ok" });
+    }
+    return new Promise((r) => { finish = () => {
+      view = { ...bodyCard19View([]), available_people: [{ who: active.who, name: active.name }] };
+      r(OK({ status: "ok" }));
+    }; });
+  }]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  const control = (label) => uiAll(s.body).find((e) => e["aria-label"] === label);
+  const choose = async (value) => {
+    const sel = control("추적");
+    sel.value = value;
+    await sel.listeners.change();
+  };
+  for (const typedDuring of [false, true]) {
+    await choose("auto");
+    const excluding = s.btn("추적에서 제외").listeners.click();
+    await tick();
+    assert.deepStrictEqual(s.posts("/body/person").at(-1), { chat_id: "A", who: active.who, spec: bodyCard19Spec, traits: { tracking: "off" }, changed: ["tracking"] });
+    if (typedDuring) await choose("off");
+    finish(); await excluding; await tick(5);
+    assert.ok(uiText(s.body).includes("추적에서 제외했어요."));
+    assert.strictEqual(control("추적"), undefined, "Go removed the card");
+    assert.ok(uiText(s.body).includes("(카드 상단의 '추적에서 제외'로 뺄 수 있어요)"));
+    const removed = view;
+    view = bodyCard19View([active]);
+    await s.btn("새로고침").listeners.click(); await tick(5);
+    assert.strictEqual(control("추적").value, typedDuring ? "off" : "on", "exclusion preserves only a newer draft");
+    view = removed;
+    await s.btn("새로고침").listeners.click(); await tick(5);
+    control("추가할 인물").value = active.who;
+    await s.btn("추적에 추가").listeners.click(); await tick(5);
+    assert.strictEqual(control("추적").value, "on", "re-adding clears any old tracking draft");
+  }
+  assert.strictEqual(s.posts("/body/person").length, 4);
+});
+
+test("memories: an explicitly excluded body card can reset tracking from the header", async () => {
+  const person = { ...bodyCard19Person, excluded: true, traits: { tracking: "off" } };
+  let view = bodyCard19View([person]);
+  const s = uiSim([["/body", () => OK(view)], ["/body/person", () => {
+    view = bodyCard19View([{ ...person, excluded: false, traits: {} }]);
+    return OK({ status: "ok" });
+  }]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  assert.ok(!s.btn("추적에서 제외"));
+  assert.ok(uiText(s.body).includes("추적에서 제외되어 있어요. 주기·자동 임신 추적과 프롬프트 주입에 들어가지 않아요."));
+  await s.btn("자동 추적으로 되돌리기").listeners.click(); await tick(5);
+  assert.deepStrictEqual(s.posts("/body/person"), [{ chat_id: "A", who: person.who, spec: bodyCard19Spec, reset: ["tracking"] }]);
+  assert.ok(s.btn("추적에서 제외"));
+  assert.ok(uiText(s.body).includes("계산할 수 있는 상태가 아직 없어요(작중 날짜를 모르거나 꺼져 있음)."));
+});
+
+test("memories: excluded body cards explain whether recorded facts can reach the prompt", async (t) => {
+  for (const [label, traits, withoutFacts, withFacts] of [
+    ["manual exclusion", { tracking: "off" },
+      "추적에서 제외되어 있어요. 주기·자동 임신 추적과 프롬프트 주입에 들어가지 않아요.",
+      "추적에서 제외되어 있어요. 주기·자동 임신 추적과 몸 변화 경향에서는 빠지며, 기록된 사실과 그 진행 정보는 프롬프트에 남을 수 있어요."],
+    ["automatic child exclusion", {},
+      "자동 추적 제외 대상이에요. 주기·자동 임신 추적과 프롬프트 주입에 들어가지 않아요.",
+      "자동 추적 제외 대상이에요. 주기·자동 임신 추적과 몸 변화 경향에서는 빠지며, 기록된 사실과 그 진행 정보는 프롬프트에 남을 수 있어요."],
+  ]) {
+    for (const [facts, expected, unexpected] of [
+      [[], withoutFacts, withFacts],
+      [[{ id: 1, kind: "pregnancy_confirmed", day: "2026/01/02" }], withFacts, withoutFacts],
+    ]) {
+      await t.test(label + (facts.length ? " with facts" : " without facts"), async () => {
+        const person = { ...bodyCard19Person, excluded: true, traits, facts };
+        const s = uiSim([["/body", OK(bodyCard19View([person]))]]);
+        s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+        assert.ok(!s.btn("추적에서 제외"));
+        assert.strictEqual(Boolean(s.btn("자동 추적으로 되돌리기")), traits.tracking === "off");
+        assert.ok(uiAll(s.body).some((e) => uiText(e) === expected), expected);
+        assert.ok(!uiText(s.body).includes(unexpected), unexpected);
+      });
+    }
+  }
+});
+
 test("memories: body switches write one at a time, typing during a save is kept, and a screen drawn again meanwhile shows the result (review 12 R03 R09 R13)", async () => {
   const spec = { cycle_days: 28, variation_days: 2, period_days: 5, luteal_min_days: 10, luteal_max_days: 16, viability: 0.4, peak: 0.7, gestation_days: 266, can_conceive: true, cycle_enabled: true };
   const fresh = () => ({ cycle_tracking_enabled: false, automatic_pregnancy_enabled: false, wait_for_latest_reply: false, budget: 3000, tendency_budget: 3000, people: [] });
@@ -5269,7 +5451,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   await start();
   assert.strictEqual(posts.length, postsBefore, "POST /memory/backfill was sent while this chat's snapshot waits in the outbox");
   assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요") && /ac2-err/.test(msg().className) && !text(msg()).includes("기억을 만들기 시작했어요"), text(msg()));
-  // After load is sent, only a beforeRequest (event_chat) or an
+  // Issue 7: the load sent, only a beforeRequest (event_chat) or an
   // output (reread_chat) snapshot of this chat still waits: Start is held too
   const loadEv = ctx.queue.pop();
   for (const ev of [{ hook: "beforeRequest", event_chat: { chat_id: "chat-1" } }, { hook: "output", event_chat: { chat_id: "chat-1" }, reread_chat: { chat_id: "chat-1" } }, { hook: "output", reread_chat: { chat_id: "chat-1" } }]) {
@@ -5302,7 +5484,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   await start();
   assert.strictEqual(posts.length, postsResend + 1, "only the first ask went out");
   assert.ok(text(msg()).includes("큰 채팅 원문을 백엔드로 보내는 중이에요"), text(msg()));
-  // The backend asks for texts again, but the chat cannot be reread and
+  // Issue 7: texts asked again but the chat cannot be read again and
   // nothing waits in the outbox: no second ask without the texts (observation: null)
   ctx.queue.length = 0;
   snaps = 0;
@@ -5316,7 +5498,7 @@ test("Issue 7: cold start tells a raw chat that is not saved or still on its way
   assert.ok(posts.slice(postsB1).every((p) => p.body.observation !== null), "observation: null was sent");
   assert.ok(text(msg()).includes("채팅 원문을 다시 읽지 못해 콜드 스타트를 시작할 수 없어요") && /ac2-err/.test(msg().className), text(msg()));
   assert.ok(!text(msg()).includes("만들 지난 턴이 없어요") && !/ac2-ok/.test(msg().className), text(msg()));
-  // The backend still asks for texts after they were resent:
+  // Issue 7: the texts went again and the backend still asks for them:
   // told as an error, never as nothing to make
   snaps = 0;
   ctx.__snap = async () => { snaps++; return { contract: "observation.v1", events: [{ hook: "load" }] }; };
@@ -5404,7 +5586,7 @@ test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start a
   assert.strictEqual(await ctx.snap("chat-1", true), null);
   assert.strictEqual(queue.length, 2, "the full-text snapshot asked again was not queued");
   assert.strictEqual(queue[1].stored_chat.rows[0].data.text, cur.text);
-  // With [load(A), beforeRequest(B)] waiting, the chat reverted to A:
+  // Issue 7: [load(A), beforeRequest(B)] waiting, the chat reverted to A:
   // A is compared with the newest (B), not the older load, and queued after B
   queue.length = 0;
   ctx.lastSent.clear();

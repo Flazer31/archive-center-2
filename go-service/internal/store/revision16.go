@@ -202,10 +202,10 @@ func revisionOriginKeys(tx *sql.Tx, out memory.Output) ([]string, error) {
 	}
 	keys := make([]string, len(out.Memories))
 	for i, m := range out.Memories {
-		for _, p := range []*string{&m.About, &m.Owner} {
-			if name, ok := names[*p]; ok {
-				*p = name
-			}
+		// each subject of a composite about ("n1,n2") is read by its name
+		m.About = aboutByName(m.About, names)
+		if name, ok := names[m.Owner]; ok {
+			m.Owner = name
 		}
 		key, err := originKeyOn(tx, m)
 		if err != nil {
