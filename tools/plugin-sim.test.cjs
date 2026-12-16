@@ -4757,6 +4757,40 @@ test("turn HUD: the chip opens to the memory given and the stages; a failed turn
   await h.close();
 });
 
+for (const older of [false, true]) test("Issue 9: HUD shows the display turn and retries the internal turn" + (older ? " for older failures" : ""), async () => {
+  const view = u6View(false, !older);
+  if (older) {
+    view.turns[0].turn = 344;
+    view.turns[0].display_turn = 343;
+    view.failures = [{ turn: 343, display_turn: 342, state: "failed", retry: true }];
+  } else {
+    view.turns[0].turn = 343;
+    view.turns[0].display_turn = 342;
+  }
+  view.notices = [
+    { turn: 0, display_turn: 0, kind: "response_revised" },
+    { turn: 342, display_turn: 0, kind: "turn_deleted" },
+  ];
+  const h = await u6Host({ hud: view });
+  try {
+    await tick(30);
+    assert.match(u6Text(h.root), /AC2 · 342턴 실패/);
+    await u6All(h.root).find((e) => e.tag === "button").click();
+    await tick(20);
+    const panel = u6Text(h.root);
+    assert.ok(panel.includes("342턴 · " + (older ? "이전" : "지금")), panel);
+    assert.ok(panel.includes("0턴 · 고친 답을 반영했어요"), panel);
+    assert.ok(panel.includes("삭제된 턴 · 삭제를 반영했어요"), panel);
+    assert.ok(!panel.includes("342턴 · 삭제를 반영했어요") && !panel.includes("343턴 실패"), panel);
+    const retry = u6All(h.root).find((e) => e.tag === "button" && e.text === "다시 시도");
+    assert.ok(retry, panel);
+    await retry.click();
+    assert.deepStrictEqual(h.posts.find((p) => p.url.endsWith("/hud/retry")).body, { chat_id: "chat-1", turn: 343 });
+  } finally {
+    await h.close();
+  }
+});
+
 test("turn HUD: the wrapper sits below the right midpoint and its expanded panel scrolls above the chip", async () => {
   const h = await u6Host({ hud: u6View(false) });
   try {

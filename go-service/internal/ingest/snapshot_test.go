@@ -2,11 +2,70 @@ package ingest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 
 	"archivecenter2/goservice/internal/lifecycle"
 )
+
+func TestFromEventIssue9AuxiliaryRequestLearnsTexts(t *testing.T) {
+	const display = "<!-- yumi-tr:v1:abc:start -->edited translation<!-- yumi-tr:v1:abc:end -->"
+	const original = `u:{"model":"edited original"}`
+	const shape = `{"hook":"beforeRequest",%s"stored_chat":{"chat_id":"c","rows":[
+		{"i":0,"role":"user","chat_id":"u","data":{"text":"input"}},
+		{"i":1,"role":"char","chat_id":"a","data":{%s}}],
+		"scriptstate":{"$__yumi_tr.abc":{"translation_record":true,%s}}}}`
+	fingerprint := func(s string) string {
+		n, h := Fingerprint(s)
+		return fmt.Sprintf(`"len":%d,"h":%q`, n, h)
+	}
+	for _, aux := range []string{"otherAx", "submodel", "translate"} {
+		t.Run(aux, func(t *testing.T) {
+			cache := NewTextCache()
+			cache.Warm(TextKey{"c", "c:a"}, "old reply")
+			raw := fmt.Sprintf(shape, fmt.Sprintf(`"type":%q,`, aux), fmt.Sprintf(`"text":%q`, display), fmt.Sprintf(`"text":%q`, original))
+			if res, err := FromEvent(json.RawMessage(raw), cache); err != nil || len(res) != 0 {
+				t.Fatalf("auxiliary snapshot: %+v, %v", res, err)
+			}
+			for _, main := range []string{
+				`"type":"model",`, `"type":"",`, `"type":null,`, "",
+				`"type":false,`, `"type":7,`, `"type":{"name":"otherAx"},`, `"type":["otherAx"],`,
+			} {
+				raw := fmt.Sprintf(shape, main, fingerprint(display), fingerprint(original))
+				res, err := FromEvent(json.RawMessage(raw), cache)
+				if err != nil || len(res) != 1 || res[0].NeedText {
+					t.Fatalf("main type %q: %+v, %v", main, res, err)
+				}
+				if res[0].Snapshot.Source != lifecycle.SourceBeforeRequest || res[0].Snapshot.Rows[1].Data != "edited original" || res[0].Notes[1].Status != OriginalYumi {
+					t.Fatalf("main request did not recover both cached texts: %+v", res[0])
+				}
+			}
+		})
+	}
+}
+
+func TestFromEventIssue9DroppedAuxiliaryTextOnlyRequestsResend(t *testing.T) {
+	cache := NewTextCache()
+	key := TextKey{"c", "v:original"}
+	cache.Warm(key, "dropped original")
+	cache.ForgetText(key.Chat, "dropped original", nil)
+	raw := json.RawMessage(`{"hook":"beforeRequest","type":"otherAx","stored_chat":{"chat_id":"c",
+		"rows":[{"i":0,"role":"user","data":{"text":"input"}}],
+		"scriptstate":{"original":{"translation_record":true,"text":"dropped original"}}}}`)
+	res, err := FromEvent(raw, cache)
+	if err != nil || len(res) != 1 || !res[0].NeedText || res[0].Snapshot.SessionKey != "" {
+		t.Fatalf("expected only a resend request: %+v, %v", res, err)
+	}
+	n, h := Fingerprint("dropped original")
+	if _, ok := cache.match(key, textField{Len: n, H: h}); ok {
+		t.Fatal("auxiliary request restored a dropped translation record")
+	}
+	n, h = Fingerprint("input")
+	if got, ok := cache.match(TextKey{"c", "i:0"}, textField{Len: n, H: h}); !ok || got != "input" {
+		t.Fatalf("auxiliary request lost accepted row text: %q, %t", got, ok)
+	}
+}
 
 // testdata/plugin-events.json is recorded from the real plugin by
 // tools/make-ingest-fixture.cjs: load, beforeRequest, output, beforeRequest

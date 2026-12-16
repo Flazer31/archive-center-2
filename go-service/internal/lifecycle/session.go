@@ -23,6 +23,8 @@ type Session struct {
 	pruned     Pruned          // texts forgotten since the last save
 	atFront    map[string]bool // rows at the chat's front in the snapshot being applied
 	noted      map[string]bool // observations already reported as events
+	// requested tracks unanswered turns already seen by a main request.
+	requested map[*Turn]bool
 	// Progress is the last applied plugin seq per plugin boot (boot_id ->
 	// seq), kept with the session so an older observation of this chat that
 	// arrives later never moves its state back.
@@ -84,7 +86,7 @@ func NewSession(key string) *Session {
 		Key: key, nextTurnID: 1,
 		memberTurn: map[string]*Turn{}, respTurn: map[string]*Turn{},
 		respRow: map[string]*ResponseRow{}, member: map[string]*Member{},
-		noted: map[string]bool{}, Progress: map[string]int64{},
+		noted: map[string]bool{}, requested: map[*Turn]bool{}, Progress: map[string]int64{},
 	}
 }
 
@@ -460,10 +462,17 @@ func (s *Session) Apply(snap Snapshot) {
 	// the front cut away is read from the rows known before this snapshot:
 	// a row added now is not a row "still there"
 	front := frontTrim(s.Turns, seen)
+	var hadResponse map[*Turn]bool
+	if snap.Source == SourceOutputEvent || snap.Source == SourceOutputReread {
+		hadResponse = make(map[*Turn]bool)
+	}
 	// a row cut away before stays cut while it is gone: it is no longer on
 	// the host's screen, so no later delete there can be about it (an edit
 	// after a cut found no remaining row and lost the cut turn)
 	for _, t := range s.Turns {
+		if hadResponse != nil && len(t.Responses) > 0 {
+			hadResponse[t] = true
+		}
 		for _, k := range cutKeys(t) {
 			if !seen[k] {
 				if front == nil {
@@ -508,6 +517,9 @@ func (s *Session) Apply(snap Snapshot) {
 			}
 			if t == nil {
 				t = s.newTurn()
+				if snap.Source == SourceBeforeRequest {
+					s.requested[t] = true
+				}
 				s.emit("turn_opened", t.ID, g.rows[0].key)
 			}
 		}
@@ -561,10 +573,9 @@ func (s *Session) Apply(snap Snapshot) {
 						}
 					}
 				}
-				// A new input is a new user row on a turn still waiting for a
-				// reply; a changed fallback key of an answered row is an edit.
-				// Rows first seen in a load are a restore, not a new input.
-				if snap.Source != SourceLoad && activeResponses(cur) == 0 {
+				// Only a turn that has never had a reply can get a new input.
+				// A deleted reply still counts when the user's fallback key changes.
+				if snap.Source != SourceLoad && len(cur.Responses) == 0 {
 					newInput = true
 				}
 				m := &Member{Key: r.key, Data: r.Data, State: Active}
@@ -634,7 +645,7 @@ func (s *Session) Apply(snap Snapshot) {
 	markCut(s.Turns, front)
 	s.noteBeforeMarker(rows)
 	s.noteOff(rows, offOf)
-	s.finalize(newInput)
+	s.finalize(snap.Source, newInput, hadResponse)
 	s.noteDates(snap.Dates)
 }
 
@@ -776,6 +787,7 @@ func (s *Session) applyResponse(t *Turn, r obsRow, src Source) (*Turn, bool) {
 		s.emit("response_unreadable", t.ID, r.key)
 	}
 	t.Responses = append(t.Responses, row)
+	delete(s.requested, t)
 	s.respRow[r.key] = row
 	s.respTurn[r.key] = t
 	t.Confirmed = false
@@ -1013,18 +1025,44 @@ func (s *Session) confirm(t *Turn, why string) {
 // finalize confirms a turn when the next input comes: the reply the user
 // went on from is the one kept, so rerolls and reply choices before it
 // (the host's reroll arrows) make no memory of their own. The latest turn
-// is still in the recent chat the model reads. A repeated beforeRequest
-// with no new user row (provider retry) never confirms anything.
-func (s *Session) finalize(newInput bool) {
-	if !newInput {
+// is still in the recent chat the model reads. An output can show a
+// temporary input panel, so only an answered output can stand in for a
+// missed main request.
+func (s *Session) finalize(src Source, newInput bool, hadResponse map[*Turn]bool) {
+	if src == SourceLoad {
+		return
+	}
+	last := s.lastActiveTurn()
+	if last == nil {
+		return
+	}
+	firstReply := false
+	switch src {
+	case SourceOutputEvent, SourceOutputReread:
+		if activeResponses(last) == 0 {
+			return
+		}
+		// A pending input can first be answered in a later output. A
+		// deleted response still counts as having had a reply.
+		firstReply = !hadResponse[last]
+	case SourceBeforeRequest:
+		// A pending input first seen by load/output can now be sent.
+		// A reroll still has a response row, even after its deletion.
+		if len(last.Responses) == 0 {
+			newInput = newInput || !s.requested[last]
+			s.requested[last] = true
+		}
+	}
+	if !newInput && !firstReply {
 		return
 	}
 	active := s.ActiveTurns()
-	if len(active) >= 2 {
-		prev := active[len(active)-2]
-		if activeResponses(prev) > 0 && !prev.Confirmed {
-			s.confirm(prev, "next_input")
-		}
+	if len(active) < 2 {
+		return
+	}
+	prev := active[len(active)-2]
+	if activeResponses(prev) > 0 && !prev.Confirmed {
+		s.confirm(prev, "next_input")
 	}
 }
 

@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.8.3
+//@display-name Archive Center 2 1.8.4
 //@api 3.0
-//@version 1.8.3
+//@version 1.8.4
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.8.3";
+  const PLUGIN_VERSION = "1.8.4";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -3841,6 +3841,7 @@
     history_unmatched: "지난 턴 원문을 찾지 못해 창 0턴", hash_only_unmatched: "원문 없이 지문만 와서 창 0턴" };
   const HUD_LINK = { timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
   const secs = (ms) => (ms / 1000).toFixed(1) + "초";
+  const hudTurnLabel = (row) => (row.display_turn || row.turn) + "턴";
   // the chip of a view: the earlier turn's generation (made at the next
   // input), or the request that could not reach the backend
   function hudChip(v, link, readFail) {
@@ -3849,7 +3850,7 @@
     const turns = (v && v.turns) || [];
     // an earlier turn's failure outside the latest two
     const f = ((v && v.failures) || [])[0];
-    const older = f && (f.state === "waiting" ? ["다시 시도 요청함", "run"] : f.state === "running" ? [f.turn + "턴 다시 시도 중", "run"] : [f.turn + "턴 실패" + (f.state === "retry_waiting" ? " · 곧 다시" : ""), "bad"]);
+    const older = f && (f.state === "waiting" ? ["다시 시도 요청함", "run"] : f.state === "running" ? [hudTurnLabel(f) + " 다시 시도 중", "run"] : [hudTurnLabel(f) + " 실패" + (f.state === "retry_waiting" ? " · 곧 다시" : ""), "bad"]);
     const t = turns[1] || turns[0];
     if (!t) return older || ["확인 중", "gray"];
     const g = (t.stages || []).find((s) => s.key === "generation") || {};
@@ -3864,8 +3865,8 @@
     // a retry is told from its first call too
     if (g.state === "running") return [t.retried ? "다시 시도 중 " + t.attempt + "/" + t.attempts : "만드는 중", "run"];
     if (g.state === "waiting") return [t.retried ? "다시 시도 요청함" : "기다리는 중", "run"];
-    if (g.state === "retry_waiting") return [t.turn + "턴 실패 · 곧 다시", "bad"];
-    if (g.state === "failed") return [t.turn + "턴 실패", "bad"];
+    if (g.state === "retry_waiting") return [hudTurnLabel(t) + " 실패 · 곧 다시", "bad"];
+    if (g.state === "failed") return [hudTurnLabel(t) + " 실패", "bad"];
     if (pending && (g.state === "done" || g.state === "off" || !g.state)) return NEXT_INPUT;
     if (g.state === "done") return [(g.count || 0) + "개 저장", "acc"];
     if (g.state === "off") return ["기억 안 함", "gray"];
@@ -4079,7 +4080,7 @@
           await add(box, "div", "아래는 마지막으로 읽은 상태예요.", "opacity:.85");
         }
         for (const t of ui.lineTurns) {
-          await add(panel, "div", t.turn + "턴 · " + (t === latest ? "지금" : "직전") + (t.off ? " · 사용 안 함(OOC)" : ""), "color:#7A776E;margin-top:4px");
+          await add(panel, "div", hudTurnLabel(t) + " · " + (t === latest ? "지금" : "직전") + (t.off ? " · 사용 안 함(OOC)" : ""), "color:#7A776E;margin-top:4px");
           for (const [mark, title, detailText, lineTone] of hudLines(t)) {
             if (mark === "fail") {
               const g = (t.stages || []).find((x) => x.key === "generation") || {};
@@ -4095,12 +4096,15 @@
         }
         // earlier turns' failures outside the latest two
         for (const f of failures.slice(0, 3)) {
-          if (f.state === "waiting" || f.state === "running") { await add(panel, "div", f.turn + "턴 · " + (f.state === "running" ? "다시 시도 중" + (f.attempts && f.attempt > 0 ? " · " + f.attempts + "번 중 " + f.attempt + "번째" : "") : "다시 시도 요청함"), "color:#2563EB;margin-top:4px"); continue; }
-          await add(panel, "div", f.turn + "턴 · 이전", "color:#7A776E;margin-top:4px");
+          if (f.state === "waiting" || f.state === "running") { await add(panel, "div", hudTurnLabel(f) + " · " + (f.state === "running" ? "다시 시도 중" + (f.attempts && f.attempt > 0 ? " · " + f.attempts + "번 중 " + f.attempt + "번째" : "") : "다시 시도 요청함"), "color:#2563EB;margin-top:4px"); continue; }
+          await add(panel, "div", hudTurnLabel(f) + " · 이전", "color:#7A776E;margin-top:4px");
           await failBox(panel, f, "기억 만들기 실패", f.detail ? (WARNING_TEXT[f.detail] || f.detail) : "", f.detail, f.state);
         }
         if (failures.length > 3) await add(panel, "div", "그 밖에 " + (failures.length - 3) + "턴도 기억을 못 만들었어요", "color:#C53030");
-        for (const n of (enabled && v.notices) || []) await add(panel, "div", n.turn + "턴 · " + (HUD_NOTICE[n.kind] || n.kind), "border-radius:8px;padding:6px 10px;background:rgba(183,121,31,.14)");
+        for (const n of (enabled && v.notices) || []) {
+          const label = n.turn === 0 ? "0턴" : n.display_turn === 0 ? "삭제된 턴" : hudTurnLabel(n);
+          await add(panel, "div", label + " · " + (HUD_NOTICE[n.kind] || n.kind), "border-radius:8px;padding:6px 10px;background:rgba(183,121,31,.14)");
+        }
         // the memories themselves stay off the chat screen
         await add(panel, "div", "넣은 기억 내용은 설정의 이번 턴 탭에서 봐요", "color:#7A776E;margin-top:2px");
       }

@@ -109,17 +109,19 @@ func (c *TextCache) Held(chat string, held map[string]bool) {
 	}
 }
 
-func (c *TextCache) add(key TextKey, text string) {
+// add reports whether the text was accepted, including texts already cached.
+func (c *TextCache) add(key TextKey, text string) bool {
 	if len(c.dropped[key.Chat]) > 0 && c.dropped[key.Chat][mark(text)] {
-		return
+		return false
 	}
 	for _, t := range c.texts[key] {
 		if t.text == text {
-			return
+			return true
 		}
 	}
 	n, h := Fingerprint(text)
 	c.texts[key] = append(c.texts[key], cachedText{text: text, len: n, h: h})
+	return true
 }
 
 // resolve returns the text for a field: the sent text (remembered), or the

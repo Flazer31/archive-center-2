@@ -86,8 +86,8 @@ func (p *Pipeline) session(key string) (*lifecycle.Session, error) {
 }
 
 // Process applies every chat snapshot in the records, in order. It reports
-// whether the plugin should resend texts (some arrived as fingerprints only
-// and are not known here). On the first failure it stops and returns the
+// whether the plugin should resend texts after a cache miss or a rejected
+// auxiliary text. On the first failure it stops and returns the
 // error; records before it stay applied and are recognised when resent.
 func (p *Pipeline) Process(records []observe.Record) (resendText bool, err error) {
 	p.mu.Lock()
@@ -106,6 +106,9 @@ func (p *Pipeline) Process(records []observe.Record) (resendText bool, err error
 		}
 		for part, res := range results {
 			resendText = resendText || res.NeedText
+			if res.Snapshot.SessionKey == "" {
+				continue
+			}
 			p.label(res)
 			if err := p.apply(res.Snapshot, head.BootID, progressMark(head.Seq, part)); err != nil {
 				p.fail(err)

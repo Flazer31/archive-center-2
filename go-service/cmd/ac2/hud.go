@@ -30,6 +30,7 @@ type hudStage struct {
 
 type hudTurn struct {
 	Turn         int        `json:"turn"`
+	DisplayTurn  int        `json:"display_turn,omitempty"`
 	Stages       []hudStage `json:"stages"`
 	CurrentStage hudStage   `json:"current_stage"`
 	Injection    *injection `json:"injection"`
@@ -49,13 +50,19 @@ type hudTurn struct {
 // hudFailure is an earlier turn whose generation failed and is not done,
 // outside the latest two turns: told with its retry.
 type hudFailure struct {
-	Turn     int        `json:"turn"`
-	State    string     `json:"state"` // failed | retry_waiting | waiting (asked again)
-	Detail   string     `json:"detail,omitempty"`
-	Attempt  int        `json:"attempt"`
-	Attempts int        `json:"attempts"`
-	NextAt   *time.Time `json:"next_at"`
-	Retry    bool       `json:"retry"`
+	Turn        int        `json:"turn"`
+	DisplayTurn int        `json:"display_turn,omitempty"`
+	State       string     `json:"state"` // failed | retry_waiting | waiting (asked again)
+	Detail      string     `json:"detail,omitempty"`
+	Attempt     int        `json:"attempt"`
+	Attempts    int        `json:"attempts"`
+	NextAt      *time.Time `json:"next_at"`
+	Retry       bool       `json:"retry"`
+}
+
+type hudNotice struct {
+	store.HUDNotice
+	DisplayTurn int `json:"display_turn"`
 }
 
 type hudClock struct {
@@ -310,12 +317,17 @@ func (h *hud) view(chat string) (map[string]any, error) {
 	}
 	out := []hudTurn{}
 	failures := []hudFailure{}
+	notices := []hudNotice{}
 	active := false
 	critic := h.st.mods.view()["critic"].(map[string]any)
 	criticReady := critic["provider"] != "" && critic["problem"] == ""
 	workerState := h.worker.Chat("chat:" + chat)
 	var readErr error
 	err = h.pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) {
+		activePos := map[int]int{}
+		for i, t := range s.ActiveTurns() {
+			activePos[t.ID] = i + 1
+		}
 		for _, t := range recentTurns(s) {
 			own := memory.SourceOf(s.Key, t)
 			src := own
@@ -433,7 +445,7 @@ func (h *hud) view(chat string) (map[string]any, error) {
 			}
 			// the store counts a call as it starts
 			attempt := job.Attempts
-			out = append(out, hudTurn{Turn: t.ID, Stages: stages, CurrentStage: current, Injection: v.injection, IDs: v.ids, Retry: retry, Off: t.Off, NextAt: nextAt,
+			out = append(out, hudTurn{Turn: t.ID, DisplayTurn: activePos[t.ID], Stages: stages, CurrentStage: current, Injection: v.injection, IDs: v.ids, Retry: retry, Off: t.Off, NextAt: nextAt,
 				Attempt: attempt, Attempts: 1 + h.worker.RetryLimit(), Retried: v.retry || (gen.State == "running" && job.Attempts > 1)})
 		}
 		shown := map[int]bool{}
@@ -459,7 +471,7 @@ func (h *hud) view(chat string) (map[string]any, error) {
 					v = *c.turns[t.ID]
 				}
 				h.mu.Unlock()
-				f := hudFailure{Turn: t.ID, Attempt: j.Attempts, Attempts: 1 + h.worker.RetryLimit()}
+				f := hudFailure{Turn: t.ID, DisplayTurn: activePos[t.ID], Attempt: j.Attempts, Attempts: 1 + h.worker.RetryLimit()}
 				f.State, f.Detail, f.Retry = h.generationState(false, store.HUDJob{State: "failed", Attempts: j.Attempts, NextAt: j.NextAt, Reason: j.Reason}, v, workerState)
 				if f.State == "retry_waiting" {
 					f.NextAt = j.NextAt
@@ -471,16 +483,22 @@ func (h *hud) view(chat string) (map[string]any, error) {
 				shown[t.ID] = true
 			}
 		}
+		storedNotices, e := h.db.HUDNotices(s.Key)
+		if e != nil {
+			readErr = e
+			return
+		}
+		for _, n := range storedNotices {
+			// Both greetings and inactive turns have no active position.
+			// The notice's original turn ID identifies greetings as turn 0.
+			notices = append(notices, hudNotice{HUDNotice: n, DisplayTurn: activePos[n.Turn]})
+		}
 	})
 	if err != nil {
 		return nil, err
 	}
 	if readErr != nil {
 		return nil, readErr
-	}
-	notices, err := h.db.HUDNotices("chat:" + chat)
-	if err != nil {
-		return nil, err
 	}
 	return map[string]any{"chat": chat, "settings": settings, "turns": out, "failures": failures, "notices": notices, "active": active}, nil
 }

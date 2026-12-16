@@ -2,9 +2,11 @@ package store
 
 import (
 	"cmp"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
@@ -70,7 +72,22 @@ type AwarenessBook struct {
 	retiredBases        map[string][]memory.KnownAwareness
 	whoKey              func(string) string
 	protectObjectForJob objectProtector
+
+	// mu serializes graph evaluations, which share memo. memo holds results
+	// that read no record from an outer route (see awarenessEval).
+	mu       sync.Mutex
+	memo     map[awarenessMemoKey]*awarenessMemo
+	keys     map[string]int
+	uncached bool // evaluate without memo (reference traversal)
+	computed int  // memoized calls evaluated, not reused
+
+	// limits, when set, replaces awarenessScratchVariants and
+	// awarenessOverflowBudget.
+	limits *awarenessLimits
 }
+
+// awarenessLimits replaces the per-traversal variant and overflow limits.
+type awarenessLimits struct{ variants, overflow int }
 
 type jobQuoteKey struct {
 	job  int64
@@ -340,11 +357,479 @@ func (b *AwarenessBook) protect(refs []string, rows []memory.KnownAwareness, sec
 	return rows, secret
 }
 
-func (b *AwarenessBook) protectAt(id string, rows []memory.KnownAwareness, secret bool, path awarenessPath) ([]memory.KnownAwareness, bool) {
+// The path is shared only by ancestors of the current edge. A second route
+// to the same record can select another effect or apply another audience rule.
+type awarenessPath map[string]bool
+
+// awarenessEval is one top-level traversal of the protection graph. A
+// memoized call records every path read it depends on: deps were absent
+// (including the records it entered itself) and blocked were present from an
+// outer route. A stored result is reused only when the current path answers
+// all of those reads the same way, so a reused result equals the traversal it
+// replaces. Results with no blocked read stay on the book; the others hold
+// only for this traversal. Only a traversal past awarenessOverflowBudget
+// takes a covering result, which can add boundaries but never drops one.
+type awarenessEval struct {
+	b        *AwarenessBook
+	path     awarenessPath
+	onPath   awarenessKeys
+	root     awarenessKeys // the path the traversal started from
+	order    map[int]int   // entry sequence of keys this traversal entered
+	seq      int
+	frames   []*awarenessFrame
+	scratch  map[awarenessMemoKey][]*awarenessMemo
+	overflow int // calls evaluated after their key ran out of variants
+	uncache  bool
+
+	// cover holds this traversal's root-only results (see coverFor); settled
+	// marks those that reached their fixed point. pass is set while one runs.
+	cover   map[awarenessMemoKey]*awarenessMemo
+	settled map[awarenessMemoKey]bool
+	pass    *awarenessCoverPass
+}
+
+// awarenessCoverPass is one round of a cover fixed point: each call it
+// reaches is evaluated once; a call met again reads the last round's value.
+type awarenessCoverPass struct {
+	active, done map[awarenessMemoKey]bool
+	changed      bool
+}
+
+type awarenessFrame struct {
+	start         int
+	deps, blocked awarenessKeys
+	covered       bool // used a covering result (see covering)
+}
+
+type awarenessMemo struct {
+	rows          []memory.KnownAwareness
+	secret        bool
+	deps, blocked awarenessKeys
+	covered       bool
+	parts         []wasPart // a replaced record's walk (see wasWalk)
+}
+
+// awarenessKeys is a set of path keys interned by AwarenessBook.keyIndex.
+type awarenessKeys []uint64
+
+func (s awarenessKeys) has(i int) bool {
+	w := i >> 6
+	return w < len(s) && s[w]&(1<<(uint(i)&63)) != 0
+}
+
+func (s *awarenessKeys) add(i int) {
+	w := i >> 6
+	for len(*s) <= w {
+		*s = append(*s, 0)
+	}
+	(*s)[w] |= 1 << (uint(i) & 63)
+}
+
+func (s *awarenessKeys) remove(i int) {
+	if w := i >> 6; w < len(*s) {
+		(*s)[w] &^= 1 << (uint(i) & 63)
+	}
+}
+
+func (s *awarenessKeys) union(o awarenessKeys) {
+	for len(*s) < len(o) {
+		*s = append(*s, 0)
+	}
+	for w, x := range o {
+		(*s)[w] |= x
+	}
+}
+
+func (s awarenessKeys) meets(o awarenessKeys) bool {
+	for w := range min(len(s), len(o)) {
+		if s[w]&o[w] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s awarenessKeys) within(o awarenessKeys) bool {
+	for w, x := range s {
+		if w >= len(o) {
+			if x != 0 {
+				return false
+			}
+		} else if x&^o[w] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// without returns the keys of s that are not in o.
+func (s awarenessKeys) without(o awarenessKeys) awarenessKeys {
+	out := slices.Clone(s)
+	for w := range min(len(out), len(o)) {
+		out[w] &^= o[w]
+	}
+	return out
+}
+
+func (s awarenessKeys) empty() bool {
+	for _, x := range s {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s awarenessKeys) each(f func(int)) {
+	for w, x := range s {
+		for x != 0 {
+			f(w<<6 + bits.TrailingZeros64(x))
+			x &= x - 1
+		}
+	}
+}
+
+func (b *AwarenessBook) keyIndex(key string) int {
+	i, ok := b.keys[key]
+	if !ok {
+		i = len(b.keys)
+		b.keys[key] = i
+	}
+	return i
+}
+
+type awarenessMemoKind uint8
+
+const (
+	memoWas awarenessMemoKind = iota + 1
+	memoRetired
+	memoBasis
+	memoContextAt
+	memoContextSource
+	memoObligation
+	memoBasisHead
+	memoBasisTail
+)
+
+// awarenessMemoKey holds every argument a memoized call reads besides the
+// path. A turn cutoff applies only to a retired record.
+type awarenessMemoKey struct {
+	kind    awarenessMemoKind
+	id, ref string
+	before  int
+	flag    bool
+}
+
+// A cyclic record can have several results within one traversal, one per
+// set of outer records it meets. More are recomputed rather than stored.
+const awarenessScratchVariants = 32
+
+// Recomputing past awarenessScratchVariants is exact but can grow with the
+// number of routes through a cycle. After this many such calls in one
+// traversal, a call takes a covering result instead (see covering and
+// coverFor).
+const awarenessOverflowBudget = 1024
+
+func (b *AwarenessBook) newEval(path awarenessPath) *awarenessEval {
+	if b.memo == nil {
+		b.memo = make(map[awarenessMemoKey]*awarenessMemo)
+		b.keys = make(map[string]int)
+	}
+	e := &awarenessEval{
+		b:       b,
+		path:    path,
+		order:   make(map[int]int),
+		frames:  []*awarenessFrame{{}},
+		scratch: make(map[awarenessMemoKey][]*awarenessMemo),
+		uncache: b.uncached,
+	}
+	for key, on := range path {
+		if on {
+			e.onPath.add(b.keyIndex(key))
+		}
+	}
+	e.root = slices.Clone(e.onPath)
+	return e
+}
+
+func (e *awarenessEval) top() *awarenessFrame { return e.frames[len(e.frames)-1] }
+
+// outer reports whether key i, on the path, was entered before frame f began.
+func (e *awarenessEval) outer(i int, f *awarenessFrame) bool {
+	at, inner := e.order[i]
+	return !inner || at < f.start
+}
+
+// has reads the path and records the read on the innermost memoized call.
+// A cover fixed point reads only the root (see coverFor).
+func (e *awarenessEval) has(key string) bool {
+	i := e.b.keyIndex(key)
+	if e.pass != nil {
+		return e.root.has(i)
+	}
+	f := e.top()
+	if !e.onPath.has(i) {
+		f.deps.add(i)
+		return false
+	}
+	if e.outer(i, f) {
+		f.blocked.add(i)
+	}
+	return true
+}
+
+func (e *awarenessEval) enter(key string) {
+	if e.pass != nil {
+		return
+	}
+	i := e.b.keyIndex(key)
+	e.path[key] = true
+	e.onPath.add(i)
+	e.order[i] = e.seq
+	e.seq++
+	e.top().deps.add(i)
+}
+
+func (e *awarenessEval) leave(key string) {
+	if e.pass != nil {
+		return
+	}
+	i := e.b.keyIndex(key)
+	delete(e.path, key)
+	e.onPath.remove(i)
+	delete(e.order, i)
+}
+
+// absorb passes a finished call's reads to its caller. A blocked key the
+// caller entered itself belongs to the caller's own route.
+func (e *awarenessEval) absorb(m *awarenessMemo, deps, blocked awarenessKeys) {
+	f := e.top()
+	f.deps.union(deps)
+	blocked.each(func(i int) {
+		if e.outer(i, f) {
+			f.blocked.add(i)
+		}
+	})
+	f.covered = f.covered || m.covered
+}
+
+func (e *awarenessEval) fits(m *awarenessMemo) bool {
+	return !m.deps.meets(e.onPath) && m.blocked.within(e.onPath)
+}
+
+// memo returns compute's result for key. The stored rows are a deduplicated
+// copy with no spare capacity: callers append into their own slices.
+func (e *awarenessEval) memo(key awarenessMemoKey, compute func() ([]memory.KnownAwareness, bool)) ([]memory.KnownAwareness, bool) {
+	if e.uncache {
+		return compute()
+	}
+	m := e.memoEntry(key, func() *awarenessMemo {
+		rows, secret := compute()
+		return &awarenessMemo{rows: uniqueAwareness(rows), secret: secret}
+	})
+	return m.rows, m.secret
+}
+
+// memoEntry returns compute's result for key, reusing one whose reads the
+// current path answers the same way.
+func (e *awarenessEval) memoEntry(key awarenessMemoKey, compute func() *awarenessMemo) *awarenessMemo {
+	if e.uncache {
+		return compute()
+	}
+	if e.pass != nil {
+		return e.coverEntry(key, compute)
+	}
+	if m := e.b.memo[key]; m != nil && e.fits(m) {
+		e.absorb(m, m.deps, nil)
+		return m
+	}
+	variants := e.scratch[key]
+	for _, m := range variants {
+		if e.fits(m) {
+			e.absorb(m, m.deps, m.blocked)
+			return m
+		}
+	}
+	maxVariants, budget := awarenessScratchVariants, awarenessOverflowBudget
+	if l := e.b.limits; l != nil {
+		maxVariants, budget = l.variants, l.overflow
+	}
+	full := len(variants) >= maxVariants
+	if full {
+		if e.overflow >= budget {
+			if m := e.covering(key); m != nil {
+				// Reads of records the route now holds are not this call's.
+				e.absorb(m, m.deps.without(e.onPath), m.blocked)
+				e.top().covered = true
+				return m
+			}
+			// The cover reads only the root, which stays on the path for the
+			// whole traversal: it has no read to pass on. Being covered, it
+			// keeps every caller off the book.
+			m := e.coverFor(key, compute)
+			e.absorb(m, nil, nil)
+			return m
+		}
+		e.overflow++
+	}
+	e.b.computed++
+	f := &awarenessFrame{start: e.seq}
+	e.frames = append(e.frames, f)
+	m := compute()
+	e.frames = e.frames[:len(e.frames)-1]
+	m.deps, m.blocked, m.covered = f.deps, f.blocked, f.covered
+	e.absorb(m, m.deps, m.blocked)
+	if m.blocked.empty() && !m.covered {
+		e.b.memo[key] = m
+	} else if !full {
+		e.scratch[key] = append(e.scratch[key], m)
+	}
+	return m
+}
+
+// covering returns a stored result for key that skipped only records the
+// current path also holds and never entered the traversal's root. It may
+// still carry a record the path holds now, so it keeps every boundary the
+// exact result has and possibly more, and none of the root's own. A result
+// built on a covering one stays in this traversal.
+func (e *awarenessEval) covering(key awarenessMemoKey) *awarenessMemo {
+	if m := e.b.memo[key]; m != nil && !m.deps.meets(e.root) {
+		return m
+	}
+	for _, m := range e.scratch[key] {
+		if m.blocked.within(e.onPath) && !m.deps.meets(e.root) {
+			return m
+		}
+	}
+	return nil
+}
+
+// coverFor returns a result for key that holds every boundary the exact
+// result has on any route of this traversal, when no stored result covers
+// it. It is evaluated with only the root on the path, so it never enters the
+// root and skips no record an outer route holds; a cycle is cut by reading
+// the value its call had in the round before. Rounds repeat until no value
+// grows. Values only grow and are drawn from finitely many rows and
+// records, so this ends, and then every call's value holds what its edges
+// read from the values of the calls they reach: by induction on an exact
+// route, each exact result lies within the cover. Each round evaluates a
+// call at most once. The values stay in this traversal and are covered,
+// so nothing built on them is stored on the book.
+func (e *awarenessEval) coverFor(key awarenessMemoKey, compute func() *awarenessMemo) *awarenessMemo {
+	if e.settled[key] {
+		return e.cover[key]
+	}
+	if e.cover == nil {
+		e.cover = make(map[awarenessMemoKey]*awarenessMemo)
+		e.settled = make(map[awarenessMemoKey]bool)
+	}
+	for {
+		e.pass = &awarenessCoverPass{active: map[awarenessMemoKey]bool{}, done: map[awarenessMemoKey]bool{}}
+		e.coverEntry(key, compute)
+		pass := e.pass
+		e.pass = nil
+		if !pass.changed {
+			for k := range pass.done {
+				e.settled[k] = true
+			}
+			return e.cover[key]
+		}
+	}
+}
+
+// coverEntry evaluates key once per round and joins the result into its cover.
+func (e *awarenessEval) coverEntry(key awarenessMemoKey, compute func() *awarenessMemo) *awarenessMemo {
+	p := e.pass
+	if e.settled[key] || p.done[key] || p.active[key] {
+		if m := e.cover[key]; m != nil {
+			return m
+		}
+		return &awarenessMemo{covered: true}
+	}
+	p.active[key] = true
+	e.b.computed++
+	m := compute()
+	delete(p.active, key)
+	p.done[key] = true
+	if next, grew := joinCover(e.cover[key], m, key.kind == memoWas); grew {
+		e.cover[key] = next
+		p.changed = true
+	}
+	return e.cover[key]
+}
+
+// joinCover adds m to the cover prev and reports whether it grew. A walk is
+// kept flat, as its rows and the records whose object check applies, so a
+// cover holds no link to another one.
+func joinCover(prev, m *awarenessMemo, walk bool) (*awarenessMemo, bool) {
+	if !walk {
+		var rows []memory.KnownAwareness
+		secret := m.secret
+		if prev != nil {
+			rows, secret = prev.rows, secret || prev.secret
+		}
+		next := &awarenessMemo{rows: uniqueAwareness(slices.Concat(rows, m.rows)), secret: secret, covered: true}
+		return next, prev == nil || len(next.rows) > len(prev.rows) || next.secret != prev.secret
+	}
+	rows, objects := flatWalk(prev, m)
+	next := &awarenessMemo{rows: rows, covered: true, parts: []wasPart{{rows: rows}}}
+	for _, object := range objects {
+		next.parts = append(next.parts, wasPart{object: object})
+	}
+	if prev == nil {
+		return next, true
+	}
+	prevRows, prevObjects := flatWalk(prev)
+	return next, len(rows) > len(prevRows) || len(objects) > len(prevObjects)
+}
+
+// flatWalk lists the distinct rows and object records of the walks.
+func flatWalk(walks ...*awarenessMemo) ([]memory.KnownAwareness, []*memory.KnownMemory) {
+	var rows []memory.KnownAwareness
+	var objects []*memory.KnownMemory
+	seen := make(map[*awarenessMemo]bool)
+	var visit func(*awarenessMemo)
+	visit = func(w *awarenessMemo) {
+		if w == nil || seen[w] {
+			return
+		}
+		seen[w] = true
+		for _, p := range w.parts {
+			rows = append(rows, p.rows...)
+			if p.object != nil && !slices.Contains(objects, p.object) {
+				objects = append(objects, p.object)
+			}
+			visit(p.sub)
+		}
+	}
+	for _, w := range walks {
+		visit(w)
+	}
+	return uniqueAwareness(rows), objects
+}
+
+// uniqueAwareness keeps the first of equal rows, in order, in a new slice.
+func uniqueAwareness(rows []memory.KnownAwareness) []memory.KnownAwareness {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]memory.KnownAwareness, 0, len(rows))
+	seen := make(map[memory.KnownAwareness]bool, len(rows))
+	for _, a := range rows {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	return slices.Clip(out)
+}
+
+func (e *awarenessEval) protectAt(id string, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+	b := e.b
 	seen := map[string]bool{id: true}
 	for m := b.byID[id]; m != nil && m.At != ""; m = b.byID[id] {
 		id, _, _ = strings.Cut(m.At, ".")
-		if path[id] || seen[id] {
+		if e.has(id) || seen[id] {
 			break
 		}
 		seen[id] = true
@@ -353,21 +838,35 @@ func (b *AwarenessBook) protectAt(id string, rows []memory.KnownAwareness, secre
 	return rows, secret
 }
 
-func (b *AwarenessBook) protectBelow(id string, rows []memory.KnownAwareness, secret bool, path awarenessPath) ([]memory.KnownAwareness, bool) {
-	for _, below := range b.secretBelow[id] {
-		if !path[below] {
-			rows, secret = b.protect(b.carried[below], rows, secret)
+func (e *awarenessEval) protectBelow(id string, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+	for _, below := range e.b.secretBelow[id] {
+		if !e.has(below) {
+			rows, secret = e.b.protect(e.b.carried[below], rows, secret)
 		}
 	}
 	return rows, secret
 }
 
+func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarenessPath) []memory.KnownAwareness {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.newEval(path).obligationProtection(m)
+}
+
 // A holder's obligation can inherit a sibling fact's boundary through a
 // shared event reference or a shared quotation from the same generation.
-func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarenessPath) []memory.KnownAwareness {
+func (e *awarenessEval) obligationProtection(m *memory.KnownMemory) []memory.KnownAwareness {
 	if m.Kind != "fact" || (m.Mode != "의무" && m.Slot != "의무") {
 		return nil
 	}
+	rows, _ := e.memo(awarenessMemoKey{kind: memoObligation, id: m.ID}, func() ([]memory.KnownAwareness, bool) {
+		return e.obligationSiblings(m), false
+	})
+	return rows
+}
+
+func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.KnownAwareness {
+	b := e.b
 	var atSiblings, quoteSiblings []string
 	if m.At != "" {
 		event, _, _ := strings.Cut(m.At, ".")
@@ -390,7 +889,7 @@ func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarene
 		}
 	}
 	for _, id := range slices.Concat(atSiblings, quoteSiblings) {
-		if id == m.ID || path[id] || seen[id] {
+		if id == m.ID || e.has(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -425,18 +924,18 @@ func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarene
 			}
 		}
 		if hasHolder || sameSubject {
-			path[id] = true
+			e.enter(id)
 			// Each sibling is inspected once. Explicit graph links still apply
 			// their own inheritance rules, including any obligations they reach.
-			rows := b.contextSource(source, path, false)
-			rows = b.contextAt(source.At, source.Turn, path, rows, source.At != m.At)
+			rows := e.contextSource(source, false)
+			rows = append(rows, e.contextAt(source.At, source.Turn, source.At != m.At)...)
 			turns := fullKnowledgeTurns(rows, b.whoKey)
 			for _, a := range rows {
 				if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
 					addBoundary(a)
 				}
 			}
-			delete(path, id)
+			e.leave(id)
 		}
 	}
 	return result
@@ -447,12 +946,8 @@ type retiredSourceLink struct {
 	turn       int
 }
 
-// The path is shared only by ancestors of the current edge. A second route
-// to the same record can select another effect or apply another audience rule.
-type awarenessPath map[string]bool
-
-func (b *AwarenessBook) protectWas(id string, own []memory.KnownAwareness, path awarenessPath) []memory.KnownAwareness {
-	m := b.byID[id]
+func (e *awarenessEval) protectWas(id string, own []memory.KnownAwareness) []memory.KnownAwareness {
+	m := e.b.byID[id]
 	if m == nil {
 		return nil
 	}
@@ -462,9 +957,9 @@ func (b *AwarenessBook) protectWas(id string, own []memory.KnownAwareness, path 
 	}
 	var prior []memory.KnownAwareness
 	for _, ref := range was {
-		prior = b.wasSource(ref, m.Turn, m, path, prior)
+		prior = append(prior, e.wasSource(ref, m.Turn, m)...)
 	}
-	return b.replacementBoundaries(id, own, prior)
+	return e.b.replacementBoundaries(id, own, prior)
 }
 
 func (b *AwarenessBook) replacementBoundaries(id string, own, prior []memory.KnownAwareness) []memory.KnownAwareness {
@@ -479,21 +974,54 @@ func (b *AwarenessBook) replacementBoundaries(id string, own, prior []memory.Kno
 	return rows
 }
 
-func (b *AwarenessBook) wasSource(ref string, before int, current *memory.KnownMemory, path awarenessPath, rows []memory.KnownAwareness) []memory.KnownAwareness {
-	id, _, _ := strings.Cut(ref, ".")
-	if path[id] {
+// wasPart is one step of a replaced record's walk: rows that hold for every
+// replacing record, then the object check of a live record (the one step
+// that depends on the replacing record), then a nested walk.
+type wasPart struct {
+	rows   []memory.KnownAwareness
+	object *memory.KnownMemory
+	sub    *awarenessMemo
+}
+
+// wasSource returns what a replaced record carries to current. A replaced
+// record contributes as a whole: the effect a reference names does not
+// narrow it. Its turn cutoff applies only once it is retired.
+func (e *awarenessEval) wasSource(ref string, before int, current *memory.KnownMemory) []memory.KnownAwareness {
+	walk := e.wasWalk(ref, before)
+	if walk == nil {
+		return nil
+	}
+	b := e.b
+	var rows []memory.KnownAwareness
+	// A walk reached twice adds the same rows again: one visit is enough.
+	seen := make(map[*awarenessMemo]bool)
+	var visit func(*awarenessMemo)
+	visit = func(w *awarenessMemo) {
+		if seen[w] {
+			return
+		}
+		seen[w] = true
+		for _, p := range w.parts {
+			rows = append(rows, p.rows...)
+			if p.object != nil {
+				rows = b.wasObject(current, p.object, rows)
+			}
+			if p.sub != nil {
+				visit(p.sub)
+			}
+		}
+	}
+	visit(walk)
+	if e.uncache {
 		return rows
 	}
-	path[id] = true
-	defer delete(path, id)
-	m := b.byID[id]
-	if m == nil {
-		retired, _ := b.retiredProtection(id, before, path, true, current)
-		return append(rows, retired...)
-	}
-	// The new value needs its own disclosure, even if the previous value
-	// had already been disclosed. Preserve the previous value's history here.
-	rows = append(rows, b.aware[id]...)
+	return uniqueAwareness(rows)
+}
+
+// wasObject adds the object boundary a replaced record m carries to current.
+// The new value needs its own disclosure, even if the previous value had
+// already been disclosed. Preserve the previous value's history here.
+func (b *AwarenessBook) wasObject(current, m *memory.KnownMemory, rows []memory.KnownAwareness) []memory.KnownAwareness {
 	if current != nil && isStateSlot(current.Slot) && isStateSlot(m.Slot) &&
 		b.whoKey(current.About) != "" && b.whoKey(current.About) == b.whoKey(m.About) {
 		// Only a renewed reference to the object carries its boundary forward.
@@ -501,34 +1029,94 @@ func (b *AwarenessBook) wasSource(ref string, before int, current *memory.KnownM
 	} else {
 		rows, _ = b.protectObject(m, rows, false)
 	}
-	for _, effect := range b.refs(id)[1:] {
-		rows = append(rows, b.aware[effect]...)
-	}
-	basis := b.basisProtection(m, path, false)
-	rows = append(rows, basis.rows...)
-	rows = append(rows, b.obligationProtection(m, path)...)
-	// follow the record's own was and its effects' was alike (hotfix 1.8.3:
-	// a chain through an effect lost the first secret's boundary)
-	for _, previous := range memoryWasIDs(m) {
-		rows = b.wasSource(previous, m.Turn, current, path, rows)
-	}
 	return rows
 }
 
+// wasWalk follows a replaced record and what it replaces in turn. The walk
+// does not depend on the replacing record, so a chain of n records keeps n
+// walks; wasSource applies the replacing record's object check to each.
+func (e *awarenessEval) wasWalk(ref string, before int) *awarenessMemo {
+	b := e.b
+	id, _, _ := strings.Cut(ref, ".")
+	if e.has(id) {
+		return nil
+	}
+	m := b.byID[id]
+	key := awarenessMemoKey{kind: memoWas, id: id}
+	if m == nil {
+		key.before = before
+	}
+	return e.memoEntry(key, func() *awarenessMemo {
+		e.enter(id)
+		defer e.leave(id)
+		if m == nil {
+			return &awarenessMemo{parts: e.retiredWalk(id, before)}
+		}
+		parts := []wasPart{{rows: b.aware[id], object: m}}
+		var rows []memory.KnownAwareness
+		for _, effect := range b.refs(id)[1:] {
+			rows = append(rows, b.aware[effect]...)
+		}
+		rows = append(rows, e.basisProtection(m, false).rows...)
+		rows = append(rows, e.obligationProtection(m)...)
+		parts = append(parts, wasPart{rows: rows})
+		// follow the record's own was and its effects' was alike (hotfix 1.8.3:
+		// a chain through an effect lost the first secret's boundary)
+		for _, previous := range memoryWasIDs(m) {
+			if sub := e.wasWalk(previous, m.Turn); sub != nil {
+				parts = append(parts, wasPart{sub: sub})
+			}
+		}
+		return &awarenessMemo{parts: parts}
+	})
+}
+
+// retiredWalk is the walk of a retired record that a later record replaces.
+func (e *awarenessEval) retiredWalk(id string, before int) []wasPart {
+	b := e.b
+	rows := b.retiredSource(id, before)
+	if len(rows) > 0 {
+		rows = append(rows, b.aware[id]...)
+	}
+	parts := []wasPart{{rows: rows}}
+	for _, link := range b.retiredLinks[id] {
+		if link.turn >= before {
+			continue
+		}
+		switch link.field {
+		case "was":
+			if sub := e.wasWalk(link.ref, link.turn); sub != nil {
+				parts = append(parts, wasPart{sub: sub})
+			}
+		case "at":
+			// The replacing record does not take over the retired record's event.
+		default:
+			source, _ := e.basisSource(link.ref, link.turn)
+			parts = append(parts, wasPart{rows: b.appendUnresolved(nil, source)})
+		}
+	}
+	return parts
+}
+
 // memoryWasIDs lists the records a memory replaces: its own was, then each
-// effect's was, without repeats. An effect that replaces a value also
-// carries the earlier value's boundary.
+// effect's was, once per record. An effect that replaces a value also
+// carries the earlier value's boundary. A replaced record contributes all of
+// its effects, so M10.1 and M10.2 name the same source M10.
 func memoryWasIDs(m *memory.KnownMemory) []string {
 	if m == nil {
 		return nil
 	}
-	was := slices.Clone(m.Was)
-	for _, e := range m.Effects {
-		for _, ref := range e.Was {
-			if !slices.Contains(was, ref) {
-				was = append(was, ref)
+	var was []string
+	add := func(refs []string) {
+		for _, ref := range refs {
+			if id, _, _ := strings.Cut(ref, "."); !slices.Contains(was, id) {
+				was = append(was, id)
 			}
 		}
+	}
+	add(m.Was)
+	for _, effect := range m.Effects {
+		add(effect.Was)
 	}
 	return was
 }
@@ -543,16 +1131,18 @@ func (b *AwarenessBook) formerlyProtection(id string) ([]memory.KnownAwareness, 
 	if m == nil {
 		return rows, secret
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	rows, secret = b.protectObject(m, rows, secret)
 	if closing, ok := b.closed[id]; ok {
 		rows, secret = b.protect(b.carried[closing.Ref], rows, secret)
 	}
-	path := awarenessPath{id: true}
-	rows, secret = b.protectAt(id, rows, secret, path)
-	rows, secret = b.protectBelow(id, rows, secret, path)
-	was := b.protectWas(id, rows, path)
-	context := b.contextInheritance(m, path, b.obligationProtection(m, path), true)
-	basis := b.basisProtection(m, path, false)
+	e := b.newEval(awarenessPath{id: true})
+	rows, secret = e.protectAt(id, rows, secret)
+	rows, secret = e.protectBelow(id, rows, secret)
+	was := e.protectWas(id, rows)
+	context := e.contextInheritance(m, e.obligationProtection(m), true)
+	basis := e.basisProtection(m, false)
 	inherited := b.appendUnresolved(basis.rows, context)
 	rows = append(rows, was...)
 	return append(rows, inherited...), secret || len(was) > 0 || len(inherited) > 0
@@ -578,76 +1168,106 @@ func (b *AwarenessBook) retiredSource(id string, before int) []memory.KnownAware
 	return rows
 }
 
-func (b *AwarenessBook) retiredProtection(id string, before int, path awarenessPath, replacing bool, current *memory.KnownMemory) ([]memory.KnownAwareness, bool) {
-	rows := b.retiredSource(id, before)
-	if len(rows) > 0 {
-		rows = append(rows, b.aware[id]...)
-	}
-	secret := len(rows) > 0
-	for _, link := range b.retiredLinks[id] {
-		if link.turn >= before {
-			continue
+// retiredProtection is what a retired record carries as a source or an
+// event; retiredWalk covers a retired record that is replaced.
+func (e *awarenessEval) retiredProtection(id string, before int) ([]memory.KnownAwareness, bool) {
+	key := awarenessMemoKey{kind: memoRetired, id: id, before: before}
+	return e.memo(key, func() ([]memory.KnownAwareness, bool) {
+		b := e.b
+		rows := b.retiredSource(id, before)
+		if len(rows) > 0 {
+			rows = append(rows, b.aware[id]...)
 		}
-		var inherited []memory.KnownAwareness
-		switch link.field {
-		case "was":
-			inherited = b.wasSource(link.ref, link.turn, current, path, nil)
-			if !replacing {
-				inherited = b.replacementBoundaries(id, b.aware[id], inherited)
-			}
-		case "at":
-			if replacing {
+		secret := len(rows) > 0
+		for _, link := range b.retiredLinks[id] {
+			if link.turn >= before {
 				continue
 			}
-			inherited = b.appendUnresolved(nil, b.contextAt(link.ref, link.turn, path, nil, true))
-		default:
-			source, _ := b.basisSource(link.ref, link.turn, path)
-			inherited = b.appendUnresolved(nil, source)
+			var inherited []memory.KnownAwareness
+			switch link.field {
+			case "was":
+				inherited = b.replacementBoundaries(id, b.aware[id], e.wasSource(link.ref, link.turn, nil))
+			case "at":
+				inherited = b.appendUnresolved(nil, e.contextAt(link.ref, link.turn, true))
+			default:
+				source, _ := e.basisSource(link.ref, link.turn)
+				inherited = b.appendUnresolved(nil, source)
+			}
+			rows = append(rows, inherited...)
+			secret = secret || len(inherited) > 0
 		}
-		rows = append(rows, inherited...)
-		secret = secret || len(inherited) > 0
-	}
-	return rows, secret
+		return rows, secret
+	})
 }
 
 func (b *AwarenessBook) basisSource(ref string, before int, path awarenessPath) ([]memory.KnownAwareness, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.newEval(path).basisSource(ref, before)
+}
+
+// basisSource keeps an effect reference (M10.1) apart from its record: each
+// effect carries its own audience. A turn cutoff applies only once retired.
+func (e *awarenessEval) basisSource(ref string, before int) ([]memory.KnownAwareness, bool) {
+	b := e.b
 	id, _, _ := strings.Cut(ref, ".")
 	source := b.byID[id]
 	key := id
 	if source != nil && len(b.carried[ref]) > 0 {
 		key = ref
 	}
-	if ref == "" || path[id] || path[key] {
+	if ref == "" || e.has(id) || e.has(key) {
 		return nil, false
 	}
-	path[key] = true
-	defer delete(path, key)
 	if source == nil {
-		// A live non-memory record (a secret name relation R<id>) carries its
-		// own boundary; a retired record carries what it had before.
-		var live []memory.KnownAwareness
-		relation := strings.HasPrefix(id, "R") && b.secret[id]
-		if relation {
-			live = slices.Clone(b.aware[id])
-		}
-		retired, secret := b.retiredProtection(id, before, path, false, nil)
-		for _, a := range retired {
-			if !slices.Contains(live, a) {
-				live = append(live, a)
+		return e.memo(awarenessMemoKey{kind: memoBasis, id: key, before: before}, func() ([]memory.KnownAwareness, bool) {
+			e.enter(key)
+			defer e.leave(key)
+			// A live non-memory record (a secret name relation R<id>) carries its
+			// own boundary; a retired record carries what it had before.
+			var live []memory.KnownAwareness
+			relation := strings.HasPrefix(id, "R") && b.secret[id]
+			if relation {
+				live = slices.Clone(b.aware[id])
 			}
-		}
-		return live, secret || relation
+			retired, secret := e.retiredProtection(id, before)
+			for _, a := range retired {
+				if !slices.Contains(live, a) {
+					live = append(live, a)
+				}
+			}
+			return live, secret || relation
+		})
 	}
-	rows, secret := b.protect(b.carried[key], nil, false)
-	rows, secret = b.protectObject(source, rows, secret)
-	was := b.protectWas(id, rows, path)
-	rows = append(rows, was...)
-	rows, secret = b.protectAt(id, rows, secret || len(was) > 0, path)
-	rows, secret = b.protectBelow(id, rows, secret, path)
-	basis := b.basisProtection(source, path, false)
-	context := b.contextInheritance(source, path, b.obligationProtection(source, path), true)
-	inherited := b.appendUnresolved(basis.rows, context)
-	return append(rows, inherited...), secret || len(inherited) > 0
+	// The record's own edges and its inherited edges are stored apart. The
+	// records at it are checked in between, on the caller's route: which of
+	// them that route holds is not a property of this record. Each part runs
+	// with the record on the path, as one call would.
+	head, secret := e.memo(awarenessMemoKey{kind: memoBasisHead, id: key}, func() ([]memory.KnownAwareness, bool) {
+		e.enter(key)
+		defer e.leave(key)
+		rows, secret := b.protect(b.carried[key], nil, false)
+		rows, secret = b.protectObject(source, rows, secret)
+		was := e.protectWas(id, rows)
+		rows = append(rows, was...)
+		return e.protectAt(id, rows, secret || len(was) > 0)
+	})
+	e.enter(key)
+	below, belowSecret := e.protectBelow(id, nil, false)
+	e.leave(key)
+	inherited, _ := e.memo(awarenessMemoKey{kind: memoBasisTail, id: key}, func() ([]memory.KnownAwareness, bool) {
+		e.enter(key)
+		defer e.leave(key)
+		basis := e.basisProtection(source, false)
+		context := e.contextInheritance(source, e.obligationProtection(source), true)
+		inherited := b.appendUnresolved(basis.rows, context)
+		return inherited, len(inherited) > 0
+	})
+	rows := slices.Concat(head, below, inherited)
+	if !e.uncache {
+		rows = uniqueAwareness(rows)
+	}
+	return rows, secret || belowSecret || len(inherited) > 0
 }
 
 type basisAwareness struct {
@@ -656,15 +1276,16 @@ type basisAwareness struct {
 	protectedQuote []string
 }
 
-func (b *AwarenessBook) basisProtection(m *memory.KnownMemory, path awarenessPath, quote bool) basisAwareness {
-	about, _ := b.basisSource(strings.TrimSpace(m.About), m.Turn, path)
+func (e *awarenessEval) basisProtection(m *memory.KnownMemory, quote bool) basisAwareness {
+	b := e.b
+	about, _ := e.basisSource(strings.TrimSpace(m.About), m.Turn)
 	rows := b.appendUnresolved(nil, about)
 	if bs := m.Basis; bs != nil {
 		for _, ref := range memory.SourceParts(bs.From) {
-			source, _ := b.basisSource(ref, m.Turn, path)
+			source, _ := e.basisSource(ref, m.Turn)
 			rows = b.appendUnresolved(rows, source)
 		}
-		source, secret := b.basisSource(bs.Ref, m.Turn, path)
+		source, secret := e.basisSource(bs.Ref, m.Turn)
 		id, _, _ := strings.Cut(bs.Ref, ".")
 		if ref := b.byID[id]; quote && ref != nil && ref.Body != "" {
 			result := basisAwareness{rows: append(rows, source...), secret: len(rows) > 0 || secret}
@@ -683,54 +1304,74 @@ func (b *AwarenessBook) basisProtection(m *memory.KnownMemory, path awarenessPat
 
 // Event context keeps the direct at/below rules. These edges add protection
 // reached via derivation without routing a sibling through its parent event.
-func (b *AwarenessBook) contextInheritance(m *memory.KnownMemory, path awarenessPath, rows []memory.KnownAwareness, below bool) []memory.KnownAwareness {
-	rows = b.contextAt(m.At, m.Turn, path, rows, false)
+func (e *awarenessEval) contextInheritance(m *memory.KnownMemory, rows []memory.KnownAwareness, below bool) []memory.KnownAwareness {
+	rows = append(rows, e.contextAt(m.At, m.Turn, false)...)
 	if below {
-		for _, id := range b.atChildren[m.ID] {
-			child := b.byID[id]
+		for _, id := range e.b.atChildren[m.ID] {
+			child := e.b.byID[id]
 			// A view or replacement keeps its inherited audience on its own line.
-			if path[id] || child.Kind == "view" || len(child.Was) > 0 {
+			if e.has(id) || child.Kind == "view" || len(child.Was) > 0 {
 				continue
 			}
-			path[id] = true
-			rows = append(rows, b.basisProtection(child, path, false).rows...)
-			delete(path, id)
+			e.enter(id)
+			rows = append(rows, e.basisProtection(child, false).rows...)
+			e.leave(id)
 		}
 	}
 	return rows
 }
 
-func (b *AwarenessBook) contextAt(ref string, before int, path awarenessPath, rows []memory.KnownAwareness, includeDirect bool) []memory.KnownAwareness {
+// contextAt returns what an at reference adds. A direct reference keeps the
+// effect it names (M10.1 and M10.2 carry their own audiences); a turn cutoff
+// applies only to a retired record.
+func (e *awarenessEval) contextAt(ref string, before int, includeDirect bool) []memory.KnownAwareness {
+	b := e.b
 	id, _, _ := strings.Cut(ref, ".")
-	if id == "" || path[id] {
-		return rows
+	if id == "" || e.has(id) {
+		return nil
 	}
-	path[id] = true
-	defer delete(path, id)
 	parent := b.byID[id]
+	key := awarenessMemoKey{kind: memoContextAt, id: id, flag: includeDirect}
 	if parent == nil {
-		retired, _ := b.retiredProtection(id, before, path, false, nil)
-		return b.appendUnresolved(rows, retired)
+		key.before = before
 	}
-	// For a retired child there is no active record for protectAt to start from.
 	if includeDirect {
-		rows, _ = b.protect(b.carried[ref], rows, false)
-		rows, _ = b.protectAt(id, rows, false, path)
+		key.ref = ref
 	}
-	rows = append(rows, b.contextSource(parent, path, true)...)
-	return b.contextInheritance(parent, path, rows, false)
+	rows, _ := e.memo(key, func() ([]memory.KnownAwareness, bool) {
+		e.enter(id)
+		defer e.leave(id)
+		if parent == nil {
+			retired, _ := e.retiredProtection(id, before)
+			return b.appendUnresolved(nil, retired), false
+		}
+		var rows []memory.KnownAwareness
+		// For a retired child there is no active record for protectAt to start from.
+		if includeDirect {
+			rows, _ = b.protect(b.carried[ref], rows, false)
+			rows, _ = e.protectAt(id, rows, false)
+		}
+		rows = append(rows, e.contextSource(parent, true)...)
+		return e.contextInheritance(parent, rows, false), false
+	})
+	return rows
 }
 
-func (b *AwarenessBook) contextSource(m *memory.KnownMemory, path awarenessPath, siblings bool) []memory.KnownAwareness {
-	own, _ := b.protect(b.refs(m.ID), nil, false)
-	object, _ := b.protectObject(m, nil, false)
-	rows := b.protectWas(m.ID, append(own, object...), path)
-	rows = append(rows, object...)
-	if siblings {
-		rows = append(rows, b.obligationProtection(m, path)...)
-	}
-	basis := b.basisProtection(m, path, false)
-	return append(rows, basis.rows...)
+func (e *awarenessEval) contextSource(m *memory.KnownMemory, siblings bool) []memory.KnownAwareness {
+	key := awarenessMemoKey{kind: memoContextSource, id: m.ID, flag: siblings}
+	rows, _ := e.memo(key, func() ([]memory.KnownAwareness, bool) {
+		b := e.b
+		own, _ := b.protect(b.refs(m.ID), nil, false)
+		object, _ := b.protectObject(m, nil, false)
+		rows := e.protectWas(m.ID, append(own, object...))
+		rows = append(rows, object...)
+		if siblings {
+			rows = append(rows, e.obligationProtection(m)...)
+		}
+		basis := e.basisProtection(m, false)
+		return append(rows, basis.rows...), false
+	})
+	return rows
 }
 
 type recordAwareness struct {
@@ -746,28 +1387,30 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 	if m == nil {
 		return recordAwareness{rows: rows, beforeWas: rows, secretLane: secret, shownSecret: secret, secretBeforeWas: secret}
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	rows, secret = b.protectObject(m, rows, secret)
-	path := awarenessPath{base: true}
-	obligation := b.obligationProtection(m, path)
+	e := b.newEval(awarenessPath{base: true})
+	obligation := e.obligationProtection(m)
 	rows = append(rows, obligation...)
 	secret = secret || len(obligation) > 0
-	was := b.protectWas(base, rows, path)
+	was := e.protectWas(base, rows)
 	var inherited bool
 	switch {
 	case p.Completes != "":
 		rows, secret = b.protect(b.carried[p.Completes], rows, secret)
-		rows, secret = b.protectAt(p.Completes, rows, secret, path)
+		rows, secret = e.protectAt(p.Completes, rows, secret)
 	case p.Pinned:
-		rows, secret = b.protectAt(base, rows, secret, path)
+		rows, secret = e.protectAt(base, rows, secret)
 	default:
 		// An independent line retains its event's labels and general budget.
 		// A line shown alongside its parent keeps them too: the parent may go
 		// to the secret block while this line would otherwise go out bare.
-		rows, inherited = b.protectAt(base, rows, false, path)
+		rows, inherited = e.protectAt(base, rows, false)
 	}
 	if m.Kind == "event" {
 		var below bool
-		rows, below = b.protectBelow(base, rows, false, path)
+		rows, below = e.protectBelow(base, rows, false)
 		inherited = inherited || below
 	}
 	if closing, ok := b.closed[base]; ok {
@@ -775,8 +1418,8 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 	}
 	// The placement controls only the direct quotation. Every other edge
 	// carries unresolved boundaries and leaves source history behind.
-	basis := b.basisProtection(m, path, !p.OmitBasis)
-	context := b.appendUnresolved(nil, b.contextInheritance(m, path, nil, m.Kind == "event"))
+	basis := e.basisProtection(m, !p.OmitBasis)
+	context := b.appendUnresolved(nil, e.contextInheritance(m, nil, m.Kind == "event"))
 	// A boundary the placement already inherited keeps its existing charge.
 	context = slices.DeleteFunc(context, func(a memory.KnownAwareness) bool { return slices.Contains(rows, a) })
 	rows = append(rows, basis.rows...)
@@ -1005,6 +1648,6 @@ func inheritWasProtection(id string, own []memory.KnownAwareness, isSecret bool,
 	for _, rows := range aware {
 		k.Awareness = append(k.Awareness, rows...)
 	}
-	was := NewAwarenessBook(k).protectWas(id, own, awarenessPath{id: true})
+	was := NewAwarenessBook(k).newEval(awarenessPath{id: true}).protectWas(id, own)
 	return append(own, was...), isSecret || len(was) > 0
 }

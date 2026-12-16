@@ -188,6 +188,39 @@ func TestProcessAsksForResendOnlyWhenTextUnknown(t *testing.T) {
 	}
 }
 
+func TestIssue9AuxiliarySwipeBackRequestsFullTextBeforeConfirmation(t *testing.T) {
+	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
+	p := New(st)
+	u1 := row(0, "user", "u1", "", "first")
+	a := row(1, "char", "a1", "g1", "reply A")
+	b := row(1, "char", "a1", "g2", "reply B")
+	u2 := row(2, "user", "u2", "", "next")
+	process := func(rec observe.Record, wantResend bool) {
+		t.Helper()
+		if resend, err := p.Process([]observe.Record{rec}); err != nil || resend != wantResend {
+			t.Fatalf("resend_text=%t, want %t, err=%v", resend, wantResend, err)
+		}
+	}
+	process(ev(1, `"hook":"load","stored_chat":`+chatJSON("A", u1, a)), false)
+	process(ev(2, `"hook":"output","event_chat":`+chatJSON("A", u1, b)), false)
+	process(ev(3, `"hook":"beforeRequest","type":"otherAx","stored_chat":`+chatJSON("A", u1, a)), true)
+	turns := st.saved["chat:A"]
+	if st.saves != 2 || st.loads != 1 || len(turns) != 1 || st.progress["chat:A"]["b"] != 8 {
+		t.Fatalf("auxiliary request changed lifecycle state: saves=%d loads=%d turns=%d progress=%v", st.saves, st.loads, len(turns), st.progress)
+	}
+	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply B" || rev.Confirmed || turns[0].Confirmed {
+		t.Fatalf("unexpected revision before the main request: %+v", rev)
+	}
+	process(ev(4, `"hook":"beforeRequest","type":"model","stored_chat":`+chatJSON("A", u1, a, u2)), false)
+	turns = st.saved["chat:A"]
+	if len(turns) != 2 || turns[0].ID != 1 || !turns[0].Confirmed {
+		t.Fatalf("main request did not confirm turn 1: %+v", turns)
+	}
+	if rev := turns[0].Responses[0].Revisions[0]; rev.Data != "reply A" || !rev.Confirmed {
+		t.Fatalf("main request confirmed the wrong revision: %+v", rev)
+	}
+}
+
 // ---- recheck counterexamples, kept as regressions ----
 func TestAstra17FailedSaveRetryWithPluginIdentity(t *testing.T) {
 	st := &memStore{saved: map[string][]*lifecycle.Turn{}}

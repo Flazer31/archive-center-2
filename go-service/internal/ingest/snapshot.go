@@ -49,14 +49,15 @@ type eventCoords struct {
 }
 
 type event struct {
-	BootID     string      `json:"boot_id"`
-	Seq        int         `json:"seq"`
-	Hook       string      `json:"hook"`
-	Coords     eventCoords `json:"coords"`
-	Listener   eventCoords `json:"listener"`
-	StoredChat *eventChat  `json:"stored_chat"`
-	EventChat  *eventChat  `json:"event_chat"`
-	RereadChat *eventChat  `json:"reread_chat"`
+	BootID     string          `json:"boot_id"`
+	Seq        int             `json:"seq"`
+	Hook       string          `json:"hook"`
+	Type       json.RawMessage `json:"type"`
+	Coords     eventCoords     `json:"coords"`
+	Listener   eventCoords     `json:"listener"`
+	StoredChat *eventChat      `json:"stored_chat"`
+	EventChat  *eventChat      `json:"event_chat"`
+	RereadChat *eventChat      `json:"reread_chat"`
 }
 
 // RowNote records how a row's text was obtained. A row whose text could not
@@ -67,19 +68,18 @@ type RowNote struct {
 	Reason string         // "translation_source_missing" | "text_not_captured"
 }
 
-// Result is one snapshot built from one chat in an event.
+// Result carries a snapshot or a resend request without a snapshot.
 type Result struct {
 	Snapshot lifecycle.Snapshot
 	Notes    []RowNote
-	// NeedText: a text came as fingerprint only and is not in the cache (for
-	// example after a backend restart); the plugin should resend texts.
+	// NeedText asks for full texts after a cache miss or a rejected auxiliary text.
 	NeedText bool
 	// ChatName and CharName name the chat for the chat list ("" = not sent)
 	ChatName, CharName string
 }
 
 // FromEvent turns one stored observation event into lifecycle snapshots.
-// beforeRequest and load give the stored chat; output gives the listener's event
+// Main beforeRequest and load give the stored chat; output gives the listener's event
 // chat and the later re-read as two separate snapshots. Other hooks carry
 // no chat and give none.
 //
@@ -98,6 +98,16 @@ func FromEvent(raw json.RawMessage, cache *TextCache) ([]Result, error) {
 	}
 	switch ev.Hook {
 	case "beforeRequest":
+		var requestType string
+		_ = json.Unmarshal(ev.Type, &requestType)
+		if requestType != "" && requestType != "model" {
+			// The plugin can send these acknowledged texts as fingerprints
+			// in the next main request. A dropped body still needs full text.
+			if cache.learnEvent(ev) {
+				return []Result{{NeedText: true}}, nil
+			}
+			return nil, nil
+		}
 		add(ev.StoredChat, lifecycle.SourceBeforeRequest, ev.Coords)
 	case "load":
 		add(ev.StoredChat, lifecycle.SourceLoad, ev.Coords)
@@ -180,8 +190,15 @@ func ChatsOf(raw json.RawMessage) []string {
 // (display texts, translation records, rows without chatId).
 func (c *TextCache) LearnEvent(raw json.RawMessage) {
 	var ev event
-	if c == nil || json.Unmarshal(raw, &ev) != nil {
-		return
+	if json.Unmarshal(raw, &ev) == nil {
+		c.learnEvent(ev)
+	}
+}
+
+// learnEvent reports whether any supplied text was previously dropped.
+func (c *TextCache) learnEvent(ev event) (rejected bool) {
+	if c == nil {
+		return false
 	}
 	for _, ch := range []*eventChat{ev.StoredChat, ev.EventChat, ev.RereadChat} {
 		if ch == nil || ch.Missing || ch.Error != "" {
@@ -189,16 +206,17 @@ func (c *TextCache) LearnEvent(raw json.RawMessage) {
 		}
 		key := chatKeyOf(ch)
 		for k, v := range ch.ScriptState {
-			if v.Text != nil {
-				c.add(TextKey{key, "v:" + k}, *v.Text)
+			if v.Text != nil && !c.add(TextKey{key, "v:" + k}, *v.Text) {
+				rejected = true
 			}
 		}
 		for _, r := range ch.Rows {
-			if r.Data.Text != nil {
-				c.add(textKey(key, r), *r.Data.Text)
+			if r.Data.Text != nil && !c.add(textKey(key, r), *r.Data.Text) {
+				rejected = true
 			}
 		}
 	}
+	return rejected
 }
 
 func buildSnapshot(c *eventChat, src lifecycle.Source, co eventCoords, cache *TextCache) Result {

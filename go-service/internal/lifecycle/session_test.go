@@ -241,6 +241,181 @@ func TestGreetingBranchMarkerAndEmptyRows(t *testing.T) {
 }
 
 // Next-input mode confirms the previous pair only when a new user row appears.
+func TestIssue9OutputPanelDefersConfirmationToMainRequest(t *testing.T) {
+	for _, src := range []Source{SourceOutputEvent, SourceOutputReread} {
+		t.Run(string(src), func(t *testing.T) {
+			s := NewSession("chat-1")
+			first := u("u1", "first")
+			s.Apply(snap(SourceOutputEvent, first, c("a1", "g1", "original")))
+			s.Apply(snap(src, first, c("a1", "g1", "original"), u("panel", "temporary panel")))
+			turns := mustTurns(t, s, 2)
+			if turns[0].Confirmed || len(turns[1].Responses) != 0 {
+				t.Fatal("output with an unanswered panel confirmed the preceding reply")
+			}
+			main := snap(SourceBeforeRequest, first, c("a1", "g1", "edited"), u("u2", "next"))
+			s.Apply(main)
+			turns = mustTurns(t, s, 2)
+			rev := turns[0].Responses[0].Revisions[0]
+			if !turns[0].Confirmed || !rev.Confirmed || rev.Data != "edited" || turns[1].Members[0].Key != "c:u2" {
+				t.Fatalf("main request did not confirm the edited reply: %+v", rev)
+			}
+			s.Apply(main)
+			requireIssue9Confirmations(t, s, 1)
+		})
+	}
+}
+
+func TestIssue9MainRequestConfirmsPendingInput(t *testing.T) {
+	for _, src := range []Source{SourceLoad, SourceOutputEvent, SourceOutputReread} {
+		t.Run(string(src), func(t *testing.T) {
+			s := NewSession("chat-1")
+			rows := []Row{u("u1", "first"), c("a1", "g1", "reply"), u("u2", "next")}
+			s.Apply(snap(src, rows...))
+			turns := mustTurns(t, s, 2)
+			if turns[0].Confirmed || len(turns[1].Responses) != 0 {
+				t.Fatal("pending input confirmed before the main request")
+			}
+			main := snap(SourceBeforeRequest, rows...)
+			s.Apply(main)
+			s.Apply(main)
+			if !turns[0].Confirmed || !turns[0].Responses[0].Revisions[0].Confirmed {
+				t.Fatal("main request did not confirm the preceding reply")
+			}
+			requireIssue9Confirmations(t, s, 1)
+		})
+	}
+}
+
+func TestIssue9AnsweredOutputStillConfirmsNewInput(t *testing.T) {
+	for _, src := range []Source{SourceOutputEvent, SourceOutputReread} {
+		t.Run(string(src), func(t *testing.T) {
+			s := NewSession("chat-1")
+			rows := []Row{u("u1", "first"), c("a1", "g1", "reply"), u("u2", "next"), c("a2", "g2", "second reply")}
+			s.Apply(snap(SourceLoad, rows[:2]...))
+			s.Apply(snap(src, rows...))
+			if !mustTurns(t, s, 2)[0].Confirmed {
+				t.Fatal("answered output did not confirm the preceding reply")
+			}
+			requireIssue9Confirmations(t, s, 1)
+		})
+	}
+}
+
+func TestIssue9FirstReplyAfterUnansweredOutputConfirmsPrecedingTurn(t *testing.T) {
+	for _, src := range []Source{SourceOutputEvent, SourceOutputReread, SourceLoad} {
+		t.Run(string(src), func(t *testing.T) {
+			s := NewSession("chat-1")
+			rows := []Row{u("u1", "first"), c("a1", "g1", "reply"), u("u2", "next"), c("a2", "g2", "second reply")}
+			s.Apply(snap(SourceLoad, rows[:2]...))
+			s.Apply(snap(SourceOutputEvent, rows[:3]...))
+			turns := mustTurns(t, s, 2)
+			if turns[0].Confirmed || len(turns[1].Responses) != 0 {
+				t.Fatal("unanswered output confirmed the preceding turn")
+			}
+			requireIssue9Confirmations(t, s, 0)
+			s.Apply(snap(src, rows...))
+			s.Apply(snap(src, rows...))
+			want := src != SourceLoad
+			if turns[0].Confirmed != want || turns[0].Responses[0].Revisions[0].Confirmed != want || turns[1].Confirmed {
+				t.Fatalf("unexpected confirmation after first reply from %s", src)
+			}
+			if want {
+				requireIssue9Confirmations(t, s, 1)
+			} else {
+				requireIssue9Confirmations(t, s, 0)
+			}
+		})
+	}
+}
+
+func TestIssue9PendingMainRequestRetryAfterRestore(t *testing.T) {
+	s := NewSession("chat-1")
+	rows := []Row{u("u1", "first"), c("a1", "g1", "reply"), u("u2", "next")}
+	s.Apply(snap(SourceOutputEvent, rows...))
+	requireIssue9Confirmations(t, s, 0)
+	main := snap(SourceBeforeRequest, rows...)
+	s = Restore(s.Key, s.Turns, s.Progress)
+	s.Apply(main)
+	s.Apply(main)
+	requireIssue9Confirmations(t, s, 1)
+	s = Restore(s.Key, s.Turns, s.Progress)
+	s.Apply(main)
+	s.Apply(main)
+	if turns := mustTurns(t, s, 2); !turns[0].Confirmed || !turns[0].Responses[0].Revisions[0].Confirmed || len(turns[1].Responses) != 0 {
+		t.Fatal("restored retry changed confirmation or the unanswered tail")
+	}
+	requireIssue9Confirmations(t, s, 0)
+}
+
+func TestIssue9RerollDoesNotConfirmPrecedingTurn(t *testing.T) {
+	s := NewSession("chat-1")
+	rows := []Row{u("u1", "first"), c("a1", "g1", "reply"), u("u2", "next")}
+	s.Apply(snap(SourceLoad, append(rows, c("a2", "g2", "reroll this"))...))
+	s.Apply(snap(SourceBeforeRequest, rows...))
+	turns := mustTurns(t, s, 2)
+	replies := turns[1].Responses
+	if turns[0].Confirmed || len(replies) != 1 || replies[0].State != Deleted || !replies[0].AwaitingReplacement {
+		t.Fatalf("reroll confirmation or response state was wrong: confirmed=%v, replies=%+v", turns[0].Confirmed, replies)
+	}
+	requireIssue9Confirmations(t, s, 0)
+	s.Apply(snap(SourceOutputEvent, append(rows, c("a2-new", "g3", "replacement reply"))...))
+	if turns[0].Confirmed || activeResponses(turns[1]) != 1 {
+		t.Fatal("replacement reply confirmed the preceding turn")
+	}
+	requireIssue9Confirmations(t, s, 0)
+}
+
+func TestIssue9DeletedReplyFallbackEditDoesNotConfirmPrecedingTurn(t *testing.T) {
+	s := NewSession("chat-1")
+	firstUser, firstReply := u("u1", "first"), c("a1", "g1", "reply")
+	secondUser := u("", "second")
+	s.Apply(snap(SourceLoad, firstUser, firstReply, secondUser, c("a2", "g2", "second reply")))
+	s.Apply(snap(SourceOutputEvent, firstUser, firstReply, secondUser))
+	turns := mustTurns(t, s, 2)
+	secondID := turns[1].ID
+	replies := turns[1].Responses
+	if len(replies) != 1 || replies[0].State != Deleted {
+		t.Fatalf("expected one deleted reply on the second turn, got %+v", replies)
+	}
+	requireIssue9Confirmations(t, s, 0)
+
+	secondUser.Data = "edited second"
+	s.Apply(snap(SourceBeforeRequest, firstUser, firstReply, secondUser))
+	turns = mustTurns(t, s, 2)
+	if turns[1].ID != secondID {
+		t.Fatalf("edited input continued turn %d, want %d", turns[1].ID, secondID)
+	}
+	if turns[0].Confirmed || turns[0].Responses[0].Revisions[0].Confirmed {
+		t.Fatal("fallback edit confirmed the preceding turn")
+	}
+	requireIssue9Confirmations(t, s, 0)
+
+	replacement := c("a2-new", "g3", "replacement reply")
+	s.Apply(snap(SourceOutputEvent, firstUser, firstReply, secondUser, replacement))
+	requireIssue9Confirmations(t, s, 0)
+	s.Apply(snap(SourceBeforeRequest, firstUser, firstReply, secondUser, replacement, u("u3", "third")))
+	turns = mustTurns(t, s, 3)
+	if turns[1].ID != secondID || !turns[1].Confirmed {
+		t.Fatal("new input did not confirm the answered second turn")
+	}
+}
+
+func requireIssue9Confirmations(t *testing.T, s *Session, want int) {
+	t.Helper()
+	count := 0
+	for _, e := range s.TakeEvents() {
+		if e.Kind == "turn_confirmed" {
+			if e.TurnID != 1 || e.Detail != "next_input" {
+				t.Fatalf("unexpected confirmation: %+v", e)
+			}
+			count++
+		}
+	}
+	if count != want {
+		t.Fatalf("got %d confirmations, want %d", count, want)
+	}
+}
+
 func TestNextInputModeConfirmsOnNewInputOnly(t *testing.T) {
 	s := NewSession("chat-1")
 	s.Apply(snap(SourceOutputEvent, u("u1", "a"), c("a1", "g1", "r1")))
