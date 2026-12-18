@@ -1,12 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/ingest"
+	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/provider"
@@ -81,21 +89,24 @@ func TestResentRequestGetsTheSameAnswer(t *testing.T) {
 		t.Fatalf("fixture: want a block, a guide and an improved input, got %v: %s", back, first.Raw)
 	}
 
-	// the host resends the same request, a request trigger having put one
-	// more message at its start: the same answer, placed in this request,
-	// without the input improvement the request holds already
-	again := ask("R", back, append(roles("system"), plain...))
+	again := ask("R", back, plain)
 	if n := len(f.take()); n != 0 {
 		t.Fatalf("resend: %d publisher calls, want 0", n)
 	}
 	if again.V["block"] != first.V["block"] || fmt.Sprint(again.V["guide"]) != fmt.Sprint(first.V["guide"]) {
 		t.Fatalf("resend answer differs:\n%s\n%s", first.Raw, again.Raw)
 	}
-	if index(again) != index(first)+1 {
-		t.Fatalf("resend placement %v, want the current request's %v", index(again), index(first)+1)
+	if index(again) != index(first) || again.V["delivery_id"] != first.V["delivery_id"] || again.V["window"] != first.V["window"] {
+		t.Fatalf("identical resend changed the delivery, window or placement: %s", again.Raw)
 	}
 	if again.V["input_rewrite"] != nil {
 		t.Fatalf("a resend must not improve the input again: %v", again.V["input_rewrite"])
+	}
+	// A request trigger adding a placement-only prefix makes a new delivery.
+	prefixed := ask("R", back, append(roles("system"), plain...))
+	if n := len(f.take()); n != 1 || prefixed.V["delivery_id"] == first.V["delivery_id"] ||
+		index(prefixed) != index(first)+1 || prefixed.V["input_rewrite"] != nil || prefixed.V["window"] != first.V["window"] {
+		t.Fatalf("placement-only prefix: %d calls, %s", n, prefixed.Raw)
 	}
 
 	// negative: a request without the plugin's messages (a reroll, a new
@@ -166,6 +177,300 @@ func TestResentRequestGetsTheSameAnswer(t *testing.T) {
 	// negative: a resend in a chat with no answer kept is made anew
 	if ask("R2", back, plain); len(f.take()) != 1 {
 		t.Fatal("a resend with nothing kept for its chat must be answered anew")
+	}
+}
+
+func TestInjectResendWindowAndPlacement(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	const chat, chatKey = "ReplayWindow", "chat:ReplayWindow"
+	srv := narrSeed(t, h, chat)
+	var scope []memory.ScopedTurn
+	if err := h.pipe.WithSession(chatKey, func(s *lifecycle.Session) {
+		// The seed observes the history in one request. Confirm turns 2 and 3
+		// as completed history before saving their memories.
+		for _, turn := range s.ActiveTurns()[1:3] {
+			turn.Confirmed = true
+			for _, reply := range turn.Responses {
+				reply.Revisions[len(reply.Revisions)-1].Confirmed = true
+			}
+		}
+		if err := h.db.SaveSession(s, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		scope = memory.ScopeOf(s)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const older = "The second turn introduced an amber compass."
+	const latest = "The third turn recovered a silver lantern."
+	// Pin the probes so their presence depends on the window, independent of ranking.
+	for i, body := range []string{older, latest} {
+		ids := injectionSave(t, h.db, scope[i+1].Source, `{"memories":[{"id":"m1","kind":"event","body":"`+body+`"}]}`)
+		if _, err := h.db.SetMemoryHold(chatKey, ids["memories/0"], store.HoldPin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake := newNarrFake(t)
+	fake.guide = `{"connections":[{"text":"리나의 약속을 떠올린다","refs":["L1"]}]}`
+	narrSet(t, h, fake, store.GuideWeak, store.InputOff, store.DefaultGuideChars)
+	var embeds atomic.Int32
+	embedding := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embeds.Add(1)
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1,0,0]}]}`)
+	}))
+	defer embedding.Close()
+	embed, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "openai", URL: embedding.URL, Model: "text-embedding-3-small", Key: "local only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return embed }, h.st)
+	ask := func(payload []store.TextPrint, messages []memory.PayloadMessage, back []string) injectAnswer {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"chat_id": chat, "payload": payload, "placement_messages": messages, "handed_back": back})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := callMem(t, handler, "POST", "/memory/inject", string(raw))
+		var a injectAnswer
+		if r.Code != 200 || json.Unmarshal([]byte(r.Raw), &a) != nil || a.DeliveryID == 0 {
+			t.Fatalf("inject: %d %s", r.Code, r.Raw)
+		}
+		return a
+	}
+	a1 := cachePrint("assistant", scope[1].Source.Responses[0].Data)
+	a2 := cachePrint("assistant", scope[2].Source.Responses[0].Data)
+	user := cachePrint("user", "리나의 약속과 생각")
+	payload := []store.TextPrint{a1, a2, user}
+	messages := []memory.PayloadMessage{{Role: "assistant"}, {Role: "assistant"}, {Role: "user"}}
+	for _, tc := range []struct {
+		name                  string
+		payload               []store.TextPrint
+		messages              []memory.PayloadMessage
+		window, cacheIndex    int
+		wantOlder, wantLatest bool
+	}{
+		{"changed history", []store.TextPrint{a1, cachePrint("assistant", "other reply"), user}, messages, 0, -1, true, true},
+		{"truncated history", []store.TextPrint{a1, user}, []memory.PayloadMessage{messages[0], messages[2]}, 0, -1, true, true},
+		{"reordered history", []store.TextPrint{a2, a1, user}, messages, 1, -1, true, false},
+		{"new cache marker", payload, []memory.PayloadMessage{messages[0], messages[1], {Role: "user", CachePoint: true}}, 2, 2, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := ask(payload, messages, nil)
+			if first.Window != 2 || first.WindowFrom != "payload" || strings.Contains(first.Block, older) || strings.Contains(first.Block, latest) ||
+				embeds.Load() == 0 || len(fake.take()) == 0 {
+				t.Fatalf("bad baseline: window=%d %s, block=%q", first.Window, first.WindowFrom, first.Block)
+			}
+			embedCount := embeds.Load()
+			back := first.prints()[0]
+			replay := ask(payload, messages, back)
+			if replay.DeliveryID != first.DeliveryID || replay.Window != first.Window || replay.Block != first.Block ||
+				embeds.Load() != embedCount || len(fake.take()) != 0 {
+				t.Fatalf("identical replay: %+v", replay)
+			}
+			changed := ask(tc.payload, tc.messages, back)
+			if changed.DeliveryID == first.DeliveryID || changed.Window != tc.window || changed.CacheGuard.LastCacheIndex != tc.cacheIndex ||
+				strings.Contains(changed.Block, older) != tc.wantOlder || strings.Contains(changed.Block, latest) != tc.wantLatest ||
+				embeds.Load() <= embedCount {
+				t.Fatalf("changed replay: %+v", changed)
+			}
+			if tc.cacheIndex >= 0 && changed.Placement.Index <= tc.cacheIndex {
+				t.Fatalf("stale insertion index: %+v", changed.Placement)
+			}
+			fake.take()
+		})
+	}
+	first := ask(payload, messages, nil)
+	if r := callMem(t, settingsHandler(h.db), "POST", "/settings/memory", `{"placement":"end"}`); r.Code != 200 {
+		t.Fatalf("set placement: %d %s", r.Code, r.Raw)
+	}
+	changed := ask(payload, messages, first.prints()[0])
+	if changed.DeliveryID == first.DeliveryID || changed.Window != first.Window || changed.Block != first.Block ||
+		changed.Placement.Resolved != "end" || changed.Placement.Index != len(messages) {
+		t.Fatalf("changed placement setting: %+v", changed)
+	}
+}
+
+func TestInjectResendBodySettingsRevision(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	const chat, chatKey = "BodyReplay", "chat:BodyReplay"
+	who := t12Chat(t, h.pipe, h.db, chat, `{"kind":"period_start","who":"n1"}`)
+	if err := h.db.SetBodyTracking(body.Toggles{Cycle: true}); err != nil {
+		t.Fatal(err)
+	}
+	handler := injectHandler(nil, h.pipe, h.db, func() *provider.Embedder { return nil }, nil)
+	ask := func(back []string) injectAnswer {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"chat_id": chat, "handed_back": back,
+			"payload": []store.TextPrint{cachePrint("user", "다음")}})
+		r := callMem(t, handler, "POST", "/memory/inject", string(raw))
+		var a injectAnswer
+		if r.Code != 200 || json.Unmarshal([]byte(r.Raw), &a) != nil || a.DeliveryID == 0 || len(a.prints()[0]) == 0 {
+			t.Fatalf("inject: %d %s", r.Code, r.Raw)
+		}
+		return a
+	}
+	mark := func(key string, scope []memory.ScopedTurn) string {
+		t.Helper()
+		m, err := h.db.BodySettingsRevisionMark(context.Background(), key, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	before := mark(chatKey, nil)
+	first := ask(nil)
+	if first.BodyChars == 0 || mark(chatKey, nil) == before {
+		t.Fatalf("first delivery did not initialize body settings and render body lines: %+v", first)
+	}
+	assertReplay := func(a injectAnswer) {
+		t.Helper()
+		if retry := ask(a.prints()[0]); retry.DeliveryID != a.DeliveryID || retry.Block != a.Block || retry.BodyChars != a.BodyChars {
+			t.Fatalf("unchanged body delivery did not replay: before=%+v after=%+v", a, retry)
+		}
+	}
+	assertReplay(first)
+	last := first
+	for _, tc := range []struct {
+		name string
+		edit func(*body.Person)
+	}{
+		{"tracking", func(p *body.Person) { p.Traits.Tracking = "on" }},
+		{"intensity", func(p *body.Person) { p.Intensity.Cramps = (p.Intensity.Cramps + 1) % 4 }},
+		{"reference", func(p *body.Person) { p.Ref = body.Day{Axis: "day", N: p.Ref.N + 1} }},
+		{"trait", func(p *body.Person) { p.Traits.Fragility = "marked" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := h.db.BodyPerson(chatKey, who)
+			if err != nil || p.Intensity == nil {
+				t.Fatalf("body settings were not persisted: %+v %v", p, err)
+			}
+			before := mark(chatKey, nil)
+			tc.edit(&p)
+			if err := h.db.SetBodyPerson(chatKey, p); err != nil {
+				t.Fatal(err)
+			}
+			if mark(chatKey, nil) == before {
+				t.Fatalf("fixture did not change the existing row for %s", tc.name)
+			}
+			next := ask(last.prints()[0])
+			if next.DeliveryID == last.DeliveryID {
+				t.Fatalf("in-place %s edit reused the old delivery", tc.name)
+			}
+			last = next
+			assertReplay(last)
+		})
+	}
+	const other = "chat:BodyReplayOther"
+	if err := h.db.SetBodyPerson(other, body.Person{Who: who, Spec: body.DefaultSpec(), Traits: body.Traits{Tracking: "on"}}); err != nil {
+		t.Fatal(err)
+	}
+	assertReplay(last)
+	// Scope readers include all owners on an attached session, by row content.
+	scope := []memory.ScopedTurn{{Source: memory.Source{Session: other}, Inherited: true, Past: true}}
+	scoped := mark(chatKey, scope)
+	if err := h.db.SetBodyPerson(other, body.Person{Who: who, Spec: body.DefaultSpec(), Traits: body.Traits{Tracking: "off"}}); err != nil {
+		t.Fatal(err)
+	}
+	if mark(chatKey, scope) == scoped {
+		t.Fatal("attached session setting did not change the scoped marker")
+	}
+	assertReplay(last)
+
+	var factID int64
+	for _, kind := range []string{"manual insert", "manual delete", "story date"} {
+		t.Run(kind, func(t *testing.T) {
+			switch kind {
+			case "manual insert":
+				var err error
+				factID, err = h.db.RecordBodyFact(chatKey, who, "period_start", "Day 1")
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "manual delete":
+				if _, err := h.db.DeleteBodyFact(chatKey, factID); err != nil {
+					t.Fatal(err)
+				}
+			case "story date":
+				source := func() memory.Source {
+					t.Helper()
+					var src memory.Source
+					if err := h.pipe.WithSession(chatKey, func(s *lifecycle.Session) {
+						src = memory.ScopeOf(s)[0].Source
+					}); err != nil {
+						t.Fatal(err)
+					}
+					return src
+				}
+				before := source()
+				rows := []string{memRow(0, "user", "u1", "", "다음"), memRow(1, "char", "a1", "g1", "리나가 쉬었다")}
+				ev := attEvent(2, "output", chat, rows...)
+				ev.Event = json.RawMessage(strings.Replace(string(ev.Event), `"rows":`, `"scriptstate":{"clock":{"text":"2027/04/01"}},"rows":`, 1))
+				if _, err := h.pipe.Process([]observe.Record{ev}); err != nil {
+					t.Fatal(err)
+				}
+				after := source()
+				if before.Key() != after.Key() || before.Dates["clock"] == after.Dates["clock"] {
+					t.Fatalf("fixture should change only story dates: before=%+v after=%+v", before, after)
+				}
+			}
+			next := ask(last.prints()[0])
+			if next.DeliveryID == last.DeliveryID {
+				t.Fatalf("%s reused the old delivery", kind)
+			}
+			last = next
+			assertReplay(last)
+		})
+	}
+}
+
+func TestInjectResendReplaysTTLBypass(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	const chat = "TTLReplay"
+	srv := narrSeed(t, h, chat)
+	fake := newNarrFake(t)
+	fake.guide = `{"connections":[{"text":"리나의 약속을 되짚는다","refs":["L1"]}]}`
+	narrSet(t, h, fake, store.GuideWeak, store.InputClarify, store.DefaultGuideChars)
+	guard, window := 210, 300
+	if err := h.db.SaveMemorySettings(store.DefaultMemoryChars, store.DefaultSecretChars, "auto", "", nil, &guard, &window); err != nil {
+		t.Fatal(err)
+	}
+	var embeds atomic.Int32
+	embedding := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		embeds.Add(1)
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1,0,0]}]}`)
+	}))
+	defer embedding.Close()
+	embed, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "openai", URL: embedding.URL, Model: "text-embedding-3-small", Key: "local only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return embed }, h.st)
+	payload := []store.TextPrint{cachePrint("user", "리나의 약속과 생각")}
+	messages := []memory.PayloadMessage{{Role: "user", CachePoint: true}}
+	ask := func(back []string) injectAnswer {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"chat_id": chat, "payload": payload, "placement_messages": messages, "handed_back": back})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := callMem(t, handler, "POST", "/memory/inject", string(raw))
+		var a injectAnswer
+		if r.Code != 200 || json.Unmarshal([]byte(r.Raw), &a) != nil || a.DeliveryID == 0 || len(a.prints()[0]) == 0 {
+			t.Fatalf("inject: %d %s", r.Code, r.Raw)
+		}
+		return a
+	}
+	h.st.requests.begin(chat, payload, nil, time.Now().Add(-250*time.Second))
+	first := ask(nil)
+	if !first.CacheGuard.TTLGuardBypass || embeds.Load() == 0 || len(fake.take()) != 0 {
+		t.Fatalf("fixture did not exercise TTL bypass: %+v", first.CacheGuard)
+	}
+	embeds.Store(0)
+	retry := ask(first.prints()[0])
+	if retry.DeliveryID != first.DeliveryID || retry.Block != first.Block || !retry.CacheGuard.TTLGuardBypass ||
+		retry.CacheGuard.ElapsedSeconds == nil || *retry.CacheGuard.ElapsedSeconds >= float64(guard) ||
+		embeds.Load() != 0 || len(fake.take()) != 0 {
+		t.Fatalf("TTL retry did not replay without provider calls: guard=%+v, delivery=%d, embed calls=%d", retry.CacheGuard, retry.DeliveryID, embeds.Load())
 	}
 }
 

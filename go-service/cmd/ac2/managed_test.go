@@ -90,6 +90,44 @@ func TestManagedDBShutdownRefusesWrongPIDFile(t *testing.T) {
 	}
 }
 
+// The PID file inside the managed datadir is the one the server must report:
+// a server reporting a PID file in the parent data folder (the earlier place)
+// or another datadir is not the managed one and is never shut down.
+func TestManagedDBShutdownWithPIDFileInDBData(t *testing.T) {
+	data := t.TempDir()
+	dbData := filepath.Join(data, "mariadb")
+	if err := os.Mkdir(dbData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := createManagedPIDFile(dbData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(managed) != dbData {
+		t.Fatalf("PID file %s outside %s", managed, dbData)
+	}
+	if err := os.WriteFile(managed, []byte("4321\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(data, filepath.Base(managed))
+	if err := os.WriteFile(old, []byte("4321\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		reported string
+		pid      int
+		ok       bool
+	}{{old, 4321, false}, {managed, 1234, false}, {managed, 4321, true}} {
+		conn := &managedPIDTestConn{reported: tc.reported}
+		db := sql.OpenDB(conn)
+		err := requestManagedDBShutdown(context.Background(), db, managed, tc.pid)
+		db.Close()
+		if tc.ok != (err == nil) || tc.ok != (conn.command == "SHUTDOWN") {
+			t.Fatalf("reported %s pid %d: err=%v command=%q", tc.reported, tc.pid, err, conn.command)
+		}
+	}
+}
+
 func TestManagedPIDFileMatchesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "managed.pid")

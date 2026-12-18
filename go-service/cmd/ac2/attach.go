@@ -27,20 +27,91 @@ type attachResult struct {
 	Turns    int            `json:"turns"`
 	Memories int            `json:"memories"`
 	DryRun   bool           `json:"dry_run,omitempty"`
+	// PendingTrailing (1.10): the chats read whose latest turn has a reply
+	// but is not confirmed and has no memory made yet; read only, left out
+	// when there is none
+	PendingTrailing []pipeline.PendingTrailing `json:"pending_trailing,omitempty"`
+	// ConfirmedTrailing: those confirmed by this attach (confirm_trailing);
+	// their memory is made after it, by the worker
+	ConfirmedTrailing []pipeline.PendingTrailing `json:"confirmed_trailing,omitempty"`
+}
+
+// pendingTrailing is a chat's pending trailing turn (pipeline.TrailingOf)
+// whose memory is not made yet: a turn made before its confirmation (a
+// cold start's grant) loses nothing and is not pending. It returns the
+// turn's read item too; it writes nothing.
+func pendingTrailing(db *store.DB, s *lifecycle.Session) (pipeline.PendingTrailing, memory.ScopedTurn, bool, error) {
+	pt, ok := pipeline.TrailingOf(s)
+	if !ok {
+		return pt, memory.ScopedTurn{}, false, nil
+	}
+	own := memory.Own(s)
+	if len(own) == 0 {
+		return pt, memory.ScopedTurn{}, false, nil
+	}
+	last := own[len(own)-1]
+	made, err := trailingMade(db, last)
+	if err != nil || made {
+		return pt, last, false, err
+	}
+	return pt, last, true, nil
+}
+
+// unfinishedTrailing is a chat's final active turn with a reply that is
+// confirmed already but whose memory is not made (pipeline.FinalOf): a
+// confirm_trailing copy or move that failed confirmed it and left it so. It
+// writes nothing.
+func unfinishedTrailing(db *store.DB, s *lifecycle.Session) (pipeline.PendingTrailing, memory.ScopedTurn, bool, error) {
+	pt, confirmed, ok := pipeline.FinalOf(s)
+	if !ok || !confirmed {
+		return pt, memory.ScopedTurn{}, false, nil
+	}
+	own := memory.Own(s)
+	if len(own) == 0 {
+		return pt, memory.ScopedTurn{}, false, nil
+	}
+	last := own[len(own)-1]
+	made, err := trailingMade(db, last)
+	if err != nil || made {
+		return pt, last, false, err
+	}
+	return pt, last, true, nil
+}
+
+// trailingMade reports whether a turn's memory is made: its job, read as
+// the chat reads it or as its own (a branch's copy), is done.
+func trailingMade(db *store.DB, t memory.ScopedTurn) (bool, error) {
+	for _, src := range []memory.Source{t.Source, t.OwnSource()} {
+		state, err := db.SourceJobState(src)
+		if err != nil {
+			return false, err
+		}
+		if state == "done" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // attachHandler attaches stored chats as a chat's earlier story (C22 AC1's
 // archived-session attach; C25 AC1's
 // stitch: several chats in the order chosen, the chat itself last):
 //   - GET /chats/attach?chat_id= : the attached past (chats empty: none)
-//   - POST /chats/attach {"chat_id","chats":[...],"dry_run"} : attach the
-//     chats' read scopes as they are now, in that order (their later turns
-//     are not read); replaces an earlier attachment
+//   - POST /chats/attach {"chat_id","chats":[...],"dry_run","confirm_trailing"} :
+//     attach the chats' read scopes as they are now, in that order (their
+//     later turns are not read); replaces an earlier attachment
 //   - POST /chats/attach {"chat_id","detach":true} : detach
 //
 // The past is read before the chat's own turns by injection and generation;
 // the chat's host observation, turn identity and its own memory are not
 // changed, and no memory is copied.
+//
+// 1.10: every answer lists pending_trailing, the chats read whose latest
+// turn has a reply but is not confirmed (no memory yet). With
+// confirm_trailing (not a dry run, not a detach) those turns are confirmed
+// in their own chats, after every chat was found and the cycle check
+// passed, and their memory is made by the worker after the attach; the
+// past read is frozen as it is then. Nothing is written otherwise.
 func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker) http.HandlerFunc {
 	count := func(s *lifecycle.Session) (attachResult, error) {
 		out := attachResult{Chats: []attachedChat{}}
@@ -62,6 +133,32 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 		}
 		return out, nil
 	}
+	// pendingOf reads the pending trailing turns of the chats, once each
+	pendingOf := func(l pipeline.Locked, keys []string) ([]pipeline.PendingTrailing, error) {
+		var out []pipeline.PendingTrailing
+		seen := map[string]bool{}
+		for _, key := range keys {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			src, ok, err := l.Session(key)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue // a chat no longer stored has nothing pending
+			}
+			pt, _, pending, err := pendingTrailing(db, src)
+			if err != nil {
+				return nil, err
+			}
+			if pending {
+				out = append(out, pt)
+			}
+		}
+		return out, nil
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			chat := r.URL.Query().Get("chat_id")
@@ -70,9 +167,23 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 				return
 			}
 			var out attachResult
-			var err error
-			if perr := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { out, err = count(s) }); perr != nil || err != nil {
-				storeFailed(w, http.StatusInternalServerError, errors.Join(perr, err))
+			err := pipe.Locked(func(l pipeline.Locked) error {
+				s, err := l.Chat("chat:" + chat)
+				if err != nil {
+					return err
+				}
+				if out, err = count(s); err != nil {
+					return err
+				}
+				var from []string
+				for _, p := range s.Past {
+					from = append(from, p.From)
+				}
+				out.PendingTrailing, err = pendingOf(l, from)
+				return err
+			})
+			if err != nil {
+				storeFailed(w, http.StatusInternalServerError, err)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -84,10 +195,11 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 			return
 		}
 		var req struct {
-			ChatID string   `json:"chat_id"`
-			Chats  []string `json:"chats"`
-			Detach bool     `json:"detach"`
-			Dry    bool     `json:"dry_run"`
+			ChatID  string   `json:"chat_id"`
+			Chats   []string `json:"chats"`
+			Detach  bool     `json:"detach"`
+			Dry     bool     `json:"dry_run"`
+			Confirm bool     `json:"confirm_trailing"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChatID == "" || (!req.Detach && len(req.Chats) == 0) {
 			settingsError(w, http.StatusBadRequest, "bad_request")
@@ -113,43 +225,112 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 		if req.Detach {
 			chats = nil
 		}
+		confirm := req.Confirm && !req.Dry && !req.Detach
 		var out attachResult
 		var opErr error
-		missing := false
+		missing, changed := false, false
 		locked := func() error {
-			return pipe.WithSession("chat:"+req.ChatID, func(s *lifecycle.Session) {
-				var past []lifecycle.PastTurn
+			return pipe.Locked(func(l pipeline.Locked) error {
+				s, err := l.Chat("chat:" + req.ChatID)
+				if err != nil {
+					return err
+				}
+				// preflight: every chat found, and the past they give read
+				// as they are now
+				keys := make([]string, 0, len(chats))
 				for _, c := range chats {
-					src, ok, err := db.LoadSession("chat:" + c)
+					_, ok, err := l.Session("chat:" + c)
 					if err != nil {
 						opErr = err
-						return
+						return nil
 					}
 					if !ok {
 						missing = true
-						return
+						return nil
 					}
-					past = append(past, memory.PastOf(src)...)
+					keys = append(keys, "chat:"+c)
 				}
-				past = memory.UniquePast(past)
+				pastOf := func() ([]lifecycle.PastTurn, error) {
+					var past []lifecycle.PastTurn
+					for _, key := range keys {
+						src, _, err := l.Session(key)
+						if err != nil {
+							return nil, err
+						}
+						past = append(past, memory.PastOf(src)...)
+					}
+					return memory.UniquePast(past), nil
+				}
+				past, err := pastOf()
+				if err != nil {
+					opErr = err
+					return nil
+				}
 				// a past reading this chat itself, directly or through another
-				// chat's attached past, is refused (dry run too)
+				// chat's attached past, is refused (dry run too), before any
+				// turn is confirmed
 				if opErr = db.CheckPastCycle(s.Key, past); opErr != nil {
-					return
+					return nil
+				}
+				pending, err := pendingOf(l, keys)
+				if err != nil {
+					opErr = err
+					return nil
+				}
+				var confirmed []pipeline.PendingTrailing
+				var told []*lifecycle.Session
+				// a confirmed chat makes its memory after the attach, also
+				// when a later step fails (its confirmation is saved)
+				defer func() {
+					if worker != nil {
+						for _, src := range told {
+							worker.Notify(src.Key, memory.WithPast(src))
+						}
+					}
+				}()
+				if confirm {
+					for _, pt := range pending {
+						src, err := l.ConfirmTrailing("chat:"+pt.ChatID, pt.TurnID)
+						if errors.Is(err, pipeline.ErrTrailingChanged) {
+							changed = true
+							return nil
+						}
+						if err != nil {
+							opErr = err
+							return nil
+						}
+						confirmed = append(confirmed, pt)
+						told = append(told, src)
+					}
+					// the past frozen as the chats are now, their latest
+					// turns confirmed (a confirmation keeps every source)
+					if past, opErr = pastOf(); opErr != nil {
+						return nil
+					}
+					if opErr = db.CheckPastCycle(s.Key, past); opErr != nil {
+						return nil
+					}
 				}
 				next := *s
 				next.Past = past
 				if out, opErr = count(&next); opErr != nil || req.Dry {
 					out.DryRun = req.Dry
-					return
+					out.PendingTrailing = pending
+					return nil
+				}
+				// every pending turn was confirmed, or none was asked to be
+				out.PendingTrailing, out.ConfirmedTrailing = pending, confirmed
+				if confirm {
+					out.PendingTrailing = nil
 				}
 				if opErr = db.SetPast(s.Key, past); opErr != nil {
-					return
+					return nil
 				}
 				s.Past = past
 				if worker != nil {
 					worker.Notify(s.Key, memory.WithPast(s))
 				}
+				return nil
 			})
 		}
 		var err error
@@ -161,6 +342,8 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 		switch {
 		case missing:
 			settingsError(w, http.StatusNotFound, "chat_not_found")
+		case changed:
+			settingsError(w, http.StatusConflict, "trailing_changed")
 		case err == nil && errors.Is(opErr, store.ErrPastCycle):
 			settingsError(w, http.StatusBadRequest, "past_cycle")
 		case err != nil || opErr != nil:

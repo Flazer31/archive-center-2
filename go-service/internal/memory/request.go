@@ -363,7 +363,7 @@ func DateText(dates map[string]string) string {
 	sort.Strings(names)
 	var parts []string
 	for _, k := range names {
-		parts = append(parts, k+" = "+dates[k])
+		parts = append(parts, k+" = "+CleanDate(dates[k]))
 	}
 	return strings.Join(parts, "; ")
 }

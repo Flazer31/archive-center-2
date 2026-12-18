@@ -64,8 +64,8 @@ func Own(s *lifecycle.Session) []ScopedTurn {
 }
 
 // recordedCopy is the parent source a branch turn reads when it is still
-// the copy recorded: the same whole source (every reply, turned off or
-// not) and no reply turned off in the branch now.
+// the copy recorded: the same whole source (every row, turned off or not)
+// and no reply or user row turned off in the branch now.
 func recordedCopy(s *lifecycle.Session, t *lifecycle.Turn) (Source, bool) {
 	c, ok := s.Copies[t.ID]
 	if !ok || c.Own != WholeSourceOf(s.Key, t).Key() {
@@ -73,6 +73,11 @@ func recordedCopy(s *lifecycle.Session, t *lifecycle.Turn) (Source, bool) {
 	}
 	for _, r := range t.Responses {
 		if r.State == lifecycle.Active && r.Off {
+			return Source{}, false
+		}
+	}
+	for _, m := range t.Members {
+		if m.State == lifecycle.Active && m.Off {
 			return Source{}, false
 		}
 	}

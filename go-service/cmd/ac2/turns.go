@@ -128,6 +128,12 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 				}
 			}
 			if remake {
+				// a turn off in the host (disabled / OOC) is never made: say
+				// so instead of queueing a remake that would do nothing
+				if t.Off {
+					actionErr = errTurnOff
+					return
+				}
 				actionErr = db.RemakeGeneration(t.OwnSource())
 				if actionErr == nil && worker != nil {
 					worker.Notify(key, memory.WithPast(s))
@@ -168,6 +174,8 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 				code, status = err.Error(), 403
 			} else if err.Error() == "turn_not_found" {
 				code, status = err.Error(), 404
+			} else if errors.Is(err, errTurnOff) {
+				code, status = "turn_off", 409
 			}
 			settingsError(w, status, code)
 			return
@@ -179,6 +187,10 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 		json.NewEncoder(w).Encode(result)
 	}
 }
+
+// errTurnOff: a turn remake asked for a turn off in the host (disabled /
+// OOC), which is never made.
+var errTurnOff = errors.New("turn_off")
 
 // remakeTurns makes the given turns (1-based, the chat's own) again, as
 // /memory/turn/remake does; a turn turned off or out of range is skipped.

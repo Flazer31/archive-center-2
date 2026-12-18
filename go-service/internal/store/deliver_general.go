@@ -38,6 +38,9 @@ const (
 
 var generalRound = []int{laneFact, laneFact, laneOpen, laneEvent, laneView, laneRule}
 
+// SkipStalledLaneHead lets relevant records behind an ineligible lane head compete.
+var SkipStalledLaneHead = true
+
 var openModes = map[string]bool{"의무": true, "공동 목표": true, "질문·위험": true}
 
 // sceneAnchors are where the general lane starts: the entities the input or
@@ -1139,9 +1142,10 @@ func appendGeneralRounds(order []candidate, byLane map[int][]candidate) []candid
 	return order
 }
 
+const relevanceBand = 0.025
+
 func relevanceLaneOrder(order []candidate, first, byLane map[int][]candidate, taken map[string]bool,
 	why map[string]string, current map[string]bool, sim map[string]float64, avg float64, baseCount int, active bool) []candidate {
-	const relevanceBand = 0.025
 	start := len(order)
 	order = appendGeneralRounds(order, first)
 	for _, c := range order[start:] {
@@ -1150,41 +1154,65 @@ func relevanceLaneOrder(order []candidate, first, byLane map[int][]candidate, ta
 	sceneProtected := func(c candidate, l int) bool {
 		return (l == laneOpen && current[c.id]) || why[c.id] == WhyHere
 	}
+	meetsBaseline := func(s float64) bool { return baseCount == 0 || s >= avg }
+	if SkipStalledLaneHead {
+		return indexedRelevanceLaneOrder(order, byLane, taken, sim, meetsBaseline, sceneProtected, active)
+	}
 	next := map[int]int{}
+	waiting := func(l int) []candidate {
+		cs := byLane[l][next[l]:]
+		if len(cs) > 0 {
+			return cs[:1]
+		}
+		return cs
+	}
 	protectedCount := map[int]int{}
 	for more := true; more; {
 		more = false
 		for _, l := range generalRound {
-			// An emission can change the strongest waiting head for the next slot.
+			// Recompute the strongest waiting similarity for every slot.
 			var bestSim float64
 			hasBest := false
 			for lane, cs := range byLane {
+				// Keep the cursor on the earliest untaken record for protection and the tail.
 				i := next[lane]
 				for i < len(cs) && taken[cs[i].id] {
 					i++
 				}
 				next[lane] = i
-				if i < len(cs) {
-					if s := sim[cs[i].id]; !hasBest || s > bestSim {
+				for _, c := range waiting(lane) {
+					s := sim[c.id]
+					if !hasBest || s > bestSim {
 						bestSim, hasBest = s, true
 					}
 				}
 			}
-			i := next[l]
-			if i >= len(byLane[l]) {
+			cs := waiting(l)
+			if len(cs) == 0 {
 				continue
 			}
-			head := byLane[l][i]
-			prot := active && sceneProtected(head, l) && protectedCount[l] < 2
-			s := sim[head.id]
-			rel := (baseCount == 0 || s >= avg) && (!hasBest || bestSim-s <= relevanceBand)
-			if prot || rel {
+			head := cs[0]
+			if active && sceneProtected(head, l) && protectedCount[l] < 2 {
 				order = append(order, head)
 				taken[head.id] = true
-				next[l]++
-				if prot {
-					protectedCount[l]++
+				protectedCount[l]++
+				more = true
+				continue
+			}
+			pick, found := candidate{}, false
+			for _, c := range cs {
+				s := sim[c.id]
+				if taken[c.id] {
+					continue
 				}
+				if meetsBaseline(s) && (!hasBest || bestSim-s <= relevanceBand) {
+					pick, found = c, true
+					break
+				}
+			}
+			if found {
+				order = append(order, pick)
+				taken[pick.id] = true
 				more = true
 			}
 		}
@@ -1193,6 +1221,177 @@ func relevanceLaneOrder(order []candidate, first, byLane map[int][]candidate, ta
 	for l, cs := range byLane {
 		for _, c := range cs[next[l]:] {
 			if !taken[c.id] {
+				tail[l] = append(tail[l], c)
+			}
+		}
+	}
+	return appendGeneralRounds(order, tail)
+}
+
+type laneSimilarity struct {
+	pos int // one-based RRF index, with zero marking an empty subtree
+	sim float64
+}
+
+func strongestLaneSimilarity(left, right laneSimilarity) laneSimilarity {
+	if left.pos == 0 || (right.pos != 0 && right.sim > left.sim) {
+		return right
+	}
+	return left // keep the earlier RRF position on ties
+}
+
+type relevanceLaneIndex struct {
+	candidates []candidate
+	removed    []bool
+	head       int
+	protected  int
+	eligible   []laneSimilarity // RRF order, including NaN when the baseline allows it
+	eligibleAt int
+	leaf       int
+	best       []laneSimilarity // each node holds the strongest eligible RRF position in its range
+}
+
+func (lane *relevanceLaneIndex) remove(pos int) {
+	lane.removed[pos] = true
+	node := lane.leaf + pos
+	if lane.best[node].pos == 0 {
+		return
+	}
+	lane.best[node] = laneSimilarity{}
+	for node /= 2; node > 0; node /= 2 {
+		lane.best[node] = strongestLaneSimilarity(lane.best[2*node], lane.best[2*node+1])
+	}
+}
+
+func (lane *relevanceLaneIndex) firstEligible() laneSimilarity {
+	for lane.eligibleAt < len(lane.eligible) {
+		entry := lane.eligible[lane.eligibleAt]
+		if !lane.removed[entry.pos-1] {
+			return entry
+		}
+		lane.eligibleAt++
+	}
+	return laneSimilarity{}
+}
+
+func (lane *relevanceLaneIndex) firstWithin(competing laneSimilarity) laneSimilarity {
+	if competing.pos == 0 {
+		return lane.firstEligible()
+	}
+	passes := func(entry laneSimilarity) bool {
+		return entry.pos != 0 && competing.sim-entry.sim <= relevanceBand
+	}
+	if !passes(lane.best[1]) {
+		return laneSimilarity{}
+	}
+	// Descend left whenever that range contains a passing candidate.
+	node := 1
+	for node < lane.leaf {
+		node *= 2
+		if !passes(lane.best[node]) {
+			node++
+		}
+	}
+	return lane.best[node]
+}
+
+func indexedRelevanceLaneOrder(order []candidate, byLane map[int][]candidate, taken map[string]bool,
+	sim map[string]float64, meetsBaseline func(float64) bool, sceneProtected func(candidate, int) bool, active bool) []candidate {
+	type lanePosition struct {
+		lane *relevanceLaneIndex
+		pos  int
+	}
+	positions := make(map[string][]lanePosition)
+	lanes := make(map[int]*relevanceLaneIndex, len(byLane))
+	for l, cs := range byLane {
+		if len(cs) == 0 {
+			continue
+		}
+		leaf := 1
+		for leaf < len(cs) {
+			leaf *= 2
+		}
+		lane := &relevanceLaneIndex{
+			candidates: cs, removed: make([]bool, len(cs)),
+			leaf: leaf, best: make([]laneSimilarity, 2*leaf),
+		}
+		lanes[l] = lane
+		for pos, c := range cs {
+			if taken[c.id] {
+				lane.removed[pos] = true
+				continue
+			}
+			positions[c.id] = append(positions[c.id], lanePosition{lane, pos})
+			if s, measured := sim[c.id]; measured && meetsBaseline(s) {
+				entry := laneSimilarity{pos + 1, s}
+				lane.eligible = append(lane.eligible, entry)
+				if !math.IsNaN(s) {
+					lane.best[leaf+pos] = entry
+				}
+			}
+		}
+		for node := leaf - 1; node > 0; node-- {
+			lane.best[node] = strongestLaneSimilarity(lane.best[2*node], lane.best[2*node+1])
+		}
+	}
+
+	for more := true; more; {
+		more = false
+		for _, l := range generalRound {
+			lane := lanes[l]
+			if lane == nil {
+				continue
+			}
+			for lane.head < len(lane.candidates) && lane.removed[lane.head] {
+				lane.head++
+			}
+			if lane.head == len(lane.candidates) {
+				continue
+			}
+			pos := lane.head
+			if active && lane.protected < 2 && sceneProtected(lane.candidates[pos], l) {
+				lane.protected++
+			} else {
+				var competing laneSimilarity
+				for other := range byLane {
+					index := lanes[other]
+					if other == l || index == nil {
+						continue
+					}
+					// The first eligible comparison can seed the legacy maximum with NaN.
+					if competing.pos == 0 {
+						if first := index.firstEligible(); math.IsNaN(first.sim) {
+							competing = first
+							break
+						}
+					}
+					competing = strongestLaneSimilarity(competing, index.best[1])
+				}
+				pick := lane.firstWithin(competing)
+				if pick.pos == 0 {
+					continue
+				}
+				top := lane.best[1]
+				// If this lane holds another lane back, emit its strongest blocker first.
+				if competing.pos != 0 && pick.sim-competing.sim <= relevanceBand &&
+					top.sim-competing.sim > relevanceBand && top.sim-pick.sim > relevanceBand {
+					pick = top
+				}
+				pos = pick.pos - 1
+			}
+			c := lane.candidates[pos]
+			order = append(order, c)
+			taken[c.id] = true
+			for _, entry := range positions[c.id] {
+				entry.lane.remove(entry.pos)
+			}
+			more = true
+		}
+	}
+	tail := map[int][]candidate{}
+	for l, lane := range lanes {
+		for pos, c := range lane.candidates[lane.head:] {
+			if !lane.removed[lane.head+pos] {
 				tail[l] = append(tail[l], c)
 			}
 		}

@@ -1035,6 +1035,29 @@ func (s *Session) confirm(t *Turn, why string) {
 	s.emit("turn_confirmed", t.ID, why)
 }
 
+// ConfirmLast confirms the chat's final active turn on the user's request
+// (1.10 confirm_trailing: a chat attached, copied or moved as it is now),
+// as the next input would: only when it is the turn id, not confirmed yet,
+// not turned off, and has an active reply with text. No input is made up.
+// It reports whether the turn was confirmed.
+func (s *Session) ConfirmLast(id int, why string) bool {
+	last := s.lastActiveTurn()
+	if last == nil || last.ID != id || last.Confirmed || last.Off {
+		return false
+	}
+	replied := false
+	for _, r := range last.Responses {
+		if r.State == Active && !r.Off && len(r.Revisions) > 0 && r.Revisions[len(r.Revisions)-1].Data != "" {
+			replied = true
+		}
+	}
+	if !replied {
+		return false
+	}
+	s.confirm(last, why)
+	return true
+}
+
 // finalize confirms a turn when the next input comes: the reply the user
 // went on from is the one kept, so rerolls and reply choices before it
 // (the host's reroll arrows) make no memory of their own. The latest turn
@@ -1100,8 +1123,9 @@ func (s *Session) ActiveTurns() []*Turn {
 
 // noteOff marks what the snapshot shows disabled ("true"; "allBefore" only
 // cuts what the model reads before it, and those turns stay in memory): a
-// turn whose user row is disabled is off, and a disabled reply is off by
-// itself. A row not seen by key keeps its mark. offOf holds the marks of rows without a key of
+// disabled user row or reply is off by itself, and a turn is off when its
+// user rows are disabled and no active reply is on. A row not seen by key
+// keeps its mark. offOf holds the marks of rows without a key of
 // their own that stand for a known row (an unreadable row without chatId).
 func (s *Session) noteOff(rows []obsRow, offOf map[string]bool) {
 	disabled := map[string]bool{}
@@ -1114,19 +1138,49 @@ func (s *Session) noteOff(rows []obsRow, offOf map[string]bool) {
 		disabled[k] = d
 	}
 	for _, t := range s.Turns {
-		seen, off := false, false
+		// Each seen active row takes its own mark first: a disabled user row
+		// is off by itself (Member.Off), like a disabled reply.
+		seenUser, seenReply := false, false
+		hasUser := false
+		allUsersOff, hasEnabledReply := true, false
 		for _, m := range t.Members {
-			if d, ok := disabled[m.Key]; ok && m.State == Active {
-				seen, off = true, off || d
+			if m.State != Active {
+				continue
 			}
+			hasUser = true
+			if d, ok := disabled[m.Key]; ok {
+				seenUser = true
+				if d != m.Off {
+					m.Off = d
+					s.emit("member_off", t.ID, m.Key+" "+fmt.Sprint(d))
+				}
+			}
+			allUsersOff = allUsersOff && m.Off
 		}
 		for _, r := range t.Responses {
-			if d, ok := disabled[r.Key]; ok && r.State == Active && d != r.Off {
-				r.Off = d
-				s.emit("reply_off", t.ID, r.Key+" "+fmt.Sprint(d))
+			if r.State != Active {
+				continue
+			}
+			if d, ok := disabled[r.Key]; ok {
+				seenReply = true
+				if d != r.Off {
+					r.Off = d
+					s.emit("reply_off", t.ID, r.Key+" "+fmt.Sprint(d))
+				}
+			}
+			hasEnabledReply = hasEnabledReply || !r.Off
+		}
+		off := t.Off
+		if seenUser {
+			off = allUsersOff && !hasEnabledReply
+		} else if seenReply {
+			if hasEnabledReply {
+				off = false
+			} else if hasUser && allUsersOff {
+				off = true
 			}
 		}
-		if seen && off != t.Off {
+		if off != t.Off {
 			t.Off = off
 			s.emit("turn_off", t.ID, fmt.Sprint(off))
 		}

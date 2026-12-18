@@ -2,12 +2,45 @@ package store
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"archivecenter2/goservice/internal/body"
+	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
+
+func TestFrontCutReenabledReplyReload(t *testing.T) {
+	db := testDB(t)
+	s := lifecycle.NewSession("chat:cut-off")
+	user := lifecycle.Row{ChatID: "u", Role: "user", Data: "question", Disabled: "true"}
+	reply := lifecycle.Row{Index: 1, ChatID: "a", Role: "char", Data: "answer", Disabled: "true"}
+	apply := func(rows ...lifecycle.Row) {
+		t.Helper()
+		s.Apply(lifecycle.Snapshot{SessionKey: s.Key, Source: lifecycle.SourceLoad, Rows: rows, TargetIndex: -1})
+		if err := db.SaveSession(s, s.TakeEvents(), s.TakeRenames()); err != nil {
+			t.Fatal(err)
+		}
+		loaded, ok, err := db.LoadSession(s.Key)
+		if err != nil || !ok {
+			t.Fatalf("reload: found=%v err=%v", ok, err)
+		}
+		s = loaded
+	}
+	apply(user, reply)
+	if !s.ActiveTurns()[0].Off {
+		t.Fatal("both disabled rows should reload as off")
+	}
+	reply.Index = 0
+	apply(reply)
+	reply.Disabled = ""
+	apply(reply)
+	turn := s.ActiveTurns()[0]
+	if turn.Off || turn.Responses[0].Off || !turn.Members[0].Off {
+		t.Fatalf("restored turn marks did not survive reload: %+v", turn)
+	}
+}
 
 // c18Turn is turn n of a chat, on a calendar day when date is given.
 func c18Turn(chat string, n int, date string) memory.Source {
@@ -323,5 +356,269 @@ func TestBodyChild18TraitsRoundTrip(t *testing.T) {
 	}
 	if raw, _ := c18Settings(t, db, chat, "N7"); strings.Contains(raw, "traits") {
 		t.Fatalf("empty traits written: %s", raw)
+	}
+}
+
+// 1.10 (RP v3 S4-P10): a person read as a born child by name and time though
+// the critic kept her apart from the birth's child. The rule alone.
+func TestNewbornNamesakesRule(t *testing.T) {
+	// mother M: pregnancy confirmed on turn 30, birth of C on turn 43
+	evs := []bodyTurnEvent{
+		{who: "M", kind: "conception_exposure", turn: 5}, // an earlier pregnancy's
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", child: "OLD", turn: 20},
+		{who: "M", kind: "pregnancy_confirmed", turn: 30},
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", child: "C", turn: 43},
+		{who: "M", kind: "child_named", child: "C", turn: 43},
+	}
+	spans := bodyBirthSpans(evs)
+	if len(spans) != 2 || spans[1] != (bodyBirthSpan{child: "C", mother: "M", birthTurn: 43, pregnancyTurn: 30}) {
+		t.Fatalf("spans %+v", spans)
+	}
+	base := func() bodyNamesakeFacts {
+		return bodyNamesakeFacts{
+			names:     map[string]string{"C": "백하늬", "OLD": "백두리", "X": "하늬", "M": "소율"},
+			firstTurn: map[string]int{"X": 36},
+			stage:     map[string]string{}, repro: map[string]bool{}, trackingOn: map[string]bool{},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(f *bodyNamesakeFacts)
+		want bool
+	}{
+		{"named during the pregnancy (S4-P10)", func(*bodyNamesakeFacts) {}, true},
+		{"named on the pregnancy's turn", func(f *bodyNamesakeFacts) { f.firstTurn["X"] = 30 }, true},
+		{"named after the birth", func(f *bodyNamesakeFacts) { f.firstTurn["X"] = 50 }, true},
+		{"unrelated adult before the pregnancy", func(f *bodyNamesakeFacts) { f.firstTurn["X"] = 29 }, false},
+		{"stage adult", func(f *bodyNamesakeFacts) { f.stage["X"] = "adult" }, false},
+		{"stage child", func(f *bodyNamesakeFacts) { f.stage["X"] = "child" }, true},
+		{"1-rune name", func(f *bodyNamesakeFacts) { f.names["X"] = "늬" }, false},
+		{"3-rune prefix", func(f *bodyNamesakeFacts) { f.names["C"] = "남궁백하늬" }, false},
+		{"2-rune prefix", func(f *bodyNamesakeFacts) { f.names["C"] = "남궁하늬" }, true},
+		{"same name, no prefix", func(f *bodyNamesakeFacts) { f.names["X"] = "백하늬" }, false},
+		{"other name", func(f *bodyNamesakeFacts) { f.names["X"] = "하은" }, false},
+		{"unknown chronology", func(f *bodyNamesakeFacts) { delete(f.firstTurn, "X") }, false},
+		{"own period start", func(f *bodyNamesakeFacts) { f.repro["X"] = true }, false},
+		{"tracking on", func(f *bodyNamesakeFacts) { f.trackingOn["X"] = true }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := base()
+			tc.edit(&f)
+			got := newbornNamesakes(spans, []string{"X", "C", "M"}, f)
+			if got["X"] != tc.want || got["C"] || got["M"] {
+				t.Fatalf("namesakes %v, want X=%v", got, tc.want)
+			}
+		})
+	}
+	// no pregnancy recorded: the birth's turn is the earliest
+	noPregnancy := bodyBirthSpans([]bodyTurnEvent{{who: "M", kind: "pregnancy_ended", outcome: "birth", child: "C", turn: 43}})
+	f := base()
+	if newbornNamesakes(noPregnancy, []string{"X"}, f)["X"] {
+		t.Fatal("named before a birth with no pregnancy recorded")
+	}
+	f.firstTurn["X"] = 43
+	if !newbornNamesakes(noPregnancy, []string{"X"}, f)["X"] {
+		t.Fatal("named at the birth")
+	}
+	// a later child_named reads the mother's latest birth on or before it
+	later := bodyBirthSpans([]bodyTurnEvent{
+		{who: "M", kind: "pregnancy_confirmed", turn: 30},
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", turn: 43},
+		{who: "M", kind: "child_named", child: "C", turn: 47},
+	})
+	if len(later) != 1 || later[0] != (bodyBirthSpan{child: "C", mother: "M", birthTurn: 43, pregnancyTurn: 30}) {
+		t.Fatalf("later child_named spans %+v", later)
+	}
+	// a birth recorded here (no turn) gives no span
+	if s := bodyBirthSpans([]bodyTurnEvent{{who: "M", kind: "pregnancy_ended", outcome: "birth", child: "C"}}); len(s) != 0 {
+		t.Fatalf("turnless birth spans %+v", s)
+	}
+}
+
+// c110Story saves RP v3 S4-P10's shape: T1 소율 (a woman); T2 her pregnancy
+// confirmed; T3 백하늬 born to her (a child profile, the birth, her name);
+// T4 later. A woman named who (her profile extra fields given) is created on
+// turn at (1-4); childT is the turn of child_named (3, or later: the birth
+// then names no child). It returns the ids by name and the turns.
+func c110Story(t *testing.T, db *DB, chat, who string, at int, extra string, childT int) (map[string]string, []memory.Source) {
+	t.Helper()
+	if err := db.SetBodyTracking(body.Toggles{Cycle: true, Pregnancy: true}); err != nil {
+		t.Fatal(err)
+	}
+	dates := []string{"2027/01/10", "2027/03/01", "2027/10/12", "2027/12/03"}
+	ids := map[string]string{}
+	var turns []memory.Source
+	for n := 1; n <= 4; n++ {
+		src := c18Turn(chat, n, dates[n-1])
+		var ents, evs []string
+		if n == at {
+			ents = append(ents, `{"id":"h","name":"`+who+`","type":"person"}`)
+			evs = append(evs, `{"kind":"profile","who":"h","sex":"female"`+extra+`}`)
+		}
+		switch n {
+		case 1:
+			ents = append(ents, `{"id":"m","name":"소율","type":"person"}`)
+			evs = append(evs, `{"kind":"profile","who":"m","sex":"female"}`)
+		case 2:
+			evs = append(evs, `{"kind":"pregnancy_confirmed","who":"`+ids["소율"]+`"}`)
+		case 3:
+			ents = append(ents, `{"id":"c","name":"백하늬","type":"person"}`)
+			evs = append(evs, `{"kind":"profile","who":"c","sex":"female","stage":"child"}`)
+			if childT == 3 {
+				evs = append(evs, `{"kind":"pregnancy_ended","who":"`+ids["소율"]+`","outcome":"birth","child":"c","visibility":"public"}`,
+					`{"kind":"child_named","who":"`+ids["소율"]+`","child":"c"}`)
+			} else {
+				evs = append(evs, `{"kind":"pregnancy_ended","who":"`+ids["소율"]+`","outcome":"birth","visibility":"public"}`)
+			}
+		}
+		if n == childT && n != 3 {
+			evs = append(evs, `{"kind":"child_named","who":"`+ids["소율"]+`","child":"`+ids["백하늬"]+`"}`)
+		}
+		raw := `{"entities":[` + strings.Join(ents, ",") + `],"memories":[{"id":"m1","kind":"event","body":"장면","q":"장면"}],"body_events":[` + strings.Join(evs, ",") + `]}`
+		_, it, _ := a24Save(t, db, src, raw)
+		_, got := p17Names(it)
+		for name, id := range got {
+			ids[name] = id
+		}
+		turns = append(turns, src)
+	}
+	if ids["소율"] == "" || ids["백하늬"] == "" || ids[who] == "" {
+		t.Fatalf("saved names %v", ids)
+	}
+	return ids, turns
+}
+
+func c110Screen(t *testing.T, db *DB, turns ...memory.Source) map[string]body.State {
+	t.Helper()
+	var scope []memory.ScopedTurn
+	for _, s := range turns {
+		scope = append(scope, memory.ScopedTurn{Source: s, Confirmed: true})
+	}
+	states, err := db.BodyScreenStates(turns[0].Session, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]body.State{}
+	for _, s := range states {
+		out[s.Who] = s
+	}
+	return out
+}
+
+func TestBodyBirthSpansAssignEachUnnamedBirthOnce(t *testing.T) {
+	got := bodyBirthSpans([]bodyTurnEvent{
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", turn: 4},
+		{who: "M", kind: "conception_exposure", turn: 5},
+		{who: "M", kind: "conception_exposure", turn: 6},
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", turn: 8},
+		{who: "M", kind: "child_named", child: "C2", turn: 9},
+		{who: "M", kind: "child_named", child: "C2", turn: 10},
+		{who: "M", kind: "child_named", child: "C1", turn: 11},
+		{who: "M", kind: "child_named", child: "Orphan", turn: 12},
+		{who: "M", kind: "pregnancy_ended", outcome: "birth", turn: 13},
+	})
+	want := []bodyBirthSpan{
+		{mother: "M", child: "C1", birthTurn: 4},
+		{mother: "M", child: "C2", birthTurn: 8, pregnancyTurn: 6},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("birth spans = %+v, want %+v", got, want)
+	}
+}
+
+func TestBodyNewbornNamesakeNeedsReachedBirth(t *testing.T) {
+	db := testDB(t)
+	if err := db.SetBodyTracking(body.Toggles{Cycle: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, birth string }{
+		{"orphan", ""},
+		{"unreached", `,{"kind":"pregnancy_ended","who":"m","outcome":"birth","child":"c","when":"2027/12/01"}`},
+		{"early exposure", `,{"kind":"pregnancy_ended","who":"m","outcome":"birth","child":"c"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := "chat:needs-birth-" + strings.ReplaceAll(tc.name, " ", "-")
+			first := c18Turn(chat, 1, "2027/01/01")
+			_, items, _ := a24Save(t, db, first, `{"entities":[{"id":"m","name":"소율"},{"id":"h","name":"하늬"}],
+				"body_events":[{"kind":"profile","who":"h","sex":"female"},{"kind":"conception_exposure","who":"m"}]}`)
+			_, ids := p17Names(items)
+			confirm := ""
+			if tc.name == "early exposure" {
+				confirm = `,{"kind":"pregnancy_confirmed","who":"m"}`
+			}
+			last := c18Turn(chat, 2, "2027/04/01")
+			events := `{"kind":"child_named","who":"m","child":"c"}` + confirm + tc.birth
+			events = strings.ReplaceAll(events, `"who":"m"`, `"who":"`+ids["소율"]+`"`)
+			a24Save(t, db, last, `{"entities":[{"id":"c","name":"백하늬"}],"body_events":[`+events+`]}`)
+			if _, ok := c18States(t, db, first, last)[ids["하늬"]]; !ok {
+				t.Fatal("unrelated 하늬 was excluded")
+			}
+		})
+	}
+}
+
+// The exact S4-P10 repro: 하늬, named during her mother's pregnancy under an
+// id of her own, is the newborn 백하늬: never given a cycle (delivery leaves
+// her out, the screen lists her excluded); the mother keeps the birth.
+func TestBodyNewbornNamesakeExcluded(t *testing.T) {
+	db := testDB(t)
+	for i, tc := range []struct {
+		name   string
+		at     int
+		childT int
+	}{{"S4-P10 named during the pregnancy", 2, 3}, {"named after the birth", 4, 3}, {"later child_named", 2, 4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := "chat:nb-ex-" + strconv.Itoa(i)
+			ids, turns := c110Story(t, db, chat, "하늬", tc.at, "", tc.childT)
+			haneul, baby, mom := ids["하늬"], ids["백하늬"], ids["소율"]
+			states := c18States(t, db, turns...)
+			if st, ok := states[haneul]; ok {
+				t.Fatalf("하늬 delivered with a body: %+v", st)
+			}
+			if _, ok := states[baby]; ok {
+				t.Fatal("백하늬 delivered")
+			}
+			if m, ok := states[mom]; !ok || len(m.Births) != 1 || m.Births[0].Child != baby {
+				t.Fatalf("the mother keeps the birth: %+v", m)
+			}
+			if st, ok := c110Screen(t, db, turns...)[haneul]; !ok || !st.Excluded || st.Cycle != nil || st.Tendency != nil {
+				t.Fatalf("screen 하늬: %v %+v", ok, st)
+			}
+			if _, ok := c18Settings(t, db, chat, haneul); ok {
+				t.Fatal("settings kept for 하늬")
+			}
+		})
+	}
+}
+
+// Not the newborn: a woman of the story before the pregnancy, an adult's
+// profile, a 1-rune name, or tracking turned on (a 3-rune prefix and an
+// unknown first turn: TestNewbornNamesakesRule).
+func TestBodyNewbornNamesakeKept(t *testing.T) {
+	db := testDB(t)
+	for i, tc := range []struct {
+		name, who, extra string
+		at               int
+		on               bool
+	}{
+		{"unrelated adult before the pregnancy", "하늬", "", 1, false},
+		{"stage adult", "하늬", `,"stage":"adult"`, 2, false},
+		{"1-rune suffix", "늬", "", 2, false},
+		{"tracking on", "하늬", "", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := "chat:nb-kept-" + strconv.Itoa(i)
+			ids, turns := c110Story(t, db, chat, tc.who, tc.at, tc.extra, 3)
+			who := ids[tc.who]
+			if tc.on {
+				if err := db.SetBodyPerson(chat, body.Person{Who: who, Spec: body.DefaultSpec(), Traits: body.Traits{Tracking: "on"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, ok := c18States(t, db, turns...)[who]
+			if !ok || st.Excluded || (st.Cycle == nil && st.Pregnancy == nil) {
+				t.Fatalf("%s not tracked: %v %+v", tc.who, ok, st)
+			}
+		})
 	}
 }

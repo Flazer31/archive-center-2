@@ -111,14 +111,24 @@ func TestWave4ABatchedLifecycle(t *testing.T) {
 	s.Apply(lsnap(lifecycle.SourceBeforeRequest, without...))
 	save(s)
 	s = check(s)
+	// 1.10: a disabled user row with an enabled reply keeps the turn on (the
+	// row alone is off, stored in its state); with the reply disabled too
+	// the turn is off
 	rows[4].Disabled = "true"
+	s.Apply(lsnap(lifecycle.SourceBeforeRequest, rows...))
+	save(s)
+	s = check(s)
+	if s.Turns[2].Off || !s.Turns[2].Members[0].Off {
+		t.Fatal("disabled user row with an enabled reply did not survive reload")
+	}
+	rows[5].Disabled = "true"
 	s.Apply(lsnap(lifecycle.SourceBeforeRequest, rows...))
 	save(s)
 	s = check(s)
 	if !s.Turns[2].Off {
 		t.Fatal("disabled turn did not survive reload")
 	}
-	rows[4].Disabled = ""
+	rows[4].Disabled, rows[5].Disabled = "", ""
 	s.Apply(lsnap(lifecycle.SourceBeforeRequest, rows...))
 	s.RecordCopies(parent, map[int]lifecycle.Copy{1: copies[1]})
 	save(s)

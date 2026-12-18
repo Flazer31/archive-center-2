@@ -14,13 +14,15 @@ import (
 // Options are optional critic request overrides. Nil numbers keep the old
 // transport defaults; temperature zero is an explicit sampling value.
 type Options struct {
-	TimeoutMS         *int64   `json:"timeout_ms"`
-	Temperature       *float64 `json:"temperature"`
-	MaxTokens         *int     `json:"max_tokens"`
-	ExtraHeadersJSON  string   `json:"extra_headers_json"`
-	ExtraBodyJSON     string   `json:"extra_body_json"`
-	ServiceTier       string   `json:"service_tier"`
-	ClaudePromptCache string   `json:"claude_prompt_cache"`
+	TimeoutMS            *int64   `json:"timeout_ms"`
+	Temperature          *float64 `json:"temperature"`
+	MaxTokens            *int     `json:"max_tokens"`
+	ExtraHeadersJSON     string   `json:"extra_headers_json"`
+	ExtraBodyJSON        string   `json:"extra_body_json"`
+	ServiceTier          string   `json:"service_tier"`
+	FlexFallbackStandard *bool    `json:"flex_fallback_standard"`
+	AllowPlugins         bool     `json:"allow_plugins"`
+	ClaudePromptCache    string   `json:"claude_prompt_cache"`
 }
 
 func objectJSON(raw, code string) (map[string]any, error) {
@@ -52,15 +54,19 @@ func (o Options) CallTimeout() time.Duration {
 	return 0
 }
 
-// SupportsServiceTier follows AC1's OpenAI-compatible tier providers. Gemini's
-// native serviceTier is outside U5's OpenAI-compatible-only UI choice.
-func SupportsServiceTier(id string) bool {
+// ServiceTierSupport identifies the wire format used by a provider.
+func ServiceTierSupport(id string) string {
 	switch id {
-	case "openai", "llmgateway", "vercel", "neuralwatt", "nanogpt", "custom":
-		return true
+	case "openai", "custom", "openai-compat", "neuralwatt", "llmgateway", "vercel", "nanogpt":
+		return "openai"
+	case "gemini", "vertex":
+		return id
+	default:
+		return ""
 	}
-	return false
 }
+
+func SupportsServiceTier(id string) bool { return ServiceTierSupport(id) != "" }
 
 type timedChat struct {
 	Chatter
@@ -113,7 +119,114 @@ func requestJSON(ctx context.Context, c Config, transport, endpoint string, head
 		}
 		client = &copy
 	}
-	return doJSONClient(ctx, client, endpoint, headers, body, keys...)
+	flexSelected := body["service_tier"] == "flex" || body["serviceTier"] == "flex" || headers[vertexSharedRequestType] == "flex"
+	if !flexSelected || c.FlexFallbackStandard != nil && !*c.FlexFallbackStandard {
+		return doJSONClient(ctx, client, endpoint, headers, body, keys...)
+	}
+
+	// Both attempts share the caller's deadline and the configured call cap.
+	// Reserve part of that budget for standard when Flex itself times out.
+	deadline := time.Now().Add(client.Timeout)
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		deadline = parent
+	}
+	within, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	reserve := min(time.Until(deadline)/4, 15*time.Second)
+	flex, stop := context.WithDeadline(within, deadline.Add(-reserve))
+	status, raw, err := doJSONClient(flex, client, endpoint, headers, body, keys...)
+	timedOut := errors.Is(flex.Err(), context.DeadlineExceeded)
+	stop()
+	if err == nil || within.Err() != nil || !flexFailure(status, raw, timedOut) {
+		return status, raw, err
+	}
+	clearTier(headers, body)
+	status, raw, err = doJSONClient(within, client, endpoint, headers, body, keys...)
+	if err != nil {
+		err = standardFallbackError{err}
+	}
+	return status, raw, err
+}
+
+type standardFallbackError struct{ error }
+
+func (e standardFallbackError) Unwrap() error { return e.error }
+
+func flexFailure(status int, raw []byte, timedOut bool) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		message := strings.ToLower(string(raw))
+		if strings.Contains(message, "quota") || strings.Contains(message, "billing") ||
+			strings.Contains(message, "credit") || strings.Contains(message, "plan limit") ||
+			strings.Contains(message, "plan_limit") || strings.Contains(message, "spending limit") ||
+			strings.Contains(message, "payment required") || strings.Contains(message, "balance") {
+			return false
+		}
+		return status == http.StatusServiceUnavailable ||
+			strings.Contains(message, "capacity") || strings.Contains(message, "rate limit") ||
+			strings.Contains(message, "rate_limit") || strings.Contains(message, "rate-limit") ||
+			strings.Contains(message, "too many requests") || strings.Contains(message, "too_many_requests") ||
+			strings.Contains(message, "overloaded") ||
+			strings.Contains(message, "flex") && (strings.Contains(message, "unavailable") ||
+				strings.Contains(message, "not available") || strings.Contains(message, "try again"))
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return true
+	case http.StatusBadRequest:
+		return invalidServiceTier(raw)
+	case 0, http.StatusOK:
+		return timedOut
+	default:
+		return false
+	}
+}
+
+func invalidServiceTier(raw []byte) bool {
+	var response struct {
+		Error struct {
+			Param   string `json:"param"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	m := strings.ToLower(string(raw))
+	if json.Unmarshal(raw, &response) == nil && response.Error.Message != "" {
+		e := response.Error
+		if e.Param != "" && !mentionsServiceTier(strings.ToLower(e.Param)) {
+			return false
+		}
+		m = strings.ToLower(e.Message + " " + e.Code + " " + e.Param)
+	}
+	if !mentionsServiceTier(m) {
+		return false
+	}
+	for _, rejection := range []string{"unsupported", "not support", "doesn't support", "invalid", "unavailable", "not available", "not allowed", "unknown", "not enabled", "unrecognized"} {
+		if strings.Contains(m, rejection) {
+			return true
+		}
+	}
+	return false
+}
+
+func mentionsServiceTier(s string) bool {
+	return strings.Contains(s, "service_tier") || strings.Contains(s, "servicetier") ||
+		strings.Contains(s, "service tier") || strings.Contains(s, "flex tier") ||
+		strings.Contains(s, "shared-request-type")
+}
+
+const vertexRequestType = "X-Vertex-Ai-Llm-Request-Type"
+const vertexSharedRequestType = "X-Vertex-Ai-Llm-Shared-Request-Type"
+
+func clearTier(headers map[string]string, body map[string]any) {
+	for key := range body {
+		if strings.EqualFold(key, "service_tier") || strings.EqualFold(key, "serviceTier") {
+			delete(body, key)
+		}
+	}
+	for key := range headers {
+		if strings.EqualFold(key, vertexRequestType) || strings.EqualFold(key, vertexSharedRequestType) {
+			delete(headers, key)
+		}
+	}
 }
 
 func applyOptions(c Config, transport string, headers map[string]string, body map[string]any) error {
@@ -205,12 +318,34 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 			}
 		}
 	}
-	if SupportsServiceTier(c.Provider) && c.ServiceTier != "" {
-		tier := c.ServiceTier
+	tier := c.ServiceTier
+	switch ServiceTierSupport(c.Provider) {
+	case "openai":
+		// Preserve the existing OpenAI-compatible standard mapping and
+		// the extra body field when no typed option was selected.
+		extra, hasExtra := body["service_tier"]
+		clearTier(headers, body)
 		if tier == "standard" || tier == "auto" {
 			tier = "default"
 		}
-		body["service_tier"] = tier
+		if tier != "" {
+			body["service_tier"] = tier
+		} else if hasExtra {
+			body["service_tier"] = extra
+		}
+	case "gemini":
+		clearTier(headers, body)
+		if tier == "flex" || tier == "priority" {
+			body["serviceTier"] = tier
+		}
+	case "vertex":
+		clearTier(headers, body)
+		if tier == "flex" || tier == "priority" {
+			headers[vertexRequestType] = "shared"
+			headers[vertexSharedRequestType] = tier
+		}
+	default:
+		clearTier(headers, body)
 	}
 	if c.Provider == "claude" {
 		switch c.ClaudePromptCache {

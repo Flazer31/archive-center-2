@@ -12,21 +12,13 @@ import (
 // Marks bind to the original item, before the first user mutation. Neither host
 // row identity, generation request identity nor embedding document keys change.
 func markMemory(tx *sql.Tx, chat string, id int64, origin memory.Memory, column string, value any) error {
-	key, e := originKeyOn(tx, origin)
-	if e != nil {
+	if e := ensureMark(tx, chat, id, origin); e != nil {
 		return e
 	}
-	b, e := json.Marshal(origin)
-	if e != nil {
+	if _, e := tx.Exec(`UPDATE memory_user_marks SET `+column+`=? WHERE memory_id=?`, value, id); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(`INSERT IGNORE INTO memory_user_marks(memory_id,session_key,origin,origin_key,turn_id) SELECT m.id,m.session_key,?,?,g.turn_id FROM memories m JOIN gen_jobs g ON g.job_id=m.job_id WHERE m.id=? AND m.session_key=?`, string(b), key, id, chat); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(`UPDATE memory_user_marks SET `+column+`=? WHERE memory_id=?`, value, id); e != nil {
-		return e
-	}
-	_, e = tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT m.job_id,g.parent_job,? FROM memories m JOIN gen_jobs g ON g.job_id=m.job_id WHERE m.id=?`, column, id)
+	_, e := tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT m.job_id,g.parent_job,? FROM memories m JOIN gen_jobs g ON g.job_id=m.job_id WHERE m.id=?`, column, id)
 	return e
 }
 
@@ -45,6 +37,138 @@ type carryItem struct {
 	id       int64
 	preserve bool
 	deleted  bool
+	// manual: the awareness ops the user made on the memory screen (1.10),
+	// replayed over the remake's refreshed awareness
+	manual []manualAwarenessOp
+}
+
+// manualAwarenessKey is the key, in a memory_user_marks origin (LONGTEXT
+// JSON of the original item; memory.Memory has no such field, so every
+// reader of the origin as a memory ignores it), of the awareness ops the
+// user made on the memory screen, in order (1.10). No column is added.
+const manualAwarenessKey = "ac2_manual_awareness"
+
+// manualAwarenessOp is one persisted awareness op: Target is relative to
+// the memory ("" itself, ".k" its effect k), so it follows the record
+// through a remake (same id) and a copy (a new id); Who is the person id.
+type manualAwarenessOp struct {
+	Op     string `json:"op"`
+	Target string `json:"target,omitempty"`
+	Kind   string `json:"kind"`
+	Who    string `json:"who"`
+}
+
+// manualAwarenessOf reads the persisted ops of a mark's origin (none when
+// there are none or the origin is not an object).
+func manualAwarenessOf(origin string) []manualAwarenessOp {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(origin), &fields) != nil {
+		return nil
+	}
+	raw, ok := fields[manualAwarenessKey]
+	if !ok {
+		return nil
+	}
+	var ops []manualAwarenessOp
+	if json.Unmarshal(raw, &ops) != nil {
+		return nil
+	}
+	return ops
+}
+
+// withManualAwareness is the origin with its persisted ops replaced (none:
+// the key is left out). The origin's memory fields are kept as stored.
+func withManualAwareness(origin string, ops []manualAwarenessOp) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(origin), &fields); err != nil {
+		return "", err
+	}
+	if _, had := fields[manualAwarenessKey]; !had && len(ops) == 0 {
+		return origin, nil // as stored, byte for byte
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	delete(fields, manualAwarenessKey)
+	if len(ops) > 0 {
+		b, err := json.Marshal(ops)
+		if err != nil {
+			return "", err
+		}
+		fields[manualAwarenessKey] = b
+	}
+	b, err := json.Marshal(fields)
+	return string(b), err
+}
+
+// ensureMark binds the memory's mark to its original item once (the first
+// user mutation), without setting a mark column.
+func ensureMark(tx *sql.Tx, chat string, id int64, origin memory.Memory) error {
+	key, e := originKeyOn(tx, origin)
+	if e != nil {
+		return e
+	}
+	b, e := json.Marshal(origin)
+	if e != nil {
+		return e
+	}
+	_, e = tx.Exec(`INSERT IGNORE INTO memory_user_marks(memory_id,session_key,origin,origin_key,turn_id) SELECT m.id,m.session_key,?,?,g.turn_id FROM memories m JOIN gen_jobs g ON g.job_id=m.job_id WHERE m.id=? AND m.session_key=?`, string(b), key, id, chat)
+	return e
+}
+
+// recordManualAwareness appends checked ops (targets given, AwarenessOp)
+// to the memory's mark, made with ensureMark first. It does not mark the
+// memory edited: an awareness-only edit leaves the record to be refreshed
+// by a remake, with these ops replayed over it.
+func recordManualAwareness(tx *sql.Tx, chat string, n int64, id string, before memory.Memory, ops []AwarenessOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	if err := ensureMark(tx, chat, n, before); err != nil {
+		return err
+	}
+	var origin string
+	if err := tx.QueryRow(`SELECT origin FROM memory_user_marks WHERE memory_id=? FOR UPDATE`, n).Scan(&origin); err != nil {
+		return err
+	}
+	list := manualAwarenessOf(origin)
+	for _, op := range ops {
+		list = append(list, manualAwarenessOp{Op: op.Op, Target: strings.TrimPrefix(op.Target, id), Kind: op.Kind, Who: op.PersonID})
+	}
+	next, err := withManualAwareness(origin, list)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE memory_user_marks SET origin=? WHERE memory_id=?`, next, n)
+	return err
+}
+
+// manualAwarenessOps resolves persisted ops onto the record pid: targets
+// absolute, each person the canonical one of the user's name merges.
+func manualAwarenessOps(pid string, ops []manualAwarenessOp, canon *resolver) []AwarenessOp {
+	out := make([]AwarenessOp, 0, len(ops))
+	for _, op := range ops {
+		who := op.Who
+		if canon != nil {
+			if c, ok := canon.ids[who]; ok && c != "" {
+				who = c
+			}
+		}
+		out = append(out, AwarenessOp{Op: op.Op, Target: pid + op.Target, Kind: op.Kind, PersonID: who})
+	}
+	return out
+}
+
+// replayManualAwareness applies resolved ops to a job's rows after the
+// remake wrote its own (applyAwarenessOps without its checks: a removal of
+// a row the remake did not write again is nothing, no revision is added).
+func replayManualAwareness(tx *sql.Tx, chat string, job int64, ops []AwarenessOp) error {
+	for _, op := range ops {
+		if err := setAwarenessRow(tx, chat, job, op); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Retired basis markers use a separate target namespace so the retired item is
@@ -183,7 +307,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 		if _, ok := out[key]; ok {
 			duplicates[key] = true
 		}
-		out[key] = carryItem{id: id, preserve: preserve}
+		out[key] = carryItem{id: id, preserve: preserve, manual: manualAwarenessOf(raw)}
 		return nil
 	}
 	for rows.Next() {
@@ -284,9 +408,14 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 			delete(out, key)
 		}
 	}
+	// refreshed: the records whose own awareness the remake writes again. A
+	// preserved (edited) record keeps its rows, unless the user edited its
+	// awareness (1.10): then the remake's awareness is written and the
+	// user's ops replayed over it (saveGeneration), so a grant the remake
+	// retracted is not carried back by an unrelated manual edit.
 	refreshed := map[int64]bool{}
 	for key, item := range out {
-		if originCounts[key] == 1 && !item.preserve && !item.deleted {
+		if originCounts[key] == 1 && !item.deleted && (!item.preserve || len(item.manual) > 0) {
 			refreshed[item.id] = true
 		}
 	}

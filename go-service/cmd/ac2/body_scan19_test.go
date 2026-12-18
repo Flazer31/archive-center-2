@@ -801,3 +801,70 @@ func TestBodyScanFailureAndAtomicRecheckMariaDB(t *testing.T) {
 		})
 	}
 }
+
+// 1.10 (RP v3 S4-P10): 하늬, named during her mother's pregnancy under an id
+// of her own and later born as 백하늬, is never a scan candidate, and a
+// profile for her is refused at save time; another person of the same turn
+// still is one.
+func TestBodyScanNewbornNamesakeMariaDB(t *testing.T) {
+	f := newBodyScanFixture(t)
+	bodyOn(t, f.pipe, f.db)
+	scope := f.observe(t, "A", 1, "소율이 임신했다. 그녀는 웃었다.", "아기가 딸이라는 걸 알았다. 하늬라고 부르기로 했다. 미나가 왔다. 그녀는 웃었다.",
+		"백하늬가 태어났다.", "하늬가 울었다. 그녀는 잤다.")
+	one := u3Save(t, f.db, scope[0].Source, `{"entities":[{"id":"n1","name":"소율","type":"person"}],"body_events":[{"kind":"profile","who":"n1","sex":"female"}]}`)
+	mom := f.name(t, one.ID, "소율")
+	two := u3Save(t, f.db, scope[1].Source, fmt.Sprintf(`{"entities":[{"id":"n1","name":"하늬","type":"person"},{"id":"n2","name":"미나","type":"person"}],
+		"body_events":[{"kind":"pregnancy_confirmed","who":%q}]}`, mom))
+	haneul, mina := f.name(t, two.ID, "하늬"), f.name(t, two.ID, "미나")
+	u3Save(t, f.db, scope[2].Source, fmt.Sprintf(`{"entities":[{"id":"n1","name":"백하늬","type":"person"}],
+		"body_events":[{"kind":"pregnancy_ended","who":%q,"outcome":"birth","child":"n1","visibility":"public"},{"kind":"child_named","who":%q,"child":"n1"}]}`, mom, mom))
+	four := u3Save(t, f.db, scope[3].Source, `{"entities":[]}`)
+	plan, err := f.db.BodyScanPlan(context.Background(), "chat:A", scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var who []string
+	for _, p := range plan.People {
+		who = append(who, p.Who)
+	}
+	if slices.Contains(who, haneul) || !slices.Contains(who, mina) {
+		t.Fatalf("scan candidates %v (하늬 %s, 미나 %s)", who, haneul, mina)
+	}
+	forged := []store.ScannedBodyProfile{
+		{JobID: four.ID, Who: haneul, Canonical: haneul, Name: "하늬", Sex: "female", Quote: "그녀는 잤다."},
+		{JobID: two.ID, Who: mina, Canonical: mina, Name: "미나", Sex: "female", Quote: "그녀는 웃었다."},
+	}
+	saved, err := f.db.SaveScannedBodyProfiles(context.Background(), "chat:A", scope, forged)
+	if err != nil || saved.ProfilesSaved != 1 {
+		t.Fatalf("saved %+v %v", saved, err)
+	}
+	if f.count(t, "SELECT COUNT(*) FROM body_events WHERE kind='profile' AND who=?", haneul) != 0 {
+		t.Fatal("a profile was saved for the newborn namesake")
+	}
+}
+
+func TestBodyScanFutureBirthKeepsNamesakeMariaDB(t *testing.T) {
+	f := newBodyScanFixture(t)
+	bodyOn(t, f.pipe, f.db)
+	scope := f.observe(t, "A", 1, "Mira is pregnant.", "Haneul smiles.", "Mira expects a baby later.")
+	one := u3Save(t, f.db, scope[0].Source, `{"elapsed_days":0,"entities":[{"id":"n1","name":"Mira","type":"person"}],"body_events":[{"kind":"pregnancy_confirmed","who":"n1"}]}`)
+	mom := f.name(t, one.ID, "Mira")
+	two := u3Save(t, f.db, scope[1].Source, `{"elapsed_days":1,"entities":[{"id":"n1","name":"Haneul","type":"person"}]}`)
+	haneul := f.name(t, two.ID, "Haneul")
+	u3Save(t, f.db, scope[2].Source, fmt.Sprintf(`{"elapsed_days":1,"entities":[{"id":"n1","name":"P Haneul","type":"person"}],
+		"body_events":[{"kind":"pregnancy_ended","who":%q,"outcome":"birth","child":"n1","when":"30 days later"}]}`, mom))
+
+	plan, err := f.db.BodyScanPlan(context.Background(), "chat:A", scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(plan.People, func(p store.BodyScanPerson) bool { return p.Who == haneul }) {
+		t.Fatalf("future birth excluded %s from scan candidates: %+v", haneul, plan.People)
+	}
+	saved, err := f.db.SaveScannedBodyProfiles(context.Background(), "chat:A", scope, []store.ScannedBodyProfile{
+		{JobID: two.ID, Who: haneul, Canonical: haneul, Name: "Haneul", Sex: "female", Quote: "Haneul smiles."},
+	})
+	if err != nil || saved.ProfilesSaved != 1 {
+		t.Fatalf("saved %+v %v", saved, err)
+	}
+}

@@ -4,10 +4,12 @@ import (
 	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/generate"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -28,6 +30,7 @@ import (
 // its last completed answer for provider retries (1.4 I081).
 type chatRequestHistory struct {
 	payload []store.TextPrint
+	started time.Time
 	answer  sentAnswer
 }
 
@@ -37,26 +40,29 @@ type requestHistory struct {
 	order []string // least recently used first
 }
 
-func (h *requestHistory) begin(chat string, payload []store.TextPrint) (*chatRequestHistory, *store.RequestPrefix) {
-	cur := make([]store.TextPrint, len(payload))
-	for i, m := range payload {
-		cur[i] = store.TextPrint{Len: m.Len, H: m.H, Role: m.Role}
-	}
+func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBack []string, now time.Time) (*chatRequestHistory, cacheObservation) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	entry := h.chats[chat]
-	var prefix *store.RequestPrefix
 	if entry == nil {
 		entry = &chatRequestHistory{}
 		if h.chats == nil {
 			h.chats = make(map[string]*chatRequestHistory)
 		}
 		h.chats[chat] = entry
-	} else {
-		p := store.ComparePrefix(entry.payload, cur)
-		prefix = &p
 	}
-	entry.payload = cur
+	cur := cachePayload(payload, handedBack, entry.payload, entry.answer.rewrite)
+	observation := cacheObservation{total: len(cur)}
+	if !entry.started.IsZero() {
+		elapsed := max(0, now.Sub(entry.started).Seconds())
+		p := store.ComparePrefix(entry.payload, cur)
+		observation.elapsed, observation.prefix = &elapsed, &p
+	}
+	// A handed-back request may already hold an improved input. It can
+	// inspect the baseline, but never replaces the baseline or its clock.
+	if len(handedBack) == 0 && !now.Before(entry.started) {
+		entry.payload, entry.started = cur, now
+	}
 	if i := slices.Index(h.order, chat); i >= 0 {
 		h.order = slices.Delete(h.order, i, i+1)
 	}
@@ -65,7 +71,7 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint) (*chatReq
 		delete(h.chats, h.order[0])
 		h.order = h.order[1:]
 	}
-	return entry, prefix
+	return entry, observation
 }
 
 // injectHandler answers the memory a request gets: POST {"chat_id",
@@ -134,18 +140,29 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// leave the chat's last injection as it was
 		if req.Type != "" && req.Type != "model" {
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"skipped": "request_type", "observation": applyWarning, "resend_text": resend})
+			json.NewEncoder(w).Encode(map[string]any{
+				"skipped": "request_type", "observation": applyWarning, "resend_text": resend,
+				"cache_guard": cacheGuard{Verdict: "unknown", Reasons: []string{"request_type"}, TotalMessages: len(req.Payload), LastCacheIndex: -1, InsertionIndex: -1},
+			})
 			return
 		}
 		// the main-model request against the chat's previous one (1.1 A2)
-		entry, prefix := history.begin(req.ChatID, req.Payload)
+		entry, cacheSeen := history.begin(req.ChatID, req.Payload, req.HandedBack, started)
+		prefix := cacheSeen.prefix
+		ttl, ttlErr := db.CacheTTLSettings()
+		if ttlErr != nil {
+			log.Printf("memory delivery: cache TTL settings: %s", diagnostics.ErrorSummary(ttlErr.Error()))
+		}
+		nearExpiry := ttlErr == nil && cacheSeen.nearExpiry(ttl)
 		step("observe")
 		// the chat as last observed, read under the observation lock
 		var scope []memory.ScopedTurn
+		var storyDates [32]byte
 		var locator *store.DeliveryLocator
 		var turn int
 		if err := pipe.WithSession("chat:"+req.ChatID, func(s *lifecycle.Session) {
 			scope = memory.ScopeOf(s)
+			storyDates = storyDatesRevision(scope)
 			turn = tendencyTurnOf(s)
 			turns := s.ActiveTurns()
 			if len(turns) > 0 {
@@ -172,17 +189,33 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		chatKey := "chat:" + req.ChatID
 		toggles, trackingErr := db.BodyTracking()
+		mode, marker, err := db.MemoryPlacement()
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
+		transportMode, transportErr := db.MemoryTransport()
+		placement, check := memory.ResolveCachePlacement(req.PlacementMessages, mode, marker)
+		placementKey := replayPlacement{Mode: mode, Anchor: marker, Transport: transportMode,
+			Messages: req.PlacementMessages, TTL: ttl}
 		// the same request sent again by the host (1.4 I081). When it came
 		// back with the very messages of the answer kept for this chat (its
 		// block or PDF parts, guide and improved input), at the same turn and
-		// input and with the same delivery settings, that answer goes again,
-		// placed in this request as it is now and without its input
+		// input, payload window and placement, that answer goes again
+		// without its input
 		// improvement (the request holds it); any other
 		// request is answered anew, as is one whose observation had something
 		// to tell (texts to resend, an observation not applied). This is no
 		// gate: not reusing only means choosing as before.
 		handedBack := len(req.HandedBack) > 0
+		var prior sentAnswer
+		if handedBack {
+			history.mu.Lock()
+			prior = entry.answer
+			history.mu.Unlock()
+		}
 		// a request holding this turn's input as this plugin improved it
 		// gets no other improvement over it
 		_, inputPrint := ingest.Fingerprint(input)
@@ -192,29 +225,33 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				heldRewrite = append(heldRewrite, h)
 			}
 		}
+		heldIndex := prior.rewrite.heldIndex(req.Payload, req.HandedBack)
+		if len(heldRewrite) == 0 && heldIndex >= 0 {
+			heldRewrite = append(heldRewrite, prior.rewrite.tag)
+		}
 		holdsRewrite := len(heldRewrite) > 0
 		at := ""
-		if trackingErr == nil {
-			at = fmt.Sprintf("%d\x00%d\x00%t\x00%t\x00", chars, secret, toggles.Cycle, toggles.Pregnancy)
+		revision, revisionErr := db.ScopeRevisionMark(within, scope)
+		var bodyRevision string
+		var bodyRevisionErr error
+		if toggles.Any() {
+			bodyRevision, bodyRevisionErr = db.BodySettingsRevisionMark(within, chatKey, scope)
+		}
+		if trackingErr == nil && revisionErr == nil && bodyRevisionErr == nil && ttlErr == nil && transportErr == nil && !resend && applyWarning == "" {
+			at = fmt.Sprintf("%d\x00%d\x00%t\x00%t\x00%s\x00%x\x00", chars, secret, toggles.Cycle, toggles.Pregnancy, revision, storyDates)
 			if locator != nil {
 				at += fmt.Sprintf("%d\x00%s", locator.TurnID, locator.SourceKey)
 			}
-			at += "\x00" + input
 		}
-		if at != "" && handedBack && !resend && applyWarning == "" {
-			history.mu.Lock()
-			a := entry.answer
-			history.mu.Unlock()
+		if at != "" && handedBack {
 			back := sortedCopy(req.HandedBack)
-			if a.at == at && slices.ContainsFunc(a.prints, func(p []string) bool { return slices.Equal(p, back) }) {
-				mode, marker, err := db.MemoryPlacement()
-				if err != nil {
-					storeFailed(w, 500, err)
-					return
-				}
+			if prior.at == at && prior.bodyRevision == bodyRevision && prior.requestKey != "" &&
+				slices.ContainsFunc(prior.prints, func(p []string) bool { return slices.Equal(p, back) }) &&
+				(prior.requestKey == replayRequestKey(input, req.Payload, placementKey, back, prior.rewrite) ||
+					heldIndex >= 0 && prior.requestKey == replayRequestKey(input, req.Payload, placementKey, back, rewriteFingerprint{})) {
 				log.Printf("memory delivery: chat %s: the host sent the same request again; the previous answer goes again", req.ChatID)
 				w.Header().Set("Content-Type", "application/json")
-				w.Write(a.again(memory.ResolvePlacement(req.PlacementMessages, mode, marker), marker))
+				w.Write(prior.again(placement, marker, req.PlacementMessages, check, cacheSeen, nearExpiry))
 				return
 			}
 		}
@@ -223,8 +260,19 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		var queryErr error
 		embedMS := int64(0)
 		q := query()
-		asked := askQuery(within, q, input, previousTurnText(scope), queryVectors)
+		embedCtx := within
+		stopEmbed := func() {}
+		if nearExpiry {
+			embedCtx, stopEmbed = context.WithTimeout(within, 800*time.Millisecond)
+		}
+		asked := askQuery(embedCtx, q, input, previousTurnText(scope), queryVectors)
+		ttlSkipped := nearExpiry && (asked.err != nil || asked.recentErr != nil) &&
+			errors.Is(embedCtx.Err(), context.DeadlineExceeded) && within.Err() == nil
+		stopEmbed()
 		warning, queryErr, embedMS = asked.warning, asked.err, asked.ms
+		if ttlSkipped {
+			warning = "query_vector_ttl_skipped"
+		}
 		switch {
 		case asked.warning == "observe_timeout":
 			// the deadline ended while the observation was stored or the
@@ -244,13 +292,31 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// read is logged and the memory is delivered without it. With the
 		// switch on, the latest reply's memory is waited for first, so its
 		// days and body events count; the wait is the body step's time
-		if st != nil {
+		if st != nil && !nearExpiry {
 			waitLatestReply(within, db, st.worker, "chat:"+req.ChatID, scope, bodyWaitMax)
 		}
-		if lines, err := bodyLines(db, "chat:"+req.ChatID, scope, turn, input+"\n"+previousTurnText(scope)); err != nil {
+		scene := input + "\n" + previousTurnText(scope)
+		if lines, err := bodyLines(db, chatKey, scope, turn, scene); err != nil {
 			log.Printf("memory delivery: body state: %v", err)
+			at = ""
 		} else {
 			dr.Body = lines
+			if at != "" && toggles.Any() {
+				// BodyStates can persist a first read's intensity and reference.
+				// Accept that revision if those settings reproduce the same lines.
+				after, err := db.BodySettingsRevisionMark(within, chatKey, scope)
+				if err != nil {
+					at = ""
+				} else if after != bodyRevision {
+					repeated, readErr := bodyLines(db, chatKey, scope, turn, scene)
+					confirmed, markErr := db.BodySettingsRevisionMark(within, chatKey, scope)
+					if readErr != nil || markErr != nil || confirmed != after || !slices.Equal(lines, repeated) {
+						at = ""
+					} else {
+						bodyRevision = after
+					}
+				}
+			}
 		}
 		step("body")
 		d, err := db.Deliver(scope, dr)
@@ -263,7 +329,9 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// a preprocessing mode (E01~E03) chooses among the ranked records;
 		// any failure keeps this basic delivery
 		var prep *store.PreprocessRecord
-		if st != nil {
+		if nearExpiry {
+			prep = &store.PreprocessRecord{Ran: "go", Fallback: "ttl_guard_bypass"}
+		} else if st != nil {
 			p, problem := st.mods.prepFor()
 			switch {
 			case p != nil:
@@ -278,7 +346,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		var guide narrGuide
 		var rewrite *inputRewrite
 		var narr *store.NarrativeRecord
-		if st != nil {
+		if st != nil && !nearExpiry {
 			n, problem := st.mods.narrativeFor()
 			switch {
 			case n != nil:
@@ -293,7 +361,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			}
 		}
 		step("narrative")
-		if d.RecentQueryError != nil {
+		if d.RecentQueryError != nil && !ttlSkipped {
 			warning = "recent_query_vector_failed"
 		}
 		// what a preprocessing mode or narrative support could not do goes to
@@ -304,16 +372,9 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		if narr != nil && (narr.GuideError != "" || narr.InputError != "" || (narr.Guide != "" && narr.Guide != "made" && narr.Guide != "nothing_kept" && narr.Guide != "nothing_to_guide")) {
 			log.Printf("memory delivery: narrative guide %q input %q: %s %s", narr.Guide, narr.InputResult, diagnostics.ErrorSummary(narr.GuideError), diagnostics.ErrorSummary(narr.InputError))
 		}
-		mode, marker, err := db.MemoryPlacement()
-		if err != nil {
-			storeFailed(w, 500, err)
-			return
-		}
-		transportMode, transportErr := db.MemoryTransport()
 		transport := transportBuilder.selected(transportMode, d, transportErr)
 		step("other")
 		total := mark.Sub(started).Milliseconds()
-		placement := memory.ResolvePlacement(req.PlacementMessages, mode, marker)
 		d.Preprocess = prep
 		d.Narrative = narr
 		// no record delivered is a normal outcome with a reason (1.6, REQ-v2
@@ -321,7 +382,11 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		empty := emptyReason(db, scope, d)
 		var in *injection
 		if st != nil {
-			in = st.injectedWhy(req.ChatID, d, warning, empty, chars, secret, total, queryErr, dr.Query != nil, stages, scope...)
+			statusErr := queryErr
+			if ttlSkipped {
+				statusErr = nil
+			}
+			in = st.injectedWhy(req.ChatID, d, warning, empty, chars, secret, total, statusErr, dr.Query != nil, stages, scope...)
 		}
 		// the delivery is kept in the database too, with every candidate
 		// considered, so it can be checked after a restart (10-29); a failed
@@ -356,7 +421,11 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			}
 			st.mu.Unlock()
 		}
-		ans := injectAnswer{d, deliveryID, warning, empty, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite}
+		ans := injectAnswer{d, deliveryID, warning, empty, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite, cacheGuard{}}
+		ans.CacheGuard = ans.assessCache(req.PlacementMessages, req.Payload, check, cacheSeen, nearExpiry, nearExpiry)
+		if rewrite == nil && heldIndex >= 0 && len(req.Payload) == len(req.PlacementMessages) && heldIndex <= check.LastCacheIndex {
+			ans.CacheGuard.add("risk", "input_rewrite_before_cache_point")
+		}
 		body, err := json.Marshal(ans)
 		if err != nil {
 			storeFailed(w, 500, err)
@@ -371,14 +440,55 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				prints[i] = sortedCopy(append(p, heldRewrite...))
 			}
 		}
+		// A replay sends the kept delivery, without saving the prompt text
+		// that was used to make the input rewrite.
+		replay := body
+		if rewrite != nil {
+			ans.Input = nil
+			replay, err = json.Marshal(ans)
+			if err != nil {
+				at = ""
+			}
+		}
+		rewritePrints := rememberRewrite(rewrite, req.PlacementMessages, req.Payload)
+		if rewrite == nil && heldIndex >= 0 {
+			rewritePrints = prior.rewrite
+		}
+		requestKey := replayRequestKey(input, req.Payload, placementKey, nil, rewriteFingerprint{})
 		// If reset or eviction detached this entry, an in-flight answer
 		// finishes against the old entry, outside the new chat history.
 		history.mu.Lock()
-		entry.answer = sentAnswer{at: at, prints: prints, body: body}
+		if !started.Before(entry.started) {
+			entry.answer = sentAnswer{at: at, bodyRevision: bodyRevision, requestKey: requestKey, prints: prints, body: replay, rewrite: rewritePrints,
+				rewriteRisk: slices.Contains(ans.CacheGuard.Reasons, "input_rewrite_before_cache_point")}
+		}
 		history.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(body)
 	}
+}
+
+// A source key identifies the text and reply revisions independently of date variables.
+func storyDatesRevision(scope []memory.ScopedTurn) [32]byte {
+	h := sha256.New()
+	for i, turn := range scope {
+		if turn.Off {
+			continue
+		}
+		for sourceIndex, src := range []memory.Source{turn.Source, turn.OwnSource()} {
+			// An unanswered turn's date variables can already supply the
+			// current day or an explicit weekday in this chat's own scope.
+			ownScene := sourceIndex == 0 && !turn.Past && !turn.Inherited
+			if (sourceIndex == 1 && !turn.Inherited) || (!ownScene && !src.Readable()) || len(src.Dates) == 0 {
+				continue
+			}
+			fmt.Fprintf(h, "%d %d\n", i, sourceIndex)
+			for _, name := range slices.Sorted(maps.Keys(src.Dates)) {
+				fmt.Fprintf(h, "%q %q\n", name, src.Dates[name])
+			}
+		}
+	}
+	return [32]byte(h.Sum(nil))
 }
 
 // injectAnswer is the /memory/inject answer to a main-model request.
@@ -398,6 +508,7 @@ type injectAnswer struct {
 	Preprocess  *store.PreprocessRecord `json:"preprocess,omitempty"`
 	Guide       *narrGuide              `json:"guide,omitempty"`
 	Input       *inputRewrite           `json:"input_rewrite,omitempty"`
+	CacheGuard  cacheGuard              `json:"cache_guard"`
 }
 
 // prints are the fingerprints in the title lines of the messages this
@@ -464,15 +575,19 @@ func titlePrint(text, title string) string {
 // sentAnswer is a chat's last /memory/inject answer as sent, the turn and
 // input and settings it was made for, and its messages' fingerprints (1.4 I081).
 type sentAnswer struct {
-	at     string
-	prints [][]string
-	body   []byte
+	at           string
+	bodyRevision string
+	requestKey   string
+	prints       [][]string
+	body         []byte
+	rewrite      rewriteFingerprint
+	rewriteRisk  bool
 }
 
 // again is the kept answer for a resent request: placed in that request,
 // with the marker set now, and without an input improvement (the request
 // holds it already).
-func (a sentAnswer) again(p memory.Placement, marker string) []byte {
+func (a sentAnswer) again(p memory.Placement, marker string, messages []memory.PayloadMessage, check memory.CachePlacement, seen cacheObservation, near bool) []byte {
 	var v map[string]json.RawMessage
 	if err := json.Unmarshal(a.body, &v); err != nil {
 		return a.body
@@ -480,6 +595,17 @@ func (a sentAnswer) again(p memory.Placement, marker string) []byte {
 	v["placement"], _ = json.Marshal(p)
 	v["anchor"], _ = json.Marshal(marker)
 	delete(v, "input_rewrite")
+	var ans injectAnswer
+	json.Unmarshal(v["block"], &ans.Block)
+	json.Unmarshal(v["transport"], &ans.Transport)
+	json.Unmarshal(v["guide"], &ans.Guide)
+	json.Unmarshal(v["cache_guard"], &ans.CacheGuard)
+	ans.Placement = p
+	guard := ans.assessCache(messages, nil, check, seen, near, ans.CacheGuard.TTLGuardBypass)
+	if a.rewriteRisk {
+		guard.add("risk", "input_rewrite_before_cache_point")
+	}
+	v["cache_guard"], _ = json.Marshal(guard)
 	out, err := json.Marshal(v)
 	if err != nil {
 		return a.body
@@ -658,11 +784,13 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 		case http.MethodGet:
 		case http.MethodPost:
 			var req struct {
-				MemoryChars   *int    `json:"memory_chars"`
-				SecretChars   *int    `json:"secret_chars"`
-				Placement     *string `json:"placement"`
-				Anchor        *string `json:"anchor"`
-				TransportMode *string `json:"transport_mode"`
+				MemoryChars    *int    `json:"memory_chars"`
+				SecretChars    *int    `json:"secret_chars"`
+				Placement      *string `json:"placement"`
+				Anchor         *string `json:"anchor"`
+				TransportMode  *string `json:"transport_mode"`
+				CacheTTLGuard  *int    `json:"cache_ttl_guard_seconds"`
+				CacheTTLWindow *int    `json:"cache_ttl_window_seconds"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				settingsError(w, http.StatusBadRequest, "bad_request")
@@ -686,11 +814,11 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 				if req.SecretChars != nil {
 					secret = *req.SecretChars
 				}
-				if req.TransportMode == nil {
-					err = db.SetMemorySettings(chars, secret, mode, marker)
-				} else {
-					err = db.SetMemorySettings(chars, secret, mode, marker, *req.TransportMode)
-				}
+				err = db.SaveMemorySettings(chars, secret, mode, marker, req.TransportMode, req.CacheTTLGuard, req.CacheTTLWindow)
+			}
+			if errors.Is(err, store.ErrCacheTTL) {
+				settingsError(w, http.StatusBadRequest, "invalid_cache_ttl")
+				return
 			}
 			if errors.Is(err, store.ErrNegativeBudget) {
 				settingsError(w, http.StatusBadRequest, "invalid_budget")
@@ -720,7 +848,12 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 			storeFailed(w, 500, err)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"transport_mode": transportMode, "transport_modes": []string{"text", "google_pdf", "llm_gateway_pdf", "provider_manager_pdf"}, "memory_chars": chars, "secret_chars": secret, "placement": mode, "anchor": marker, "placements": memory.PlacementModes})
+		ttl, err := db.CacheTTLSettings()
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"cache_ttl_guard_seconds": ttl.Guard, "cache_ttl_window_seconds": ttl.Window, "transport_mode": transportMode, "transport_modes": []string{"text", "google_pdf", "llm_gateway_pdf", "provider_manager_pdf"}, "memory_chars": chars, "secret_chars": secret, "placement": mode, "anchor": marker, "placements": memory.PlacementModes})
 	}
 }
 

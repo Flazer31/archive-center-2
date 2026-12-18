@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -33,10 +34,34 @@ type ChatOpResult struct {
 
 type chatCopy struct{ from, to memory.Source }
 
+// ErrTrailingUnmatched (1.10 confirm_trailing): the source chat's final
+// turn matches no destination turn (the ChatOperation matching rule), so its
+// memory would be made and then not copied (a move would delete it).
+var ErrTrailingUnmatched = errors.New("trailing_unmatched")
+
+// ErrTrailingNotMade (1.10 confirm_trailing): the source's final turn
+// matches a destination turn without memory, but the source job that would
+// be copied to it is not done (read in the operation's transaction).
+var ErrTrailingNotMade = errors.New("trailing_not_made")
+
 // ChatOperation runs under the pipeline observation lock and the generation
 // worker's run lock. All copies, branch materialization and deletion commit
 // together. Preview executes only reads (including no auto-increment writes).
 func (d *DB) ChatOperation(op, from, to string, dry bool) (ChatOpResult, error) {
+	return d.chatOperation(op, from, to, dry, false)
+}
+
+// ChatOperationTrailing is ChatOperation for a copy or move run with
+// confirm_trailing (1.10): the source's final turn must match a destination
+// turn by the same rule (ErrTrailingUnmatched, a preview too), and, not in a
+// preview, the matched pair is read again in the operation's transaction:
+// unless the destination turn already has memory, the source job copied to
+// it must be done (ErrTrailingNotMade). Nothing is written on either error.
+func (d *DB) ChatOperationTrailing(op, from, to string, dry bool) (ChatOpResult, error) {
+	return d.chatOperation(op, from, to, dry, op == "copy" || op == "move")
+}
+
+func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResult, error) {
 	out := ChatOpResult{Branches: []string{}, PastReaders: []string{}}
 	if op != "delete" && op != "copy" && op != "move" {
 		return out, fmt.Errorf("unknown_chat_operation")
@@ -52,6 +77,10 @@ func (d *DB) ChatOperation(op, from, to string, dry bool) (ChatOpResult, error) 
 		s = lifecycle.NewSession(from)
 	}
 	var pairs []chatCopy
+	// the source's final turn (confirm_trailing): matched, and its pair when
+	// it is copied (nil when the destination turn has memory already)
+	var trailingPair *chatCopy
+	trailingMatched := false
 	if op != "delete" {
 		dest, ok, err := d.LoadSession(to)
 		if err != nil {
@@ -61,11 +90,14 @@ func (d *DB) ChatOperation(op, from, to string, dry bool) (ChatOpResult, error) 
 		if ok {
 			target = memory.Own(dest)
 		}
-		for i, t := range memory.Own(s) {
+		own := memory.Own(s)
+		for i, t := range own {
 			if i >= len(target) || !sameChatText(t.OwnSource(), target[i].OwnSource()) {
 				out.UnmatchedTurns++
 				continue
 			}
+			last := i == len(own)-1
+			trailingMatched = trailingMatched || last
 			// A copied parent turn reads the parent's current memory; an
 			// unmade parent can instead have the branch's own generation.
 			src, err := d.chatReadSource(t)
@@ -85,6 +117,12 @@ func (d *DB) ChatOperation(op, from, to string, dry bool) (ChatOpResult, error) 
 				continue
 			}
 			pairs = append(pairs, chatCopy{src, target[i].OwnSource()})
+			if last {
+				trailingPair = &chatCopy{src, target[i].OwnSource()}
+			}
+		}
+		if trailing && len(own) > 0 && !trailingMatched {
+			return out, ErrTrailingUnmatched
 		}
 	}
 	// Include descendants whose recorded source points straight to this
@@ -121,6 +159,17 @@ func (d *DB) ChatOperation(op, from, to string, dry bool) (ChatOpResult, error) 
 		return out, err
 	}
 	defer tx.Rollback()
+	if trailing && !dry && trailingPair != nil {
+		// the final turn's memory is copied by this transaction: its job is
+		// done now, or nothing runs (a move never deletes it uncopied)
+		var done int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=? AND state='done'`, trailingPair.from.Session, trailingPair.from.Turn, trailingPair.from.Key()).Scan(&done); err != nil {
+			return out, err
+		}
+		if done == 0 {
+			return out, ErrTrailingNotMade
+		}
+	}
 	if op != "delete" {
 		turns, memories, r, err := copyChatJobs(tx, pairs, dry, false)
 		if err != nil {
@@ -571,6 +620,12 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 					needed[ref] = true
 				}
 			}
+			// the people of the user's awareness ops go with them (1.10)
+			for _, op := range manualAwarenessOf(rowString(row["origin"])) {
+				if strings.HasPrefix(op.Who, "N") {
+					needed[op.Who] = true
+				}
+			}
 			key := fmt.Sprintf("M%d", oldID)
 			if ids[key] == "" {
 				// Reserve a new memory ID for a tombstone without creating a live row.
@@ -718,10 +773,20 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 			}
 			derived = key == stored
 		}
+		// the user's awareness ops (1.10) are kept, their people remapped
+		// (their targets are relative to the memory)
+		manual := manualAwarenessOf(rowString(row["origin"]))
+		for k := range manual {
+			manual[k].Who = r.ref(manual[k].Who)
+		}
 		m = r.memory(m)
 		m.ID = r.ref(m.ID)
 		b, _ := json.Marshal(m)
-		row["origin"] = string(b)
+		origin, err := withManualAwareness(string(b), manual)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		row["origin"] = origin
 		// Preserve opaque keys after source purging, otherwise use canonical names.
 		if derived && (m.Q != "" || m.Body != "") {
 			key, err := originKeyOn(tx, m)

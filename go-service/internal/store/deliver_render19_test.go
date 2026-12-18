@@ -271,13 +271,16 @@ func TestDeliverRender19EnglishCeilingRefill(t *testing.T) {
 	req.Chars = lineSize(full.Lines[0]) - 1
 	legacyReq := req
 	legacyReq.Input = "위치를 확인한다"
+	legacyReq.Chars += lineSize("현재 날짜: 2024/04/15")
 	legacy, err := db.Deliver(scope, legacyReq)
 	if err != nil || !slices.Equal(legacy.IDs, []string{ids[1]}) {
 		t.Fatalf("fixture must fit only the long Korean line: %+v, err %v", legacy, err)
 	}
 	tight, err := db.Deliver(scope, req)
+	const dateLine = "Current date: 2024/04/15"
 	if err != nil || !slices.Equal(tight.IDs, []string{ids[0]}) || !slices.Equal(tight.Lines, full.Lines[1:]) ||
-		tight.Chars != lineSize(full.Lines[1]) || tight.Chars > req.Chars || tight.SecretChars > req.Secret {
+		tight.Chars != lineSize(full.Lines[1])+lineSize(dateLine) || !strings.Contains(tight.Block, dateLine) ||
+		tight.Chars > req.Chars || tight.SecretChars > req.Secret {
 		t.Fatalf("tight delivery %+v, err %v", tight, err)
 	}
 	if _, err := db.SetMemoryHold(scope[0].Source.Session, ids[0], HoldMute); err != nil {

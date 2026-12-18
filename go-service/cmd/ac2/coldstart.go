@@ -167,10 +167,13 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			}
 			var asked []int
 			var berr error
+			offTurns := 0
 			// under the observation lock: the request reads the chat as last
 			// observed, and its notice cannot replace a newer one
 			err := pipe.WithSession(key, func(s *lifecycle.Session) {
-				asked, berr = worker.Backfill(key, memory.WithPast(s), req.MaxTurns, req.Order == "recent")
+				scope := memory.WithPast(s)
+				offTurns = countOwnOffTurns(scope)
+				asked, berr = worker.Backfill(key, scope, req.MaxTurns, req.Order == "recent")
 			})
 			if err == nil {
 				err = berr
@@ -184,7 +187,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 				runs[key] = &coldRun{turns: asked, started: time.Now()}
 				mu.Unlock()
 			}
-			answerBackfill(map[string]any{"chat": key, "turns": asked, "resend_text": false})
+			answerBackfill(map[string]any{"chat": key, "turns": asked, "resend_text": false, "off_turns": offTurns})
 		default:
 			mu.Lock()
 			run := runs[key]
@@ -198,6 +201,18 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 		}
 	}, func() { mu.Lock(); runs = map[string]*coldRun{}; mu.Unlock() }
 
+}
+
+// countOwnOffTurns counts the chat's own turns turned off in the host
+// (disabled / OOC): the cold start never makes them, and says so.
+func countOwnOffTurns(scope []memory.ScopedTurn) int {
+	n := 0
+	for _, t := range scope {
+		if t.Off && !t.Inherited {
+			n++
+		}
+	}
+	return n
 }
 
 // coldProgress counts a run's turns by their latest job: made, failed with

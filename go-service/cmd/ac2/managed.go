@@ -246,15 +246,11 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		socket = filepath.Join(os.TempDir(), "ac2-"+hex.EncodeToString(h[:12])+".sock")
 		defer os.Remove(socket)
 	}
-	pidFile, err := os.CreateTemp(data, "mariadb-*.pid")
+	dbPIDPath, err := createManagedPIDFile(dbData)
 	if err != nil {
 		return err
 	}
-	dbPIDPath := pidFile.Name()
 	defer os.Remove(dbPIDPath)
-	if err = pidFile.Close(); err != nil {
-		return err
-	}
 	args := append(managedMariaDBArgs(c.DatabasePort, dbData, pool, initSQL, base, socket), "--pid-file="+dbPIDPath)
 	logPath := filepath.Join(data, "mariadb.log")
 	if err = secret.WriteFile(logPath, nil); err != nil {
@@ -467,6 +463,23 @@ func mariaDBVersionHelp(version string) string {
 	return "이 PC의 MariaDB " + version + "은(는) 지원하지 않습니다. AC2는 MariaDB " + store.MinimumMariaDB + " 이상(같은 계열 안에서)이 필요합니다. " +
 		"배포판 저장소나 MariaDB 공식 저장소(https://mariadb.org/download/)에서 그 이상을 설치한 뒤 다시 실행해 주세요. " +
 		"시스템 MariaDB를 바꾸면 기존에 쓰던 MariaDB 서비스도 함께 바뀌니, 그 DB를 쓰는 다른 프로그램이 있다면 먼저 백업하고 MariaDB의 업그레이드 안내를 확인해 주세요."
+}
+
+// createManagedPIDFile makes the managed server's unique PID file inside its
+// own data directory (dbData, ready after initializeMariaDB): a confined
+// system mariadbd (Linux AppArmor) may write only under its datadir, not the
+// parent data folder. The file is closed; the caller removes it.
+func createManagedPIDFile(dbData string) (string, error) {
+	pidFile, err := os.CreateTemp(dbData, "mariadb-*.pid")
+	if err != nil {
+		return "", err
+	}
+	name := pidFile.Name()
+	if err = pidFile.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 func initializeMariaDB(ctx context.Context, dbData, initTool string, c installConfig) error {

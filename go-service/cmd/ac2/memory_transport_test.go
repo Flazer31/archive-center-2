@@ -185,7 +185,12 @@ func TestPDFTransportInjectKeepsSelection(t *testing.T) {
 		delete(response, "delivery_id")
 	}
 	// timings differ between requests (stages: 1.1 A1)
+	// cache_guard is per-request telemetry too (cold first, warm after)
 	for _, m := range []map[string]any{delegated, pdf, baseline} {
+		if m["cache_guard"] == nil {
+			t.Fatalf("missing cache_guard: %#v", m)
+		}
+		delete(m, "cache_guard")
 		delete(m, "total_ms")
 		delete(m, "embed_ms")
 		delete(m, "stages")

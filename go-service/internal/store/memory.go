@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -398,6 +399,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// canon: the user's name merges, read once a carried record has manual
+	// awareness ops to replay
+	var canon *resolver
 	retained := map[int]bool{}
 	refreshed := map[int]bool{}
 	suppressed := map[int]bool{}
@@ -540,19 +544,62 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			}
 			continue
 		}
+		pid := fmt.Sprintf("M%d", memIDs[i])
+		// the user's awareness ops on a carried record (1.10), resolved onto it
+		var manual []AwarenessOp
+		if (retained[i] || refreshed[i]) && len(carried[originKeys[i]].manual) > 0 {
+			if canon == nil {
+				if canon, err = userNameResolver(tx); err != nil {
+					return nil, err
+				}
+			}
+			manual = manualAwarenessOps(pid, carried[originKeys[i]].manual, canon)
+		}
 		if retained[i] {
+			// an edited record keeps its content; one whose awareness the
+			// user edited too has its awareness written again as this output
+			// gives it (carryRevision left its own rows behind), the user's
+			// ops replayed over it, and its stored detail following
+			if len(manual) > 0 {
+				if err := d.saveAwareness(tx, j, pid, m.Awareness); err != nil {
+					return nil, err
+				}
+				if err := replayManualAwareness(tx, j.Session, j.ID, manual); err != nil {
+					return nil, err
+				}
+				var detail string
+				if err := tx.QueryRow(`SELECT detail FROM memories WHERE id=?`, memIDs[i]).Scan(&detail); err != nil {
+					return nil, err
+				}
+				var kept memory.Memory
+				if err := json.Unmarshal([]byte(detail), &kept); err != nil {
+					return nil, err
+				}
+				kept.Awareness = cloneAwareness(m.Awareness)
+				awarenessOnMemory(&kept, pid, manual)
+				b, _ := json.Marshal(kept)
+				if _, err := tx.Exec(`UPDATE memories SET detail=? WHERE id=?`, string(b), memIDs[i]); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
-		pid := fmt.Sprintf("M%d", memIDs[i])
 		m.ID = pid
 		if refreshed[i] {
+			// the rows are this output's awareness; the detail reads as the
+			// rows do once the user's ops are replayed
+			made := cloneAwareness(m.Awareness)
+			awarenessOnMemory(&m, pid, manual)
 			if err := writeMemoryMirrors(tx, j.Session, j.ID, memIDs[i], m); err != nil {
 				return nil, err
 			}
 			if _, err := tx.Exec(`UPDATE memories SET q=?,doc_hash='' WHERE id=?`, m.Q, memIDs[i]); err != nil {
 				return nil, err
 			}
-			if err := d.saveAwareness(tx, j, pid, m.Awareness); err != nil {
+			if err := d.saveAwareness(tx, j, pid, made); err != nil {
+				return nil, err
+			}
+			if err := replayManualAwareness(tx, j.Session, j.ID, manual); err != nil {
 				return nil, err
 			}
 			continue
@@ -639,6 +686,11 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return nil, err
 	}
 	return notes, tx.Commit()
+}
+
+// cloneAwareness copies an awareness so its lists are not shared.
+func cloneAwareness(a memory.Awareness) memory.Awareness {
+	return memory.Awareness{Knows: slices.Clone(a.Knows), Unaware: slices.Clone(a.Unaware), HideFrom: slices.Clone(a.HideFrom), AllowTo: slices.Clone(a.AllowTo)}
 }
 
 func isEmpty(a memory.Awareness) bool {

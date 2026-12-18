@@ -370,8 +370,9 @@ func TestRecall19MariaDBModeSlotFormerly(t *testing.T) {
 	scope := []memory.ScopedTurn{{Source: src}, {Source: second}}
 	got := bundleDelivery(t, db, scope, DeliveryRequest{Input: "How does Sam express himself?", Chars: 1000, Only: map[string]bool{id: true}})
 	const want = "- (T2, 2023/10/13, today) fact/habit Sam expresses himself through music (formerly T1: Sam hums)"
-	if lineOf(got, id) != want || got.Chars != lineSize(want) {
-		t.Fatalf("delivery %q (%d chars), want %q", lineOf(got, id), got.Chars, want)
+	const dateLine = "Current date: 2023/10/13"
+	if lineOf(got, id) != want || got.Chars != lineSize(want)+lineSize(dateLine) || !strings.Contains(got.Block, dateLine) {
+		t.Fatalf("delivery %q (%d chars), want record %q and date header %q", got.Block, got.Chars, want, dateLine)
 	}
 }
 
@@ -471,8 +472,10 @@ func TestRecall19MariaDBFormerlyAndSecret(t *testing.T) {
 	got := bundleDelivery(t, db, scope, req)
 	const base = "- (T2, 2023/10/13, today) fact/identity Évan archives letters"
 	const formerly = " (formerly T1: A courier)"
+	const dateLine = "Current date: 2023/10/13"
+	dateSize := lineSize(dateLine)
 	if !slices.Equal(got.IDs, []string{public, secret}) || lineOf(got, public) != base+formerly ||
-		got.Whole[0] != base+formerly || got.Chars != lineSize(base+formerly) ||
+		got.Whole[0] != base+formerly || got.Chars != lineSize(base+formerly)+dateSize ||
 		!got.SecretIDs[secret] || got.SecretIDs[public] || got.SecretChars < lineSize(lineOf(got, secret)) ||
 		!strings.Contains(got.PDFBlock, base+formerly) || strings.Contains(got.PDFBlock, "Private rendezvous") ||
 		!strings.Contains(got.RetainedBlock, "fact/state Évan, Sam Private rendezvous") ||
@@ -480,13 +483,15 @@ func TestRecall19MariaDBFormerlyAndSecret(t *testing.T) {
 		t.Fatalf("delivery %+v", got)
 	}
 	for _, tc := range []struct {
-		chars int
-		want  string
+		chars    int
+		want     string
+		wantDate bool
 	}{
-		{lineSize(base + formerly), base + formerly},
-		{lineSize(base+formerly) - 1, base},
-		{lineSize(base), base},
-		{lineSize(base) - 1, ""},
+		{lineSize(base+formerly) + dateSize, base + formerly, true},
+		{lineSize(base) + dateSize, base, true},
+		{lineSize(base) + dateSize - 1, base, false},
+		{lineSize(base), base, false},
+		{lineSize(base) - 1, "", false},
 	} {
 		req.Chars, req.Secret = tc.chars, 0
 		fit := bundleDelivery(t, db, scope, req)
@@ -494,7 +499,11 @@ func TestRecall19MariaDBFormerlyAndSecret(t *testing.T) {
 		if tc.want != "" {
 			wantChars = lineSize(tc.want)
 		}
+		if tc.wantDate {
+			wantChars += dateSize
+		}
 		if lineOf(fit, public) != tc.want || fit.Chars != wantChars || fit.SecretChars != 0 || has(fit.IDs, secret) ||
+			strings.Contains(fit.Block, dateLine) != tc.wantDate ||
 			tc.want != "" && (len(fit.Whole) != 1 || fit.Whole[0] != tc.want) {
 			t.Fatalf("ceiling %d, want %q (%d runes), got %+v", tc.chars, tc.want, wantChars, fit)
 		}
@@ -659,10 +668,14 @@ func TestRecall19MariaDBLocaleFallback(t *testing.T) {
 	}
 	// Leave enough for both when English shortens the first record. The
 	// Hangul name on the second record sends delivery back to the first pass.
-	req.Chars = kr.Chars - 1
+	firstLine := lineOf(kr, first)
+	firstChars := lineSize(firstLine)
+	const dateLine = "현재 날짜: 2023/10/13"
+	wantChars := firstChars + lineSize(dateLine)
+	req.Chars = wantChars + lineSize(lineOf(kr, mixed)) - 1
 	fallback := bundleDelivery(t, db, scope, req)
-	if !slices.Equal(fallback.IDs, []string{first}) || lineOf(fallback, first) != lineOf(kr, first) ||
-		fallback.Chars != lineSize(lineOf(kr, first)) {
+	if !slices.Equal(fallback.IDs, []string{first}) || lineOf(fallback, first) != firstLine ||
+		fallback.Chars != wantChars || !strings.Contains(fallback.Block, dateLine) {
 		t.Fatalf("Korean fallback: %+v", fallback)
 	}
 }

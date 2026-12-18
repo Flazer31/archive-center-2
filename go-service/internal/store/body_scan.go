@@ -101,14 +101,19 @@ type bodyScanScope struct {
 	jobs  []int64
 	dates map[int64]string
 	local []BodyScanTurn
+	// turn is each job's turn, 1-based among the turns read (off turns
+	// skipped), as BodyStates counts them
+	turn map[int64]int
 }
 
 func (d *DB) bodyScanScope(chatKey string, scope []memory.ScopedTurn, includeText bool) (bodyScanScope, error) {
-	out := bodyScanScope{dates: map[int64]string{}}
+	out := bodyScanScope{dates: map[int64]string{}, turn: map[int64]int{}}
+	read := 0
 	for i, turn := range scope {
 		if turn.Off {
 			continue
 		}
+		read++
 		jobs, src, err := d.turnJobs(turn)
 		if err != nil {
 			return out, err
@@ -116,6 +121,7 @@ func (d *DB) bodyScanScope(chatKey string, scope []memory.ScopedTurn, includeTex
 		for _, id := range jobs {
 			out.jobs = append(out.jobs, id)
 			out.dates[id] = memory.DateText(src.Dates)
+			out.turn[id] = read
 			// turnJobs verifies session_key and state against the source.
 			if id <= 0 || turn.Past || src.Session != chatKey {
 				continue
@@ -181,31 +187,36 @@ func (d *DB) bodyScanEligibility(tx *sql.Tx, chatKey string, scope bodyScanScope
 	if err != nil {
 		return out, err
 	}
+	trackingOn := map[string]bool{}
 	for who := range seen {
 		p, _, err := d.bodyPersonAs(chatKey, who, out.merged)
 		if err != nil {
 			return out, err
 		}
 		out.blocked[who] = p.Traits.Tracking == "on" || p.Traits.Tracking == "off"
+		trackingOn[who] = p.Traits.Tracking == "on"
 	}
-	return out, d.bodyScanEvents(chatKey, scope, canon, out.blocked)
+	return out, d.bodyScanEvents(chatKey, scope, canon, out.blocked, out.profiles, trackingOn)
 }
 
 // Read observed births with the existing model disabled. A child_named
-// record alone is insufficient: it must resolve to an observed birth.
-func (d *DB) bodyScanEvents(chatKey string, scope bodyScanScope, canon func(string) string, blocked map[string]bool) error {
+// record alone is insufficient: it must resolve to an observed birth. A
+// person read as a born child by name and time (newbornNamesakes, shared
+// with BodyStates) is blocked as the child is.
+func (d *DB) bodyScanEvents(chatKey string, scope bodyScanScope, canon func(string) string, blocked map[string]bool, profiles map[string]bodyProfile, trackingOn map[string]bool) error {
 	in, args := inJobs(scope.jobs)
 	args = append(args, chatKey)
-	type birthRecord struct {
+	type scanRecord struct {
 		job                int64
 		who, when, dayText string
 		record             body.Record
 	}
-	var records []birthRecord
+	var records []scanRecord
+	hasBirthRecord := false
 	err := d.each(`SELECT job_id, who, kind, detail, day_text FROM body_events
 		WHERE kind<>'profile' AND (job_id IN `+in+` OR (job_id=0 AND session_key=?))
 		ORDER BY job_id, pos, id`, args, func(rows *sql.Rows) error {
-		var x birthRecord
+		var x scanRecord
 		var kind, raw string
 		if err := rows.Scan(&x.job, &x.who, &kind, &raw, &x.dayText); err != nil {
 			return err
@@ -224,23 +235,15 @@ func (d *DB) bodyScanEvents(chatKey string, scope bodyScanScope, canon func(stri
 		flashback := strings.TrimSpace(e.Scope) != ""
 		if kind != "constitution" && kind != "body_load" && !flashback {
 			blocked[x.who] = true
+			x.when = e.When
+			x.record = body.Record{Kind: kind, Outcome: e.Outcome, Child: canon(e.Child)}
+			records = append(records, x)
+			hasBirthRecord = hasBirthRecord || kind == "child_named" || (kind == "pregnancy_ended" && e.Outcome == "birth")
 		}
-		if kind != "pregnancy_ended" && kind != "child_named" {
-			return nil
-		}
-		if flashback || (kind == "pregnancy_ended" && e.Outcome != "birth") {
-			return nil
-		}
-		x.when = e.When
-		x.record = body.Record{Kind: kind, Outcome: e.Outcome, Child: canon(e.Child)}
-		records = append(records, x)
 		return nil
 	})
-	if err != nil || len(records) == 0 {
+	if err != nil || !hasBirthRecord || len(scope.jobs) == 0 {
 		return err
-	}
-	if len(scope.jobs) == 0 {
-		return nil
 	}
 	_, dates, err := d.jobDates(scope.jobs, nil, scope.dates, scope.jobs[0])
 	if err != nil {
@@ -254,20 +257,44 @@ func (d *DB) bodyScanEvents(chatKey string, scope bodyScanScope, canon func(stri
 			now = day
 		}
 	}
-	sort.SliceStable(records, func(i, j int) bool {
-		a, b := records[i], records[j]
-		if a.job != b.job {
-			return place[a.job] < place[b.job]
-		}
-		return a.record.Kind == "pregnancy_ended" && b.record.Kind == "child_named"
-	})
-	byMother := map[string][]body.Record{}
+	var evs []bodyTurnEvent
+	var births []scanRecord
+	sort.SliceStable(records, func(i, j int) bool { return place[records[i].job] < place[records[j].job] })
 	for _, x := range records {
 		day := dates[x.job]
 		if x.job == 0 {
 			day = x.dayText
 		}
 		x.record.Day = body.EventDay(x.when, body.DayOf(day))
+		if x.record.Day.Same(now) && x.record.Day.N > now.N {
+			continue
+		}
+		evs = append(evs, bodyTurnEvent{who: x.who, kind: x.record.Kind, outcome: x.record.Outcome,
+			child: x.record.Child, turn: scope.turn[x.job], day: x.record.Day})
+		if x.record.Kind == "child_named" || (x.record.Kind == "pregnancy_ended" && x.record.Outcome == "birth") {
+			births = append(births, x)
+		}
+	}
+	stage := map[string]string{}
+	for who, p := range profiles {
+		stage[who] = p.stage
+	}
+	namesakes, err := d.bodyNewbornNamesakes(scope.jobs, scope.turn, canon, evs, nil, stage, trackingOn, nil)
+	if err != nil {
+		return err
+	}
+	for who := range namesakes {
+		blocked[who] = true
+	}
+	sort.SliceStable(births, func(i, j int) bool {
+		a, b := births[i], births[j]
+		if a.job != b.job {
+			return place[a.job] < place[b.job]
+		}
+		return a.record.Kind == "pregnancy_ended" && b.record.Kind == "child_named"
+	})
+	byMother := map[string][]body.Record{}
+	for _, x := range births {
 		byMother[x.who] = append(byMother[x.who], x.record)
 	}
 	for who, recs := range byMother {

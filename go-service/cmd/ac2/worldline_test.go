@@ -61,14 +61,6 @@ func TestWorldlineMap(t *testing.T) {
 	db := modelsDB(t)
 	pipe := pipeline.New(db)
 	greeting := `{"i":0,"role":"char","chat_id":"gr","data":{"text":"인사"}}`
-	off := func(turn int, role string, id, gen, text, disabled *string) {
-		if turn == 5 && role == "user" && *disabled == "x" {
-			*disabled = "true"
-		}
-		if *disabled == "x" {
-			*disabled = ""
-		}
-	}
 	snap := func(seq int, change func(turn int, role string, id, gen, text, disabled *string)) {
 		t.Helper()
 		if _, err := pipe.Process([]observe.Record{memEvent(seq, "load", "A", wlChat(30, change, greeting)...)}); err != nil {
@@ -127,8 +119,9 @@ func TestWorldlineMap(t *testing.T) {
 	save(5, `{"memories":[{"id":"m1","kind":"fact","body":"꺼진 턴"}]}`)
 	save(6, `{"memories":[{"id":"m1","kind":"fact","body":"꺼진 턴 다음"}]}`)
 	snap(4, func(turn int, role string, id, gen, text, disabled *string) {
-		*disabled = "x"
-		off(turn, role, id, gen, text, disabled)
+		if turn == 5 {
+			*disabled = "true"
+		}
 		if turn == 3 && role == "char" {
 			*id, *gen, *text = "a3x", "g3x", "다시 쓴 답 3"
 		}

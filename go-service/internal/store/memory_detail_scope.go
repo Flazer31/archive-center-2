@@ -32,15 +32,18 @@ func (d *DB) detailTurn(chat string, id int) (memory.ScopedTurn, int, error) {
 	}
 	err = d.each(`SELECT member_key, data, state FROM turn_members WHERE session_key=? AND turn_id=? ORDER BY ord`, []any{chat, id}, func(rows *sql.Rows) error {
 		m := &lifecycle.Member{}
-		if err := rows.Scan(&m.Key, &m.Data, &m.State); err != nil {
+		var st string
+		if err := rows.Scan(&m.Key, &m.Data, &st); err != nil {
 			return err
 		}
+		decodeMemberState(m, st)
 		t.Members = append(t.Members, m)
 		return nil
 	})
 	if err != nil {
 		return memory.ScopedTurn{}, 0, err
 	}
+	restoreLegacyMemberOff(t)
 	// Only the newest revision is needed by SourceOf/WholeSourceOf. Older
 	// revisions and other turns' bodies never cross this read boundary.
 	err = d.each(`SELECT r.row_key, r.state, r.generation_id, r.off, v.seq, v.data, v.generation_id

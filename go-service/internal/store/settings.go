@@ -3,7 +3,12 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
+	"strings"
+
+	"archivecenter2/goservice/internal/memory"
 )
 
 // Memory budgets: ceilings of the memory a request gets. The user changes
@@ -21,6 +26,82 @@ var settingsSchema = []string{
 }
 
 func init() { schema = append(schema, settingsSchema...) }
+
+// CacheTTLSettings uses seconds. A zero guard disables bypass.
+type CacheTTLSettings struct {
+	Guard  int `json:"cache_ttl_guard_seconds"`
+	Window int `json:"cache_ttl_window_seconds"`
+}
+
+const ttlGuardSetting = "cache_ttl_guard_seconds"
+const ttlWindowSetting = "cache_ttl_window_seconds"
+
+func (d *DB) CacheTTLSettings() (CacheTTLSettings, error) {
+	var settings CacheTTLSettings
+	rows, err := d.sql.Query("SELECT name,value FROM settings WHERE name IN (?,?)", ttlGuardSetting, ttlWindowSetting)
+	if err != nil {
+		return settings, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return settings, err
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return settings, err
+		}
+		if name == ttlGuardSetting {
+			settings.Guard = n
+		} else {
+			settings.Window = n
+		}
+	}
+	if settings.Guard > 0 && settings.Window == 0 {
+		settings.Window = 300
+	}
+	return settings, rows.Err()
+}
+
+var ErrCacheTTL = errors.New("cache TTL seconds must be nonnegative")
+
+// SaveMemorySettings saves a settings-screen update in one transaction.
+func (d *DB) SaveMemorySettings(chars, secret int, mode, marker string, transport *string, guard, window *int) error {
+	if chars < 0 || secret < 0 {
+		return ErrNegativeBudget
+	}
+	values := map[string]string{"memory_chars": strconv.Itoa(chars), "secret_chars": strconv.Itoa(secret), "memory_placement": memory.PlacementMode(mode), "memory_anchor": strings.TrimSpace(marker)}
+	if transport != nil {
+		values["memory_transport_mode"] = MemoryTransportMode(*transport)
+	}
+	for name, value := range map[string]*int{ttlGuardSetting: guard, ttlWindowSetting: window} {
+		if value != nil {
+			if *value < 0 {
+				return ErrCacheTTL
+			}
+			values[name] = strconv.Itoa(*value)
+		}
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := writeSettings(tx, values); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeSettings(tx *sql.Tx, values map[string]string) error {
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		if _, err := tx.Exec("INSERT INTO settings (name,value) VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)", name, values[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // MemoryBudgets reads the memory ceilings (defaults when not set).
 func (d *DB) MemoryBudgets() (chars, secret int, err error) {

@@ -178,6 +178,52 @@ func TestMariaDBInitKeepsNonEmptyFinalFolder(t *testing.T) {
 	}
 }
 
+// The managed server's PID file lives inside its own data directory (a
+// confined system mariadbd may write only under its datadir), after a fresh
+// and after a reused initialization; each start gets a unique file.
+func TestManagedPIDFileInsideDBData(t *testing.T) {
+	dir, tool, _ := initToolFixture(t)
+	parent := filepath.Dir(dir)
+	for _, round := range []string{"fresh", "reused"} {
+		if err := initializeMariaDB(context.Background(), dir, tool, installConfig{}); err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		first, err := createManagedPIDFile(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		second, err := createManagedPIDFile(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		for _, p := range []string{first, second} {
+			if filepath.Dir(p) != dir || !strings.HasPrefix(filepath.Base(p), "mariadb-") || !strings.HasSuffix(p, ".pid") {
+				t.Fatalf("%s: PID file %s not inside %s", round, p, dir)
+			}
+			if st, err := os.Stat(p); err != nil || st.Size() != 0 {
+				t.Fatalf("%s: PID file not created closed and empty: %v", round, err)
+			}
+		}
+		if first == second {
+			t.Fatalf("%s: PID file names must be unique", round)
+		}
+		if m, _ := filepath.Glob(filepath.Join(parent, "mariadb-*.pid")); len(m) != 0 {
+			t.Fatalf("%s: PID file left in the parent data folder: %v", round, m)
+		}
+		os.Remove(first)
+		os.Remove(second)
+	}
+	// datadir missing (initialization failed): an error, and nothing in the
+	// parent data folder
+	missing := filepath.Join(t.TempDir(), "mariadb")
+	if p, err := createManagedPIDFile(missing); err == nil || p != "" {
+		t.Fatalf("PID file without its datadir: %q %v", p, err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(missing), "*.pid")); len(m) != 0 {
+		t.Fatalf("failure left PID files: %v", m)
+	}
+}
+
 func TestMariaDBInitExistingPartialFolderIsPreserved(t *testing.T) {
 	dir, tool, calls := initToolFixture(t)
 	if err := os.MkdirAll(filepath.Join(dir, "mysql"), 0o700); err != nil {

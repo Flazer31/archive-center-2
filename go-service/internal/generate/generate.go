@@ -232,7 +232,20 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			}
 			return sel, shown, memory.PromptWithReminder(read, shown, instructions, text, reminder)
 		}
+		// A worker's Host attempt is counted when it finishes or actually
+		// fails. Maintenance can interrupt any part without spending a retry.
+		timed, background := p.(timedProvider)
+		deferredAttempt := background && provider.IsHostRelay(timed.Provider)
 		fail := func(prompt, shown string, err error) (Report, error) {
+			if errors.Is(err, provider.ErrHostRelayPreempted) {
+				r.CallFailed = false
+				return r, err
+			}
+			if deferredAttempt {
+				if err := st.StartAttempt(job); err != nil {
+					return r, err
+				}
+			}
 			if ferr := st.FailJob(job, model, prompt, shown, err.Error(), time.Now().Add(RetryDelay(job.Attempts+1))); ferr != nil {
 				return r, ferr
 			}
@@ -270,7 +283,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				}
 			}
 		}
-		if !reused {
+		if !reused && !deferredAttempt {
 			if err := st.StartAttempt(job); err != nil {
 				return r, err
 			}
@@ -344,6 +357,11 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			r.Prompt = record()
 			r.Known = strings.Join(shown, partSeparator)
 			keepNote = append(keepNote, partNotes(r.Prompt)...)
+		}
+		if !reused && deferredAttempt {
+			if err := st.StartAttempt(job); err != nil {
+				return r, err
+			}
 		}
 		// kept before storing; if keeping fails, the answer in hand is
 		// still stored now
@@ -455,9 +473,16 @@ type timedProvider struct {
 }
 
 func (t timedProvider) Chat(ctx context.Context, prompt string) (provider.Result, error) {
+	if context.Cause(ctx) == provider.ErrHostRelayPreempted {
+		return provider.Result{}, provider.ErrHostRelayPreempted
+	}
 	ctx, cancel := context.WithTimeout(ctx, t.limit)
 	defer cancel()
-	return t.Provider.Chat(ctx, prompt)
+	result, err := t.Provider.Chat(ctx, prompt)
+	if err != nil && context.Cause(ctx) == provider.ErrHostRelayPreempted {
+		return provider.Result{}, provider.ErrHostRelayPreempted
+	}
+	return result, err
 }
 
 // needsCall says an answer is made again rather than stored: no response
@@ -500,7 +525,10 @@ type Worker struct {
 	Progress func(Progress)
 	now      func() time.Time
 
-	mu       sync.Mutex
+	mu          sync.Mutex
+	maintenance int // active and waiting maintenance operations
+	hostCalls   map[string]context.CancelCauseFunc
+
 	pending  map[string]notice
 	order    []string        // chats with a notice, first
 	inOrder  map[string]bool // chats in order
@@ -538,7 +566,7 @@ type notice struct {
 
 func NewWorker(st Store, p Provider, model string, timeout time.Duration) *Worker {
 	return &Worker{st: st, p: p, model: model, timeout: timeout, pending: map[string]notice{}, inOrder: map[string]bool{}, backlog: map[string]bool{}, held: map[string]map[int64]*Answer{}, storeFails: map[string]int{}, wake: make(chan struct{}, 1),
-		running: map[string]context.CancelFunc{}, indexing: map[string]context.CancelFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
+		running: map[string]context.CancelFunc{}, hostCalls: map[string]context.CancelCauseFunc{}, indexing: map[string]context.CancelFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
 		Retries: 3, now: time.Now, retryAt: map[string]time.Time{}, last: map[string]notice{}, gaveUp: map[string]map[string]bool{}}
 }
 
@@ -1048,9 +1076,6 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			if c, ok := p.(interface{ CallTimeout() time.Duration }); ok && c.CallTimeout() > 0 {
 				timeout = c.CallTimeout()
 			}
-			// the time limit is each model call's (a long reply's parts are
-			// several calls), not the turn's
-			tctx, cancel := context.WithCancel(ctx)
 			// a newer notice of this chat came while this run went on: the
 			// next run goes on from it, so a turn the chat no longer has
 			// (deleted, rerolled) is not made from this one
@@ -1066,21 +1091,27 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			if rearm {
 				// another critic was saved: the attempts are reset before the
 				// next turn is called, then the chat runs again
-				cancel()
 				w.keep(session, n)
 				return
 			}
 			if p == nil && held == nil {
 				// generation was turned off while this run went on: the
 				// chat waits, as every notice does, until a critic is set
-				cancel()
 				w.keep(session, n)
 				return
 			}
+			// The cancellation spans all parts of the turn. Each call gets
+			// its own timeout inside timedProvider.
+			tctx, cancel := w.criticContext(ctx, session, p)
 			w.progress("generating", session, src.Turn, src.Key(), nil, nil)
 			r, err := turn(provider.WithSession(tctx, strings.TrimPrefix(session, "chat:")), w.st, timedProvider{p, timeout}, model, earlier, past, src, held, newer, w.readMax())
-			w.progress("generation_finished", session, src.Turn, src.Key(), nil, err)
 			cancel()
+			if errors.Is(err, provider.ErrHostRelayPreempted) {
+				w.progress("generation_finished", session, src.Turn, src.Key(), nil, nil)
+				w.keep(session, n)
+				return
+			}
+			w.progress("generation_finished", session, src.Turn, src.Key(), nil, err)
 			if errors.Is(err, errNewer) {
 				return
 			}
@@ -1481,7 +1512,8 @@ type backfillSelection struct {
 	unreadable int             // own turns whose source cannot be read yet
 	inherited  int             // read scope turns that are another chat's (branch parent, attached past)
 	past       int             // of inherited: an attached past (C22)
-	doneSrc    []memory.Source // own made sources and inherited ones: what KNOWN reads
+	off        int             // own turns turned off in the host (disabled/OOC): never made
+	doneSrc   []memory.Source // own made sources and inherited ones: what KNOWN reads
 }
 
 // backfillOrder applies the cold start's order and limit to the eligible
@@ -1509,7 +1541,13 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 		return out, err
 	}
 	// the read scope the worker uses: a branch's copies of parent turns are
-	// the parent's and are not asked for here
+	// the parent's and are not asked for here. The chat's own turns off in
+	// the host are counted (shown, never asked) before On drops them.
+	for _, t := range turns {
+		if t.Off && !t.Inherited {
+			out.off++
+		}
+	}
 	scope := memory.On(turns)
 	granted, err := w.st.Grants(session)
 	if err != nil {
@@ -1592,6 +1630,9 @@ type BackfillPlan struct {
 	// branch's parent turns, an attached past): read, never made here.
 	InheritedPastTurns int `json:"inherited_past_turns"`
 	AttachedPastTurns  int `json:"attached_past_turns"` // of the inherited: an attached past (C22)
+	// OffTurns are the chat's own turns turned off in the host (disabled /
+	// OOC): left out of the read scope, never made, counted here only.
+	OffTurns int `json:"off_turns"`
 	// The estimate (참고치): selected turns' text with the instructions and a
 	// growing KNOWN block, within the reading ceiling; tokens counted as one
 	// per non-ASCII rune and one per four ASCII runes (over, not under, for
@@ -1619,7 +1660,7 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 	asks := backfillOrder(sel.eligible, maxTurns, recentFirst)
 	plan = BackfillPlan{TotalTurns: sel.own, AlreadyMade: sel.made, InProgress: sel.busy, Unreadable: sel.unreadable,
 		TotalEligible: len(sel.eligible), Turns: make([]int, len(asks)), RemainingAfter: len(sel.eligible) - len(asks),
-		InheritedPastTurns: sel.inherited, AttachedPastTurns: sel.past, Estimate: true}
+		InheritedPastTurns: sel.inherited, AttachedPastTurns: sel.past, OffTurns: sel.off, Estimate: true}
 	for i, src := range asks {
 		plan.Turns[i] = src.Turn
 		if sel.remake[src.Key()] {

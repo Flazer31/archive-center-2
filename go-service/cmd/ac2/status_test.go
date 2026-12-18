@@ -62,7 +62,7 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
-	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.9.0" {
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.10.0" {
 		t.Fatalf("status build metadata: %v", v)
 	}
 	if obs := v["observation"].(map[string]any); db.MaxAllowedPacket() <= 0 || obs["db_max_allowed_packet"] != float64(db.MaxAllowedPacket()) {

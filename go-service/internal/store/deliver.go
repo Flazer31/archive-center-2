@@ -654,8 +654,11 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 
 	baseline, initialAlone := out, alone
 	generalNames, secretNames := aliasLines(k, anchors, aware, secret)
-	selectAndRender := func(english bool) (Delivery, []renderedRecord, []boundaryLabel) {
+	weekday := sceneWeekday(scope[past:], today)
+	selectPass := func(english bool, dateReserve int) (Delivery, []renderedRecord, []boundaryLabel) {
 		out, alone := baseline, maps.Clone(initialAlone)
+		out.Trace = slices.Clone(out.Trace)
+		out.Chars += dateReserve
 		var lines []string
 		var rendered []renderedRecord
 		// A basis text shown once gets a mark (B1, B2, ...).
@@ -794,7 +797,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			lines, rendered, out.IDs = nil, nil, nil
 			marks, out.SecretIDs = map[string]string{}, nil
 			generalShown, sourceDef, secretCounted = map[string]bool{}, map[string]string{}, map[string]bool{}
-			out.Chars, out.SecretChars = 0, 0
+			out.Chars, out.SecretChars = dateReserve, 0
 			results := map[string]string{}
 			traceIndex := map[string]int{}
 			for i, row := range out.Trace {
@@ -824,6 +827,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 					out.Trace[i].Result = result
 				}
 			}
+		}
+		if len(out.IDs) == 0 {
+			out.Chars -= dateReserve
 		}
 		out.Whole = append([]string(nil), lines...)
 		shareDeliveryBasis(lines, out.IDs, rendered, marks, names, secretCounted, sourceDef)
@@ -912,13 +918,37 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		out.Lines = lines
 		return out, rendered, labels
 	}
-	out, rendered, labels := selectAndRender(false)
+	selectAndRender := func(english bool) (Delivery, []renderedRecord, []boundaryLabel, string) {
+		dateLine := ""
+		dateReserve := 0
+		if !today.IsZero() {
+			line := deliveryDateLine(today, weekday, english)
+			if size := lineSize(line); size <= req.Chars {
+				dateLine, dateReserve = line, size
+			}
+		}
+		out, rendered, labels := selectPass(english, dateReserve)
+		if dateReserve > 0 && len(out.IDs) == 0 {
+			// Give a tight delivery a chance to fit a record without the header.
+			out, rendered, labels = selectPass(english, 0)
+			dateLine = ""
+		} else if dateReserve > 0 && len(out.IDs) == len(out.SecretIDs) && out.Chars == dateReserve &&
+			slices.ContainsFunc(out.Trace, func(row TraceRow) bool { return row.Result == "over_ceiling" && !row.Secret }) {
+			// Keep the date for a secret-only delivery unless its space admits a general record.
+			retry, retryRecords, retryLabels := selectPass(english, 0)
+			if len(retry.IDs) > len(retry.SecretIDs) {
+				return retry, retryRecords, retryLabels, ""
+			}
+		}
+		return out, rendered, labels, dateLine
+	}
+	out, rendered, labels, dateLine := selectAndRender(false)
 	if english, _ := englishDelivery(req.Input, rendered, names, bodies, out, labels); english {
 		// Restart from the ranked candidates so every record is priced in
 		// English and a smaller candidate can fit after an expensive one.
-		localized, localizedRecords, localizedLabels := selectAndRender(true)
+		localized, localizedRecords, localizedLabels, localizedDate := selectAndRender(true)
 		if _, hangul := englishDelivery(req.Input, localizedRecords, names, bodies, localized, localizedLabels); !hangul {
-			out, rendered, labels = localized, localizedRecords, localizedLabels
+			out, rendered, labels, dateLine = localized, localizedRecords, localizedLabels, localizedDate
 		}
 	}
 	lines := out.Lines
@@ -938,14 +968,21 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for l := range lane {
 		laneLines[l] = deliveryLinesAt(lines, labels, lane[l])
 	}
-	if all := append(append(append(append([]string(nil), out.Names...), out.SecretNames...), sent...), bodyLines...); len(all) > 0 {
-		body := strings.Join(all, "\n") + "\n"
-		out.Block = BlockTitle + textPrint(body).H + "]\n" + body
+	var generalHeader []string
+	if dateLine != "" {
+		generalHeader = append(generalHeader, dateLine)
+	}
+	generalHeader = append(generalHeader, out.Names...)
+	if all := append(append(append(slices.Clone(generalHeader), out.SecretNames...), sent...), bodyLines...); len(all) > 0 {
+		out.Block = deliveryBlock(all)
 		out.BlockChars = len([]rune(out.Block))
 		// Split the already selected, rendered lines verbatim. Basis marks
 		// resolve across the PDF and retained text together; neither lane
 		// repeats definitions or spends additional memory budget.
-		lanes := [2][]string{append(append([]string(nil), out.Names...), laneLines[0]...), append(append([]string(nil), out.SecretNames...), laneLines[1]...)}
+		lanes := [2][]string{nil, append(append([]string(nil), out.SecretNames...), laneLines[1]...)}
+		if len(laneLines[0]) > 0 || len(out.Names) > 0 {
+			lanes[0] = append(generalHeader, laneLines[0]...)
+		}
 		lanes[1] = append(lanes[1], bodyLines...)
 		out.PDFBlock, out.RetainedBlock = deliveryBlock(lanes[0]), deliveryBlock(lanes[1])
 	}
@@ -1691,14 +1728,106 @@ var pendingDateLabel = regexp.MustCompile(`(?i)^(?:(?:scene date|date|datetime|�
 var pendingStatusLabel = regexp.MustCompile(`(?i)^(?:scene status|status|장면 상태|상태창|상태)\s*[:：|·–—]\s*`)
 var pendingDateToken = regexp.MustCompile(`\d+\s*년\s*\d+\s*월\s*\d+\s*일|\d+[-/.]\d+[-/.]\d+`)
 var pendingDateYear = regexp.MustCompile(`^[1-9][0-9]{3}(?:[-/.]|\s*년)`)
-var pendingDateHeaderTail = regexp.MustCompile(`(?i)^\s*(?:\((?:[월화수목금토일]|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\))?\s*(?:(?:오전|오후)\s*)?(?:\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:$|[|·–—])`)
+var pendingDateHeaderTail = regexp.MustCompile(`(?i)^\s*(?:\(([월화수목금토일]|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\)|([월화수목금토일]요일|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?`)
+var pendingHeaderTime = regexp.MustCompile(`^\s*(?:(?:오전|오후)\s*)?(?:\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:$|[|·–—])`)
+var pendingKoreanHeaderTime = regexp.MustCompile(`^\s*(?:(?:오전|오후|아침|낮|저녁|밤|새벽)\s*)?\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?\s*(?:$|[|·–—])`)
 var pendingAside = regexp.MustCompile(`(?i)\b(?:flashbacks?|memor(?:y|ies)|dreams?|visions?)\b|회상|기억\s*속|환상|꿈`)
 var pendingHeaderDivider = regexp.MustCompile(`^(?:-{3,}|_{3,}|\*{3,}|[─━═┌┐└┘╔╗╚╝╭╮╰╯+\-]{3,})$`)
 
+var deliveryWeekdays = [...][2]string{
+	{}, {"월", "Mon"}, {"화", "Tue"}, {"수", "Wed"}, {"목", "Thu"},
+	{"금", "Fri"}, {"토", "Sat"}, {"일", "Sun"},
+}
+
+func sceneWeekday(scope []memory.ScopedTurn, today time.Time) int {
+	if today.IsZero() {
+		return 0
+	}
+	year := strconv.Itoa(today.Year())
+	weekday := 0
+	add := func(h dateHeader) bool {
+		if !h.date.Equal(today) || h.weekday == 0 {
+			return true
+		}
+		if weekday != 0 && weekday != h.weekday {
+			return false
+		}
+		weekday = h.weekday
+		return true
+	}
+	addHeaders := func(text string) bool {
+		if strings.Contains(text, year) {
+			for _, h := range replyDateHeaders(text, true) {
+				if !add(h) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for _, t := range scope {
+		if t.Off || t.Past || t.Inherited {
+			continue
+		}
+		for _, value := range t.Source.Dates {
+			if d, ok := turnCalendar(memory.StoryDateOf(value)); ok &&
+				!add(dateHeader{date: d, weekday: memory.ExplicitStoryWeekday(value)}) {
+				return 0
+			}
+		}
+		for _, member := range t.Source.Members {
+			text := strings.TrimSpace(member.Data)
+			// The host can put the user's prose on the same line as its header.
+			first, _, _ := strings.Cut(text, "\n")
+			if head, tail, ok := strings.Cut(first, "]"); ok && strings.HasPrefix(head, "[") && strings.TrimSpace(tail) != "" {
+				text = head + "]\n" + text[len(head)+1:]
+			}
+			if !addHeaders(text) {
+				return 0
+			}
+		}
+		if slices.ContainsFunc(t.Source.Responses, func(r memory.SourceResponse) bool {
+			return r.Seq > 0 && strings.Contains(r.Data, year)
+		}) && !addHeaders(pendingFinalReply(t.Source)) {
+			return 0
+		}
+	}
+	return weekday
+}
+
+func deliveryDateLine(today time.Time, weekday int, english bool) string {
+	label, lang := "현재 날짜: ", 0
+	if english {
+		label, lang = "Current date: ", 1
+	}
+	line := label + memory.DayText(today)
+	if weekday != 0 {
+		line += " (" + deliveryWeekdays[weekday][lang] + ")"
+	}
+	return line
+}
+
 func pendingReplyDay(reply string) time.Time {
+	var day time.Time
+	for _, line := range replyDateHeaders(reply, false) {
+		if !day.IsZero() && !day.Equal(line.date) {
+			return time.Time{}
+		}
+		day = line.date
+	}
+	return day
+}
+
+type dateHeader struct {
+	date          time.Time
+	weekday       int
+	header, aside bool
+}
+
+func replyDateHeaders(reply string, allowBareWeekday bool) []dateHeader {
 	type headerLine struct {
-		blank, divider, header, aside bool
-		date                          time.Time
+		dateHeader
+		blank, divider bool
 	}
 	var lines []headerLine
 	var fence byte
@@ -1720,7 +1849,7 @@ func pendingReplyDay(reply string) time.Time {
 		case pendingHeaderDivider.MatchString(line):
 			entry.divider = true
 		default:
-			entry.date, entry.header, entry.aside = pendingHeaderDay(line)
+			entry.dateHeader = parseDateHeader(line, allowBareWeekday)
 		}
 		lines = append(lines, entry)
 	}
@@ -1735,26 +1864,22 @@ func pendingReplyDay(reply string) time.Time {
 	if trailing > 0 && !lines[trailing-1].blank && (trailing == len(lines) || !lines[trailing].divider) {
 		trailing = len(lines)
 	}
-	var day time.Time
+	var dates []dateHeader
 	for _, block := range [][]headerLine{lines[:leading], lines[trailing:]} {
 		if slices.ContainsFunc(block, func(line headerLine) bool { return line.aside }) {
 			continue
 		}
 		for _, line := range block {
-			if line.date.IsZero() {
-				continue
+			if !line.date.IsZero() {
+				dates = append(dates, line.dateHeader)
 			}
-			if !day.IsZero() && !day.Equal(line.date) {
-				return time.Time{}
-			}
-			day = line.date
 		}
 	}
-	return day
+	return dates
 }
 
-func pendingHeaderDay(line string) (date time.Time, header, aside bool) {
-	line = strings.TrimSpace(strings.Trim(line, "*_"))
+func parseDateHeader(line string, allowBareWeekday bool) dateHeader {
+	line = strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "*_"))
 	if strings.HasPrefix(line, "│") && strings.HasSuffix(line, "│") {
 		line = strings.TrimSpace(strings.Trim(line, "│"))
 	}
@@ -1769,10 +1894,12 @@ func pendingHeaderDay(line string) (date time.Time, header, aside bool) {
 		status = nil
 	}
 	matches := pendingDateToken.FindAllStringIndex(line, -1)
-	header = field != nil || status != nil || bracketed && len(matches) > 0 && matches[0][0] == 0
-	aside = header && pendingAside.MatchString(line)
-	if !header || len(matches) != 1 || aside {
-		return time.Time{}, header, aside
+	aside := pendingAside.MatchString(line)
+	h := dateHeader{header: field != nil || status != nil ||
+		bracketed && (len(matches) > 0 && matches[0][0] == 0 || aside)}
+	h.aside = h.header && aside
+	if len(matches) != 1 || aside || !h.header && !allowBareWeekday {
+		return h
 	}
 	m := matches[0]
 	atFieldStart := m[0] == 0
@@ -1786,11 +1913,27 @@ func pendingHeaderDay(line string) (date time.Time, header, aside bool) {
 		atFieldStart = before == "" || label != nil && label[1] == len(before)
 	}
 	token := line[m[0]:m[1]]
-	if atFieldStart && pendingDateYear.MatchString(token) && pendingDateHeaderTail.MatchString(line[m[1]:]) {
-		day, _ := turnCalendar(memory.StoryDateOf(token))
-		return day, true, false
+	if !atFieldStart || !pendingDateYear.MatchString(token) {
+		return h
 	}
-	return time.Time{}, true, false
+	rest := line[m[1]:]
+	tail := pendingDateHeaderTail.FindStringSubmatch(rest)
+	rest = rest[len(tail[0]):]
+	explicit := strings.ToLower(tail[1] + tail[2])
+	if bracketed && explicit != "" {
+		rest, _, _ = strings.Cut(rest, ",")
+	}
+	if !pendingHeaderTime.MatchString(rest) && (explicit == "" || !pendingKoreanHeaderTime.MatchString(rest)) {
+		return h
+	}
+	if h.header || explicit != "" {
+		h.date, _ = turnCalendar(memory.StoryDateOf(token))
+		h.header = true
+	}
+	if explicit != "" {
+		h.weekday = memory.ExplicitStoryWeekday(line)
+	}
+	return h
 }
 
 func deliveryLine(m memory.KnownMemory, names map[string]string, basis string, aware []memory.KnownAwareness) string {

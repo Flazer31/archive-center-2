@@ -106,6 +106,14 @@ func TestDrawnCycleLineAndPhase(t *testing.T) {
 		l := Lines([]State{st}, func(id string) string { return id })
 		want := fmt.Sprintf("cycle day %d (", cd)
 		next := fmt.Sprintf("next period Day %d; fertile window Day %d~Day %d, ovulation Day %d", c.NextPeriod.Min, c.Fertile.Min, c.Fertile.Max, c.Fertile.Max)
+		// 1.10: a routine day (no period now or possible, not within the five
+		// days before the next) has no period wording
+		if !c.Menstruation && !c.MenstruationPossible && c.NextPeriod.Min-d > premenstrualDays {
+			next = fmt.Sprintf("next cycle starts Day %d; fertile window Day %d~Day %d, ovulation Day %d", c.NextPeriod.Min, c.Fertile.Min, c.Fertile.Max, c.Fertile.Max)
+			if all := strings.Join(l, "\n"); strings.Contains(all, "; period ") || strings.Contains(all, "next period") {
+				t.Fatalf("Day %d routine line has period wording: %v", d, l)
+			}
+		}
 		if len(l) != 1 || !strings.Contains(l[0], want) || !strings.Contains(l[0], next) {
 			t.Fatalf("Day %d line: %v", d, l)
 		}

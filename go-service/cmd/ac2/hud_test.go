@@ -347,7 +347,9 @@ func TestHUDLifecycleNoticesAndSettings(t *testing.T) {
 	apply(2, user)
 	apply(3, user, memRow(1, "char", "a2", "g2", "새 답"))
 	apply(4, memRow(0, "user", "u1", "", "수정 입력"), memRow(1, "char", "a2", "g2", "새 답"))
-	apply(5, strings.Replace(memRow(0, "user", "u1", "", "수정 입력"), `"role":"user"`, `"role":"user","disabled":"true"`, 1), memRow(1, "char", "a2", "g2", "새 답"))
+	apply(5,
+		strings.Replace(memRow(0, "user", "u1", "", "수정 입력"), `"role":"user"`, `"role":"user","disabled":"true"`, 1),
+		strings.Replace(memRow(1, "char", "a2", "g2", "새 답"), `"role":"char"`, `"role":"char","disabled":"true"`, 1))
 	seen := map[string]bool{}
 	view := hudGet(t, h, "LIFE")
 	for _, raw := range view["notices"].([]any) {

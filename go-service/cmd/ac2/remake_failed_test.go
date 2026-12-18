@@ -50,7 +50,11 @@ func TestRemakeFailedTurns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := p.Process([]observe.Record{attEvent(2, "load", "X", append(rows[:4:4], `{"i":4,"role":"user","chat_id":"u3","generation_id":"","disabled":true,"data":{"text":"셋째 입력"}}`, rows[5], rows[6], rows[7])...)}); err != nil {
+	off := append(rows[:4:4],
+		`{"i":4,"role":"user","chat_id":"u3","generation_id":"","disabled":true,"data":{"text":"셋째 입력"}}`,
+		`{"i":5,"role":"char","chat_id":"a3","generation_id":"g3","disabled":true,"data":{"text":"셋째 응답"}}`,
+		rows[6], rows[7])
+	if _, err := p.Process([]observe.Record{attEvent(2, "load", "X", off...)}); err != nil {
 		t.Fatal(err)
 	}
 	// the turn turned off has a failed job of its current source too

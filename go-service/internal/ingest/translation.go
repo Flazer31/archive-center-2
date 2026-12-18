@@ -127,6 +127,8 @@ func storyDate(v string) (string, bool) {
 	if datePattern.MatchString(v) {
 		return v, true
 	}
-	// a Korean date ("1423년 5월 15일"), stored as numbers
+	if d := memory.StoryDateWithWeekday(v); strings.Contains(d, " (") {
+		return d, true
+	}
 	return memory.ReadDate(v)
 }

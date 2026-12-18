@@ -5,6 +5,43 @@ import (
 	"testing"
 )
 
+func TestDateTextWithWeekday(t *testing.T) {
+	const date = "1423/05/15 (월)"
+	src := Source{Dates: map[string]string{"clock": date}}
+	if got, want := DateText(src.Dates), "clock = 1423/05/15"; got != want {
+		t.Fatalf("DateText = %q, want %q", got, want)
+	}
+	if got := src.Dates["clock"]; got != date {
+		t.Fatalf("Source.Dates[clock] = %q, want %q", got, date)
+	}
+}
+
+func TestStoryDateWithWeekday(t *testing.T) {
+	for _, tc := range []struct{ input, day, stored string }{
+		{"2028년 3월 18일 (토)", "2028/03/18", "2028/03/18 (토)"},
+		{"2028-03-18 Saturday", "2028/03/18", "2028/03/18 (Sat)"},
+		{"2028-03-18 (Sat), Friday", "2028/03/18", "2028/03/18"},
+		{"2028-03-18 (Sat), 토요일", "2028/03/18", "2028/03/18 (Sat)"},
+		{"2028년 3월 18일 (금) 9:05", "2028/03/18 09:05", "2028/03/18 (금) 09:05"},
+		{"2028-03-18", "2028/03/18", "2028/03/18"},
+		{"2028-02-30 (Fri)", "", ""},
+		{"2028-03-18 Saturday is our meeting", "", ""},
+		{"2028-03-18 (Sat), 2028-03-19", "", ""},
+	} {
+		if got := StoryDateOf(tc.input); got != tc.day {
+			t.Errorf("StoryDateOf(%q) = %q, want %q", tc.input, got, tc.day)
+		}
+		if got := StoryDateWithWeekday(tc.input); got != tc.stored {
+			t.Errorf("StoryDateWithWeekday(%q) = %q, want %q", tc.input, got, tc.stored)
+		}
+		if tc.stored != "" {
+			if got := DateShown("date = " + tc.stored); got != tc.day {
+				t.Errorf("DateShown for %q = %q, want %q", tc.stored, got, tc.day)
+			}
+		}
+	}
+}
+
 // Dates the backend reads: numeric ones as written, Korean ones written
 // as numbers, a day that does not exist is no date; the critic's
 // story_date is read from a response, cut off or whole, and the date at

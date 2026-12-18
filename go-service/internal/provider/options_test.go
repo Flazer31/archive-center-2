@@ -2,11 +2,17 @@ package provider
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,6 +21,249 @@ func u5ptr[T any](v T) *T { return &v }
 
 // Exercise the actual public constructor and HTTP transports, with a local
 // server returning each provider's envelope. No real provider is called.
+func TestFlexSingleShot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		fallback *bool
+		calls    int32
+		success  bool
+	}{
+		{"unsupported", 400, "service_tier flex is unsupported", nil, 2, true},
+		{"content", 400, "invalid content", nil, 1, false},
+		{"structured content", 400, `{"error":{"param":"messages","message":"invalid content about flex service tier"}}`, nil, 1, false},
+		{"limited", 429, "capacity", nil, 2, true},
+		{"rate limit", 429, `{"error":{"code":"rate_limit_exceeded"}}`, nil, 2, true},
+		{"flex unavailable", 429, "Flex unavailable, please try again", nil, 2, true},
+		{"quota", 429, `{"error":{"code":"insufficient_quota","message":"Rate limit reached. Check your plan and billing details."}}`, nil, 1, false},
+		{"billing", 429, "capacity blocked by billing limit", nil, 1, false},
+		{"credits", 429, "account has no credits remaining", nil, 1, false},
+		{"plan limit", 429, "rate limit: account plan limit reached", nil, 1, false},
+		{"unknown 429", 429, "unexpected error", nil, 1, false},
+		{"unavailable", 503, "capacity", nil, 2, true},
+		{"503 billing", 503, "capacity blocked by billing limit", nil, 1, false},
+		{"503 quota", 503, `{"error":{"code":"insufficient_quota"}}`, nil, 1, false},
+		{"503 credits", 503, "account has no credits remaining", nil, 1, false},
+		{"503 balance", 503, "insufficient balance", nil, 1, false},
+		{"disabled", 429, "capacity", u5ptr(false), 1, false},
+		{"auth", 401, "invalid service_tier flex", nil, 1, false},
+		{"forbidden", 403, "invalid service_tier flex", nil, 1, false},
+		{"second failure", 429, "rate limit on both tiers", nil, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				json.NewDecoder(r.Body).Decode(&body)
+				call := calls.Add(1)
+				if call == 1 && body["service_tier"] != "flex" || call > 1 && body["service_tier"] != nil {
+					t.Error("unexpected tier", body["service_tier"])
+				}
+				if call == 1 || !tc.success {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"standard"}}]}`)
+			}))
+			defer s.Close()
+			c, err := New(Config{Provider: "openai", Model: "test", URL: s.URL, Key: "synthetic",
+				Options: Options{ServiceTier: "flex", FlexFallbackStandard: tc.fallback}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := c.Chat(context.Background(), "fixture")
+			if calls.Load() != tc.calls || tc.success && (err != nil || r.Content != "standard") || !tc.success && err == nil {
+				t.Fatalf("calls=%d result=%+v err=%v", calls.Load(), r, err)
+			}
+		})
+	}
+}
+
+func TestFlexDeadlineReserve(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		switch calls.Add(1) {
+		case 1:
+			if body["service_tier"] != "flex" {
+				t.Error("first attempt did not use flex")
+			}
+			<-release
+		case 2:
+			if body["service_tier"] != nil {
+				t.Error("standard attempt retained flex")
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		}
+	}))
+	defer s.Close()
+	defer close(release)
+	c, err := New(Config{Provider: "custom", Model: "test", URL: s.URL,
+		Options: Options{ServiceTier: "flex", TimeoutMS: u5ptr(int64(800))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := c.Chat(context.Background(), "fixture")
+	if err != nil || result.Content != "ok" || calls.Load() != 2 {
+		t.Fatalf("deadline reserve: %+v %v calls=%d", result, err, calls.Load())
+	}
+}
+
+func TestServiceTierNativeAndUnsupported(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, _ := json.Marshal(serviceAccount{ClientEmail: "test@local", PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
+	var tokens atomic.Int32
+	token := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"access_token":"fixture-%d","expires_in":3600,"token":"fixture"}`, tokens.Add(1))
+	}))
+	defer token.Close()
+	oldVertex, oldCopilot := vertexTokenURL, copilotTokenURL
+	vertexTokenURL, copilotTokenURL = token.URL, token.URL
+	t.Cleanup(func() { vertexTokenURL, copilotTokenURL = oldVertex, oldCopilot })
+	for _, tc := range []struct{ id, kind, answer string }{
+		{"gemini", "gemini", `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`},
+		{"vertex", "vertex", `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`},
+		{"openai", "openai", `{"choices":[{"message":{"content":"ok"}}]}`},
+		{"llmgateway", "openai", `{"choices":[{"message":{"content":"ok"}}]}`},
+		{"vercel", "openai", `{"choices":[{"message":{"content":"ok"}}]}`},
+		{"nanogpt", "openai", `{"choices":[{"message":{"content":"ok"}}]}`},
+		{"openrouter", "", `{"choices":[{"message":{"content":"ok"}}]}`},
+		{"claude", "", `{"content":[{"type":"text","text":"ok"}]}`},
+		{"ollama", "", `{"message":{"content":"ok"}}`},
+		{"copilot", "", `{"choices":[{"message":{"content":"ok"}}]}`},
+	} {
+		for _, tier := range []string{"flex", "priority", "standard"} {
+			t.Run(tc.id+"/"+tier, func(t *testing.T) {
+				if got := ServiceTierSupport(tc.id); got != tc.kind {
+					t.Fatalf("support = %q, want %q", got, tc.kind)
+				}
+				var calls atomic.Int32
+				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					json.NewDecoder(r.Body).Decode(&body)
+					call := calls.Add(1)
+					wantOA, wantGemini, wantVertex, wantType := "", "", "", ""
+					if call == 1 {
+						switch tc.kind {
+						case "openai":
+							wantOA = tier
+							if tier == "standard" {
+								wantOA = "default"
+							}
+						case "gemini":
+							if tier != "standard" {
+								wantGemini = tier
+							}
+						case "vertex":
+							if tier != "standard" {
+								wantVertex, wantType = tier, "shared"
+							}
+						}
+					}
+					oa, _ := body["service_tier"].(string)
+					gemini, _ := body["serviceTier"].(string)
+					if oa != wantOA || gemini != wantGemini || r.Header.Get(vertexSharedRequestType) != wantVertex || r.Header.Get(vertexRequestType) != wantType {
+						t.Errorf("wrong wire format: OpenAI=%q Gemini=%q Vertex=%q/%q", oa, gemini, r.Header.Get(vertexRequestType), r.Header.Get(vertexSharedRequestType))
+					}
+					if call == 1 && tier == "flex" && tc.kind != "" {
+						w.WriteHeader(429)
+						fmt.Fprint(w, "transient capacity")
+						return
+					}
+					fmt.Fprint(w, tc.answer)
+				}))
+				defer s.Close()
+				key := "synthetic"
+				if tc.id == "vertex" {
+					key = string(sa)
+				}
+				c, err := New(Config{Provider: tc.id, Model: "test", URL: s.URL, Key: key, Options: Options{
+					ServiceTier: tier, ExtraBodyJSON: `{"service_tier":"ignored","serviceTier":"ignored"}`,
+					ExtraHeadersJSON: `{"x-vertex-ai-llm-shared-request-type":"ignored"}`,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := c.Chat(context.Background(), "fixture")
+				want := int32(1)
+				if tier == "flex" && tc.kind != "" {
+					want = 2
+				}
+				if err != nil || result.Content != "ok" || calls.Load() != want {
+					t.Fatalf("result=%+v err=%v calls=%d", result, err, calls.Load())
+				}
+			})
+		}
+	}
+	for _, id := range []string{"risuai_host", "anthropic"} {
+		if SupportsServiceTier(id) {
+			t.Errorf("unsupported tier advertised for %q", id)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		tier     string
+		header   string
+		statuses []int
+	}{
+		{"flex_unauthorized", "flex", "flex", []int{401}},
+		{"standard_refresh_succeeds", "standard", "", []int{401, 200}},
+		{"priority_refreshed_token_refused", "priority", "priority", []int{401, 401}},
+		{"flex_forbidden", "flex", "flex", []int{403}},
+	} {
+		t.Run("vertex/"+tc.name, func(t *testing.T) {
+			before := tokens.Load()
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := calls.Add(1)
+				if call > int32(len(tc.statuses)) {
+					t.Error("extra request after authorization failure")
+					w.WriteHeader(500)
+					return
+				}
+				if r.Header.Get(vertexSharedRequestType) != tc.header || r.Header.Get("Authorization") != fmt.Sprintf("Bearer fixture-%d", before+call) {
+					t.Errorf("call %d did not use the expected tier and token", call)
+				}
+				status := tc.statuses[call-1]
+				w.WriteHeader(status)
+				if status == 200 {
+					fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`)
+				} else {
+					fmt.Fprint(w, "transient capacity")
+				}
+			}))
+			defer server.Close()
+			c, err := New(Config{Provider: "vertex", Model: "test", URL: server.URL, Key: string(sa), Options: Options{ServiceTier: tc.tier}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := c.Chat(t.Context(), "fixture")
+			want := int32(len(tc.statuses))
+			success := tc.statuses[want-1] == 200
+			if calls.Load() != want || tokens.Load()-before != want || (err == nil) != success || success && result.Content != "ok" {
+				t.Fatalf("calls=%d tokens=%d result=%+v err=%v", calls.Load(), tokens.Load()-before, result, err)
+			}
+			if tc.statuses[want-1] == http.StatusUnauthorized {
+				v := c.(*vertexChat)
+				if !strings.Contains(err.Error(), "401") || v.token != "" || !v.until.IsZero() {
+					t.Fatalf("401 must be returned and the cached token cleared: err=%v cached=%t", err, v.token != "" || !v.until.IsZero())
+				}
+			}
+		})
+	}
+}
+
 func TestU5AdvancedRequests(t *testing.T) {
 	for _, tc := range []struct{ name, provider, model, path, nested, tokenKey, answer string }{
 		{"chat", "custom", "plain", "/v1", "", "max_tokens", `{"choices":[{"message":{"content":"ok"}}]}`},
@@ -58,7 +307,7 @@ func TestU5AdvancedRequests(t *testing.T) {
 			if got["model"] == "blocked" || header.Get("Authorization") == "blocked" {
 				t.Fatal("protected AC1 field overwritten")
 			}
-			if SupportsServiceTier(tc.provider) {
+			if ServiceTierSupport(tc.provider) == "openai" {
 				if got["service_tier"] != "default" {
 					t.Fatal("standard tier mapping")
 				}
@@ -255,7 +504,7 @@ func TestU5OptionChoicesAndNumbers(t *testing.T) {
 		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}],"content":[{"type":"text","text":"ok"}]}`))
 	}))
 	defer s.Close()
-	for _, id := range []string{"openai", "llmgateway", "vercel", "neuralwatt", "nanogpt", "custom"} {
+	for _, id := range []string{"openai", "neuralwatt", "custom", "openai-compat"} {
 		for _, tier := range []string{"standard", "flex", "priority"} {
 			c, err := New(Config{Provider: id, Model: "test", URL: s.URL, Key: "synthetic", Options: Options{ServiceTier: tier}})
 			if err != nil {

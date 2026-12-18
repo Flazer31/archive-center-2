@@ -37,11 +37,15 @@ func sqlSourceKey(session, turn, members, responses string) string {
 }
 
 func sqlLocalSourceKey(whole bool) string {
-	members := `(SELECT COALESCE(CONCAT('[',GROUP_CONCAT(CONCAT('{"Data":',` + sqlSourceQuote("m.data") + `,'}') ORDER BY m.ord SEPARATOR ','),']'),'null') FROM turn_members m WHERE m.session_key=t.session_key AND m.turn_id=t.turn_id AND m.state='active')`
+	// Front-cut members are active in Go. Off members are read only by the
+	// whole source.
+	memberStates := `m.state IN ('active','cut')`
 	off := " AND NOT r.off"
 	if whole {
+		memberStates = `m.state IN ('active','cut','` + memberOffState + `','` + memberCutOffState + `')`
 		off = ""
 	}
+	members := `(SELECT COALESCE(CONCAT('[',GROUP_CONCAT(CONCAT('{"Data":',` + sqlSourceQuote("m.data") + `,'}') ORDER BY m.ord SEPARATOR ','),']'),'null') FROM turn_members m WHERE m.session_key=t.session_key AND m.turn_id=t.turn_id AND ` + memberStates + `)`
 	// as memory.SourceOf: a blank text is an emptied reply's marker, unread
 	read := `(v.seq IS NOT NULL AND v.data<>'' AND (r.generation_id='' OR v.generation_id='' OR v.generation_id=r.generation_id))`
 	responses := `(SELECT COALESCE(CONCAT('[',GROUP_CONCAT(CONCAT('{"Seq":',IF(` + read + `,v.seq,0),',"Data":',` + sqlSourceQuote("IF("+read+",v.data,'')") + `,'}') ORDER BY r.ord SEPARATOR ','),']'),'null') FROM response_rows r LEFT JOIN revisions v ON v.session_key=r.session_key AND v.row_key=r.row_key AND v.seq=(SELECT MAX(x.seq) FROM revisions x WHERE x.session_key=r.session_key AND x.row_key=r.row_key) WHERE r.session_key=t.session_key AND r.turn_id=t.turn_id AND r.state='active'` + off + `)`
@@ -56,7 +60,7 @@ func sqlCopySourceKey() string {
 
 // Only metadata survives this projection. It mirrors memory.Own and turnJobs:
 // active non-greeting/on local turns, a still-recorded whole copy with no off
-// reply, then the exact parent's done job, or the child's own done job.
+// reply or user row, then the exact parent's done job, or the child's own done job.
 // SET STATEMENT is connection-local and automatically restored; without it
 // GROUP_CONCAT's default ceiling can truncate a single long source's hash.
 func chatReadCTE() string {
@@ -65,6 +69,7 @@ func chatReadCTE() string {
 	 CASE WHEN b.copies_chat=b.parent_chat AND b.copies_message=b.parent_message AND b.copies_chat<>''
 	 AND c.own_key=` + sqlLocalSourceKey(true) + `
 	 AND NOT EXISTS(SELECT 1 FROM response_rows r WHERE r.session_key=t.session_key AND r.turn_id=t.turn_id AND r.state='active' AND r.off)
+	 AND NOT EXISTS(SELECT 1 FROM turn_members m WHERE m.session_key=t.session_key AND m.turn_id=t.turn_id AND m.state IN ('` + memberOffState + `','` + memberCutOffState + `'))
 	 THEN ` + sqlCopySourceKey() + ` END AS parent_source,
 	 JSON_UNQUOTE(JSON_EXTRACT(c.source,'$.session')) AS parent_session,
 	 JSON_EXTRACT(c.source,'$.turn') AS parent_turn

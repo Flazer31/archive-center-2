@@ -201,6 +201,12 @@ func (d *DB) EditMemoryPatch(chat, id string, body *string, imp *float64, patch 
 }
 
 func (d *DB) editMemoryPatch(chat, id string, body *string, imp *float64, patch MemoryPatch) (bool, error) {
+	return d.editMemoryPatchOps(chat, id, body, imp, patch, nil)
+}
+
+// editMemoryPatchOps is editMemoryPatch with checked awareness ops (1.10),
+// applied in the same ownership-checked transaction on the memory's own job.
+func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, patch MemoryPatch, ops []AwarenessOp) (bool, error) {
 	// Legacy callers keep their empty-body and nil-importance contract.
 	if body != nil && strings.TrimSpace(*body) == "" {
 		return false, ErrEmptyBody
@@ -252,10 +258,26 @@ func (d *DB) editMemoryPatch(chat, id string, body *string, imp *float64, patch 
 		return false, err
 	}
 	changed := memory.DocText(memory.KnownMemory{Memory: before}, names) != memory.DocText(memory.KnownMemory{Memory: m}, names)
-	if err := markMemory(tx, chat, n, before, "edited", true); err != nil {
+	// an edit of awareness alone (1.10) leaves the content as the turn made
+	// it: the memory is not marked edited, so a remake refreshes it, and the
+	// ops are persisted on its mark to be replayed over the refresh
+	afterBytes, _ := json.Marshal(m)
+	awarenessOnly := len(ops) > 0 && string(afterBytes) == string(beforeBytes)
+	// the stored detail follows the memory's own rows (the effects' rows are
+	// stored rows only); DocText is read before, awareness is not indexed text
+	awarenessOnMemory(&m, id, ops)
+	if !awarenessOnly {
+		if err := markMemory(tx, chat, n, before, "edited", true); err != nil {
+			return false, err
+		}
+	}
+	if err := recordManualAwareness(tx, chat, n, id, before, ops); err != nil {
 		return false, err
 	}
 	if err := writeMemoryMirrors(tx, chat, job, n, m); err != nil {
+		return false, err
+	}
+	if err := applyAwarenessOps(tx, chat, job, ops); err != nil {
 		return false, err
 	}
 	if changed {

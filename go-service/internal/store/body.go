@@ -702,10 +702,16 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	var jobs []int64
 	var first int64
 	started := false
+	// the chat turn (1-based, among the turns read) each job is of, and the
+	// turn now: a person's first encounter is counted from her own first
+	// record, never from the chat's first turn (1.10)
+	jobTurn := map[int64]int{}
+	turnNow := 0
 	for _, t := range scope {
 		if t.Off {
 			continue
 		}
+		turnNow++
 		js, src, err := d.turnJobs(t)
 		if err != nil {
 			return nil, err
@@ -717,6 +723,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		for _, j := range js {
 			scopeDates[j] = memory.DateText(src.Dates)
 			jobs = append(jobs, j)
+			jobTurn[j] = turnNow
 		}
 	}
 	made, latest, err := d.latestReply(scope)
@@ -980,6 +987,14 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	obs := map[string]map[string]string{}
 	obsTurn := map[string]map[string]int{} // the turn of each (the screen's source, 1.8 ⑫)
 	loads := map[string][]body.Load{}
+	// the chat turn of each person's first row in the read scope (a profile,
+	// an observation or a fact; a fact recorded here has no turn), 1.10
+	firstTurn := map[string]int{}
+	for _, r := range rows {
+		if at := jobTurn[r.job]; r.job != 0 && at > 0 && (firstTurn[r.who] == 0 || at < firstTurn[r.who]) {
+			firstTurn[r.who] = at
+		}
+	}
 	for _, r := range rows {
 		if r.side {
 			if strings.TrimSpace(r.rec.Scope) != "" || (r.rec.Day.Known() && r.rec.Day.Same(now) && r.rec.Day.N > now.N) {
@@ -1068,6 +1083,39 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			}
 		}
 	}
+	// a person the critic kept apart from a born child though she is the
+	// child by name and time (1.10, S4-P10: "하늬" named before the birth of
+	// "백하늬") is that child: excluded as a born child is (read only when
+	// the story records a birth: bodyNewbornNamesakes reads nothing else)
+	{
+		var evs []bodyTurnEvent
+		for _, r := range rows {
+			if r.side || r.profile != nil || strings.TrimSpace(r.rec.Scope) != "" ||
+				(r.rec.Day.Same(now) && r.rec.Day.N > now.N) {
+				continue
+			}
+			evs = append(evs, bodyTurnEvent{who: r.who, kind: r.rec.Kind, outcome: r.rec.Outcome, child: r.rec.Child, turn: jobTurn[r.job], day: r.rec.Day})
+		}
+		stage, trackingOn := map[string]string{}, map[string]bool{}
+		var candidates []string
+		for _, c := range cands {
+			if born[c.who] {
+				continue
+			}
+			candidates = append(candidates, c.who)
+			stage[c.who] = profile[c.who].stage
+			trackingOn[c.who] = c.p.Traits.Tracking == "on"
+		}
+		if len(candidates) > 0 {
+			namesakes, err := d.bodyNewbornNamesakes(jobs, jobTurn, canon, evs, firstTurn, stage, trackingOn, candidates)
+			if err != nil {
+				return nil, err
+			}
+			for who := range namesakes {
+				born[who] = true
+			}
+		}
+	}
 	if includeExcluded {
 		// the screen: a child born with no row of her own is listed too
 		listed := map[string]bool{}
@@ -1152,6 +1200,10 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			}
 		}
 		st.Pending = pending
+		// a person just met, nothing of her body observed yet: delivery holds
+		// back her calculated tendency (1.10); the screen reads her whole
+		st.FirstEncounter = !includeExcluded && !added[who] && len(byWho[who]) == 0 && len(obs[who]) == 0 && len(loads[who]) == 0 &&
+			body.NewlyMet(firstTurn[who], turnNow)
 		out = append(out, st)
 	}
 	return out, nil
@@ -1226,6 +1278,245 @@ func childNow(tracking, stage string, born bool, recs []body.Record, now body.Da
 		}
 	}
 	return true
+}
+
+// bodyTurnEvent is a story body event of the read scope (no profile, no
+// constitution or body load, no recollection), as a birth's span is read
+// from: its person and child (canonical ids), kind and outcome, and its turn
+// (1-based among the turns read, off turns skipped; 0: a fact recorded here).
+type bodyTurnEvent struct {
+	who, kind, outcome, child string
+	turn                      int
+	day                       body.Day
+}
+
+// bodyBirthSpan is one birth of the story: the child, her mother, the turn
+// of the birth and the first pregnancy confirmation since the previous
+// pregnancy ended, falling back to the latest exposure in that interval.
+type bodyBirthSpan struct {
+	child, mother            string
+	birthTurn, pregnancyTurn int
+}
+
+// ownReproKinds are the events that show a person's own reproductive body:
+// a person with one is never read as a newborn (1.10).
+var ownReproKinds = map[string]bool{"period_start": true, "pregnancy_confirmed": true, "conception_exposure": true,
+	"pregnancy_ended": true, "recovery_started": true, "recovery_ended": true}
+
+// bodyBirthSpans finds named births with known turns. A later naming can
+// claim an unnamed birth once, preferring the named birth day when known.
+func bodyBirthSpans(evs []bodyTurnEvent) []bodyBirthSpan {
+	type key struct{ mother, child string }
+	named := map[key]bool{}
+	var births []bodyTurnEvent
+	for _, e := range evs {
+		if e.kind == "pregnancy_ended" && e.outcome == "birth" && e.who != "" && e.child != e.who {
+			births = append(births, e)
+			if e.child != "" {
+				named[key{e.who, e.child}] = true
+			}
+		}
+	}
+	sort.SliceStable(births, func(i, j int) bool { return births[i].turn < births[j].turn })
+	for _, e := range evs {
+		k := key{e.who, e.child}
+		if e.kind != "child_named" || e.child == "" || e.child == e.who || named[k] {
+			continue
+		}
+		target := -1
+		for i, b := range births {
+			if b.who != e.who || b.child != "" || (e.turn > 0 && (b.turn == 0 || b.turn > e.turn)) {
+				continue
+			}
+			if e.day.Known() && b.day == e.day {
+				target = i
+				break
+			}
+			if !b.day.Same(e.day) || b.day.N <= e.day.N {
+				target = i
+			}
+		}
+		if target >= 0 {
+			births[target].child = e.child
+			named[k] = true
+		}
+	}
+	var out []bodyBirthSpan
+	emitted := map[key]bool{}
+	for _, b := range births {
+		k := key{b.who, b.child}
+		birth := b.turn
+		if b.child == "" || birth <= 0 || emitted[k] {
+			continue
+		}
+		emitted[k] = true
+		prevEnd := 0
+		for _, e := range evs {
+			if e.who == k.mother && e.kind == "pregnancy_ended" && e.turn > 0 && e.turn < birth && e.turn > prevEnd {
+				prevEnd = e.turn
+			}
+		}
+		pregnancy, exposure := 0, 0
+		for _, e := range evs {
+			if e.who != k.mother || e.turn <= prevEnd || e.turn > birth {
+				continue
+			}
+			switch e.kind {
+			case "pregnancy_confirmed":
+				if pregnancy == 0 || e.turn < pregnancy {
+					pregnancy = e.turn
+				}
+			case "conception_exposure":
+				exposure = max(exposure, e.turn)
+			}
+		}
+		if pregnancy == 0 {
+			pregnancy = exposure
+		}
+		out = append(out, bodyBirthSpan{child: k.child, mother: k.mother, birthTurn: birth, pregnancyTurn: pregnancy})
+	}
+	return out
+}
+
+// bodyNamesakeFacts are what newbornNamesakes reads of each person
+// (canonical ids): her name, the first turn she appears on (0: unknown),
+// her latest profile stage, whether she has an event of her own
+// reproductive body, and whether the screen turned her tracking on.
+type bodyNamesakeFacts struct {
+	names      map[string]string
+	firstTurn  map[string]int
+	stage      map[string]string
+	repro      map[string]bool
+	trackingOn map[string]bool
+}
+
+// newbornNamesakes are the people read as a child born in the story though
+// the critic kept her apart from the birth's child (1.10, RP v3 S4-P10: the
+// unborn daughter named "하늬" during the pregnancy, then born as "백하늬"
+// under another id): her name g (2 runes or more) is the child's name after
+// a 1-2 rune surname, she first appears once the mother's pregnancy is
+// recorded (else at the birth) or later, her profile is not an adult's, she
+// has no reproductive event of her own and the screen has not turned her
+// tracking on. A person of the story before the pregnancy, with an unknown
+// first turn, or with another name is never one.
+func newbornNamesakes(spans []bodyBirthSpan, candidates []string, f bodyNamesakeFacts) map[string]bool {
+	out := map[string]bool{}
+	children := map[string]bool{}
+	for _, b := range spans {
+		children[b.child] = true
+	}
+	for _, who := range candidates {
+		if who == "" || children[who] || out[who] {
+			continue
+		}
+		g := strings.TrimSpace(f.names[who])
+		runes := utf8.RuneCountInString(g)
+		first := f.firstTurn[who]
+		if runes < 2 || first <= 0 || f.stage[who] == "adult" || f.repro[who] || f.trackingOn[who] {
+			continue
+		}
+		for _, b := range spans {
+			if who == b.mother {
+				continue
+			}
+			name := strings.TrimSpace(f.names[b.child])
+			if prefix := utf8.RuneCountInString(name) - runes; (prefix != 1 && prefix != 2) || !strings.HasSuffix(name, g) {
+				continue
+			}
+			earliest := b.pregnancyTurn
+			if earliest <= 0 {
+				earliest = b.birthTurn
+			}
+			if earliest > 0 && first >= earliest {
+				out[who] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+// bodyNewbornNamesakes reads what newbornNamesakes needs of the read scope
+// (jobs, each job's turn): the people's names and the turn each first
+// appears on (her name's turn, her first body row's in firstTurn, her first
+// event's), and returns them; candidates nil reads every person named in
+// the scope. Delivery, the screen and the body scan share it.
+func (d *DB) bodyNewbornNamesakes(jobs []int64, jobTurn map[int64]int, canon func(string) string, evs []bodyTurnEvent,
+	firstTurn map[string]int, stage map[string]string, trackingOn map[string]bool, candidates []string) (map[string]bool, error) {
+	spans := bodyBirthSpans(evs)
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	names := map[string]string{}
+	first := map[string]int{}
+	earlier := func(who string, turn int) {
+		if turn > 0 && (first[who] == 0 || turn < first[who]) {
+			first[who] = turn
+		}
+	}
+	for who, turn := range firstTurn {
+		earlier(who, turn)
+	}
+	for _, e := range evs {
+		earlier(e.who, e.turn)
+	}
+	named := map[string]bool{}
+	if len(jobs) > 0 {
+		in, args := inJobs(jobs)
+		err := d.each(`SELECT id, job_id, name FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+			var id, job int64
+			var name string
+			if err := rows.Scan(&id, &job, &name); err != nil {
+				return err
+			}
+			raw := "N" + strconv.FormatInt(id, 10)
+			who := canon(raw)
+			named[who] = true
+			if who == raw {
+				names[who] = name
+			}
+			earlier(who, jobTurn[job])
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if candidates == nil {
+		for who := range named {
+			candidates = append(candidates, who)
+		}
+		sort.Strings(candidates)
+	}
+	var missing []string
+	for _, b := range spans {
+		if _, ok := names[b.child]; !ok {
+			missing = append(missing, b.child)
+		}
+	}
+	for _, who := range candidates {
+		if _, ok := names[who]; !ok {
+			missing = append(missing, who)
+		}
+	}
+	if len(missing) > 0 {
+		got, err := d.NamesByID(missing)
+		if err != nil {
+			return nil, err
+		}
+		for id, name := range got {
+			if _, ok := names[id]; !ok {
+				names[id] = name
+			}
+		}
+	}
+	repro := map[string]bool{}
+	for _, e := range evs {
+		if ownReproKinds[e.kind] {
+			repro[e.who] = true
+		}
+	}
+	return newbornNamesakes(spans, candidates, bodyNamesakeFacts{names: names, firstTurn: first, stage: stage, repro: repro, trackingOn: trackingOn}), nil
 }
 
 // eventAwareness is who a body event shows knowing, not knowing or to be

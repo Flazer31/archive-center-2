@@ -188,7 +188,7 @@ func TestDeliverSecretCeiling(t *testing.T) {
 	}
 }
 
-// The memory ceilings default to 2,000 and 4,000 characters and keep what
+// The memory ceilings default to 3,000 and 4,000 characters and keep what
 // is set.
 func TestMemoryBudgetsSetting(t *testing.T) {
 	db := testDB(t)

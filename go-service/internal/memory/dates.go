@@ -191,6 +191,87 @@ func DayText(t time.Time) string {
 	return fmt.Sprintf("%d/%02d/%02d", t.Year(), int(t.Month()), t.Day())
 }
 
+const (
+	englishWeekday = `monday|tuesday|wednesday|thursday|friday|saturday|sunday`
+	koreanWeekday  = `[월화수목금토일]요일`
+	parenWeekday   = `\(\s*(?:[월화수목금토일]|mon|tue|wed|thu|fri|sat|sun|` + englishWeekday + `|` + koreanWeekday + `)\s*\)`
+	weekdayToken   = parenWeekday + `|\b(?:` + englishWeekday + `)\b|` + koreanWeekday
+)
+
+var (
+	explicitWeekday  = regexp.MustCompile(`(?i)` + weekdayToken)
+	weekdayStoryDate = regexp.MustCompile(`(?i)^(\d{1,4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)\s*((?:` +
+		weekdayToken + `)(?:\s*,?\s*(?:` + weekdayToken + `))*)\s*(\d{1,2}:\d{2}(?::\d{2})?)?$`)
+	storyWeekdays = [...][2]string{{"월", "Mon"}, {"화", "Tue"}, {"수", "Wed"}, {"목", "Thu"}, {"금", "Fri"}, {"토", "Sat"}, {"일", "Sun"}}
+)
+
+// ExplicitStoryWeekday reads weekday tokens in a date header. It returns
+// Monday=1 through Sunday=7, or zero for absent or contradictory tokens.
+func ExplicitStoryWeekday(text string) int {
+	day, _ := storyWeekday(text)
+	return day
+}
+
+func storyWeekday(text string) (int, string) {
+	var day int
+	var label string
+	for _, token := range explicitWeekday.FindAllString(text, -1) {
+		token = strings.ToLower(strings.TrimSpace(strings.Trim(token, "()")))
+		for i, names := range storyWeekdays {
+			korean := strings.HasPrefix(token, names[0])
+			if !korean && !strings.HasPrefix(token, strings.ToLower(names[1])) {
+				continue
+			}
+			if day != 0 && day != i+1 {
+				return 0, ""
+			}
+			if day == 0 {
+				day, label = i+1, names[1]
+				if korean {
+					label = names[0]
+				}
+			}
+			break
+		}
+	}
+	return day, label
+}
+
+// StoryDateWithWeekday preserves the chat's explicit weekday when its date
+// value supplies one unambiguous weekday. Story calendars can name any weekday.
+func StoryDateWithWeekday(v string) string {
+	if date, weekday := splitWeekdayStoryDate(dateWithoutLabels(v)); date != "" {
+		if weekday == "" {
+			return date
+		}
+		day, clock, hasClock := strings.Cut(date, " ")
+		day += " (" + weekday + ")"
+		if hasClock {
+			day += " " + clock
+		}
+		return day
+	}
+	return StoryDateOf(v)
+}
+
+func splitWeekdayStoryDate(v string) (string, string) {
+	m := weekdayStoryDate.FindStringSubmatch(v)
+	if m == nil {
+		return "", ""
+	}
+	base := strings.TrimSpace(m[1] + " " + m[3])
+	match := wholeNumericDate.FindStringSubmatch(base)
+	if match == nil {
+		match = wholeKoreanDate.FindStringSubmatch(base)
+	}
+	if match == nil {
+		return "", ""
+	}
+	date, _ := normal(match)
+	_, weekday := storyWeekday(m[2])
+	return date, weekday
+}
+
 // StoryDateOf reads the date the critic wrote for a turn ("story_date"):
 // one that names a day that exists, written as year/mm/dd; "" otherwise.
 func StoryDateOf(v string) string {
@@ -209,18 +290,12 @@ func StoryDateOf(v string) string {
 	return d
 }
 
-// CleanDate strips accidental field labels only from a whole calendar date.
+// CleanDate strips field labels from whole calendar dates and projects
+// weekday-annotated stored dates onto their calendar value.
 // Prose, relative times and conflicting date variables remain unchanged.
 func CleanDate(v string) string {
 	v = strings.TrimSpace(v)
-	rest := v
-	for {
-		m := dateFieldPrefix.FindStringIndex(rest)
-		if m == nil {
-			break
-		}
-		rest = strings.TrimSpace(rest[m[1]:])
-	}
+	rest := dateWithoutLabels(v)
 	m := wholeNumericDate.FindStringSubmatch(rest)
 	if m == nil {
 		m = wholeKoreanDate.FindStringSubmatch(rest)
@@ -230,7 +305,21 @@ func CleanDate(v string) string {
 			return rest
 		}
 	}
+	if date, _ := splitWeekdayStoryDate(rest); date != "" {
+		return date
+	}
 	return v
+}
+
+func dateWithoutLabels(v string) string {
+	v = strings.TrimSpace(v)
+	for {
+		m := dateFieldPrefix.FindStringIndex(v)
+		if m == nil {
+			return v
+		}
+		v = strings.TrimSpace(v[m[1]:])
+	}
 }
 
 var dateFieldPrefix = regexp.MustCompile(`(?i)^(?:body|date|story_date|time|when)\s*[:=]\s*`)

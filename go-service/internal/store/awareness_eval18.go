@@ -3,10 +3,12 @@ package store
 import (
 	"cmp"
 	"math/bits"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
@@ -72,6 +74,10 @@ type AwarenessBook struct {
 	retiredBases        map[string][]memory.KnownAwareness
 	whoKey              func(string) string
 	protectObjectForJob objectProtector
+	// objectOrigins is the same protector naming the boundary each row it
+	// moves onto a record comes from, read only by RecordProvenance (the
+	// exact fact or body boundary that matched, not one holding equal rows).
+	objectOrigins objectOriginProtector
 
 	// mu serializes graph evaluations, which share memo. memo holds results
 	// that read no record from an outer route (see awarenessEval).
@@ -162,7 +168,11 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 	if len(retired) != 0 {
 		b.indexRetiredBases(k, retired)
 	}
-	b.protectObjectForJob = secretObjectProtectionWithKey(k, b.aware, b.whoKey, publicIDs)
+	objectOrigins := secretObjectProtectionWithOrigins(k, b.aware, b.whoKey, publicIDs)
+	b.objectOrigins = objectOrigins
+	b.protectObjectForJob = func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+		return objectOrigins(m, sourceJob, own, secret, nil)
+	}
 	return b
 }
 
@@ -852,10 +862,12 @@ func (e *awarenessEval) obligationProtection(m *memory.KnownMemory) []memory.Kno
 func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.KnownAwareness {
 	b := e.b
 	var atSiblings, quoteSiblings []string
+	eventAt := false
 	if m.At != "" {
 		event, _, _ := strings.Cut(m.At, ".")
 		if parent := b.byID[event]; parent != nil && parent.Kind == "event" {
 			atSiblings = b.atChildren[event]
+			eventAt = true
 		}
 	}
 	key, hasQuote := obligationQuoteKey(m)
@@ -872,12 +884,50 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 			result = append(result, a)
 		}
 	}
+	holderKnows := func(rows []memory.KnownAwareness) bool {
+		return slices.ContainsFunc(rows, func(a memory.KnownAwareness) bool {
+			who := b.whoKey(a.Who)
+			return who != "" && IsFullKnowledge(a) && (slices.Contains(about, who) || slices.ContainsFunc(m.To, func(to string) bool {
+				return b.whoKey(to) == who
+			}))
+		})
+	}
+	var words []string // the obligation's content words, read once
+	wordsRead := false
 	for _, id := range slices.Concat(atSiblings, quoteSiblings) {
 		if id == m.ID || e.has(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
 		source := b.byID[id]
+		if source.Kind == "view" {
+			// A private view under the same event carries its direct boundary
+			// to the holder's obligation only when the obligation is about the
+			// view's content. The view is read directly and never entered: its
+			// own graph links stay on its own line.
+			if !eventAt || source.At != m.At {
+				continue
+			}
+			if !wordsRead {
+				words, wordsRead = b.obligationContentWords(m.Body, m.Q), true
+			}
+			if !b.obligationViewLinked(m, source, words) {
+				continue
+			}
+			for _, ref := range b.refs(id) {
+				rows := b.aware[ref]
+				if !holderKnows(rows) {
+					continue
+				}
+				turns := fullKnowledgeTurns(rows, b.whoKey)
+				for _, a := range rows {
+					if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
+						addBoundary(a)
+					}
+				}
+			}
+			continue
+		}
 		sourceKey, sourceHasQuote := obligationQuoteKey(source)
 		sameQuote := hasQuote && sourceHasQuote && sourceKey == key
 		if source.Kind != "fact" || (!sameQuote && source.At != m.At) {
@@ -889,12 +939,7 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 		hasHolder := false
 		for _, ref := range b.refs(id) {
 			rows := b.aware[ref]
-			knows := slices.ContainsFunc(rows, func(a memory.KnownAwareness) bool {
-				who := b.whoKey(a.Who)
-				return who != "" && IsFullKnowledge(a) && (slices.Contains(about, who) || slices.ContainsFunc(m.To, func(to string) bool {
-					return b.whoKey(to) == who
-				}))
-			})
+			knows := holderKnows(rows)
 			if !knows && !sameSubject {
 				continue
 			}
@@ -924,6 +969,156 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 	}
 	return result
 }
+
+// obligationViewLinked reports whether obligation m is about view's content:
+// it names the view as its basis, or it shares a content word with the
+// view's body or quote, or with the quote of a knows or boundary row on the
+// view. A view with no direct unresolved boundary has nothing to carry.
+func (b *AwarenessBook) obligationViewLinked(m, view *memory.KnownMemory, words []string) bool {
+	if !slices.ContainsFunc(b.refs(view.ID), func(ref string) bool {
+		return slices.ContainsFunc(b.aware[ref], isAwarenessBoundary)
+	}) {
+		return false
+	}
+	if m.Basis != nil {
+		if ref, _, _ := strings.Cut(strings.TrimSpace(m.Basis.Ref), "."); ref == view.ID {
+			return true
+		}
+	}
+	if len(words) == 0 {
+		return false
+	}
+	texts := []string{view.Body, view.Q}
+	for _, ref := range b.refs(view.ID) {
+		for _, a := range b.aware[ref] {
+			if a.Kind == "knows" || isAwarenessBoundary(a) {
+				texts = append(texts, a.Q)
+			}
+		}
+	}
+	for _, w := range b.obligationContentWords(texts...) {
+		if slices.Contains(words, w) {
+			return true
+		}
+	}
+	return false
+}
+
+var obligationWordPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
+
+// obligationContentWords keeps both the original and particle-stripped forms
+// of content words so a noun ending in a particle-like syllable can still match.
+func (b *AwarenessBook) obligationContentWords(texts ...string) []string {
+	var out []string
+	excluded := func(w string) bool { return genericObligationWord(w) || b.nameWord(w) }
+	for _, raw := range obligationWordPattern.FindAllString(strings.ToLower(strings.Join(texts, " ")), -1) {
+		if utf8.RuneCountInString(raw) < 2 || excluded(raw) {
+			continue
+		}
+		stripped := memory.Words(raw)
+		// A name or generic word must not become a match by keeping its particle.
+		if slices.ContainsFunc(stripped, func(w string) bool { return w != raw && excluded(w) }) {
+			continue
+		}
+		if !slices.Contains(out, raw) {
+			out = append(out, raw)
+		}
+		for _, w := range stripped {
+			if !slices.Contains(out, w) {
+				out = append(out, w)
+			}
+		}
+	}
+	return out
+}
+
+// nameWord reports a word that is a name: the name itself, or the name with
+// only particles, a vocative or an honorific after it ("준혁이한테", "은비씨").
+// A longer word that merely contains a name ("진주목걸이" with 진주) is a
+// content word of its own.
+func (b *AwarenessBook) nameWord(w string) bool {
+	matches := func(stem string) bool {
+		rest, ok := strings.CutPrefix(w, stem)
+		return ok && nameSuffix(rest, 3)
+	}
+	for _, name := range b.names {
+		name = strings.ToLower(name)
+		if utf8.RuneCountInString(name) < 2 {
+			continue
+		}
+		if matches(name) {
+			return true
+		}
+		if parts := strings.Fields(name); len(parts) > 1 {
+			for _, part := range parts {
+				if utf8.RuneCountInString(part) >= 2 && matches(part) {
+					return true
+				}
+			}
+			continue
+		}
+		runes := []rune(name)
+		if (len(runes) == 3 || len(runes) == 4) &&
+			!slices.ContainsFunc(runes, func(r rune) bool { return !unicode.Is(unicode.Hangul, r) }) &&
+			matches(string(runes[len(runes)-2:])) {
+			return true
+		}
+	}
+	return false
+}
+
+// nameSuffixes are what may follow a name in the same word: particles,
+// vocatives and honorifics.
+var nameSuffixes = []string{"에게서", "한테서", "에게", "한테", "이랑", "이", "가", "은", "는", "을", "를", "의", "에",
+	"께", "와", "과", "랑", "도", "만", "씨", "님", "아", "야", "여",
+	"오빠", "형", "누나", "언니", "선배", "이라고", "라고", "에겐", "한텐", "께서", "하고", "으로", "로", "보다", "처럼", "까지", "부터"}
+
+// nameSuffix reports whether s is empty or a run of at most n name suffixes.
+func nameSuffix(s string, n int) bool {
+	if s == "" {
+		return true
+	}
+	if n == 0 {
+		return false
+	}
+	for _, p := range nameSuffixes {
+		if rest, ok := strings.CutPrefix(s, p); ok && nameSuffix(rest, n-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// genericObligationWord reports a word that states a promise or its tense
+// rather than what the promise is about, an intensifier any promise may use,
+// or a time, deictic or function word any sentence may use. Words of secrecy
+// ("비밀", "secret") are content: they tie a promise to what it keeps.
+func genericObligationWord(w string) bool {
+	switch w {
+	case "약속", "약속함", "약속하", "약속한", "약속할", "약속해", "약속했", "약속했다", "약속한다", "약속했음",
+		"약속을", "약속이", "약속은", "약속도", "약속만", "약속의", "약속에", "약속드리", "약속드림", "약속드렸",
+		"약속하기로", "약속하겠", "약속하다", "약속합니다", "약속했습니다", "약속해요", "약속했어요",
+		"하기로", "않기로", "했다", "한다", "하다", "했음", "함", "절대", "반드시", "꼭",
+		"오늘", "내일", "어제", "모레", "내년", "올해", "작년", "이번", "다음", "지난", "지금", "나중", "당장", "당분간",
+		"아침", "오전", "오후", "저녁", "새벽", "시간", "하루", "매일", "계속", "다시", "함께", "같이",
+		"그냥", "정말", "진짜", "사실", "사람", "여기", "거기", "저기", "까지", "부터", "에서", "으로", "하고", "위해", "대한", "관한":
+		return true
+	}
+	return englishObligationStopword[strings.ToLower(w)]
+}
+
+var englishObligationStopword = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`to of in on at by as is be it an or if so do up we he me my us
+		the and for with from that this these those will would could should can may might must
+		have has had was were are been being not but you your her his she him they them their our its
+		about into onto over under after before until while when where what who why how
+		today tomorrow yesterday tonight next last now then soon later here there
+		very just only also even still never always promise promised promises agree agreed swore swear`) {
+		m[w] = true
+	}
+	return m
+}()
 
 type retiredSourceLink struct {
 	ref, field string
@@ -1442,6 +1637,12 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 
 type objectProtector func(*memory.KnownMemory, int64, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool)
 
+// objectOriginProtector is the object protector that also names, when
+// origins is not nil, the boundary each row it adds comes from (appended to
+// *origins in the order the rows are added): the fact's id, or the body
+// boundary's pregnancy target. With origins nil it is the protector.
+type objectOriginProtector func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool, origins *[]string) ([]memory.KnownAwareness, bool)
+
 func (b *AwarenessBook) protectObject(m *memory.KnownMemory, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
 	return b.protectObjectForJob(m, m.Job, rows, secret)
 }
@@ -1459,6 +1660,16 @@ func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAware
 }
 
 func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectProtector {
+	protect := secretObjectProtectionWithOrigins(k, aware, whoKey, publicIDs)
+	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+		return protect(m, sourceJob, own, secret, nil)
+	}
+}
+
+// secretObjectProtectionWithOrigins is the object protector with the origin
+// of each row it adds (objectOriginProtector); the rows and the secret flag
+// are the same whether origins is asked for or not.
+func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectOriginProtector {
 	entities := map[string]memory.KnownName{}
 	knownNames := map[string]string{}
 	idsByName := map[string]string{}
@@ -1488,6 +1699,7 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 	}
 	type boundary struct {
 		id         string
+		origin     string // its own record (id) or body target, for provenance only
 		subjectIDs []string
 		objectIDs  []string
 		body       string
@@ -1524,7 +1736,7 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 				}
 			}
 			jobs[sec.Job] = append(jobs[sec.Job], boundary{
-				id: sec.ID, subjectIDs: subjectIDs, objectIDs: objectIDs, body: sec.Body,
+				id: sec.ID, origin: sec.ID, subjectIDs: subjectIDs, objectIDs: objectIDs, body: sec.Body,
 				pregnancy: pregnancyTopic(sec.Body), rows: rows,
 			})
 		}
@@ -1541,11 +1753,11 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 				}
 			}
 			if len(rows) > 0 {
-				jobs[body.Job] = append(jobs[body.Job], boundary{subjectIDs: []string{subject}, pregnancy: true, rows: rows})
+				jobs[body.Job] = append(jobs[body.Job], boundary{origin: target, subjectIDs: []string{subject}, pregnancy: true, rows: rows})
 			}
 		}
 	}
-	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
+	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool, origins *[]string) ([]memory.KnownAwareness, bool) {
 		boundaries := jobs[sourceJob]
 		if len(boundaries) == 0 {
 			return own, secret
@@ -1603,6 +1815,9 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 				}
 				a.Target = m.ID
 				own = append(own, a)
+				if origins != nil {
+					*origins = append(*origins, b.origin)
+				}
 				secret = true
 			}
 		}
@@ -1659,4 +1874,160 @@ func inheritWasProtection(id string, own []memory.KnownAwareness, isSecret bool,
 	}
 	was := NewAwarenessBook(k).newEval(awarenessPath{id: true}).protectWas(id, own)
 	return append(own, was...), isSecret || len(was) > 0
+}
+
+// AwarenessProvenance is one boundary a record carries from another record
+// (1.10, the memory screen's inherited awareness): the stored boundary row
+// (its Target is the record it comes from, its Turn that record's turn)
+// and why the record carries it.
+type AwarenessProvenance struct {
+	memory.KnownAwareness
+	// Reason: object | obligation | was | at | secret_below | closed | basis
+	// | context, or retired when the record it comes from is retired
+	Reason string
+}
+
+// RecordProvenance lists the unresolved boundaries record id carries from
+// other records, as a line of its own (the default placement) reads them
+// in resolveRecordAwareness; the record's own and its effects' rows are not
+// listed. Read only: it evaluates with the same memo keys and never changes
+// an entry or a slice the memo holds (every result is copied before use).
+// A knows row resolves only a boundary on its own target, as in delivery,
+// so a record's own knows never clears what it inherits.
+func (b *AwarenessBook) RecordProvenance(id string) []AwarenessProvenance {
+	base, _, _ := strings.Cut(id, ".")
+	m := b.byID[base]
+	if m == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	own := map[string]bool{}
+	for _, ref := range b.refs(base) {
+		own[ref] = true
+	}
+	type part struct {
+		reason string
+		rows   []memory.KnownAwareness
+	}
+	var parts []part
+	add := func(reason string, rows []memory.KnownAwareness) {
+		if len(rows) > 0 {
+			parts = append(parts, part{reason, slices.Clone(rows)})
+		}
+	}
+	direct, _ := b.protect(b.refs(base), nil, false)
+	direct = slices.Clone(direct)
+	// The object protector moves the rows it carries onto m (delivery
+	// resolves them against m's own knows); here each keeps its origin, the
+	// exact boundary that matched (two facts of one job holding equal rows
+	// are told apart by which one protects the object m names).
+	var objectFrom []string
+	object, _ := b.objectOrigins(m, m.Job, nil, false, &objectFrom)
+	add("object", provenanceTargets(slices.Clone(object), 0, objectFrom))
+	e := b.newEval(awarenessPath{base: true})
+	obligation := slices.Clone(e.obligationProtection(m))
+	add("obligation", obligation)
+	// protectWas moves every replaced record's boundary onto base and drops
+	// the ones base's own rows (its knows, the object and obligation rows,
+	// as resolveRecordAwareness passes them) resolve on base; the listing
+	// applies the same filter but keeps the record each row comes from.
+	ownRows := slices.Concat(direct, object, obligation)
+	ownTurns := fullKnowledgeTurns(ownRows, b.whoKey)
+	var was []memory.KnownAwareness
+	for _, ref := range memoryWasIDs(m) {
+		for _, a := range e.wasSourceOrigins(ref, m.Turn, m) {
+			if isAwarenessBoundary(a) && !resolvesBoundary(ownTurns, base, b.whoKey(a.Who), a) {
+				was = append(was, a)
+			}
+		}
+	}
+	add("was", was)
+	at, _ := e.protectAt(base, nil, false)
+	add("at", at)
+	if m.Kind == "event" {
+		below, _ := e.protectBelow(base, nil, false)
+		add("secret_below", below)
+	}
+	if closing, ok := b.closed[base]; ok {
+		closed, _ := b.protect(b.carried[closing.Ref], nil, false)
+		add("closed", closed)
+	}
+	add("basis", e.basisProtection(m, true).rows)
+	add("context", e.contextInheritance(m, nil, m.Kind == "event"))
+	all := slices.Clone(direct)
+	for _, p := range parts {
+		all = append(all, p.rows...)
+	}
+	turns := fullKnowledgeTurns(all, b.whoKey)
+	var out []AwarenessProvenance
+	seen := map[memory.KnownAwareness]bool{}
+	for _, p := range parts {
+		for _, a := range p.rows {
+			if !isAwarenessBoundary(a) || own[a.Target] || seen[a] || resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
+				continue
+			}
+			seen[a] = true
+			reason := p.reason
+			if origin, _, _ := strings.Cut(a.Target, "."); b.byID[origin] == nil && len(b.retiredBases[origin]) > 0 {
+				reason = "retired"
+			}
+			out = append(out, AwarenessProvenance{KnownAwareness: a, Reason: reason})
+		}
+	}
+	return out
+}
+
+// provenanceTargets gives the rows the object protector added, from index
+// from on, the origin it named for each (origins in the same order); a row
+// without one keeps its target. rows is a copy the caller owns.
+func provenanceTargets(rows []memory.KnownAwareness, from int, origins []string) []memory.KnownAwareness {
+	for i, origin := range origins {
+		if at := from + i; at < len(rows) && origin != "" {
+			rows[at].Target = origin
+		}
+	}
+	return rows
+}
+
+// wasSourceOrigins is wasSource for RecordProvenance: the same walk (read
+// from the same memo, never changed), with each object row a replaced
+// record moves onto current given the boundary it comes from, as the
+// object protector matched it. The rows are new; delivery uses wasSource.
+func (e *awarenessEval) wasSourceOrigins(ref string, before int, current *memory.KnownMemory) []memory.KnownAwareness {
+	walk := e.wasWalk(ref, before)
+	if walk == nil {
+		return nil
+	}
+	b := e.b
+	var rows []memory.KnownAwareness
+	seen := make(map[*awarenessMemo]bool)
+	var visit func(*awarenessMemo)
+	visit = func(w *awarenessMemo) {
+		if seen[w] {
+			return
+		}
+		seen[w] = true
+		for _, p := range w.parts {
+			rows = append(rows, p.rows...)
+			if p.object != nil {
+				m := p.object
+				if current != nil && isStateSlot(current.Slot) && isStateSlot(m.Slot) &&
+					b.whoKey(current.About) != "" && b.whoKey(current.About) == b.whoKey(m.About) {
+					// as wasObject: the object boundary moved onto current
+					var from []string
+					at := len(rows)
+					rows, _ = b.objectOrigins(current, m.Job, rows, false, &from)
+					rows = provenanceTargets(rows, at, from)
+				} else {
+					rows, _ = b.protectObject(m, rows, false)
+				}
+			}
+			if p.sub != nil {
+				visit(p.sub)
+			}
+		}
+	}
+	visit(walk)
+	return uniqueAwareness(rows)
 }

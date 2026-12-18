@@ -34,8 +34,108 @@ func PlacementMode(mode string) string {
 // explicit-mode fallback order. Auto without an anchor retains AC2's previous
 // latest-user (or end when no user) placement.
 func ResolvePlacement(messages []PayloadMessage, mode, marker string) Placement {
+	p, _ := ResolveCachePlacement(messages, mode, marker)
+	return p
+}
+
+type CachePlacement struct {
+	LastCacheIndex     int
+	AnchorBeforeCache  bool
+	MergeAvoided       bool
+	MergeRisk          bool
+	TerminalMerge      bool
+	LeadingSystemMerge bool
+}
+
+// ResolveCachePlacement estimates placement against provider transformations
+// that coalesce mid-conversation system messages with users.
+func ResolveCachePlacement(messages []PayloadMessage, mode, marker string) (Placement, CachePlacement) {
+	lastCache := -1
+	for i, m := range messages {
+		if cacheFlag(m.CachePoint) || cacheFlag(m.CacheControl) || cacheFlag(m.IsCache) {
+			lastCache = i
+		}
+	}
+	p, anchor := resolvePlacement(messages, mode, marker, lastCache+1)
+	check := CachePlacement{LastCacheIndex: lastCache, AnchorBeforeCache: anchor >= 0 && anchor <= lastCache}
+	if lastCache < 0 {
+		return p, check
+	}
+	if p.Requested == "auto" && p.Index <= lastCache {
+		p.Index, p.Resolved = lastCache+1, "after_last_cache_point"
+	}
+	state := cachePredecessor(messages[:p.Index], lastCache)
+	if !state.risk() {
+		return p, check
+	}
+	check.MergeRisk = true
+	check.LeadingSystemMerge = !state.geminiUser && !state.claudeUser
+	if p.Requested == "auto" {
+		for i := p.Index; i < len(messages); i++ {
+			state.add(messages[i], i, lastCache)
+			if !state.risk() {
+				p.Index, p.Resolved = i+1, "after_last_cache_point"
+				check.MergeRisk, check.MergeAvoided = false, true
+				return p, check
+			}
+		}
+		check.TerminalMerge = !check.LeadingSystemMerge
+	}
+	return p, check
+}
+
+// SystemMergeTouchesCache estimates a subsequent system insertion, such as
+// a guide appended at the end independently of the memory placement.
+func SystemMergeTouchesCache(messages []PayloadMessage, index, lastCache int) bool {
+	return cachePredecessor(messages[:index], lastCache).risk()
+}
+
+type transformedPredecessor struct {
+	geminiUser, claudeUser             bool
+	claudeStarted, claudeLeadingSystem bool
+}
+
+func cachePredecessor(messages []PayloadMessage, lastCache int) transformedPredecessor {
+	var state transformedPredecessor
+	for i, m := range messages {
+		state.add(m, i, lastCache)
+	}
+	return state
+}
+
+func (p transformedPredecessor) risk() bool {
+	return p.geminiUser || p.claudeUser || !p.claudeStarted && p.claudeLeadingSystem
+}
+
+func (p *transformedPredecessor) add(m PayloadMessage, i, lastCache int) {
+	protected := i <= lastCache
+	role := strings.ToLower(m.Role)
+	// Gemini extracts the first system instruction and then joins each
+	// consecutive run of user and system parts.
+	if role == "assistant" {
+		p.geminiUser = false
+	} else if i != 0 || role != "system" {
+		p.geminiUser = p.geminiUser || protected
+	}
+	// Claude accumulates leading systems separately and ignores function
+	// messages. Later systems join its transformed user run.
+	switch role {
+	case "assistant":
+		p.claudeStarted, p.claudeUser = true, false
+	case "user":
+		p.claudeStarted, p.claudeUser = true, p.claudeUser || protected
+	case "system":
+		if p.claudeStarted {
+			p.claudeUser = p.claudeUser || protected
+		} else {
+			p.claudeLeadingSystem = p.claudeLeadingSystem || protected
+		}
+	}
+}
+
+func resolvePlacement(messages []PayloadMessage, mode, marker string, cache int) (Placement, int) {
 	mode = PlacementMode(mode)
-	latest, first, anchor, cache := -1, -1, -1, -1
+	latest, first, anchor := -1, -1, -1
 	marker = strings.TrimSpace(marker)
 	for i, m := range messages {
 		switch strings.ToLower(m.Role) {
@@ -49,11 +149,8 @@ func ResolvePlacement(messages []PayloadMessage, mode, marker string) Placement 
 		if marker != "" && m.Marker {
 			anchor = i + 1
 		}
-		if cacheFlag(m.CachePoint) || cacheFlag(m.CacheControl) || cacheFlag(m.IsCache) {
-			cache = i + 1
-		}
 	}
-	result := func(index int, resolved string) Placement { return Placement{index, mode, resolved} }
+	result := func(index int, resolved string) (Placement, int) { return Placement{index, mode, resolved}, anchor }
 	switch mode {
 	case "end":
 		return result(len(messages), mode)
@@ -64,7 +161,7 @@ func ResolvePlacement(messages []PayloadMessage, mode, marker string) Placement 
 			return result(anchor, mode)
 		}
 	case "after_last_cache_point":
-		if cache >= 0 {
+		if cache > 0 {
 			return result(cache, mode)
 		}
 	case "auto":

@@ -32,6 +32,19 @@ func factModeRank(mode string) string {
 	return "99" + mode
 }
 
+// memoryAwareness reads a memory's per-person awareness (1.10) in the
+// chat's read scope (memory.WithPast), writing nothing.
+func memoryAwareness(pipe *pipeline.Pipeline, db *store.DB, chat, id string) (store.AwarenessEdit, error) {
+	var scope []memory.ScopedTurn
+	if pipe == nil {
+		return db.MemoryAwarenessEdit("chat:"+chat, id, nil)
+	}
+	if err := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { scope = memory.WithPast(s) }); err != nil {
+		return store.AwarenessEdit{}, err
+	}
+	return db.MemoryAwarenessEdit("chat:"+chat, id, scope)
+}
+
 // memoriesHandler is the memory screen (step 9-4):
 //   - GET /memory/list?chat_id=&q=&turn=&kind=&offset=&limit= : the chat's
 //     memories, the latest turn first; q keeps those whose body, names or
@@ -44,7 +57,11 @@ func factModeRank(mode string) string {
 //     lists that one person only, "" being about nobody, with parts: their
 //     groups and counts)
 //   - POST /memory/edit {"chat_id","id","body","imp"} : body and importance
-//     of a memory of the chat's own turns (absent = kept)
+//     of a memory of the chat's own turns (absent = kept); 1.10
+//     "awareness_ops": [{"op":"add"|"remove","target"?,"kind","person_id"}]
+//     change the memory's own direct rows (an inherited boundary: 400
+//     inherited_awareness_read_only with origin_id; GET /memory/detail
+//     shows them as awareness_edit)
 //   - POST /memory/delete {"chat_id","id"} or {"chat_id","ids": [...]} : deletes the selection
 //
 // A branch's memories read from its parent are listed, marked inherited,
@@ -92,8 +109,24 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			case err != nil:
 				storeFailed(w, http.StatusInternalServerError, err)
 			default:
+				// 1.10: per-person direct and inherited awareness, read only
+				// (no pipeline: the detail as before)
+				var aw *store.AwarenessEdit
+				if pipe != nil {
+					a, err := memoryAwareness(pipe, db, q.Get("chat_id"), q.Get("id"))
+					if err != nil && !errors.Is(err, store.ErrMemoryNotFound) {
+						storeFailed(w, http.StatusInternalServerError, err)
+						return
+					}
+					if err == nil {
+						aw = &a
+					}
+				}
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(detail)
+				json.NewEncoder(w).Encode(struct {
+					store.MemoryDetail
+					AwarenessEdit *store.AwarenessEdit `json:"awareness_edit,omitempty"`
+				}{detail, aw})
 			}
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/list"):
 			q := r.URL.Query()
@@ -346,6 +379,8 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				Body   *string           `json:"body"`
 				Imp    *float64          `json:"imp"`
 				Patch  store.MemoryPatch `json:"patch"`
+				// 1.10: add or remove one person's direct awareness row
+				AwarenessOps []store.AwarenessOp `json:"awareness_ops"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChatID == "" {
 				settingsError(w, http.StatusBadRequest, "bad_request")
@@ -398,13 +433,30 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			}
 			docChanged := !edit
 			if err == nil {
-				if edit {
+				if edit && len(req.AwarenessOps) > 0 {
+					var scope []memory.ScopedTurn
+					if pipe != nil {
+						err = pipe.WithSession("chat:"+req.ChatID, func(s *lifecycle.Session) { scope = memory.WithPast(s) })
+					}
+					if err == nil {
+						docChanged, err = db.EditMemoryAwareness("chat:"+req.ChatID, req.ID, req.Body, req.Imp, req.Patch, req.AwarenessOps, scope)
+					}
+				} else if edit {
 					docChanged, err = db.EditMemoryPatch("chat:"+req.ChatID, req.ID, req.Body, req.Imp, req.Patch)
 				} else {
 					err = db.DeleteMemories("chat:"+req.ChatID, ids)
 				}
 			}
+			var inherited *store.InheritedAwarenessError
 			switch {
+			case errors.As(err, &inherited):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"status": "error", "code": store.ErrInheritedAwareness.Error(), "origin_id": inherited.OriginID})
+				return
+			case errors.Is(err, store.ErrBadAwarenessOp):
+				settingsError(w, http.StatusBadRequest, err.Error())
+				return
 			case errors.Is(err, store.ErrMemoryNotFound):
 				settingsError(w, http.StatusNotFound, err.Error())
 				return

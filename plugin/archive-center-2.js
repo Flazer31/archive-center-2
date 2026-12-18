@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.9.0
+//@display-name Archive Center 2 1.10.0
 //@api 3.0
-//@version 1.9.0
+//@version 1.10.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.9.0";
+  const PLUGIN_VERSION = "1.10.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -64,6 +64,13 @@
   // host sees a request that never arrived); the HUD shows a failed one
   let hudLink = () => {};
   let hudChat = null; // the chat the last request was for
+  // 1.10: the backend's cache guard (a placement estimate, not measured
+  // tokens) of the last main request, and the HUD's way to show it (set by
+  // hudStart; called with no argument it only draws again)
+  const chatCacheGuards = new Map();
+  const cacheGuardFor = (chat) => chatCacheGuards.get(chat)?.guard;
+  let cacheGuardSequence = 0;
+  let hudCache = () => {};
 
   // Device-local storage (not the save file), so unsent observations survive
   // a reload without causing save-file writes on the host.
@@ -110,6 +117,328 @@
   // Restore before any hook can record, so a new record never overwrites
   // the saved outbox.
   await restoreOutbox();
+
+  // ---- 1.10 opt-in real cache monitor (this browser only) ----
+  // Off by default: while off, api.getFetchLogs is never called (no
+  // permission popup). On: the host's fetch logs are read here and only the
+  // token counts of the provider's usage are taken from them. Nothing of a
+  // log (body, response, address) is sent to the backend or anywhere else.
+  const CACHE_MON_KEY = "ac2_cache_monitor_v1";
+  const cacheMon = { on: false, scanning: false, timer: null, seen: new Set(), baseline: false, latest: null, lastPct: null, sessionCached: 0, sessionPrompt: 0,
+    measured: 0, unmeasured: 0, recent: [], excluded429: 0, drop: null, denied: false, error: "", at: null, listeners: new Set() };
+  async function restoreCacheMonitor() {
+    try { cacheMon.on = (await api.safeLocalStorage.getItem(CACHE_MON_KEY)) === "1"; } catch (_) { cacheMon.on = false; }
+  }
+  function cacheMonChanged() {
+    for (const fn of [...cacheMon.listeners]) Promise.resolve().then(fn).catch(recordPluginError);
+    try { hudCache(); } catch (_) {}
+  }
+  // the switch (kept in this browser's local storage); turning it on reads
+  // the logs once as the baseline, counting nothing made before
+  async function setCacheMonitor(on) {
+    cacheMon.on = !!on;
+    if (cacheMon.timer) clearTimeout(cacheMon.timer);
+    cacheMon.timer = null;
+    let kept = true;
+    try { await api.safeLocalStorage.setItem(CACHE_MON_KEY, on ? "1" : "0"); } catch (_) { kept = false; }
+    if (on) { cacheMon.baseline = false; await scanFetchLogs(true); } else cacheMonChanged();
+    return kept;
+  }
+  // after an output (debounced): never in the request's way
+  function cacheMonitorSchedule() {
+    if (!cacheMon.on || unloaded || typeof api.getFetchLogs !== "function") return;
+    if (cacheMon.timer) clearTimeout(cacheMon.timer);
+    cacheMon.timer = setTimeout(() => { cacheMon.timer = null; scanFetchLogs(false).catch(recordPluginError); }, 400);
+  }
+  // this backend's own requests (its address, or a local AC2 path) are no
+  // provider calls
+  const AC2_PATHS = /^\/(memory|observe|hud|settings|host-relay|status|version|ready|chats|names|models|maintenance|injection|turns|worldline|hypa|body|update)(\/|$|\?)/;
+  function isAC2Url(raw, base) {
+    let u;
+    try { u = new URL(String(raw || "")); } catch (_) { return false; }
+    try { if (base && u.origin === new URL(base).origin) return true; } catch (_) {}
+    return /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(u.hostname) && AC2_PATHS.test(u.pathname);
+  }
+  function fetchLogIs429(log, text) {
+    if (Number(log && (log.status ?? log.statusCode)) === 429) return true;
+    return !!(log && log.success === false) && /\b429\b|RESOURCE_EXHAUSTED|rate[_ ]?limit|Too Many Requests/i.test(text.slice(0, 4000));
+  }
+  // the JSON values of a response: one JSON (or array), or SSE "data:" chunks
+  function usageObjects(text, raw) {
+    if (raw && typeof raw === "object") return [raw];
+    const s = String(text || "").trim();
+    if (!s) return [];
+    try { const v = JSON.parse(s); return v && typeof v === "object" ? [v] : []; } catch (_) {}
+    const out = [];
+    for (const line of s.split(/\r?\n/)) {
+      const m = /^data:\s*(.*)$/.exec(line.trim());
+      if (!m || !m[1] || m[1] === "[DONE]") continue;
+      try { const v = JSON.parse(m[1]); if (v && typeof v === "object") out.push(v); } catch (_) {}
+    }
+    return out;
+  }
+  // numbers only: { kind, cached (null = not told), prompt } or null; a later
+  // chunk's value wins (a stream's last usage is its total)
+  function measureUsage(objs) {
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+    let g = null, o = null;
+    const a = {};
+    const visit = (v, depth) => {
+      if (!v || typeof v !== "object" || depth > 5) return;
+      if (Array.isArray(v)) { for (const x of v) visit(x, depth + 1); return; }
+      const um = v.usageMetadata;
+      if (um && typeof um === "object" && num(um.promptTokenCount) !== undefined) {
+        const c = num(um.cachedContentTokenCount);
+        g = { prompt: um.promptTokenCount, cached: c !== undefined ? c : (um.cachedContentTokenCount === null ? null : (g ? g.cached : 0)) };
+      }
+      for (const u of [v.usage, v.message && v.message.usage]) {
+        if (!u || typeof u !== "object") continue;
+        if (num(u.prompt_tokens) !== undefined) {
+          const c = num(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) ?? num(u.prompt_cache_hit_tokens);
+          o = { prompt: u.prompt_tokens, cached: c !== undefined ? c : (o && o.cached !== null ? o.cached : null) };
+        } else if (u.input_tokens_details && num(u.input_tokens) !== undefined) {
+          const c = num(u.input_tokens_details.cached_tokens);
+          o = { prompt: u.input_tokens, cached: c !== undefined ? c : (o && o.cached !== null ? o.cached : null) };
+        } else {
+          for (const k of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]) if (num(u[k]) !== undefined) a[k] = u[k];
+        }
+      }
+      if (v.response && typeof v.response === "object") visit(v.response, depth + 1);
+    };
+    for (const x of objs) visit(x, 0);
+    if (g) return { kind: "gemini", ...g };
+    if (a.input_tokens !== undefined) {
+      if (a.cache_read_input_tokens === undefined && a.cache_creation_input_tokens === undefined) {
+        return { kind: "anthropic", cached: null, prompt: a.input_tokens };
+      }
+      const read = a.cache_read_input_tokens ?? 0;
+      return { kind: "anthropic", cached: read, prompt: a.input_tokens + read + (a.cache_creation_input_tokens ?? 0) };
+    }
+    if (o) return { kind: "openai", ...o };
+    return null;
+  }
+  const LLM_RESPONSE = /"(choices|candidates|usageMetadata|stop_reason|finish_reason|usage)"/;
+  async function scanFetchLogs(asBaseline) {
+    if (!cacheMon.on || cacheMon.scanning || unloaded || typeof api.getFetchLogs !== "function") return;
+    cacheMon.scanning = true;
+    try {
+      let logs;
+      try { logs = await api.getFetchLogs(); } catch (_) { cacheMon.error = "RisuAI 요청 기록을 읽지 못했어요."; return; }
+      if (!cacheMon.on || unloaded) return;
+      if (logs == null) { cacheMon.denied = true; return; } // permission refused
+      cacheMon.denied = false; cacheMon.error = ""; cacheMon.at = Date.now();
+      if (!Array.isArray(logs)) return;
+      let base = "";
+      try { base = (await conn()).url; } catch (_) {}
+      if (!cacheMon.on || unloaded) return;
+      // the host keeps its newest log first: read from the oldest
+      const results = [];
+      for (const log of logs.slice().reverse()) {
+        if (!log || typeof log !== "object") continue;
+        const text = typeof log.response === "string" ? log.response : "";
+        const key = JSON.stringify([log.timestamp ?? log.date, log.url, log.status ?? log.statusCode, fingerprint(text), typeof log.body === "string" ? fingerprint(log.body) : ""]);
+        if (cacheMon.seen.has(key)) continue;
+        cacheMon.seen.add(key);
+        if (isAC2Url(log.url, base) || isRelayFetchLog(log)) continue;
+        if (fetchLogIs429(log, text)) { results.push({ k429: true }); continue; }
+        const raw = log.response && typeof log.response === "object" ? log.response : null;
+        const u = measureUsage(usageObjects(text, raw));
+        if (!u && !(raw ? ["choices", "candidates", "content"].some((k) => k in raw) : LLM_RESPONSE.test(text.slice(0, 20000)))) continue; // not a model call
+        const logTime = typeof log.timestamp === "number" ? log.timestamp : Date.parse(log.timestamp ?? log.date);
+        results.push({ u, logTime: Number.isFinite(logTime) ? logTime : null });
+      }
+      if (cacheMon.seen.size > 600) cacheMon.seen = new Set([...cacheMon.seen].slice(-300));
+      const first = !cacheMon.baseline;
+      cacheMon.baseline = true;
+      // turned on: what was there before is the baseline. The first read
+      // after loading counts only the newest call
+      const use = asBaseline ? [] : first ? results.slice(-1) : results;
+      for (const r of use) {
+        if (r.k429) { cacheMon.excluded429++; continue; }
+        const previousTime = cacheMon.latest?.logTime;
+        const older = r.logTime != null && previousTime != null && r.logTime < previousTime;
+        if (!r.u || r.u.cached == null) {
+          cacheMon.unmeasured++;
+          if (older) continue;
+          cacheMon.latest = { measured: false, logTime: r.logTime ?? previousTime };
+          cacheMon.recent.push(null);
+          continue;
+        }
+        const pct = r.u.prompt > 0 ? (100 * r.u.cached) / r.u.prompt : 0;
+        cacheMon.sessionCached += r.u.cached; cacheMon.sessionPrompt += r.u.prompt; cacheMon.measured++;
+        if (older) continue;
+        const before = cacheMon.lastPct;
+        cacheMon.latest = { measured: true, cached: r.u.cached, prompt: r.u.prompt, pct, logTime: r.logTime ?? previousTime };
+        cacheMon.recent.push(pct);
+        if (before != null && before >= 70 && pct < 50) cacheMon.drop = { from: before, to: pct };
+        else if (pct >= 50) cacheMon.drop = null;
+        cacheMon.lastPct = pct;
+      }
+      cacheMon.recent = cacheMon.recent.slice(-10);
+    } finally {
+      cacheMon.scanning = false;
+      cacheMonChanged();
+    }
+  }
+
+  // ---- 1.10 RisuAI host model relay (Risuai.runLLMModel) ----
+  // Runs only while some role (critic, preprocess, decision, narrative) is
+  // set to "risuai_host" and the host has runLLMModel: one long poll at a
+  // time asks the backend for a job, the host model answers it, and the
+  // answer goes back. Never in a hook's way; no sendChat.
+  const HOST_PROVIDER = "risuai_host";
+  const relay = { wanted: false, running: false, abort: null, sleep: null, inflight: 0, roles: [], error: "", jobs: 0, checked: false, read: 0, recent: [] };
+  const relayKey = (s) => { const f = fingerprint(s); return f.len + ":" + f.h; };
+  function rememberRelayPrompt(prompt) {
+    const text = String(prompt ?? "");
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    relay.recent = relay.recent.filter((e) => now - e.at < 600000).slice(-31);
+    relay.recent.push({
+      at: now, fp: relayKey(text), trimFp: relayKey(trimmed),
+      head: trimmed.length >= 48 ? trimmed.slice(0, Math.min(128, trimmed.length)) : "",
+    });
+  }
+  function isRelayFetchLog(log) {
+    if (!relay.recent.length || !log || log.body == null) return false;
+    const now = Date.now();
+    relay.recent = relay.recent.filter((e) => now - e.at < 600000);
+    if (!relay.recent.length) return false;
+    const matchesText = (s) => {
+      const fp = relayKey(s), trimFp = relayKey(s.trim());
+      return relay.recent.some((e) => fp === e.fp || trimFp === e.trimFp || (e.head && s.includes(e.head)));
+    };
+    let parsed = null;
+    if (typeof log.body === "object") parsed = log.body;
+    else if (typeof log.body === "string") {
+      const raw = log.body.trim();
+      if (!raw) return false;
+      try { const v = JSON.parse(raw); if (v && typeof v === "object") parsed = v; } catch (_) {}
+      if (!parsed) return matchesText(raw);
+    } else return false;
+    const walk = (v, depth) => {
+      if (v == null || depth > 6) return false;
+      if (typeof v === "string") return matchesText(v);
+      if (Array.isArray(v)) return v.some((x) => walk(x, depth + 1));
+      if (typeof v === "object") {
+        for (const k of Object.keys(v)) if (walk(v[k], depth + 1)) return true;
+      }
+      return false;
+    };
+    return walk(parsed, 0);
+  }
+  const relayAvailable = () => typeof api.runLLMModel === "function";
+  function relayStop() {
+    relay.wanted = false;
+    try { if (relay.abort) relay.abort.abort(); } catch (_) {}
+    if (relay.sleep) { clearTimeout(relay.sleep.timer); relay.sleep.done(); relay.sleep = null; }
+  }
+  function relaySync(roles) {
+    relay.roles = roles || [];
+    relay.checked = true;
+    const want = relayAvailable() && relay.roles.length > 0 && !unloaded;
+    if (!want) { relayStop(); return; }
+    relay.wanted = true;
+    if (!relay.running) relayLoop().catch(recordPluginError);
+  }
+  // which roles use the host now, from the backend's saved settings
+  async function relayRefresh() {
+    const read = ++relay.read;
+    if (!relayAvailable() || unloaded) { relaySync([]); return; }
+    const [m, p, d, n] = await Promise.all(["/settings/models", "/settings/preprocess", "/settings/decision", "/settings/narrative"].map((path) => bridge(path, { method: "GET" })));
+    if (read !== relay.read || unloaded) return;
+    // an unread role keeps what was known of it
+    const was = new Set(relay.roles);
+    const roles = [];
+    const use = (name, r, yes) => { if (r.ok && r.json ? yes(r.json) : was.has(name)) roles.push(name); };
+    use("critic", m, (j) => !!j.critic && j.critic.provider === HOST_PROVIDER);
+    use("preprocess", p, (j) => !!j.ai_own && !!j.ai && j.ai.provider === HOST_PROVIDER);
+    use("decision", d, (j) => j.provider === HOST_PROVIDER);
+    use("narrative", n, (j) => !!j.ai_own && !!j.ai && j.ai.provider === HOST_PROVIDER);
+    relaySync(roles);
+  }
+  function relayWait(ms) {
+    return new Promise((done) => {
+      const s = { done, timer: setTimeout(() => { if (relay.sleep === s) relay.sleep = null; done(); }, ms) };
+      relay.sleep = s;
+    });
+  }
+  // the host's answer as text: success, a stream read to its end, or lines
+  async function relayText(res) {
+    if (typeof res === "string") return { ok: true, content: res };
+    if (!res || typeof res !== "object") return { ok: false, error: "empty_result" };
+    if (res.type === "success") return { ok: true, content: String(res.result ?? "") };
+    if (res.type === "streaming" && res.result && typeof res.result.getReader === "function") {
+      const reader = res.result.getReader();
+      let text = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (typeof value === "string") text += value; // a piece
+        else if (value && typeof value === "object") { const k = Object.keys(value)[0]; if (k !== undefined && typeof value[k] === "string") text = value[k]; } // the text so far
+      }
+      return { ok: true, content: text };
+    }
+    if (res.type === "multiline" && Array.isArray(res.result)) return { ok: true, content: res.result.map((x) => (Array.isArray(x) ? String(x[1] ?? "") : String(x ?? ""))).join("\n") };
+    return { ok: false, error: typeof res.result === "string" ? res.result : String(res.type || "fail") };
+  }
+  async function relayRun(job) {
+    relay.inflight++;
+    let out;
+    try {
+      if (relay.inflight > 4) out = { ok: false, content: "", error: "relay_busy" };
+      else {
+        const prompt = String(job.prompt ?? "");
+        rememberRelayPrompt(prompt);
+        const res = await api.runLLMModel({ mode: job.mode || "otherAx", messages: [{ role: "user", content: prompt }], allowPlugins: job.allow_plugins === true });
+        const t = await relayText(res);
+        out = { ok: !!t.ok, content: t.ok ? String(t.content ?? "") : "", error: t.ok ? "" : String(t.error || "fail").slice(0, 500) };
+      }
+    } catch (e) {
+      recordPluginError(e);
+      out = { ok: false, content: "", error: String((e && e.message) || e).slice(0, 500) };
+    } finally {
+      relay.inflight--;
+    }
+    relay.jobs++;
+    const r = await bridge("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ...out }), timeoutMs: 15000 });
+    if (!r.ok) relay.error = "complete: " + (r.code || r.kind || r.status || "failed");
+  }
+  async function relayLoop() {
+    if (relay.running) return;
+    relay.running = true;
+    let fails = 0;
+    try {
+      while (relay.wanted && !unloaded) {
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        relay.abort = ac;
+        // the backend holds a poll up to 20 s, then answers 204
+        const r = await bridge("/host-relay/poll", { method: "POST", body: JSON.stringify({ boot_id: BOOT_ID }), timeoutMs: 30000, abort: ac ? ac.signal : undefined });
+        relay.abort = null;
+        const job = r.ok && r.status === 200 && r.json && r.json.id ? r.json : null;
+        if (!relay.wanted || unloaded) {
+          // claimed as the loop stopped: answered at once, not left to time out
+          if (job) bridge("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ok: false, content: "", error: "relay_stopped" }), timeoutMs: 5000 });
+          break;
+        }
+        // a job, or 204 after the idle wait; any other answer waits before asking again
+        if (r.ok && (job || r.status === 204)) {
+          fails = 0; relay.error = "";
+          if (job) relayRun(job).catch(recordPluginError); // the next poll goes at once
+          continue;
+        }
+        fails++;
+        relay.error = r.code || r.kind || String(r.status || "unexpected_answer");
+        await relayWait(r.code === "host_relay_token_required" ? 30000 : Math.min(60000, 2000 * Math.pow(2, Math.min(fails, 5))));
+      }
+    } finally {
+      relay.running = false;
+      relay.abort = null;
+    }
+  }
+
+  await restoreCacheMonitor();
 
   async function arg(key, fallback) {
     try {
@@ -377,8 +706,13 @@
   async function bridge(path, init, over) {
     const c = over || (await conn());
     const base = c.url;
-    const { timeoutMs = FETCH_TIMEOUT_MS, ...request } = init || {};
+    // abort: a signal that ends the request early (the host relay's poll on unload)
+    const { timeoutMs = FETCH_TIMEOUT_MS, abort, ...request } = init || {};
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    if (abort && ctrl) {
+      if (abort.aborted) ctrl.abort();
+      else abort.addEventListener("abort", () => ctrl.abort(), { once: true });
+    }
     let timer;
     const timeout = timeoutMs ? new Promise((_, reject) => {
       timer = setTimeout(() => { if (ctrl) ctrl.abort(); reject(new Error("timeout")); }, timeoutMs);
@@ -719,6 +1053,7 @@
   async function deliver(messages, chatId, shape, capture, ev, type, handedBack) {
     if (!Array.isArray(messages) || chatId === null || chatId === undefined) return messages;
     const anchor = placementAnchor;
+    const sequence = ++cacheGuardSequence;
     let at = messages.length;
     let input = "";
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -743,6 +1078,17 @@
         placement_messages: messages.map((m) => ({ role: m && m.role, marker: !!anchor && !!m && typeof m.content === "string" && m.content.includes(anchor), cachePoint: m && m.cachePoint, cache_control: m && m.cache_control, isCache: m && m.isCache })) }),
     });
     hudLink(chatId, res, type != null && type !== "" && type !== "model");
+    // the main request's cache guard (an estimate of where memory went
+    // against the cache points; auxiliary requests have none of their own)
+    if (res.ok && res.json && res.json.cache_guard && typeof res.json.cache_guard === "object" && (type == null || type === "" || type === "model")) {
+      const chat = String(chatId);
+      if ((chatCacheGuards.get(chat)?.sequence ?? 0) < sequence) {
+        chatCacheGuards.delete(chat);
+        chatCacheGuards.set(chat, { guard: res.json.cache_guard, sequence });
+        if (chatCacheGuards.size > 50) chatCacheGuards.delete(chatCacheGuards.keys().next().value);
+        cacheMonChanged();
+      }
+    }
     if (res.ok && res.json && typeof res.json.anchor === "string") placementAnchor = res.json.anchor;
     if (res.ok && res.json && res.json.resend_text) lastSent.clear();
     const block = res.ok && res.json && typeof res.json.block === "string" ? res.json.block : "";
@@ -923,6 +1269,8 @@
     } catch (e) { recordPluginError(e);
       console.warn("[AC2] output observe failed", e);
     }
+    // the opt-in cache monitor reads the host's logs shortly after (never while off)
+    try { cacheMonitorSchedule(); } catch (_) {}
   };
 
   async function register(name, fn, undo) {
@@ -945,9 +1293,13 @@
   await register("output", () => api.addRisuChatListener("output", onOutput), () => api.removeRisuChatListener("output", onOutput));
 
   api.onUnload(async () => {
-    for (const undo of cleanups) { try { await undo(); } catch (_) {} }
     // unsent observations stay in the outbox for the next load
     unloaded = true;
+    relayStop(); // the host relay's poll ends with the plugin
+    relay.recent.length = 0;
+    if (cacheMon.timer) clearTimeout(cacheMon.timer);
+    cacheMon.timer = null;
+    for (const undo of cleanups) { try { await undo(); } catch (_) {} }
     pdfRequests.clear();
     lastAppliedPDF = null;
     if (retryTimer) clearTimeout(retryTimer);
@@ -961,6 +1313,7 @@
   // The screen is drawn in this plugin's own frame (RisuAI shows it full
   // screen); values, checks and stable error codes come from the backend.
   const ERR_TEXT = {
+    turn_off: "RisuAI에서 사용 안 함(비활성화/OOC) 상태인 턴은 기억을 만들 수 없어요. 채팅창에서 비활성화를 끄거나 자동 비활성화 플러그인을 확인해 주세요.",
     token_required: "접속 토큰을 넣어 주세요.",
     token_invalid: "토큰이 맞지 않아요. 백엔드 창에 표시된 토큰을 다시 복사해 붙여 넣어 주세요.",
     invalid_budget: "0 이상의 숫자를 넣어 주세요.",
@@ -991,6 +1344,20 @@
     pick_name: "남길 이름을 골라 주세요.",
     store_write_failed: "채팅 원문을 DB에 저장하지 못했어요.",
     apply_failed: "채팅 원문을 반영하지 못했어요.",
+    // 1.10
+    invalid_cache_ttl: "캐시 TTL 값은 0 이상이고, 켤 때는 가드 시간이 창 시간보다 짧아야 해요.",
+    bad_awareness_op: "인지 설정 변경을 읽지 못했어요. 인물과 종류를 다시 골라 주세요.",
+    inherited_awareness_read_only: "다른 기억에서 물려받은 보호 경계예요. 원본 기억에서 고쳐 주세요.",
+    trailing_changed: "마지막 미확정 턴이 그 사이 바뀌었어요. 다시 확인해 주세요.",
+    trailing_confirm_failed: "마지막 미확정 턴을 확정·요약하지 못해 작업을 멈췄어요. 모델 설정을 확인하거나 체크를 끄고 다시 해 주세요.",
+    trailing_unmatched: "대상 채팅에 마지막 턴과 짝이 맞는 턴이 없어 작업을 멈췄어요. 대상 채팅을 확인해 주세요.",
+    invalid_preset: "프리셋 이름을 넣어 주세요 (256자 이하).",
+    preset_not_found: "이 프리셋을 찾지 못했어요. 이미 지워졌을 수 있어요.",
+    invalid_target: "적용할 역할을 알 수 없어요.",
+    unsupported_target_provider: "이 제공자는 판정 모델로 쓸 수 없어요.",
+    invalid_url: "주소를 확인해 주세요 (http 또는 https).",
+    invalid_host_mode: "RisuAI 모델 릴레이의 모드를 골라 주세요.",
+    host_relay_token_required: "RisuAI 모델 릴레이는 접속 토큰이 있어야 해요. 연결 탭에서 토큰을 확인해 주세요.",
   };
   // a raw chat larger than the database accepts in one write (Issue 7)
   const PACKET_HINT = "큰 채팅 원문이 MariaDB 패킷 한도(max_allowed_packet)를 넘었을 수 있어요. AC2를 최신 버전으로 다시 시작하거나 외부 MariaDB의 max_allowed_packet을 256M 이상으로 설정해 주세요.";
@@ -1380,17 +1747,64 @@
       el("div", { class: "ac2-help" }, "프롬프트 안에 이 글자가 든 마지막 메시지 뒤에 넣어요."));
     const showAnchor = () => { anchorField.hidden = placement.value !== "auto" && placement.value !== "after_anchor_marker"; };
     placement.addEventListener("change", showAnchor);
+    // 1.10 TTL survival guard: the backend's seconds (0 = off)
+    const ttlGuard = el("input", { id: "ac2-ttl-guard", type: "number", min: "0", step: "10", "aria-label": "캐시 TTL 가드 (초)", placeholder: "0 = 끔" });
+    const ttlWindow = el("input", { id: "ac2-ttl-window", type: "number", min: "0", step: "10", "aria-label": "캐시 TTL 창 (초)", placeholder: "300" });
+    let savedTTL = [0, 300];
+    const ttlFill = (j) => {
+      savedTTL = [j.cache_ttl_guard_seconds ?? 0, j.cache_ttl_window_seconds || 300];
+      ttlGuard.value = String(savedTTL[0]); ttlWindow.value = String(savedTTL[1]);
+    };
     const save = async () => {
       status.clear();
       const m = mem.value.trim(), s = sec.value.trim();
       if (!/^\d+$/.test(m) || !/^\d+$/.test(s)) return status.show(ERR_TEXT.invalid_budget, false);
-      const res = await bridge("/settings/memory", { method: "POST", body: JSON.stringify({ memory_chars: Number(m), secret_chars: Number(s), placement: placement.value, anchor: anchor.value, transport_mode: transport.value }) });
+      const tg = ttlGuard.value.trim() || "0", tw = ttlWindow.value.trim() || "300";
+      if (!/^\d+$/.test(tg) || !/^\d+$/.test(tw) || Number(tg) >= (Number(tw) || 300)) return status.show(ERR_TEXT.invalid_cache_ttl, false);
+      const res = await bridge("/settings/memory", { method: "POST", body: JSON.stringify({ memory_chars: Number(m), secret_chars: Number(s), placement: placement.value, anchor: anchor.value, transport_mode: transport.value,
+        ...(Number(tg) === savedTTL[0] ? {} : { cache_ttl_guard_seconds: Number(tg) }),
+        ...(Number(tw) === savedTTL[1] ? {} : { cache_ttl_window_seconds: Number(tw) }) }) });
       if (!res.ok) return status.show(errText(res), false);
       mem.value = res.json.memory_chars; sec.value = res.json.secret_chars;
       transport.value = res.json.transport_mode || "text";
       placement.value = res.json.placement; anchor.value = res.json.anchor; placementAnchor = res.json.anchor || "";
+      ttlFill(res.json);
+      showAnchor();
       status.show("저장했어요. 다음 응답부터 적용돼요.", true);
     };
+    // 1.10 opt-in real cache monitor: this browser only, off by default
+    const monNote = msgBox();
+    const monView = el("div", { class: "ac2-field" });
+    const estimateView = el("div", { class: "ac2-field" });
+    let estimateRead = 0;
+    const monDraw = async () => {
+      if (!monView.isConnected && monView.dataset.drawn) { cacheMon.listeners.delete(monDraw); return; }
+      monView.dataset.drawn = "1";
+      const s = cacheMonSummary();
+      monView.replaceChildren(...(cacheMon.on ? [...s.lines, s.alert].filter(Boolean).map((t) => el("div", { class: "ac2-help" }, t)) : [el("div", { class: "ac2-help" }, "꺼져 있어요. 꺼져 있는 동안은 fetchLogs를 전혀 읽지 않아요.")]));
+      const read = ++estimateRead;
+      const chat = await currentChatId();
+      if (read !== estimateRead || !estimateView.isConnected) return;
+      const guard = cacheGuardFor(chat);
+      const t = guard && cacheGuardText(guard);
+      estimateView.replaceChildren(...(t ? [t.label, t.detail, t.bypass ? "TTL 우회" : "", ...t.reasons].filter(Boolean) : ["아직 배치 추정이 없어요."])
+        .map((line) => el("div", { class: "ac2-help" }, line)));
+    };
+    cacheMon.listeners.add(monDraw);
+    const monScan = sbtn("실측 스캔", async () => {
+      monNote.clear();
+      if (!cacheMon.on) return monNote.show("먼저 실측 캐시 적중률 모니터링을 켜 주세요.", false);
+      await scanFetchLogs(false);
+      if (cacheMon.denied) monNote.show("RisuAI가 fetchLogs 권한을 주지 않았어요. 채팅은 그대로 이어져요.", false);
+    });
+    const monSwitch = toggle("ac2-cache-mon", "실측 캐시 적중률 모니터링 (RisuAI fetchLogs 권한 필요)", cacheMon.on, async (v) => {
+      monNote.clear();
+      if (v && typeof api.getFetchLogs !== "function") { monNote.show("이 RisuAI 버전은 fetchLogs를 제공하지 않아요.", false); return false; }
+      const kept = await setCacheMonitor(v);
+      if (v && cacheMon.denied) monNote.show("fetchLogs 권한이 거부됐어요. 켜 둔 상태에서 ‘실측 스캔’을 누르면 다시 물어봐요.", false);
+      else if (!kept) monNote.show("이 브라우저에 저장하지 못했어요. 다시 열면 꺼진 상태로 돌아가요.", false);
+      else monNote.show(v ? "켰어요. 지금까지의 기록은 기준으로만 두고 다음 응답부터 셉니다." : "껐어요. fetchLogs를 더 읽지 않아요.", true);
+    });
     for (const i of [mem, sec]) i.addEventListener("input", () => status.clear());
     body.append(
       el("div", { class: "ac2-help" }, "두 예산은 따로 계산되는 상한입니다. 비밀 기억은 비밀 예산으로만 들어갑니다."),
@@ -1402,10 +1816,21 @@
         el("div", { class: "ac2-help" }, "이미 선택된 기억의 전달 형식만 바꿔요. Google PDF는 최신 사용자 메시지에 첨부되며, 변환할 수 없으면 텍스트를 유지해요. Yumi 실험 모드는 모델별 ‘텍스트 변환: Gemini PDF’와 전체 설정의 ‘수동 지정 기능 사용’을 모두 켜야 해요. 수동 지정이 꺼져 있으면 Yumi가 프롬프트 전체를 변환할 수 있으며 AC2가 제어할 수 없어요. PDF 생성과 오류 처리는 Yumi에 맡겨요.")),
       el("div", { class: "ac2-box" }, el("label", { class: "ac2-label", for: "ac2-placement" }, "기억 주입 위치"), placement, anchorField,
         el("div", { class: "ac2-help" }, "자동은 앵커 마커가 있으면 그 메시지 뒤, 없으면 최신 사용자 입력 앞에 넣어요. 찾는 자리가 없으면 최신 사용자 입력 앞을 써요. 프롬프트 원문은 보내지 않고, 메시지마다 마커가 있는지만 알려요.")),
+      el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "캐시 TTL 생존 가드"),
+        el("div", { class: "ac2-grid" },
+          el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-guard" }, "가드 (초, 0 = 끔)"), ttlGuard),
+          el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-window" }, "캐시 창 (초)"), ttlWindow)),
+        el("div", { class: "ac2-help" }, "만료 임박 시 느린 전처리·가이드를 건너뛰고 즉시 Go 전달. 예: 가드 210초 · 창 300초(5분 캐시)면 직전 요청 뒤 210초가 지나면 이번 요청은 바로 보내요.")),
+      el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, CACHE_ESTIMATE_TITLE), estimateView),
+      el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, CACHE_MEASURE_TITLE), monSwitch,
+        el("div", { class: "ac2-help" }, "켜면 응답이 끝난 뒤 RisuAI의 요청 기록(fetchLogs)에서 토큰 숫자만 이 브라우저 안에서 읽어요. 요청·응답 내용은 백엔드나 다른 곳으로 보내지 않아요. AC2 백엔드 요청과 429 응답은 적중률에서 뺍니다. 처음 켤 때 RisuAI가 권한을 물어요."),
+        monView, el("div", { class: "ac2-acts" }, monScan), monNote.node),
       status.node,
       el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn ac2-primary", on: { click: save } }, "저장")));
+    monDraw().catch(recordPluginError);
     const res = await bridge("/settings/memory", { method: "GET" });
     if (!res.ok) return status.show(errText(res), false);
+    ttlFill(res.json);
     mem.value = res.json.memory_chars; sec.value = res.json.secret_chars;
     transport.value = res.json.transport_mode || "text";
     const labels = { auto: "자동", before_latest_user: "최신 사용자 입력 앞", after_anchor_marker: "앵커 마커 뒤", after_last_cache_point: "마지막 캐시 지점 뒤", after_first_system: "첫 system 뒤", end: "요청 메시지 끝" };
@@ -1456,15 +1881,19 @@
     box.dirty = () => content.value !== loaded; // unsaved edits
     return box;
   }
-  async function modelsTab(body, keep, done) {
+  async function modelsTab(body, keep, done, embedDraft) {
     let tail; // the publisher and prompt boxes; kept as they are when the critic/embedding save redraws
     const status = msgBox();
     const res = await bridge("/settings/models", { method: "GET" });
     // a failed read after a save still shows the boxes with unsaved edits
     if (!res.ok) { body.append(status.node, ...(keep || []).filter(Boolean)); return status.show(errText(res), false); }
     const view = res.json;
+    // 1.10 named presets and the saved keys' places (never the keys)
+    const catalog = await bridge("/models/presets", { method: "GET" });
+    const vault = catalog.ok && catalog.json && Array.isArray(catalog.json.vault) ? catalog.json.vault : [];
     let provider = view.critic.provider || "";
-    const providers = view.providers || [];
+    // 1.10: the RisuAI host relay is offered beside the backend's providers
+    const providers = (view.providers || []).concat(view.host_provider ? [{ ...view.host_provider, label: HOST_LABEL }] : []);
     const info = () => providers.find((p) => p.id === provider) || null;
     // a field: its label over its input, with a help line when given
     const field = (id, label, input, ...help) => el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: id }, label), input, ...help);
@@ -1482,13 +1911,15 @@
     const pick = choose("ac2-cprov", "평론가 제공자", providers, "사용 안 함", provider, (id) => {
       provider = id;
       keyIn.value = ""; keyJson.value = ""; // a key typed for another provider never goes to this one
+      syncKeyOrigin();
       chosenReasoning = view.critic.provider === provider ? view.critic.reasoning || "" : "";
       draw();
     });
-    const model = el("input", { id: "ac2-model", value: view.critic.model || "", autocomplete: "off", "aria-label": "모델" });
+    const model = el("input", { id: "ac2-model", value: view.critic.provider === HOST_PROVIDER ? "" : view.critic.model || "", autocomplete: "off", "aria-label": "모델" });
     const url = el("input", { id: "ac2-curl", value: view.critic.url || "", autocomplete: "off", "aria-label": "주소" });
     const keyIn = el("input", { id: "ac2-ckey", type: "password", autocomplete: "off", "aria-label": "API 키" });
     const keyJson = el("textarea", { id: "ac2-ckeyjson", rows: "4", "aria-label": "서비스 계정 JSON", class: "ac2-area" });
+    const syncKeyOrigin = bindDraftKeys(url, () => info()?.default_url, keyIn, keyJson);
     const reasoning = el("select", { id: "ac2-reason", "aria-label": "추론" });
     const retries = el("input", { id: "ac2-retries", type: "number", min: "0", max: "10", step: "1", value: String(view.critic.retries ?? 3), "aria-label": "다시 시도 횟수" });
     const knownChars = el("input", { id: "ac2-known-chars", type: "number", min: "0", step: "1000", value: String(view.critic.known_chars ?? 50000), "aria-label": "평론가 요청 최대 크기" });
@@ -1503,18 +1934,22 @@
     tier.value = view.critic.service_tier || "";
     const cache = el("select", { id: "ac2-claude-cache", "aria-label": "Claude 프롬프트 캐시" }, ...[["", "기본"], ["off", "끔"], ["ephemeral_5m", "Automatic 5 min"], ["ephemeral_1h", "Automatic 1 hour"]].map(([value, label]) => el("option", { value }, label)));
     cache.value = view.critic.claude_prompt_cache || "";
-    const tierField = field("ac2-tier", "Service Tier", tier);
+    const flex = flexExtra("ac2-tier", view.critic.flex_fallback_standard);
+    const tierField = field("ac2-tier", "Service Tier", tier, flex.node);
     const cacheField = field("ac2-claude-cache", "Claude 프롬프트 캐시", cache);
+    const host = hostFields("ac2-chost", "평론가", view.host_modes, view.critic.provider === HOST_PROVIDER ? view.critic.model : "", view.critic.provider === HOST_PROVIDER && view.critic.allow_plugins);
     const urlHelp = el("div", { class: "ac2-help" });
     const keyHelp = el("div", { class: "ac2-help" });
     const keyLabel = el("label", { class: "ac2-label", for: "ac2-ckey" }, "API 키");
     const keyJsonLabel = el("label", { class: "ac2-label", for: "ac2-ckeyjson" }, "서비스 계정 JSON");
     const keyField = el("div", { class: "ac2-field" }, keyLabel, keyIn, keyJsonLabel, keyJson, keyHelp,
       el("div", { class: "ac2-help" }, "키는 백엔드에 암호화해 저장하고, 화면에는 끝 4자리만 보여요."));
+    const modelField = field("ac2-model", "모델", model), urlField = field("ac2-curl", "주소", url, urlHelp), reasonField = field("ac2-reason", "추론", reasoning);
     const fields = el("div", { class: "ac2-field", style: "gap:12px" },
+      host.node, flex.none,
       el("div", { class: "ac2-grid" },
-        field("ac2-model", "모델", model), field("ac2-curl", "주소", url, urlHelp),
-        field("ac2-reason", "추론", reasoning),
+        modelField, urlField,
+        reasonField,
         field("ac2-retries", "실패 시 다시 시도 (회)", retries, el("div", { class: "ac2-help" }, "1분, 5분, 30분 뒤 자동으로 다시 시도해요.")),
         field("ac2-known-chars", "평론가 요청 최대 크기 (자)", knownChars, el("div", { class: "ac2-help" }, "기억을 만들 때 평론가에게 보내는 요청 전체(지침·이번 턴 원문·기존 기억)의 크기예요. 지침과 이번 턴 원문이 쓰고 남은 만큼만 기존 기억을 읽어서, 응답이 긴 턴일수록 기존 기억을 덜 읽어요. 넘으면 덜 필요한 기억부터 이번 호출에서만 빼고, 저장된 기억은 그대로예요. 줄이면 입력 토큰이 줄지만 너무 작으면 이전 기억과 잇는 힘이 약해져요. 약속·비밀처럼 꼭 남기는 기억은 넘어도 남아요. 한국어는 모델마다 다르지만 대략 1자에 0.6토큰이에요. 0은 상한 없음."))),
       el("details", { class: "ac2-panel" }, el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "고급 설정 · 비워 두면 기본값"),
@@ -1525,14 +1960,21 @@
     let chosenReasoning = view.critic.reasoning || "";
     const draw = () => {
       const p = info();
+      const isHost = provider === HOST_PROVIDER;
       fields.hidden = keyField.hidden = !p;
-      tierField.hidden = !(view.service_tier_providers || []).includes(provider);
+      const tiered = tierSupported(view.service_tier_support, view.service_tier_providers, provider);
+      tierField.hidden = !tiered;
+      flex.none.hidden = !p || tiered;
       cacheField.hidden = provider !== "claude";
+      host.node.hidden = !isHost;
+      modelField.hidden = urlField.hidden = reasonField.hidden = isHost;
       if (!p) return;
+      if (isHost) { keyField.hidden = true; return; }
       url.placeholder = p.default_url || "https://…/v1";
       urlHelp.textContent = p.needs_url ? "이 제공자는 주소를 꼭 넣어야 해요." : "비워 두면 기본 주소를 써요.";
       const keep = view.critic.provider === provider && view.critic.key_set;
       keyHelp.textContent = keep ? "저장된 키 끝 4자리 " + view.critic.key_last4 + " · 바꿀 때만 새로 넣으세요."
+        : vaultHas(vault, provider, url.value.trim(), p.default_url) ? "이 제공자·주소로 저장해 둔 키가 있어요. 비워 두면 저장된 키를 써요."
         : provider === "copilot" ? "Copilot 앱(VS Code 등)으로 GitHub에 로그인해 받은 토큰을 넣어 주세요. GitHub 설정에서 만드는 일반 개인 토큰은 받아 주지 않을 수 있어요."
         : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
       keyIn.hidden = keyLabel.hidden = provider === "vertex";
@@ -1542,12 +1984,13 @@
     reasoning.addEventListener("change", () => { chosenReasoning = reasoning.value; });
     model.addEventListener("input", draw);
     model.addEventListener("change", draw);
+    url.addEventListener("change", draw); // the saved-key note follows the address
 
     // Embedding: AC1's providers; the choices, defaults and suggestions come
     // from the backend's view.
     const ev = view.embedding;
     const eproviders = view.embed_providers || [];
-    let eprovider = ev.provider || "";
+    let eprovider = embedDraft ? embedDraft.provider : ev.provider || "";
     const epick = choose("ac2-eprov", "임베딩 제공자", eproviders, "", eprovider, (id) => {
       eprovider = id;
       ekey.value = ""; ekeyJson.value = ""; // a key typed for another provider never goes to this one
@@ -1555,6 +1998,7 @@
       const back = ev.provider === id;
       emodel.value = back ? ev.model || "" : p.default_model || "";
       eurl.value = back ? ev.url || "" : "";
+      syncEmbedKeyOrigin();
       edraw();
     });
     // the model: the provider's known models in a drop-down, the last choice
@@ -1595,6 +2039,12 @@
     const concurrency = el("select", { id: "ac2-concurrency", "aria-label": "요청 동시 실행" },
       ...[["auto", "자동 (로컬·사설망·Tailscale 1개씩)"], ["serial", "항상 1개씩 (개인 GPU · DDNS)"], ["parallel", "병렬 (클라우드 API)"]].map(([value, label]) => el("option", { value }, label)));
     concurrency.value = ["auto", "serial", "parallel"].includes(view.request_concurrency) ? view.request_concurrency : "auto";
+    if (embedDraft) {
+      emodel.value = embedDraft.model; eurl.value = embedDraft.url;
+      ekey.value = embedDraft.key; ekeyJson.value = embedDraft.keyJson;
+      concurrency.value = embedDraft.concurrency;
+    }
+    const syncEmbedKeyOrigin = bindDraftKeys(eurl, () => eproviders.find((p) => p.id === eprovider)?.default_url, ekey, ekeyJson);
 
     const save = async () => {
       status.clear();
@@ -1607,10 +2057,17 @@
       critic.temperature = temperature.value.trim() === "" ? null : Number(temperature.value);
       critic.max_tokens = maxTokens.value.trim() === "" ? null : Number(maxTokens.value);
       critic.extra_headers_json = headers.value; critic.extra_body_json = extra.value;
-      critic.service_tier = tier.value; critic.claude_prompt_cache = cache.value;
+      critic.service_tier = tierSupported(view.service_tier_support, view.service_tier_providers, provider) ? tier.value : "";
+      critic.claude_prompt_cache = cache.value;
+      critic.flex_fallback_standard = flex.get();
+      critic.allow_plugins = provider === HOST_PROVIDER && host.plugins();
+      syncKeyOrigin();
       const k = provider === "vertex" ? keyJson.value.trim() : keyIn.value.trim();
-      if (k) critic.key = k;
+      if (k && provider !== HOST_PROVIDER) critic.key = k;
       if (!provider) { critic.model = ""; critic.url = ""; critic.reasoning = ""; }
+      // the host relay: its mode goes as the model, no address or key
+      if (provider === HOST_PROVIDER) { critic.model = host.mode(); critic.url = ""; critic.reasoning = ""; }
+      syncEmbedKeyOrigin();
       const embedding = { provider: eprovider, model: emodel.value.trim(), url: eurl.value.trim() };
       const ek = eprovider === "vertex" ? ekeyJson.value.trim() : ekey.value.trim();
       if (ek) embedding.key = ek;
@@ -1618,6 +2075,7 @@
       if (!r.ok) return status.show(u5Error(r), false);
       keyIn.value = ""; keyJson.value = ""; ekey.value = ""; ekeyJson.value = "";
       refreshChip(); // a new critic or embedding may start work
+      relayRefresh().catch(recordPluginError); // the host relay follows the roles that use it
       const keepers = (tail || []).map((b) => (b.dirty && b.dirty() ? b : null));
       body.replaceChildren();
       await modelsTab(body, keepers, "평론가·임베딩 설정을 저장했어요. 다음 기억 생성과 다음 요청부터 적용돼요."); // a box with unsaved edits below is kept; the others are read again
@@ -1627,9 +2085,25 @@
     // the critic's prompt sits in the critic's box, as the publisher's does
     // in the publisher's
     const cprompt = (keep && keep[1]) || await promptBox();
+    const presetSlot = el("div");
+    const reload = async (message, target) => {
+      if (target === "critic") {
+        const keepers = (tail || [null, cprompt]).map((b) => (b && b.dirty && b.dirty() ? b : null));
+        const draft = { provider: eprovider, model: emodel.value, url: eurl.value, key: ekey.value, keyJson: ekeyJson.value, concurrency: concurrency.value };
+        body.replaceChildren();
+        await modelsTab(body, keepers, message, draft);
+        return;
+      }
+      const fresh = await bridge("/models/presets", { method: "GET" });
+      presetSlot.replaceChildren(presetsBox(fresh, view, vault, reload));
+      if (target === "narrative") await (tail ? tail[0] : await pendingNarrative).reloadConnection();
+      status.show(message, true);
+    };
+    presetSlot.append(presetsBox(catalog, view, vault, reload));
     body.append(
       el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "평론가 · 대화를 읽고 기억을 만듭니다"),
         field("ac2-cprov", "제공자", pick), sourceNote, problem, fields, keyField, cprompt),
+      presetSlot,
       el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "임베딩 · 뜻이 비슷한 기억 찾기"),
         el("div", { class: "ac2-grid" }, field("ac2-eprov", "제공자", epick), field("ac2-emodelpick", "모델", emodelPick, emodel)),
         field("ac2-eurl", "주소", eurl, eurlHelp),
@@ -1643,8 +2117,170 @@
     edraw();
     if (done) status.show(done, true);
     if (keep && keep[0] && keep[0].stale) keep[0].stale(); // the critic it may borrow was just saved
-    tail = [(keep && keep[0]) || await narrativeBox(), cprompt];
+    const pendingNarrative = (keep && keep[0]) || narrativeBox();
+    tail = [await pendingNarrative, cprompt];
     body.append(tail[0]);
+  }
+
+  // 1.10 saved keys' places: whether the vault holds a key for this
+  // provider at this address's origin (the default address when empty)
+  function originOfUrl(u) {
+    try { return new URL(String(u || "")).origin.toLowerCase(); } catch (_) { return ""; }
+  }
+  function bindDraftKeys(url, defaultUrl, ...keys) {
+    const effectiveOrigin = () => {
+      const address = url.value.trim() || defaultUrl() || "";
+      const origin = originOfUrl(address);
+      return origin && origin !== "null" ? origin : address;
+    };
+    let origin = effectiveOrigin();
+    const sync = () => {
+      const next = effectiveOrigin();
+      if (next !== origin) {
+        origin = next;
+        for (const key of keys) key.value = "";
+      }
+    };
+    url.addEventListener("input", sync);
+    url.addEventListener("change", sync);
+    return sync;
+  }
+  function vaultHas(vault, providerId, url, defaultUrl) {
+    const o = originOfUrl(url || defaultUrl || "");
+    return !!o && (vault || []).some((v) => v && v.provider === providerId && v.has_key && String(v.origin || "").toLowerCase() === o);
+  }
+  function relayStatusText() {
+    if (!relayAvailable()) return "RisuAI 모델 릴레이: 이 RisuAI 버전에는 runLLMModel이 없어 쓸 수 없어요.";
+    if (!relay.roles.length) return "RisuAI 모델 릴레이: 쓰는 역할이 없어 대기하지 않아요.";
+    const names = { critic: "평론가", preprocess: "전처리", decision: "판정", narrative: "서술 가이드" };
+    return "RisuAI 모델 릴레이: " + (relay.running ? "대기 중" : "멈춤") + " · " + relay.roles.map((r) => names[r] || r).join("·")
+      + (relay.jobs ? " · 처리 " + relay.jobs + "건" : "") + (relay.error ? " · 마지막 오류 " + relay.error : "");
+  }
+  // 1.10 named presets (Models tab): list, create/edit/delete, and apply to
+  // a role in one click. A saved key is told only as "키 저장됨".
+  const PRESET_TARGETS = [["critic", "평론가"], ["preprocess", "전처리"], ["decision", "판정"], ["narrative", "서술 가이드"]];
+  function presetsBox(catalog, view, vault, reload) {
+    const box = el("div", { class: "ac2-box", id: "ac2-presets" }, el("div", { class: "ac2-label" }, "모델 프리셋 · 이름 붙인 연결을 저장하고 역할에 한 번에 적용"));
+    const note = msgBox();
+    if (!catalog.ok) { box.append(note.node); note.show(errText(catalog), false); return box; }
+    const providers = (view.providers || []).concat(view.host_provider ? [{ ...view.host_provider, label: HOST_LABEL }] : []);
+    const provLabel = (id) => (providers.find((p) => p.id === id) || {}).label || id;
+    const list = el("div", { class: "ac2-list" });
+    const editor = el("div");
+    const presets = (catalog.json && catalog.json.presets) || [];
+    const apply = (p, target, name, slot) => askHere(slot, "‘" + p.name + "’ 프리셋을 " + name + " 연결에 적용할까요? 지금 " + name + " 설정의 제공자·모델·주소·키가 이 프리셋 값으로 바뀌어요."
+      + (target === "preprocess" || target === "narrative" ? " ‘평론가 연결 대신 따로 설정’이 켜져요." : ""), "적용", async () => {
+      const r = await bridge("/models/presets/apply", { method: "POST", body: JSON.stringify({ id: p.id, target }) });
+      if (!r.ok) return r;
+      if (target === "critic") refreshChip();
+      relayRefresh().catch(recordPluginError);
+      await reload("‘" + p.name + "’ 프리셋을 " + name + " 연결에 적용했어요. 다음 요청부터 적용돼요.", target);
+      return { ok: true };
+    }, true);
+    const remove = (p, slot) => askHere(slot, "‘" + p.name + "’ 프리셋을 지울까요?", "삭제", async () => {
+      const r = await bridge("/models/presets/delete", { method: "POST", body: JSON.stringify({ id: p.id }) });
+      if (!r.ok) return r;
+      await reload("‘" + p.name + "’ 프리셋을 지웠어요.");
+      return { ok: true };
+    });
+    const edit = (p) => {
+      if (busyHere(editor)) return;
+      const cur = p || { id: "", name: "", provider: "", model: "", url: "", has_key: false, reasoning: "", options: {} };
+      const o = cur.options || {};
+      const id = "ac2-pre";
+      const isHostNow = cur.provider === HOST_PROVIDER;
+      const enote = msgBox();
+      const name = el("input", { id: id + "-name", value: cur.name || "", autocomplete: "off", "aria-label": "프리셋 이름" });
+      const prov = setSelect(id + "-prov", "프리셋 제공자", [{ id: "", label: "선택" }].concat(providers), cur.provider);
+      const model = el("input", { id: id + "-model", value: isHostNow ? "" : cur.model || "", autocomplete: "off", "aria-label": "프리셋 모델" });
+      const url = el("input", { id: id + "-url", value: isHostNow ? "" : cur.url || "", autocomplete: "off", "aria-label": "프리셋 주소", placeholder: "비워 두면 기본 주소" });
+      const key = el("input", { id: id + "-key", type: "password", autocomplete: "off", "aria-label": "프리셋 API 키" });
+      const keyJson = el("textarea", { id: id + "-keyjson", rows: "4", class: "ac2-area", "aria-label": "프리셋 서비스 계정 JSON" });
+      const syncKeyOrigin = bindDraftKeys(url, () => providers.find((p) => p.id === prov.value)?.default_url, key, keyJson);
+      const clear = el("input", { type: "checkbox", id: id + "-clear", class: "ac2-check" });
+      const keyHelp = setHelp("");
+      const keyRow = el("div", { class: "ac2-top", style: "align-items:center" }, clear, el("label", { class: "ac2-label", for: id + "-clear" }, "저장된 키 지우기"));
+      const reasoning = el("select", { id: id + "-reason", "aria-label": "프리셋 추론" });
+      const tier = el("select", { id: id + "-tier", "aria-label": "프리셋 Service Tier" }, ...["", "standard", "flex", "priority"].map((v) => el("option", { value: v }, v || "기본")));
+      tier.value = o.service_tier || "";
+      const flex = flexExtra(id + "-tier", o.flex_fallback_standard);
+      const host = hostFields(id + "-host", "프리셋", view.host_modes, isHostNow ? cur.model : "", isHostNow && o.allow_plugins);
+      const modelF = setField(id + "-model", "모델", model), urlF = setField(id + "-url", "주소", url), reasonF = setField(id + "-reason", "추론", reasoning);
+      const keyF = setField(id + "-key", "API 키", key, keyJson, keyHelp, keyRow, setHelp("키는 백엔드에 암호화해 저장하고 화면에는 보이지 않아요."));
+      const tierF = setField(id + "-tier", "Service Tier", tier, flex.node);
+      let chosen = cur.reasoning || "";
+      const pdraw = () => {
+        const pi = providers.find((x) => x.id === prov.value) || null;
+        const isHost = prov.value === HOST_PROVIDER;
+        host.node.hidden = !isHost;
+        modelF.hidden = urlF.hidden = keyF.hidden = reasonF.hidden = isHost || !pi;
+        const tiered = tierSupported(view.service_tier_support, view.service_tier_providers, prov.value);
+        tierF.hidden = !tiered;
+        flex.none.hidden = !pi || tiered;
+        const saved = !!(p && p.has_key && p.provider === prov.value && originOfUrl(url.value.trim() || pi?.default_url) === p.origin);
+        keyRow.hidden = !saved;
+        key.hidden = prov.value === "vertex";
+        keyJson.hidden = prov.value !== "vertex";
+        if (!pi || isHost) return;
+        chosen = drawReasoning(reasoning, model.value, pi, chosen);
+        url.placeholder = pi.default_url || "https://…/v1";
+        keyHelp.textContent = saved ? "키 저장됨 · 바꿀 때만 새로 넣으세요."
+          : vaultHas(vault, prov.value, url.value.trim(), pi.default_url) ? "이 제공자·주소로 저장해 둔 키가 있어요. 다만 프리셋은 여기에 넣은 키만 써요."
+          : pi.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
+      };
+      prov.addEventListener("change", () => { key.value = ""; keyJson.value = ""; syncKeyOrigin(); clear.checked = false; chosen = cur.provider === prov.value ? cur.reasoning || "" : ""; pdraw(); });
+      reasoning.addEventListener("change", () => { chosen = reasoning.value; });
+      model.addEventListener("input", pdraw);
+      url.addEventListener("change", pdraw);
+      let mine = false;
+      const save = async () => {
+        if (writing) return enote.show(mine ? "앞의 저장이 끝난 뒤 다시 눌러 주세요." : BUSY_TEXT, false);
+        enote.clear();
+        if (!name.value.trim()) return enote.show(ERR_TEXT.invalid_preset, false);
+        if (!prov.value) return enote.show("제공자를 골라 주세요.", false);
+        syncKeyOrigin();
+        pdraw();
+        const isHost = prov.value === HOST_PROVIDER;
+        const req = { ...(cur.id ? { id: cur.id } : {}), name: name.value.trim(), provider: prov.value,
+          model: isHost ? host.mode() : model.value.trim(), url: isHost ? "" : url.value.trim(), reasoning: isHost ? "" : reasoning.value || "",
+          options: { ...o, service_tier: tierSupported(view.service_tier_support, view.service_tier_providers, prov.value) ? tier.value : "", flex_fallback_standard: flex.get(), allow_plugins: isHost && host.plugins() } };
+        const k = (prov.value === "vertex" ? keyJson.value : key.value).trim();
+        if (!isHost && k) req.key = k;
+        else if (!isHost && clear.checked && !keyRow.hidden) req.clear_key = true;
+        mine = true;
+        let r;
+        try { r = await oneWrite(() => bridge("/models/presets", { method: "POST", body: JSON.stringify(req) }), null, enote.node); } finally { mine = false; }
+        if (!r.ok) return enote.show(errText(r), false);
+        key.value = ""; keyJson.value = "";
+        await reload("‘" + req.name + "’ 프리셋을 저장했어요.");
+      };
+      editor.replaceChildren(el("div", { class: "ac2-panel ac2-editing" },
+        el("div", { class: "ac2-label" }, p ? "프리셋 수정" : "새 프리셋"),
+        el("div", { class: "ac2-grid" }, setField(id + "-name", "이름", name), setField(id + "-prov", "제공자", prov)),
+        host.node, flex.none,
+        el("div", { class: "ac2-grid" }, modelF, urlF, reasonF, keyF, tierF),
+        enote.node,
+        el("div", { class: "ac2-acts" }, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: save } }, "프리셋 저장"),
+          el("button", { type: "button", class: "ac2-btn", on: { click: () => (mine ? enote.show("저장이 끝난 뒤 닫을 수 있어요.", false) : editor.replaceChildren()) } }, "취소"))));
+      pdraw();
+    };
+    for (const p of presets) {
+      const slot = el("div");
+      const isHost = p.provider === HOST_PROVIDER;
+      list.append(el("div", { class: "ac2-item" },
+        el("div", { class: "ac2-top" },
+          el("div", { class: "ac2-main" }, el("div", { class: "ac2-title2" }, p.name),
+            el("div", { class: "ac2-meta" }, [provLabel(p.provider), isHost ? HOST_MODE_TEXT[p.model] || p.model : p.model, isHost ? "" : p.origin].filter(Boolean).join(" · "))),
+          el("div", { class: "ac2-tags" }, p.has_key ? tag("키 저장됨", "acc") : null, p.options && p.options.service_tier ? tag(p.options.service_tier, p.options.service_tier === "flex" ? "blu" : null) : null,
+            isHost && p.options && p.options.allow_plugins ? tag("플러그인 허용", "warn") : null)),
+        el("div", { class: "ac2-acts" }, el("span", { class: "ac2-help" }, "적용:"), ...PRESET_TARGETS.map(([t, label]) => sbtn(label, () => apply(p, t, label, slot))),
+          sbtn("수정", () => edit(p)), sbtn("삭제", () => remove(p, slot), "ac2-danger")),
+        slot));
+    }
+    if (!presets.length) list.append(el("div", { class: "ac2-item" }, el("div", { class: "ac2-help" }, "저장한 프리셋이 없어요.")));
+    box.append(setHelp("자주 쓰는 제공자·모델·주소·키를 이름으로 저장해 두고 평론가·전처리·판정·서술 가이드에 한 번에 적용해요. 적용하면 그 역할의 설정이 프리셋 값으로 바뀌어요."),
+      list, el("div", { class: "ac2-acts" }, sbtn("+ 새 프리셋", () => edit(null))), editor, note.node, setHelp(relayStatusText()));
+    return box;
   }
 
   // Shared parts of the preprocessing tab and the publisher box: a field, a
@@ -1652,6 +2288,37 @@
   // its own (the critic's is used unless "따로 설정").
   function setField(id, label, input, ...help) { return el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: id }, label), input, ...help); }
   function setHelp(t) { return el("div", { class: "ac2-help" }, t); }
+  // 1.10 RisuAI host relay: the host mode (sent as the model) and the opt-in
+  // allow_plugins; no address or key
+  const HOST_MODE_TEXT = { otherAx: "otherAx · 보조 모델", model: "model · 주 모델", submodel: "submodel · 보조 모델 2", translate: "translate · 번역 모델" };
+  const HOST_LABEL = "RisuAI 모델 릴레이";
+  function hostFields(id, title, modes, mode, plugins) {
+    const list = Array.isArray(modes) && modes.length ? modes : ["otherAx", "model", "submodel", "translate"];
+    const sel = el("select", { id: id + "-hmode", "aria-label": title + " RisuAI 모드" }, ...list.map((m) => el("option", { value: m }, HOST_MODE_TEXT[m] || m)));
+    sel.value = list.includes(mode) ? mode : list.includes("otherAx") ? "otherAx" : list[0];
+    const box = el("input", { type: "checkbox", id: id + "-hplug", class: "ac2-check" });
+    box.checked = !!plugins;
+    const node = el("div", { class: "ac2-field", style: "gap:8px" },
+      setField(id + "-hmode", "RisuAI 모델 모드", sel, setHelp("RisuAI에 설정해 둔 모델로 요청해요. 주소와 API 키는 필요 없어요. 요청할 때 RisuAI가 열려 있고 이 플러그인이 켜져 있어야 해요.")),
+      el("div", { class: "ac2-top", style: "align-items:center" }, box, el("label", { class: "ac2-label", for: id + "-hplug" }, "다른 플러그인도 이 요청을 거치게 허용 (allow_plugins)")),
+      setHelp("기본은 꺼짐이에요. 켜면 AC2를 포함한 플러그인이 이 요청에 다시 끼어들어 요청이 되풀이되거나(루프) 기억이 겹쳐 들어갈 수 있어요."),
+      relayAvailable() ? null : el("div", { class: "ac2-msg ac2-err" }, "지금 RisuAI 버전에는 runLLMModel이 없어 릴레이를 쓸 수 없어요. RisuAI를 업데이트해 주세요."));
+    return { node, mode: () => sel.value, plugins: () => box.checked };
+  }
+  // 1.10 Flex: shown only for providers whose service tier the backend
+  // supports (service_tier_support), with the standard fallback (default on)
+  function tierSupported(support, list, id) {
+    if (!id) return false;
+    if (support && typeof support === "object") return !!support[id];
+    return (list || []).includes(id);
+  }
+  function flexExtra(id, fallback) {
+    const box = el("input", { type: "checkbox", id: id + "-flexfb", class: "ac2-check" });
+    box.checked = fallback !== false;
+    const node = el("div", { class: "ac2-top", style: "align-items:center" }, box, el("label", { class: "ac2-label", for: id + "-flexfb" }, "Flex 실패/429 시 일반(Standard) 자동 폴백"));
+    const none = setHelp("이 제공자는 Flex 미지원");
+    return { node, none, get: () => box.checked };
+  }
   function setSelect(id, label, list, cur) {
     const s = el("select", { id, "aria-label": label }, ...list.map((o) => el("option", { value: o.id }, o.label + (o.recommended ? " (권장)" : "") + (o.detail ? " · " + o.detail : ""))));
     s.value = cur || "";
@@ -1659,14 +2326,20 @@
   }
   // tiers: the providers that take a service tier; limit: the seconds the
   // whole call may take at most, told beside the wait time
-  function ownConn(id, title, own, ai, providers, tiers, limit) {
+  // ext (1.10): the view's host_provider, host_modes and service_tier_support
+  function ownConn(id, title, own, ai, providers, tiers, limit, ext) {
+    const x = ext || {};
+    providers = (providers || []).concat(x.host_provider ? [{ ...x.host_provider, label: HOST_LABEL }] : []);
     const on = el("input", { type: "checkbox", id: id + "-own" });
     on.checked = !!own;
     const prov = setSelect(id + "-prov", title + " 제공자", [{ id: "", label: "선택" }].concat(providers || []), ai.provider);
-    const model = el("input", { id: id + "-model", value: ai.model || "", autocomplete: "off", "aria-label": title + " 모델" });
+    const host = hostFields(id + "-host", title, x.host_modes, ai.provider === HOST_PROVIDER ? ai.model : "", ai.provider === HOST_PROVIDER && ai.allow_plugins);
+    const flex = flexExtra(id + "-tier", ai.flex_fallback_standard);
+    const model = el("input", { id: id + "-model", value: ai.provider === HOST_PROVIDER ? "" : ai.model || "", autocomplete: "off", "aria-label": title + " 모델" });
     const url = el("input", { id: id + "-url", value: ai.url || "", autocomplete: "off", "aria-label": title + " 주소", placeholder: "비워 두면 기본 주소" });
     const reasoning = el("select", { id: id + "-reason", "aria-label": title + " 추론" });
     const key = el("input", { id: id + "-key", type: "password", autocomplete: "off", "aria-label": title + " API 키" });
+    const syncKeyOrigin = bindDraftKeys(url, () => (providers || []).find((p) => p.id === prov.value)?.default_url, key);
     const keyHelp = setHelp("");
     // the critic's advanced options
     const number = (sub, name, value, step) => el("input", { id: id + "-" + sub, type: "number", step, value: value ?? "", placeholder: "기존 기본값", "aria-label": title + " " + name });
@@ -1680,11 +2353,12 @@
     tier.value = ai.service_tier || "";
     const cache = el("select", { id: id + "-cache", "aria-label": title + " Claude 프롬프트 캐시" }, ...[["", "기본"], ["off", "끔"], ["ephemeral_5m", "Automatic 5 min"], ["ephemeral_1h", "Automatic 1 hour"]].map(([value, label]) => el("option", { value }, label)));
     cache.value = ai.claude_prompt_cache || "";
-    const tierField = setField(id + "-tier", "Service Tier", tier);
+    const tierField = setField(id + "-tier", "Service Tier", tier, flex.node);
     const cacheField = setField(id + "-cache", "Claude 프롬프트 캐시", cache);
+    const modelF = setField(id + "-model", "모델", model), urlF = setField(id + "-url", "주소", url), reasonF = setField(id + "-reason", "추론", reasoning), keyF = setField(id + "-key", "API 키", key, keyHelp);
     const fields = el("div", { class: "ac2-field", style: "gap:12px" },
-      el("div", { class: "ac2-grid" }, setField(id + "-prov", "제공자", prov), setField(id + "-model", "모델", model), setField(id + "-url", "주소", url),
-        setField(id + "-reason", "추론", reasoning), setField(id + "-key", "API 키", key, keyHelp)),
+      el("div", { class: "ac2-grid" }, setField(id + "-prov", "제공자", prov), modelF, urlF, reasonF, keyF),
+      host.node, flex.none,
       el("details", { class: "ac2-panel" }, el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "고급 설정 · 비워 두면 기본값"),
         el("div", { class: "ac2-grid" },
           setField(id + "-timeout", "응답 대기 시간(초)", timeout, ...(limit ? [setHelp("한 요청은 길어도 " + limit + "초에서 끊겨요.")] : [])),
@@ -1693,8 +2367,13 @@
     let chosen = ai.reasoning || "";
     const draw = () => {
       fields.hidden = !on.checked;
-      tierField.hidden = !(tiers || []).includes(prov.value);
+      const tiered = tierSupported(x.service_tier_support, tiers, prov.value);
+      tierField.hidden = !tiered;
+      flex.none.hidden = !prov.value || tiered;
       cacheField.hidden = prov.value !== "claude";
+      const isHost = prov.value === HOST_PROVIDER;
+      host.node.hidden = !isHost;
+      modelF.hidden = urlF.hidden = reasonF.hidden = keyF.hidden = isHost;
       const p = (providers || []).find((x) => x.id === prov.value) || {};
       chosen = drawReasoning(reasoning, model.value, p, chosen);
       keyHelp.textContent = ai.provider === prov.value && ai.key_set ? "저장된 키 끝 4자리 " + ai.key_last4 + " · 바꿀 때만 새로 넣으세요." : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
@@ -1703,14 +2382,21 @@
     reasoning.addEventListener("change", () => { chosen = reasoning.value; });
     model.addEventListener("input", draw);
     model.addEventListener("change", draw);
-    prov.addEventListener("change", () => { key.value = ""; chosen = ai.provider === prov.value ? ai.reasoning || "" : ""; draw(); });
+    prov.addEventListener("change", () => { key.value = ""; syncKeyOrigin(); chosen = ai.provider === prov.value ? ai.reasoning || "" : ""; draw(); });
     draw();
     return {
       node: el("div", { class: "ac2-field" }, el("div", { class: "ac2-top", style: "align-items:center" }, on, el("label", { class: "ac2-label", for: id + "-own" }, "평론가 연결 대신 따로 설정")), fields),
       own: () => on.checked,
-      get: () => ({ timeout_ms: timeout.value.trim() === "" ? null : Math.round(Number(timeout.value) * 1000), temperature: temperature.value.trim() === "" ? null : Number(temperature.value),
-        max_tokens: maxTokens.value.trim() === "" ? null : Number(maxTokens.value), extra_headers_json: headers.value, extra_body_json: extra.value, service_tier: tier.value, claude_prompt_cache: cache.value,
-        provider: prov.value, model: model.value.trim(), url: url.value.trim(), reasoning: reasoning.value || "", ...(key.value.trim() ? { key: key.value.trim() } : {}) }),
+      get: () => {
+        syncKeyOrigin();
+        const isHost = prov.value === HOST_PROVIDER;
+        return { timeout_ms: timeout.value.trim() === "" ? null : Math.round(Number(timeout.value) * 1000), temperature: temperature.value.trim() === "" ? null : Number(temperature.value),
+          max_tokens: maxTokens.value.trim() === "" ? null : Number(maxTokens.value), extra_headers_json: headers.value, extra_body_json: extra.value,
+          service_tier: tierSupported(x.service_tier_support, tiers, prov.value) ? tier.value : "", claude_prompt_cache: cache.value,
+          flex_fallback_standard: flex.get(), allow_plugins: isHost && host.plugins(),
+          provider: prov.value, model: isHost ? host.mode() : model.value.trim(), url: isHost ? "" : url.value.trim(), reasoning: isHost ? "" : reasoning.value || "",
+          ...(!isHost && key.value.trim() ? { key: key.value.trim() } : {}) };
+      },
     };
   }
 
@@ -1719,6 +2405,7 @@
   // critic and the embedding. Its own save.
   async function narrativeBox() {
     const box = el("div", { class: "ac2-box" });
+    box.reloadConnection = async () => { box.replaceChildren(); await fillNarrative(box); };
     await fillNarrative(box);
     return box;
   }
@@ -1745,7 +2432,9 @@
     const level = setSelect("ac2-guide-level", "서사 가이드", nv.levels || [], nv.level);
     const chars = el("input", { id: "ac2-guide-chars", type: "number", min: "0", step: "500", value: String(nv.chars ?? 3000), "aria-label": "서사 가이드 예산" });
     const input = setSelect("ac2-input-mode", "입력 개선", nv.inputs || [], nv.input);
-    const pubAI = ownConn("ac2-pub-ai", "출판사 AI", nv.ai_own, nv.ai || {}, nv.providers || [], nv.service_tier_providers, nv.deadline_s);
+    const connection = (v) => ownConn("ac2-pub-ai", "출판사 AI", v.ai_own, v.ai || {}, v.providers || [], v.service_tier_providers, v.deadline_s, v);
+    let pubAI = connection(nv);
+    const aiSlot = el("div", {}, pubAI.node);
     // the backend says what the saved choice lacks (a turn would skip the publisher)
     const pubUnset = unsetNote("출판사", nv);
     const save = async () => {
@@ -1754,6 +2443,7 @@
       if (!/^\d+$/.test(c)) return note.show("서사 가이드 예산은 0 이상의 정수로 넣어 주세요.", false);
       const w = await bridge("/settings/narrative", { method: "POST", body: JSON.stringify({ level: level.value, chars: Number(c), input: input.value, ai_own: pubAI.own(), ai: pubAI.get() }) });
       if (!w.ok) return note.show("출판사 설정을 저장하지 못했어요: " + u5Error(w), false);
+      relayRefresh().catch(recordPluginError); // the host relay follows the roles that use it
       // a failed read of the saved settings stays shown as it is; an unsaved
       // prompt edit stays as typed (it has its own save)
       const kept = pbox.dirty() ? pbox : null;
@@ -1766,20 +2456,30 @@
       setHelp("약하게: 고른 기억에서 이어지는 점만 참고로 · 중간: 인물별 반응 후보 더함 · 강하게: 이번 응답 전개 계획을 더하고 응답 바로 앞에 넣어 따르게 해요. 근거 없는 항목은 빼요."),
       setField("ac2-input-mode", "입력 개선", input,
         setHelp("이번 요청에만 적용돼요. 저장된 채팅은 그대로예요.")),
-      pubUnset, el("div", { class: "ac2-label" }, "출판사 AI"), pubAI.node,
+      pubUnset, el("div", { class: "ac2-label" }, "출판사 AI"), aiSlot,
       setHelp("비밀 기억 줄은 출판사 AI에 보내지 않아요. 다만 최근 대화는 그대로 보내므로, 대화에 나온 비밀 내용은 출판사 AI도 봐요. 실패하면 가이드 없이, 입력은 원문 그대로 보내요."),
       note.node,
       el("div", { class: "ac2-row" }, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: save } }, "출판사 설정 저장")),
       pbox);
-    const sig = () => JSON.stringify([level.value, chars.value, input.value, pubAI.own(), pubAI.get()]);
-    const first = sig();
+    const guide = () => [level.value, chars.value, input.value];
+    const savedGuide = guide();
+    const sig = (fields = guide()) => JSON.stringify([...fields, pubAI.own(), pubAI.get()]);
+    let first = sig();
     box.dirty = () => sig() !== first || pbox.dirty(); // unsaved edits
     // the warning is the saved settings': hidden while other values are shown,
     // and once the critic it may borrow was saved meanwhile
     let stale = false; // the critic it may borrow was saved after it was read
     const recheck = () => { if (pubUnset) pubUnset.hidden = stale || sig() !== first; };
-    for (const x of [level, chars, input, pubAI.node]) for (const ev of ["input", "change"]) x.addEventListener(ev, recheck);
+    for (const x of [level, chars, input, aiSlot]) for (const ev of ["input", "change"]) x.addEventListener(ev, recheck);
     box.stale = () => { stale = true; recheck(); };
+    box.reloadConnection = async () => {
+      const fresh = await bridge("/settings/narrative", { method: "GET" });
+      if (!fresh.ok) return note.show("적용된 출판사 연결을 다시 읽지 못했어요: " + errText(fresh), false);
+      pubAI = connection(fresh.json);
+      aiSlot.replaceChildren(pubAI.node);
+      first = sig(savedGuide);
+      box.stale();
+    };
     if (done) note.show(done, true);
     return true;
   }
@@ -1796,24 +2496,30 @@
     const field = setField, help = setHelp, select = setSelect;
     // how memory is chosen
     const mode = select("ac2-prep-mode", "기억 고르기 방식", pv.modes || [], pv.mode);
-    const prepAI = ownConn("ac2-prep-ai", "전처리 AI", pv.ai_own, pv.ai || {}, pv.providers || [], pv.service_tier_providers, pv.deadline_s);
+    const prepAI = ownConn("ac2-prep-ai", "전처리 AI", pv.ai_own, pv.ai || {}, pv.providers || [], pv.service_tier_providers, pv.deadline_s, pv);
     // the decision model (JEV)
-    const dprov = select("ac2-dec-prov", "판정 모델", [{ id: "", label: "사용 안 함" }].concat(dv.providers || []), dv.provider);
+    // 1.10: the RisuAI host relay as a decision model too
+    const dproviders = (dv.providers || []).concat(dv.host_provider ? [{ ...dv.host_provider, label: HOST_LABEL }] : []);
+    const dprov = select("ac2-dec-prov", "판정 모델", [{ id: "", label: "사용 안 함" }].concat(dproviders), dv.provider);
+    const dhost = hostFields("ac2-dec-host", "판정 모델", dv.host_modes, dv.provider === HOST_PROVIDER ? dv.model : "", dv.provider === HOST_PROVIDER && !!(dv.options && dv.options.allow_plugins));
     const durl = el("input", { id: "ac2-dec-url", value: dv.url || "", autocomplete: "off", "aria-label": "판정 모델 주소" });
     const dmodel = el("input", { id: "ac2-dec-model", value: dv.model || "", autocomplete: "off", "aria-label": "판정 모델 이름" });
     const dkey = el("input", { id: "ac2-dec-key", type: "password", autocomplete: "off", "aria-label": "판정 모델 API 키" });
+    const syncDecisionKeyOrigin = bindDraftKeys(durl, () => dproviders.find((p) => p.id === dprov.value)?.default_url, dkey);
     const dkeyHelp = help("");
     const dtest = msgBox();
     const dgrid = el("div", { class: "ac2-grid" }, field("ac2-dec-url", "주소", durl), field("ac2-dec-model", "모델", dmodel), field("ac2-dec-key", "API 키", dkey, dkeyHelp));
     const ddraw = () => {
-      const p = (dv.providers || []).find((x) => x.id === dprov.value);
-      dgrid.hidden = !p;
-      if (!p) return;
+      const p = dproviders.find((x) => x.id === dprov.value);
+      const isHost = dprov.value === HOST_PROVIDER;
+      dhost.node.hidden = !isHost;
+      dgrid.hidden = !p || isHost;
+      if (!p || isHost) return;
       const back = dprov.value === dv.provider;
       durl.value = back ? dv.url || "" : p.default_url || ""; dmodel.value = back ? dv.model || "" : p.default_model || "";
       dkeyHelp.textContent = dv.provider === dprov.value && dv.key_set ? "저장된 키 끝 4자리 " + dv.key_last4 + " · 바꿀 때만 새로 넣으세요." : p.key_optional ? "이 PC의 Ollama가 ollama.com에 로그인되어 있으면 키 없이 써요." : "API 키를 넣어 주세요.";
     };
-    dprov.addEventListener("change", () => { dkey.value = ""; ddraw(); });
+    dprov.addEventListener("change", () => { dkey.value = ""; ddraw(); syncDecisionKeyOrigin(); });
     const test = async () => {
       dtest.clear();
       const r = await bridge("/settings/decision/test", { method: "POST", body: "{}" });
@@ -1822,16 +2528,24 @@
     };
     const save = async () => {
       status.clear();
-      const dec = { provider: dprov.value, url: durl.value.trim(), model: dmodel.value.trim(), ...(dkey.value.trim() ? { key: dkey.value.trim() } : {}) };
+      syncDecisionKeyOrigin();
+      const dec = dprov.value === HOST_PROVIDER
+        // the host relay: its mode as the model, allow_plugins in its options (the rest kept)
+        ? { provider: dprov.value, url: "", model: dhost.mode(), options: { ...(dv.provider === HOST_PROVIDER && dv.options ? dv.options : {}), allow_plugins: dhost.plugins() } }
+        : { provider: dprov.value, url: durl.value.trim(), model: dmodel.value.trim(), ...(dkey.value.trim() ? { key: dkey.value.trim() } : {}) };
       const steps = [["판정 모델", "/settings/decision", dec],
         ["기억 고르기", "/settings/preprocess", { mode: mode.value, ai_own: prepAI.own(), ai: prepAI.get() }]];
       // each part is its own save; a failure says which parts went
       const saved = [];
       for (const [name, path, req] of steps) {
         const r = await bridge(path, { method: "POST", body: JSON.stringify(req) });
-        if (!r.ok) return status.show((saved.length ? saved.join("·") + " 설정은 저장했고, " : "") + name + " 설정을 저장하지 못했어요: " + u5Error(r), false);
+        if (!r.ok) {
+          if (saved.length) relayRefresh().catch(recordPluginError);
+          return status.show((saved.length ? saved.join("·") + " 설정은 저장했고, " : "") + name + " 설정을 저장하지 못했어요: " + u5Error(r), false);
+        }
         saved.push(name);
       }
+      relayRefresh().catch(recordPluginError); // the host relay follows the roles that use it
       body.replaceChildren();
       // a failed read of the saved settings stays shown as it is
       await prepTab(body, "저장했어요. 다음 요청부터 적용돼요.");
@@ -1844,10 +2558,10 @@
     const aiBox = el("div", { class: "ac2-box", id: "ac2-prep-ai-box" }, el("div", { class: "ac2-label" }, "AI 설정 · 관계없는 줄을 고르는 AI"), prepAI.node);
     const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정 · Ollama(clef 등), TypeSafe Jev, Gemini Decision, OpenRouter, Vercel AI Gateway 중 하나"),
       field("ac2-dec-prov", "서비스", dprov),
-      dgrid,
+      dgrid, dhost.node,
       el("div", { class: "ac2-row" }, sbtn("연결 시험 (저장된 설정으로 1회 호출)", test)), dtest.node);
     // the warning is the saved settings': hidden while other values are shown
-    const psig = () => JSON.stringify([mode.value, prepAI.own(), prepAI.get(), dprov.value, durl.value, dmodel.value, dkey.value]);
+    const psig = () => JSON.stringify([mode.value, prepAI.own(), prepAI.get(), dprov.value, durl.value, dmodel.value, dkey.value, dhost.mode(), dhost.plugins()]);
     const pfirst = psig();
     const recheck = () => { if (prepUnset) prepUnset.hidden = psig() !== pfirst; };
     for (const x of [aiBox, jevBox]) for (const ev of ["input", "change"]) x.addEventListener(ev, recheck);
@@ -1871,6 +2585,7 @@
       status.node,
       el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn ac2-primary", on: { click: save } }, "저장")));
     ddraw();
+    syncDecisionKeyOrigin();
     showModes();
     if (done) status.show(done, true);
     return true;
@@ -1890,7 +2605,7 @@
     memory_edited: "기억을 고침", memory_deleted: "기억을 지움", memory_held: "기억 고정·억제를 바꿈",
   };
   const VECTOR_TEXT = { off: "꺼짐 (키 없음)", ok: "정상", failing: "실패 중", unknown: "아직 호출 없음" };
-  const WARNING_TEXT = { query_vector_off: "임베딩 꺼짐 · 최근 순서", query_vector_failed: "임베딩 실패 · 최근 순서", recent_query_vector_failed: "직전 턴 질의 실패 · 입력 유사도와 최근 순서", no_input_text: "입력 없음 · 최근 순서", observe_timeout: "관찰 저장 시간 초과 · 최근 순서" };
+  const WARNING_TEXT = { query_vector_off: "임베딩 꺼짐 · 최근 순서", query_vector_failed: "임베딩 실패 · 최근 순서", query_vector_ttl_skipped: "캐시 만료 임박 · 임베딩 대기 시간 초과", recent_query_vector_failed: "직전 턴 질의 실패 · 입력 유사도와 최근 순서", no_input_text: "입력 없음 · 최근 순서", observe_timeout: "관찰 저장 시간 초과 · 최근 순서" };
   const RECENT_QUERY_TEXT = { true: "사용", false: "사용 안 함" };
   // a memory request's steps as the backend measured them (1.1 A1); a step
   // under 0.1 s is left out, the order is the backend's
@@ -2146,7 +2861,7 @@
   // turns that did not happen.
   function coldPlanText(p) {
     const turns = p.turns || [];
-    if (!p.total_turns && !p.inherited_past_turns) return ["백엔드가 이 채팅의 원문을 아직 읽지 않았어요. 실행하면 지금 채팅을 함께 보내 처리 대상을 다시 정해요."];
+    if (!p.total_turns && !p.inherited_past_turns && !p.off_turns) return ["백엔드가 이 채팅의 원문을 아직 읽지 않았어요. 실행하면 지금 채팅을 함께 보내 처리 대상을 다시 정해요."];
     const lines = [];
     if (turns.length) {
       lines.push("처리 대상: 대상 " + turns.length + "턴 (T" + p.first_turn + "~T" + p.last_turn + ") / 전체 미처리 " + (p.total_eligible || 0) + "턴" +
@@ -2157,7 +2872,9 @@
     if (p.in_progress) state.push("만드는 중·다시 시도 대기 " + p.in_progress + "턴");
     if (p.unreadable) state.push("원문을 아직 못 읽은 " + p.unreadable + "턴");
     if (p.inherited_past_turns) state.push("이어받은 이전 기록 " + p.inherited_past_turns + "턴은 원래 채팅의 기억을 읽어요(여기서 새로 만들지 않음)");
+    if (p.off_turns > 0) state.push("사용 안 함(비활성화/OOC) 제외 " + p.off_turns + "턴");
     lines.push(state.join(" · "));
+    if (!turns.length && p.off_turns > 0) lines.push("RisuAI에서 비활성화(사용 안 함/OOC)된 턴은 기억을 만들지 않아요. 채팅창 비활성화 상태나 자동 비활성화 플러그인을 확인해 주세요.");
     return lines;
   }
   function coldStart(chat, name) {
@@ -2276,6 +2993,7 @@
         // is not told as nothing to make
         if (obs) { out.show("채팅 원문을 백엔드에 저장하지 못해 콜드 스타트를 시작할 수 없어요." + observeFailureDetail(obs), false); preview(); }
         else if (!turns.length && !sentInline && outboxPendingForChat(chat)) { out.show("큰 채팅 원문을 백엔드로 보내는 중이에요. 전송이 끝난 뒤 잠시 후 다시 실행해 주세요.", false); preview(); }
+        else if (!turns.length && res.json && res.json.off_turns > 0) { out.show("만들 지난 턴이 없어요. RisuAI에서 사용 안 함(비활성화/OOC) 상태인 턴 " + res.json.off_turns + "개가 제외되었어요. 채팅창 비활성화 상태나 자동 비활성화 플러그인을 확인해 주세요.", true); preview(); }
         else if (!turns.length) { out.show("만들 지난 턴이 없어요. 모든 턴의 기억이 이미 있거나, 지금 만드는 중이거나 다시 시도를 기다리는 턴이에요.", true); preview(); }
         else { out.show(turns.length + "개 턴의 기억을 만들기 시작했어요.", true); refreshChip(); await refreshShown(); } // refreshShown reads the preview again too
         return { ok: true };
@@ -2437,7 +3155,89 @@
   const REL_TEXT = { causes: "원인", condition_of: "조건", changes: "바꿈", fulfills: "이룸", recalls: "떠올림", contradicts: "어긋남", same_fact: "같은 사실" };
   const AWARE_TEXT = { knows: "앎", hide_from: "숨김", unaware: "모름", allow_to: "알려도 됨" };
   const STATUS_TEXT = { missing: "기록 없음", deleted: "지워짐", out_of_scope: "이 채팅 범위 밖" };
-  function evidenceBox(chatId, m) {
+  // 1.10 per-person awareness of one memory (GET /memory/detail's
+  // awareness_edit): its own rows (direct, removable when editable), a row
+  // to add one, and the boundaries it carries from other records (inherited,
+  // read only, each opening its origin memory). Changes go as awareness_ops.
+  const AWARE_KIND_TEXT = { unaware: "모름", hide_from: "숨김", knows: "앎", allow_to: "허용" };
+  const AWARE_REASON_TEXT = { secret_below: "비밀 아래 기록", was: "이전 값", basis: "생각의 근거", obligation: "약속·의무", object: "대상", retired: "물러난 기록" };
+  function awarenessSection(chatId, m, first) {
+    const wrap = el("div", { class: "ac2-field", style: "gap:8px" });
+    const note = msgBox();
+    const originSlot = el("div");
+    let aw = first;
+    const reread = async () => {
+      const d = await bridge("/memory/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + m.turn_id + "&id=" + encodeURIComponent(m.id) + "&limit=1", { method: "GET" });
+      if (d.ok && d.json && d.json.awareness_edit) { aw = d.json.awareness_edit; draw(); return true; }
+      note.show(d.ok ? "인지 설정을 다시 읽지 못했어요." : errText(d), false);
+      return false;
+    };
+    // the origin memory's detail, opened under this one
+    const openOrigin = (originId, originTurn, originChat) => {
+      if (!originTurn) return originSlot.replaceChildren(el("div", { class: "ac2-help" }, "원본 " + originId + "의 턴을 알 수 없어 열 수 없어요."));
+      originSlot.replaceChildren(el("div", { class: "ac2-panel" },
+        el("div", { class: "ac2-top", style: "align-items:center" }, el("div", { class: "ac2-main ac2-label" }, "원본 " + originId + " (" + originTurn + "턴)"), sbtn("닫기", () => originSlot.replaceChildren())),
+        evidenceBox(originChat || chatId, { id: originId, turn_id: originTurn }, true)));
+    };
+    let mine = false;
+    const send = async (ops, label) => {
+      if (writing) return note.show(mine ? "앞의 변경이 끝난 뒤 다시 눌러 주세요." : BUSY_TEXT, false);
+      note.clear();
+      mine = true;
+      let r;
+      try { r = await oneWrite(() => bridge("/memory/edit", { method: "POST", body: JSON.stringify({ chat_id: chatId, id: m.id, awareness_ops: ops }) }), null, note.node); } finally { mine = false; }
+      if (!r.ok) {
+        const origin = r.json && r.json.origin_id;
+        note.show(errText(r) + (origin ? " (원본 " + origin + ")" : ""), false);
+        if (origin) {
+          const row = ((aw && aw.inherited) || []).find((x) => x.origin_id === origin);
+          openOrigin(origin, row && row.origin_turn, row && row.origin_chat);
+        }
+        if (r.code === "bad_awareness_op") await reread(); // changed meanwhile
+        return;
+      }
+      if (await reread()) note.show(label, true);
+    };
+    const draw = () => {
+      const canEdit = !!(aw && aw.editable);
+      const direct = (aw && aw.direct) || [];
+      const inherited = (aw && aw.inherited) || [];
+      const people = (aw && aw.known_people) || [];
+      const chip = (text, tone, extra) => el("span", { class: "ac2-tag", "data-tone": tone, style: "display:inline-flex;align-items:center;gap:6px;white-space:normal" }, text, ...nodes(...(extra || [])));
+      const directChips = direct.map((row) => {
+        const target = String(row.target || "");
+        const suffix = target.includes(".") ? target.slice(target.indexOf(".")) : "";
+        const text = (row.name || row.person_id) + " · " + (AWARE_KIND_TEXT[row.kind] || row.kind) + suffix + (row.manual ? " · 직접 추가" : "") + (!row.editable && row.origin_turn ? " · " + row.origin_turn + "턴 기록" : "");
+        const x = row.editable && canEdit ? el("button", { type: "button", class: "ac2-sbtn", style: "min-height:22px;padding:0 6px", "aria-label": (row.name || row.person_id) + " " + (AWARE_KIND_TEXT[row.kind] || row.kind) + " 지우기",
+          on: { click: () => send([{ op: "remove", target, kind: row.kind, person_id: row.person_id }], "인지 설정을 지웠어요. 다음 응답부터 적용돼요.") } }, "×") : null;
+        return chip(text, row.kind === "knows" || row.kind === "allow_to" ? "acc" : "vio", [x]);
+      });
+      let addRow = null;
+      if (canEdit) {
+        const who = el("select", { "aria-label": "인물" }, el("option", { value: "" }, "인물 고르기"), ...people.map((p) => el("option", { value: p.id }, p.name || p.id)));
+        const kind = el("select", { "aria-label": "인지 종류" }, ...["unaware", "hide_from", "knows"].map((k) => el("option", { value: k }, AWARE_KIND_TEXT[k] + " (" + k + ")")));
+        addRow = el("div", { class: "ac2-acts" }, el("span", { class: "ac2-help" }, "인물 추가"), who, kind, sbtn("+ 추가", () => {
+          if (!who.value) return note.show("인물을 골라 주세요.", false);
+          return send([{ op: "add", kind: kind.value, person_id: who.value }], "인지 설정을 더했어요. 다음 응답부터 적용돼요.");
+        }));
+      }
+      const inheritedChips = inherited.map((row) => chip("🔒 " + (row.name || row.person_id) + " · " + (AWARE_KIND_TEXT[row.kind] || row.kind) + " · " + (AWARE_REASON_TEXT[row.reason] || row.reason || ""), "gray",
+        [row.origin_id ? el("button", { type: "button", class: "ac2-sbtn", style: "min-height:22px;padding:0 6px", on: { click: () => openOrigin(row.origin_id, row.origin_turn, row.origin_chat) } },
+          "원본 " + row.origin_id + (row.origin_turn ? " (T" + row.origin_turn + ")" : "")) : null]));
+      wrap.replaceChildren(...nodes(
+        el("div", { class: "ac2-label" }, "직접 인지 설정 (Direct)"),
+        directChips.length ? el("div", { class: "ac2-tags" }, ...directChips) : el("div", { class: "ac2-help" }, "직접 설정된 인물이 없어요."),
+        canEdit ? null : el("div", { class: "ac2-help" }, "이 기억은 여기서 인지 설정을 고칠 수 없어요 (물려받은 기억이거나 다른 턴의 기록)."),
+        addRow,
+        inherited.length ? el("div", { class: "ac2-label" }, "상속된 보호 경계 (Inherited — 읽기 전용)") : null,
+        inherited.length ? el("div", { class: "ac2-tags" }, ...inheritedChips) : null,
+        inherited.length ? el("div", { class: "ac2-help" }, "다른 기록에서 따라온 경계라 여기서 지울 수 없어요. 원본 기억에서 고쳐 주세요.") : null,
+        note.node, originSlot));
+    };
+    draw();
+    return wrap;
+  }
+  function evidenceBox(chatId, m, withBody) {
     const head = el("div", { class: "ac2-field" });
     const list = el("div", { class: "ac2-list" });
     const more = el("div", { class: "ac2-row" });
@@ -2455,11 +3255,15 @@
         first = false;
         const src = d.source || {};
         head.append(...nodes(
+          // an origin memory opened from an inherited boundary shows its body
+          withBody && d.memory && typeof d.memory.body === "string" ? el("div", { class: "ac2-text" }, d.memory.body) : null,
           // the place in this chat and where it was made are told apart: an
           // inherited memory was made in the parent chat
           el("div", { class: "ac2-help" }, d.inherited ? "이 채팅 " + d.turn + "턴 자리 · 부모 채팅의 기록에서 물려받음" : d.turn + "턴에서 만든 기억"),
           ...(src.members || []).map((x) => el("div", {}, el("div", { class: "ac2-label" }, "입력"), el("div", { class: "ac2-pre" }, x.data))),
           ...(src.responses || []).map((x) => el("div", {}, el("div", { class: "ac2-label" }, "응답"), el("div", { class: "ac2-pre" }, x.data))),
+          // 1.10 who knows it, per person (direct and inherited)
+          d.awareness_edit ? awarenessSection(chatId, m, d.awareness_edit) : null,
           el("div", { class: "ac2-label" }, "가리키는 기록")));
       }
       for (const x of d.related || []) {
@@ -2942,11 +3746,15 @@
             widen.textContent = wide ? "접기" : "펼치기";
           });
           const acts = el("div", { class: "ac2-acts" }, widen);
-          if (!t.inherited) acts.append(sbtn("이 턴 다시 만들기", ask));
+          // a turn off in the host (disabled / OOC) is never made: no remake
+          if (!t.inherited && !t.off) acts.append(sbtn("이 턴 다시 만들기", ask));
+          const tags = el("div", { class: "ac2-tags" }, tag(stateText, tone));
+          if (t.off) tags.append(tag("사용 안 함(OOC)", "warn"));
           list.append(el("div", { class: "ac2-item" },
             el("div", { class: "ac2-top" }, el("span", { class: "ac2-num ac2-label" }, t.turn + "턴"),
               el("div", { class: "ac2-main ac2-meta" }, "기억 " + t.memories + "개" + (t.inherited ? " · 부모 채팅에서 읽음" : "")),
-              el("div", { class: "ac2-tags" }, tag(stateText, tone))),
+              tags),
+            ...(t.off ? [el("div", { class: "ac2-help" }, "사용 안 함(OOC)으로 꺼진 턴이라 기억을 만들지 않아요")] : []),
             el("div", { class: "ac2-help" }, "사용자"), user, el("div", { class: "ac2-help" }, "응답"), reply, acts, slot));
         }
         offset += r.json.turns.length;
@@ -3631,6 +4439,29 @@
   // Chats tab (U1): the backend's GET /chats as cards, most recent first;
   // the open chat without records is shown as "기록 없음". choose(chat)
   // shows a chat's memories. Each card holds chatCardActions(chat, redraw).
+  // 1.10 pending_trailing: a chat's last turn, replied and not confirmed yet
+  // (its memory is made only when the next input comes). The preview lists
+  // them; the checkbox is sent as confirm_trailing on the real submit only.
+  function trailingLabel(t, label) {
+    return (label ? label(String(t.chat_id || "")) + " " : "") + (t.display_turn || t.turn_id) + "턴" + (t.has_reply === false ? " (응답 없음)" : "");
+  }
+  function trailingBox(list, label, id, { checked = true, unfinished = false } = {}) {
+    if (!Array.isArray(list) || !list.length) return null;
+    const box = el("input", { type: "checkbox", id, class: "ac2-check" });
+    box.checked = checked;
+    const notice = unfinished ? "마지막 턴은 확정됐지만 기억 생성이 끝나지 않았어요: "
+      : "아직 확정되지 않은 마지막 턴이 있어요 (다음 입력이 와야 기억을 만들어요): ";
+    const node = el("div", { class: "ac2-warn", style: "display:flex;flex-direction:column;gap:6px;margin-top:6px" },
+      el("div", {}, notice + list.map((t) => trailingLabel(t, label)).join(", ")),
+      el("div", { class: "ac2-top", style: "align-items:center" }, box, el("label", { class: "ac2-label", for: id },
+        unfinished ? "마지막 턴의 기억 생성 다시 시도하기" : "마지막 미확정 턴도 함께 확정·요약하기")),
+      el("div", {}, "끄면 그 턴은 기억 없이 옮겨지거나 읽혀요. 켜면 평론가 호출이 생겨요."));
+    return { node, checked: () => box.checked };
+  }
+  function trailingDone(list, label, summarized) {
+    const prefix = summarized ? " · 확정·요약한 턴: " : " · 확정한 턴: ";
+    return Array.isArray(list) && list.length ? prefix + list.map((t) => trailingLabel(t, label)).join(", ") : "";
+  }
   async function chatsTab(body, choose) {
     const msg = msgBox();
     const list = el("div", { class: "ac2-list" });
@@ -3651,13 +4482,16 @@
       const say = detach ? "지금 채팅에 연결한 앞부분 과거를 풀까요? 그 채팅들의 기억은 그대로예요."
         : "이 순서로 지금 채팅 앞에 읽게 할까요? " + preview.json.chats.map((c) => label(c.chat_id) + "(턴 " + c.turns + " · 기억 " + c.memories + ")").join(" → ")
           + " → 지금 채팅. 모두 턴 " + preview.json.turns + "개 · 기억 " + preview.json.memories + "개. 복사하지 않고 원본은 그대로예요. 고른 채팅에 나중에 생기는 턴은 읽지 않아요. 이미 연결한 과거가 있으면 이것으로 바뀌어요.";
-      askHere(slot, say, detach ? "연결 풀기" : "이어붙이기", async () => {
-        const r = await bridge("/chats/attach", { method: "POST", body: JSON.stringify(request), timeoutMs: 0 });
+      // 1.10: a chosen chat's last replied turn not confirmed yet (no memory)
+      const trailing = detach ? null : trailingBox(preview.json.pending_trailing, label, "ac2-attach-trail");
+      askHere(slot, trailing ? el("span", {}, say, trailing.node) : say, detach ? "연결 풀기" : "이어붙이기", async () => {
+        const sent = trailing && trailing.checked() ? { ...request, confirm_trailing: true } : request;
+        const r = await bridge("/chats/attach", { method: "POST", body: JSON.stringify(sent), timeoutMs: 0 });
         if (!r.ok) return r;
         // only what this request sent leaves the list; chats chosen meanwhile stay
         if (!detach) for (const id of request.chats) { const i = pick.indexOf(id); if (i >= 0) pick.splice(i, 1); }
         await refreshShown();
-        msg.show(detach ? "앞부분 과거 연결을 풀었어요." : "앞부분 과거로 이어붙였어요 · 턴 " + r.json.turns + "개, 기억 " + r.json.memories + "개", true);
+        msg.show(detach ? "앞부분 과거 연결을 풀었어요." : "앞부분 과거로 이어붙였어요 · 턴 " + r.json.turns + "개, 기억 " + r.json.memories + "개" + trailingDone(r.json.confirmed_trailing, label, false), true);
         return { ok: true, keep: false };
       }, true);
     };
@@ -3671,9 +4505,12 @@
       const acts = [];
       if (pick.length) acts.push(sbtn("지금 채팅 앞에 이어붙이기", () => attachPast(open, false, slot, label)), sbtn("목록 비우기", () => { pick.length = 0; drawPast(); }));
       if (now.length) acts.push(sbtn("과거 연결 풀기", () => attachPast(open, true, slot, label)));
+      // 1.10: an attached chat whose last replied turn is still unconfirmed
+      const pend = past && past.ok && Array.isArray(past.json.pending_trailing) ? past.json.pending_trailing : [];
       pastBox.append(el("section", { class: "ac2-box" }, el("h2", { class: "ac2-h2" }, "앞부분 과거 이어붙이기"),
         el("div", { class: "ac2-help" }, now.length ? "지금 연결: " + now.map((c) => label(c.chat_id) + "(턴 " + c.turns + " · 기억 " + c.memories + ")").join(" → ") + " → 지금 채팅"
           : "다른 채팅 카드의 '이어붙일 목록에 넣기'로 지금 채팅 앞에 읽을 과거를 순서대로 골라요."),
+        pend.length ? el("div", { class: "ac2-warn" }, "연결한 과거의 마지막 턴이 아직 확정되지 않아 기억이 없어요: " + pend.map((t) => trailingLabel(t, label)).join(", ") + ". 다시 이어붙일 때 함께 확정·요약할 수 있어요.") : null,
         pick.length ? el("div", { class: "ac2-list" }, ...pick.map((id, i) => el("div", { class: "ac2-item" }, el("div", { class: "ac2-top", style: "align-items:center" },
           el("div", { class: "ac2-main ac2-meta" }, (i + 1) + ". " + label(id)), sbtn("빼기", () => { pick.splice(i, 1); drawPast(); }))))) : null,
         acts.length ? el("div", { class: "ac2-acts" }, ...acts) : null, slot));
@@ -3774,14 +4611,18 @@
         + ((p.past_readers || []).length ? " · 이 채팅을 앞부분 과거로 연결한 채팅 " + p.past_readers.length + "개는 연결이 풀려요" : "");
       const say = { delete: "이 채팅의 Archive Center 기록을 지울까요? ", copy: "이 채팅의 기억을 지금 채팅으로 복사할까요? 원본은 그대로예요. ",
         move: "이 채팅의 기억을 지금 채팅으로 옮기고 원본 기록을 지울까요? " }[op] + [copied, deleted].filter(Boolean).join(" · ") + (op === "copy" ? "" : ". RisuAI 대화 원문은 그대로예요.");
-      askHere(slot, say, OP_TEXT[op], async () => {
-        const r = await bridge(path, { method: "POST", body: JSON.stringify(request) });
+      const unfinished = Array.isArray(p.unfinished_trailing) && p.unfinished_trailing.length > 0;
+      const trailing = op === "delete" ? null : trailingBox(unfinished ? p.unfinished_trailing : p.pending_trailing,
+        null, "ac2-op-trail-" + op, { checked: false, unfinished });
+      askHere(slot, trailing ? el("span", {}, say, trailing.node) : say, OP_TEXT[op], async () => {
+        const sent = trailing && trailing.checked() ? { ...request, confirm_trailing: true } : request;
+        const r = await bridge(path, { method: "POST", body: JSON.stringify(sent), ...(sent.confirm_trailing ? { timeoutMs: 0 } : {}) });
         if (!r.ok) return r;
         if (op !== "copy" && (await chatInView()).id === id) showChat(null);
         const v = r.json;
         await refreshShown();
         const text = OP_TEXT[op] + " 완료 · " + [op === "delete" ? "" : "옮긴 턴 " + v.copied_turns + "개, 기억 " + v.copied_memories + "개",
-          op === "copy" ? "" : "지운 턴 " + v.deleted_turns + "개, 기억 " + v.deleted_memories + "개"].filter(Boolean).join(" · ");
+          op === "copy" ? "" : "지운 턴 " + v.deleted_turns + "개, 기억 " + v.deleted_memories + "개"].filter(Boolean).join(" · ") + trailingDone(v.confirmed_trailing, null, true);
         // the list was drawn again: the result goes above it (report), else
         // under this row
         if (report) report(text); else slot.replaceChildren(el("div", { class: "ac2-msg ac2-ok", role: "status" }, text));
@@ -3914,6 +4755,42 @@
   const HUD_LINK = { timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
   const secs = (ms) => (ms / 1000).toFixed(1) + "초";
   const hudTurnLabel = (row) => (row.display_turn || row.turn) + "턴";
+  // 1.10 cache guard: the backend's estimate of where memory went against
+  // the request's cache points (placement, not measured tokens)
+  const CACHE_VERDICT = { safe: ["캐시 안전", "acc"], warn: ["캐시 주의", "warn"], risk: ["캐시 위험", "bad"], unknown: ["캐시 판단 불가", "gray"] };
+  const CACHE_REASON = {
+    cold_first_request: "첫 요청이라 비교할 직전 요청이 없어요", prefix_diverged_before_injection: "기억을 넣는 자리 앞에서 직전 요청과 달라졌어요",
+    prefix_diverged_in_cached_range: "캐시 지점 안쪽에서 직전 요청과 달라졌어요", ttl_near_expiry: "캐시 만료가 가까워요", ttl_guard_bypass: "TTL 가드로 느린 단계를 건너뛰었어요",
+    anchor_before_cache_point: "앵커 마커가 캐시 지점보다 앞에 있어요", explicit_before_cache_point: "기억이 캐시 지점 앞에 들어갔어요",
+    leading_system_cache_merge: "앞쪽 system 메시지와 합쳐져 캐시에 닿을 수 있어요", prev_user_merge_risk: "앞 사용자 메시지와 합쳐질 수 있어요",
+    terminal_cached_user_merge: "캐시된 마지막 사용자 메시지와 합쳐져요", tail_guide_cached_user_merge: "끝에 붙인 가이드가 캐시된 메시지와 합쳐져요",
+    input_rewrite_before_cache_point: "입력 개선이 캐시 지점 앞 메시지를 바꿔요", request_type: "보조 요청이라 판단하지 않아요",
+  };
+  function cacheGuardText(g) {
+    const [label, tone] = CACHE_VERDICT[g && g.verdict] || CACHE_VERDICT.unknown;
+    const parts = [];
+    if (g && g.prefix_match_pct != null) parts.push("프리픽스 일치 " + Math.round(g.prefix_match_pct) + "%");
+    if (g && g.elapsed_seconds != null) parts.push("직전 요청 뒤 " + Math.round(g.elapsed_seconds) + "초");
+    const reasons = ((g && g.reasons) || []).map((r) => CACHE_REASON[r] || r);
+    return { label, tone, detail: parts.join(" · "), reasons, bypass: !!(g && g.ttl_guard_bypass) };
+  }
+  const CACHE_MEASURE_TITLE = "실측 캐시 적중률 (브라우저 전체 fetch 로그 기준)";
+  const CACHE_ESTIMATE_TITLE = "최근 AC2 배치 추정 (현재 채팅 기준)";
+  function cacheMonSummary() {
+    const L = cacheMon.latest;
+    const latest = cacheMon.denied ? "fetchLogs 권한이 없어 실측을 읽지 못했어요"
+      : !L ? (cacheMon.baseline ? "다음 응답부터 집계해요" : "아직 읽은 기록이 없어요")
+      : L.measured ? "실측 적중 " + cachePct(L.pct) + "% (" + L.cached + "/" + L.prompt + ")"
+      : "실측 미제공";
+    const lines = [latest];
+    if (cacheMon.measured) lines.push("세션 누적 캐시 " + cacheMon.sessionCached + " 토큰 / 입력 " + cacheMon.sessionPrompt + " 토큰 (" + (cacheMon.sessionPrompt ? Math.round((1000 * cacheMon.sessionCached) / cacheMon.sessionPrompt) / 10 : 0) + "%)");
+    if (cacheMon.excluded429) lines.push("429 응답 " + cacheMon.excluded429 + "건은 적중률에서 뺐어요");
+    if (cacheMon.error) lines.push("읽기 오류: " + cacheMon.error);
+    const alert = cacheMon.drop ? "실측 적중 " + cachePct(cacheMon.drop.from) + "% → " + cachePct(cacheMon.drop.to) + "% 급락" : null;
+    return { lines, latest, bar: cacheMon.recent.slice(-10), alert };
+  }
+  const cachePct = (p) => Math.round(p * 10) / 10;
+  const cacheBarColor = (p) => (p == null ? "#9A978E" : p >= 70 ? "#14897E" : p >= 30 ? "#B7791F" : "#C53030");
   // the chip of a view: the earlier turn's generation (made at the next
   // input), or the request that could not reach the backend
   function hudChip(v, link, readFail) {
@@ -3998,7 +4875,7 @@
     return out;
   }
   function hudStart() {
-    const ui = { chat: "", view: null, doc: null, denied: false, root: null, listeners: [], timer: null, asking: false, again: false, open: null, dismissed: false, epoch: 0, serial: Promise.resolve(), stopped: false, lines: [], lineTurns: [], links: {}, readFail: null, more: null, pos: null, drag: null, dragged: false };
+    const ui = { chat: "", view: null, doc: null, denied: false, root: null, listeners: [], timer: null, asking: false, again: false, open: null, dismissed: false, lookupSeq: 0, claimSeq: 0, seenSeq: 0, seenChat: "", epoch: 0, serial: Promise.resolve(), stopped: false, lines: [], lineTurns: [], links: {}, readFail: null, more: null, pos: null, drag: null, dragged: false };
     const safe = (fn) => (...args) => Promise.resolve().then(() => fn(...args)).catch((e) => { recordPluginError(e); console.warn("[AC2] HUD", e); });
     const cancel = () => { if (ui.timer) clearTimeout(ui.timer); ui.timer = null; };
     const remove = async () => {
@@ -4028,6 +4905,41 @@
     const keepPos = async () => { try { if (store) await store.setItem(POS_KEY, ui.pos); } catch (e) { recordPluginError(e); } };
     const BTN = "font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid rgba(128,128,128,.45);border-radius:6px;min-height:30px;padding:0 10px;cursor:pointer";
     const MARK = { "✓": "#14897E", "…": "#2563EB", "!": "#B7791F", "–": "#7A776E" };
+    // 1.10: this chat's last cache guard, and the opt-in monitor (when on)
+    const cacheGuardOf = () => cacheGuardFor(ui.chat);
+    const cacheKey = () => [cacheGuardOf(), ui.cacheMore, cacheMon.on ? cacheMonSummary() : null];
+    const CACHE_TONE = { acc: "#14897E", warn: "#B7791F", bad: "#C53030", gray: "#7A776E" };
+    const drawCache = async (panel) => {
+      const cg = cacheGuardOf();
+      if (cg) {
+        const t = cacheGuardText(cg);
+        const c = CACHE_TONE[t.tone] || CACHE_TONE.gray;
+        await add(panel, "div", CACHE_ESTIMATE_TITLE, "color:#7A776E;font-size:11px;margin-top:4px");
+        const row = await add(panel, "div", null, "display:flex;flex-wrap:wrap;gap:6px;align-items:center");
+        await add(row, "span", t.label, "font-weight:600;border-radius:999px;padding:1px 8px;color:" + c + ";background:" + c + "22");
+        if (t.bypass) await add(row, "span", "TTL 우회", "border-radius:999px;padding:1px 8px;color:#2563EB;background:rgba(37,99,235,.14)");
+        if (t.detail) await add(row, "span", t.detail, "color:#7A776E");
+        if (t.reasons.length) {
+          const b = await add(row, "button", ui.cacheMore ? "이유 접기" : "이유", BTN + ";min-height:24px;padding:0 8px");
+          await click(b, async () => { ui.cacheMore = !ui.cacheMore; await render(); });
+        }
+        if (ui.cacheMore) for (const r of t.reasons) await add(panel, "div", "· " + r, "color:#7A776E");
+      }
+      if (!cacheMon.on) return;
+      const s = cacheMonSummary();
+      const box = await add(panel, "div", null, "display:flex;flex-direction:column;gap:3px;margin-top:4px");
+      await add(box, "div", CACHE_MEASURE_TITLE, "color:#7A776E;font-size:11px");
+      const head = await add(box, "div", null, "display:flex;gap:6px;align-items:center");
+      await add(head, "div", s.latest, "flex:1;font-weight:600");
+      const scan = await add(head, "button", "실측 스캔", BTN + ";min-height:24px;padding:0 8px");
+      await click(scan, async () => { await scanFetchLogs(false); });
+      for (const l of s.lines.slice(1)) await add(box, "div", l, "color:#7A776E");
+      if (s.bar.length) {
+        const bar = await add(box, "div", null, "display:flex;gap:2px;height:8px");
+        for (const p of s.bar) await add(bar, "span", null, "flex:1;border-radius:2px;background:" + cacheBarColor(p));
+      }
+      if (s.alert) await add(box, "div", s.alert, "border-radius:8px;padding:6px 10px;background:rgba(197,48,48,.12);color:#C53030");
+    };
     const draw = async () => {
       const v = ui.view;
       const enabled = !!(v && v.settings && v.settings.enabled);
@@ -4037,14 +4949,14 @@
       const readFail = enabled && ui.readFail && ui.readFail.chat === ui.chat ? ui.readFail : null;
       const turns = (enabled && v.turns) || [];
       const failures = (enabled && v.failures) || [];
-      const hidden = ui.stopped || unloaded || ui.dismissed || ui.denied || !(turns.length || failures.length || link || readFail);
+      const hidden = ui.stopped || unloaded || ui.dismissed || ui.denied || !(turns.length || failures.length || link || readFail || (enabled && (cacheGuardOf() || cacheMon.on)));
       // the host keeps every element it ever handed out: the chip is built
       // again only when what it shows changes; elapsed times alone rewrite
       // the text of the lines already shown
       let shown = null;
       if (!hidden) {
         const open = ui.open == null ? !(v && v.settings && v.settings.compact) : ui.open;
-        shown = JSON.stringify([open, hudChip(v, link, readFail), open ? v : null, open ? link : null, open ? readFail : null, ui.more], (k, x) => (k === "elapsed_ms" ? undefined : x));
+        shown = JSON.stringify([open, hudChip(v, link, readFail), open ? v : null, open ? link : null, open ? readFail : null, ui.more, open ? cacheKey() : null], (k, x) => (k === "elapsed_ms" ? undefined : x));
         if (ui.root && ui.body && shown === ui.shown) {
           // the turns of the view just read (the lines shown follow them)
           const now0 = turns[0], now1 = turns[1] || now0;
@@ -4177,6 +5089,7 @@
           const label = n.turn === 0 ? "0턴" : n.display_turn === 0 ? "삭제된 턴" : hudTurnLabel(n);
           await add(panel, "div", label + " · " + (HUD_NOTICE[n.kind] || n.kind), "border-radius:8px;padding:6px 10px;background:rgba(183,121,31,.14)");
         }
+        await drawCache(panel);
         // the memories themselves stay off the chat screen
         await add(panel, "div", "넣은 기억 내용은 설정의 이번 턴 탭에서 봐요", "color:#7A776E;margin-top:2px");
       }
@@ -4211,14 +5124,31 @@
         if (ui.again) { ui.again = false; poll(); }
       }
     });
-    // a hook observed this chat (no host read of its own); a new chat opens
-    // the chip again as the setting says
+    // Only the open chat can take ownership of the HUD. Late hooks still
+    // record their own chat's observations and cache estimate.
     hudSee = safe(async (id) => {
       if (id === null || id === undefined || id === "") return;
-      cancel(); ui.epoch++; ui.dismissed = false;
       const chat = String(id);
-      if (ui.chat !== chat) { ui.open = null; ui.view = null; await render(); }
+      const lookupSeq = ++ui.lookupSeq;
+      // A background lookup leaves the last successful claim intact. The
+      // newest lookup's observed open chat also outranks an older lookup that
+      // resolves late with a chat the user has already left.
+      const cur = await currentChatId();
+      if (ui.stopped || unloaded) return;
+      if (cur && lookupSeq >= ui.seenSeq) { ui.seenSeq = lookupSeq; ui.seenChat = String(cur); }
+      if (cur !== chat || lookupSeq < ui.claimSeq || (lookupSeq < ui.seenSeq && ui.seenChat && ui.seenChat !== chat)) return;
+      ui.claimSeq = lookupSeq;
+      cancel();
+      const epoch = ++ui.epoch;
+      ui.dismissed = false;
+      const switched = ui.chat !== chat;
       ui.chat = chat;
+      if (switched) {
+        ui.open = null; ui.view = null; ui.readFail = null;
+        if (cacheMon.listeners.size) cacheMonChanged();
+        await render();
+      }
+      if (epoch !== ui.epoch) return;
       await poll();
     });
     hudPlaceReset = async () => { ui.pos = null; await keepPos(); ui.shown = null; await render(); };
@@ -4240,9 +5170,14 @@
       else if (!ui.links[chat] || !aux) { ui.links[chat] = { chat, aux, kind: res && res.kind, status: res && res.status, at: new Date().toISOString() }; ui.dismissed = false; }
       await render();
     });
+    // a new cache guard for this chat, or the monitor's numbers changed
+    hudCache = safe(async (id) => {
+      if (id !== undefined && id !== null && id !== "" && String(id) !== ui.chat) return;
+      await render();
+    });
     cleanups.push(async () => {
       ui.stopped = true; ui.epoch++; cancel();
-      hudSee = () => {}; hudSettingsChanged = () => {}; hudLink = () => {}; hudPlaceReset = async () => {};
+      hudSee = () => {}; hudSettingsChanged = () => {}; hudLink = () => {}; hudPlaceReset = async () => {}; hudCache = () => {};
       await ui.serial; await remove();
     });
   }
@@ -4302,4 +5237,7 @@
   const loadChat = await chatSnapshot(loadCoords.character_index, loadCoords.chat_index, loadPending, await captureText());
   await record("load", { runtime, backend_version: health, coords: loadCoords, stored_chat: loadChat }, loadPending);
   hudSee(loadChat && loadChat.chat_id); // the chip for the chat open at load
+  // 1.10 host relay: polls only when a role uses the RisuAI host and the host
+  // has runLLMModel (otherwise not even the settings are read)
+  if (relayAvailable()) relayRefresh().catch(recordPluginError);
 })();

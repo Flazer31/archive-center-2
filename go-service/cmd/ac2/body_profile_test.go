@@ -343,13 +343,16 @@ func TestBodyProfileDeliveredWhenNamed(t *testing.T) {
 		},
 		func(ids map[string]string) string {
 			return `{"elapsed_days":1,"entities":[{"id":"n1","name":"세라","type":"person","same_as":"` + ids["세라 감마"] + `","how":"Alias"}],"memories":[{"id":"m1","kind":"event","body":"불렀다"}]}`
+		},
+		func(map[string]string) string {
+			return `{"elapsed_days":0,"memories":[{"id":"m1","kind":"event","body":"이야기를 계속했다"}]}`
 		})
 	if n := len(bodyPeople(t, p, db, "Y")); n != 3 {
 		t.Fatalf("the screen shows every tracked person: %d", n)
 	}
 	order := func(scene string) []string {
 		t.Helper()
-		lines, err := bodyLines(db, "chat:Y", scopeOf(p, "Y"), 2, scene)
+		lines, err := bodyLines(db, "chat:Y", scopeOf(p, "Y"), 3, scene)
 		if err != nil {
 			t.Fatal(err)
 		}

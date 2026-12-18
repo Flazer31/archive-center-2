@@ -338,6 +338,79 @@ func TestU3InheritedManagementRemainsReadOnly(t *testing.T) {
 	}
 }
 
+// A turn off in the host (disabled / OOC) is never made: its remake is
+// refused with turn_off instead of queueing a job that does nothing.
+func TestRemakeOffTurnIsRefused(t *testing.T) {
+	db, pipe, srcs := u3Fixture(t)
+	made := u3Save(t, db, srcs[0], `{"memories":[{"id":"m1","kind":"fact","body":"끄기 전 기억"}]}`)
+	disabled := func(row string) string { return strings.TrimSuffix(row, "}") + `,"disabled":true}` }
+	// 1.10: the turn is off only with its reply disabled too
+	rows := []string{disabled(memRow(0, "user", "u1", "", srcs[0].Members[0].Data)), disabled(memRow(1, "char", "a1", "g1", srcs[0].Responses[0].Data))}
+	for i := 2; i <= 4; i++ {
+		rows = append(rows, memRow(2*i-2, "user", fmt.Sprintf("u%d", i), "", fmt.Sprintf("입력 %d\n둘째 줄", i)), memRow(2*i-1, "char", fmt.Sprintf("a%d", i), fmt.Sprintf("g%d", i), fmt.Sprintf("현재 응답 %d", i)))
+	}
+	if _, err := pipe.Process([]observe.Record{memEvent(2, "load", "U3", rows...)}); err != nil {
+		t.Fatal(err)
+	}
+	m := &u3Model{}
+	worker := generate.NewWorker(db, m, "fake", time.Second)
+	h := turnsHandler(pipe, db, worker, nil)
+	a := callMem(t, h, "GET", "/chats/turns?chat_id=U3&limit=1", "")
+	var v struct{ Turns []chatTurn }
+	if err := json.Unmarshal([]byte(a.Raw), &v); err != nil || a.Code != 200 || len(v.Turns) != 1 || !v.Turns[0].Off {
+		t.Fatalf("turn 1 not listed off: %s", a.Raw)
+	}
+	a = callMem(t, h, "POST", "/memory/turn/remake", `{"chat_id":"U3","turn":1}`)
+	if a.Code != http.StatusConflict || a.V["status"] != "error" || a.V["code"] != "turn_off" {
+		t.Fatalf("remake of an off turn: %d %s", a.Code, a.Raw)
+	}
+	j, err := db.JobFor(srcs[0])
+	if err != nil || j.ID != made.ID || j.State != "done" {
+		t.Fatalf("a remake job was made for an off turn: %+v %v", j, err)
+	}
+	if m.calls() != 0 {
+		t.Fatalf("model called %d", m.calls())
+	}
+	// an on turn is still remade
+	if a := callMem(t, h, "POST", "/memory/turn/remake", `{"chat_id":"U3","turn":2}`); a.Code != 200 {
+		t.Fatal(a.Raw)
+	}
+}
+
+// 1.10: a disabled user row with an enabled reply is a reply-only turn: it
+// is listed on and its remake is accepted (made from the reply alone).
+func TestRemakeReplyOnlyTurnIsAccepted(t *testing.T) {
+	db, pipe, srcs := u3Fixture(t)
+	u3Save(t, db, srcs[0], `{"memories":[{"id":"m1","kind":"fact","body":"끄기 전 기억"}]}`)
+	rows := []string{strings.TrimSuffix(memRow(0, "user", "u1", "", srcs[0].Members[0].Data), "}") + `,"disabled":true}`, memRow(1, "char", "a1", "g1", srcs[0].Responses[0].Data)}
+	for i := 2; i <= 4; i++ {
+		rows = append(rows, memRow(2*i-2, "user", fmt.Sprintf("u%d", i), "", fmt.Sprintf("입력 %d\n둘째 줄", i)), memRow(2*i-1, "char", fmt.Sprintf("a%d", i), fmt.Sprintf("g%d", i), fmt.Sprintf("현재 응답 %d", i)))
+	}
+	if _, err := pipe.Process([]observe.Record{memEvent(2, "load", "U3", rows...)}); err != nil {
+		t.Fatal(err)
+	}
+	var replyOnly memory.Source
+	if err := pipe.WithSession("chat:U3", func(s *lifecycle.Session) { replyOnly = memory.Own(s)[0].OwnSource() }); err != nil {
+		t.Fatal(err)
+	}
+	if len(replyOnly.Members) != 0 || !replyOnly.Readable() || replyOnly.Key() == srcs[0].Key() {
+		t.Fatalf("reply-only source %+v", replyOnly)
+	}
+	worker := generate.NewWorker(db, &u3Model{}, "fake", time.Second)
+	h := turnsHandler(pipe, db, worker, nil)
+	a := callMem(t, h, "GET", "/chats/turns?chat_id=U3&limit=1", "")
+	var v struct{ Turns []chatTurn }
+	if err := json.Unmarshal([]byte(a.Raw), &v); err != nil || a.Code != 200 || len(v.Turns) != 1 || v.Turns[0].Off {
+		t.Fatalf("reply-only turn listed off: %s", a.Raw)
+	}
+	if a = callMem(t, h, "POST", "/memory/turn/remake", `{"chat_id":"U3","turn":1}`); a.Code != 200 {
+		t.Fatalf("remake of a reply-only turn: %d %s", a.Code, a.Raw)
+	}
+	if st, err := db.SourceJobState(replyOnly); err != nil || st == "" {
+		t.Fatalf("reply-only remake made no job: %q %v", st, err)
+	}
+}
+
 // Deleting from the memory list: a turn left with none of its memories is
 // made again; a turn that keeps some is not.
 func TestDeleteEmptyingATurnRemakesIt(t *testing.T) {

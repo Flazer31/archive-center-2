@@ -36,11 +36,11 @@ type SourceResponse struct {
 }
 
 // SourceOf reads a turn's current source, in host order: the active rows,
-// without the replies turned off in the host.
+// without the user rows and replies turned off in the host.
 func SourceOf(session string, t *lifecycle.Turn) Source { return sourceOf(session, t, false) }
 
 // WholeSourceOf reads a turn as the host holds it, for matching a branch's
-// copies: the replies turned off too, and for a turn deleted from the
+// copies: the user rows and replies turned off too, and for a turn deleted from the
 // host, the rows it had when deleted.
 func WholeSourceOf(session string, t *lifecycle.Turn) Source { return sourceOf(session, t, true) }
 
@@ -52,7 +52,9 @@ func sourceOf(session string, t *lifecycle.Turn, whole bool) Source {
 	s := Source{Session: session, Turn: t.ID, Dates: t.Dates}
 	gone := whole && t.Inactive
 	for _, m := range t.Members {
-		if wholeRow(m.State, gone) {
+		// a user row turned off in the host is not read; the turn's enabled
+		// replies still are (a reply-only source)
+		if wholeRow(m.State, gone) && (whole || !m.Off) {
 			s.Members = append(s.Members, SourceMember{Key: m.Key, Data: m.Data})
 		}
 	}

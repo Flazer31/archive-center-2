@@ -52,7 +52,10 @@ func (w *Worker) Run(ctx context.Context) {
 func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, maintenance bool) {
 	w.startMu.Lock()
 	defer w.startMu.Unlock()
-	if !w.workMu.TryRLock() {
+	w.mu.Lock()
+	maintenance = w.maintenance > 0
+	w.mu.Unlock()
+	if maintenance || !w.workMu.TryRLock() {
 		// Maintain signals after releasing its writer lock. An expired retry
 		// timer must not spin while that callback is still running.
 		return false, true

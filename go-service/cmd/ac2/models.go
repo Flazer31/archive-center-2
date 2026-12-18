@@ -140,7 +140,7 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	m.saved, m.embedder, m.problem = s, v, problem
 	prev, prevVectors := m.running, m.vectors
 	if chat != nil {
-		m.running = signature(cfg.Provider, cfg.Model, cfg.Key)
+		m.running = signature(cfg.Provider+"|"+cfg.URL, cfg.Model, cfg.Key)
 	}
 	m.vectors = ""
 	if v != nil {
@@ -207,7 +207,8 @@ func (m *models) view() map[string]any {
 		"critic": map[string]any{
 			"timeout_ms": cfg.TimeoutMS, "temperature": cfg.Temperature, "max_tokens": cfg.MaxTokens,
 			"extra_headers_json": cfg.ExtraHeadersJSON, "extra_body_json": cfg.ExtraBodyJSON,
-			"service_tier": cfg.ServiceTier, "claude_prompt_cache": cfg.ClaudePromptCache,
+			"service_tier": cfg.ServiceTier, "claude_prompt_cache": cfg.ClaudePromptCache, "flex_fallback_standard": cfg.FlexFallbackStandard, "allow_plugins": cfg.AllowPlugins,
+			"preset_id": s.CriticPresetID, "has_key": cfg.Key != "",
 			"provider": cfg.Provider, "model": cfg.Model, "url": cfg.URL, "reasoning": cfg.Reasoning, "retries": retries, "known_chars": s.KnownChars,
 			"key_set": cfg.Key != "", "key_last4": last4(cfg.Key), "source": source, "problem": problem,
 		},
@@ -218,7 +219,10 @@ func (m *models) view() map[string]any {
 		"request_concurrency":    concurrencyMode(s.RequestConcurrency),
 		"providers":              provider.Providers,
 		"embed_providers":        provider.EmbedProviders,
+		"host_provider":          provider.HostChatProvider,
+		"host_modes":             provider.HostModes,
 		"service_tier_providers": tierProviders(),
+		"service_tier_support":   tierSupport(),
 	}
 }
 
@@ -274,11 +278,15 @@ func (m *models) handler() http.HandlerFunc {
 			if req.RequestConcurrency != nil {
 				s.RequestConcurrency = concurrencyMode(*req.RequestConcurrency)
 			}
+			var vault []store.VaultCredential
 			if c := req.Critic; c != nil {
-				originChanged := c.Provider == s.Provider && chatEndpointOriginChanged(s.Provider, s.URL, c.URL)
-				previousKey := s.Key
-				if c.Provider != s.Provider || originChanged {
-					s.Key = ""
+				prior := s
+				origin := chatOrigin(c.Provider, c.URL)
+				originChanged := c.Provider == s.Provider && origin != chatOrigin(s.Provider, s.URL)
+				newScope := c.Provider != s.Provider || originChanged
+				if newScope {
+					vault = activeVault(prior)
+					s.Key, s.CriticPresetID = "", ""
 				}
 				s.CriticSet = true
 				s.Provider, s.Model, s.URL, s.Reasoning = c.Provider, strings.TrimSpace(c.Model), strings.TrimSpace(c.URL), c.Reasoning
@@ -293,22 +301,36 @@ func (m *models) handler() http.HandlerFunc {
 					modelsError(w, http.StatusBadRequest, err.Error())
 					return
 				}
-				if c.ClearKey {
+				key := strings.TrimSpace(c.Key)
+				switch {
+				case key != "":
+					s.Key, s.CriticPresetID = key, ""
+				case c.ClearKey:
 					s.Key = ""
+				case newScope && vaultOrigin(s.Provider, origin):
+					var err error
+					s.Key, err = m.db.VaultKey(m.box, s.Provider, origin)
+					if err != nil {
+						modelsError(w, http.StatusInternalServerError, "store_failed")
+						return
+					}
 				}
-				if strings.TrimSpace(c.Key) != "" {
-					s.Key = strings.TrimSpace(c.Key)
+				if s.Provider == provider.HostProviderID {
+					s.URL, s.Key = "", ""
+					if s.Model == "" {
+						s.Model = "otherAx"
+					}
 				}
 				if s.Provider != "" {
 					cfg, _ := m.critic(s)
-					// Validate the other settings when an endpoint change removes the saved key.
-					if originChanged && cfg.Key == "" {
-						cfg.Key = previousKey
-					}
-					if err := cfg.Check(); err != nil {
+					err := checkChatConfig(cfg, c.ClearKey || originChanged && prior.Key != "")
+					if err != nil {
 						modelsError(w, http.StatusBadRequest, err.Error())
 						return
 					}
+				}
+				if s.CriticPresetID == "" && vaultOrigin(s.Provider, origin) && (s.Key != "" || c.ClearKey) {
+					vault = append(vault, store.VaultCredential{Provider: s.Provider, Origin: origin, Key: s.Key})
 				}
 			}
 			if e := req.Embedding; e != nil {
@@ -336,7 +358,7 @@ func (m *models) handler() http.HandlerFunc {
 					s.EmbedKey = strings.TrimSpace(e.Key)
 				}
 			}
-			if err := m.db.SetModelSettings(m.box, s); err != nil {
+			if err := m.db.SetModelSettingsWithVault(m.box, s, vault); err != nil {
 				if errors.Is(err, store.ErrBadRetries) {
 					modelsError(w, http.StatusBadRequest, "bad_retries")
 					return
@@ -395,9 +417,34 @@ func endpointOrigin(endpoint, fallback string) string {
 	return scheme + "://" + host
 }
 
-func chatEndpointOriginChanged(id, old, next string) bool {
+func chatOrigin(id, address string) string {
 	p, _ := provider.Find(id)
-	return endpointOrigin(old, p.DefaultURL) != endpointOrigin(next, p.DefaultURL)
+	return endpointOrigin(address, p.DefaultURL)
+}
+
+func chatEndpointOriginChanged(id, old, next string) bool {
+	return chatOrigin(id, old) != chatOrigin(id, next)
+}
+
+func vaultOrigin(id, origin string) bool {
+	return id != "" && id != "risuai_host" && origin != ""
+}
+
+func activeVault(s store.ModelSettings) []store.VaultCredential {
+	origin := chatOrigin(s.Provider, s.URL)
+	if s.CriticSet && s.CriticPresetID == "" && s.Key != "" && vaultOrigin(s.Provider, origin) {
+		return []store.VaultCredential{{Provider: s.Provider, Origin: origin, Key: s.Key}}
+	}
+	return nil
+}
+
+func checkChatConfig(cfg provider.Config, allowNoKey bool) error {
+	if allowNoKey && strings.TrimSpace(cfg.Key) == "" {
+		// Config.Check validates the key's presence before validating the
+		// reasoning choice. This copy is never passed to a provider.
+		cfg.Key = "validation only"
+	}
+	return cfg.Check()
 }
 
 func serializeChat(mode string, cfg provider.Config) bool {
@@ -419,10 +466,18 @@ func (m *models) interactiveChat(base provider.Chatter, cfg provider.Config) pro
 	return base
 }
 func (m *models) interactiveDecision(base provider.DecisionClient) provider.DecisionClient {
+	service, endpoint, model := base.Connection()
+	if service == provider.HostProviderID {
+		var o provider.Options
+		if m.db != nil {
+			o, _, _ = m.db.DecisionOptions(service, model)
+		}
+		base = provider.NewHostDecision(model, o)
+		_, endpoint, _ = base.Connection()
+	}
 	m.mu.RLock()
 	mode := m.saved.RequestConcurrency
 	m.mu.RUnlock()
-	_, endpoint, model := base.Connection()
 	if provider.ShouldSerialize(mode, endpoint, model) {
 		return provider.WrapDecision(base, m.llmGate(), provider.PriorityInteractive)
 	}

@@ -121,6 +121,7 @@ func TestBodyTendencyTurnIsTheChats(t *testing.T) {
 	on, onScope := read(1, rows)
 	off := append([]string(nil), rows...)
 	off[0] = `{"i":0,"role":"user","chat_id":"u0","generation_id":"","disabled":"true","data":{"text":"입력"}}`
+	off[1] = `{"i":1,"role":"char","chat_id":"a0","generation_id":"g0","disabled":"true","data":{"text":"답"}}`
 	offTurn, offScope := read(2, off)
 	if on != 4 || offTurn != on || offScope == onScope {
 		t.Fatalf("turn %d / %d with the first turned off (scope %d / %d)", on, offTurn, onScope, offScope)

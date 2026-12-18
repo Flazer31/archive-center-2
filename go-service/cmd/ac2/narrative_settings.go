@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"archivecenter2/goservice/internal/provider"
@@ -31,7 +30,6 @@ var inputModeLabels = []map[string]any{
 // publisher uses the critic's connection unless ai_own; a key belongs to its
 // provider. Saving calls nothing.
 func narrativeHandler(m *models) http.HandlerFunc {
-	var save sync.Mutex
 	view := func(s store.NarrativeSettings) map[string]any {
 		// what the saved choice lacks, as a turn would find it (1.1)
 		problem := ""
@@ -47,11 +45,14 @@ func narrativeHandler(m *models) http.HandlerFunc {
 				"provider": s.AI.Provider, "model": s.AI.Model, "url": s.AI.URL, "reasoning": s.AI.Reasoning,
 				"timeout_ms": s.AI.TimeoutMS, "temperature": s.AI.Temperature, "max_tokens": s.AI.MaxTokens,
 				"extra_headers_json": s.AI.ExtraHeadersJSON, "extra_body_json": s.AI.ExtraBodyJSON, "service_tier": s.AI.ServiceTier, "claude_prompt_cache": s.AI.ClaudePromptCache,
-				"key_set": s.AI.Key != "", "key_last4": last4(s.AI.Key),
+				"key_set": s.AI.Key != "", "key_last4": last4(s.AI.Key), "has_key": s.AI.Key != "",
+				"flex_fallback_standard": s.AI.FlexFallbackStandard, "allow_plugins": s.AI.AllowPlugins,
 			},
-			"providers": provider.Providers,
+			"providers":     provider.Providers,
+			"host_provider": provider.HostChatProvider, "host_modes": provider.HostModes,
 			// the providers that take a service tier, as on the critic's view
 			"service_tier_providers": tierProviders(),
+			"service_tier_support":   tierSupport(),
 			"deadline_s":             int(narrTimeout / time.Second), // one publisher call's bound (narrative() cuts it at narrTimeout)
 		}
 	}
@@ -85,8 +86,8 @@ func narrativeHandler(m *models) http.HandlerFunc {
 				settingsError(w, http.StatusBadRequest, "bad_request")
 				return
 			}
-			save.Lock()
-			defer save.Unlock()
+			m.save.Lock()
+			defer m.save.Unlock()
 			s, err := m.db.NarrativeSettings(m.box)
 			if err != nil {
 				storeFailed(w, http.StatusInternalServerError, err)

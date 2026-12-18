@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"archivecenter2/goservice/internal/ingest"
+	"archivecenter2/goservice/internal/lifecycle"
+	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/provider"
+	"archivecenter2/goservice/internal/store"
+)
+
+func cachePrint(role, text string) store.TextPrint {
+	n, h := ingest.Fingerprint(text)
+	return store.TextPrint{Role: role, H: h, Len: n, Text: text}
+}
+
+func TestCacheGuardHandedBackPrefixAndClock(t *testing.T) {
+	h := &requestHistory{}
+	start := time.Unix(500, 0)
+	original := []store.TextPrint{cachePrint("system", "preset"), cachePrint("user", "original")}
+	entry, cold := h.begin("chat", original, nil, start)
+	if cold.prefix != nil || cold.elapsed != nil || entry.payload[0].Text != "" || entry.payload[1].Text != "" {
+		t.Fatalf("cold request retained raw text or had history: %+v", cold)
+	}
+	held := cachePrint("system", "AC2 block")
+	rw := cachePrint("user", "rewritten")
+	back := []string{held.H, rewritePrint + rw.H + ":" + original[1].H}
+	_, replay := h.begin("chat", []store.TextPrint{original[0], held, rw}, back, start.Add(220*time.Second))
+	if replay.prefix == nil || replay.prefix.Same != len(original) || replay.total != 2 {
+		t.Fatalf("handed-back block and rewrite contaminated the prefix: %+v", replay.prefix)
+	}
+	_, fresh := h.begin("chat", original, nil, start.Add(230*time.Second))
+	if fresh.prefix.Same != 2 || *fresh.elapsed != 230 || !fresh.nearExpiry(store.CacheTTLSettings{Guard: 210, Window: 300}) {
+		t.Fatalf("handed-back request changed baseline: %+v, elapsed=%v", fresh.prefix, *fresh.elapsed)
+	}
+}
+
+func TestCacheGuardHandedBackPartialRewrite(t *testing.T) {
+	msgs := []memory.PayloadMessage{{Role: "user"}}
+	original := cachePrint("user", "scene prefix: old input")
+	rewritten := cachePrint("user", "scene prefix: new input")
+	remembered := rememberRewrite(&inputRewrite{From: "old input", To: "new input"}, msgs, []store.TextPrint{original})
+	newPrelude := cachePrint("system", "new prelude")
+	got := cachePayload([]store.TextPrint{newPrelude, rewritten}, []string{remembered.tag}, nil, remembered)
+	if len(got) != 2 || got[1].H != original.H || got[1].Text != "" {
+		t.Fatalf("partial rewrite restoration retained text or misread its shifted index: %+v", got)
+	}
+}
+
+func TestCacheGuardReplayRequestKey(t *testing.T) {
+	payload := []store.TextPrint{
+		cachePrint("assistant", "Wrapped reply from the previous turn"),
+		cachePrint("user", "scene prefix: old input"),
+	}
+	placement := replayPlacement{Mode: "auto", Anchor: "anchor", Transport: "text", Messages: []memory.PayloadMessage{
+		{Role: "assistant", CacheControl: map[string]any{"type": "ephemeral", "ttl": "5m"}},
+		{Role: "user"},
+	}}
+	rewrite := rememberRewrite(&inputRewrite{From: "old input", To: "new input"}, placement.Messages, payload)
+	want := replayRequestKey("old input", payload, placement, nil, rewriteFingerprint{})
+	rewritten := []store.TextPrint{payload[0], cachePrint("user", "scene prefix: new input")}
+	if got := replayRequestKey("old input", rewritten, placement, []string{rewrite.tag}, rewrite); got != want {
+		t.Fatal("verified wrapped rewrite changed the request key")
+	}
+	if got := replayRequestKey("old input", rewritten, placement, []string{"rw:unverified"}, rewrite); got == want {
+		t.Fatal("unverified rewrite restored the original request key")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func([]store.TextPrint, *replayPlacement)
+	}{
+		{"reordered rows", func(p []store.TextPrint, _ *replayPlacement) { p[0], p[1] = p[1], p[0] }},
+		{"text availability", func(p []store.TextPrint, _ *replayPlacement) { p[0].Text = "" }},
+		{"text despite identical fingerprint", func(p []store.TextPrint, _ *replayPlacement) { p[0].Text = "different history" }},
+		{"role", func(p []store.TextPrint, _ *replayPlacement) { p[0].Role = "system" }},
+		{"anchor marker", func(_ []store.TextPrint, p *replayPlacement) { p.Messages[0].Marker = true }},
+		{"cache marker", func(_ []store.TextPrint, p *replayPlacement) { p.Messages[1].IsCache = true }},
+		{"cache control", func(_ []store.TextPrint, p *replayPlacement) { p.Messages[0].CacheControl = nil }},
+		{"placement role", func(_ []store.TextPrint, p *replayPlacement) { p.Messages[1].Role = "assistant" }},
+		{"placement setting", func(_ []store.TextPrint, p *replayPlacement) { p.Mode = "end" }},
+		{"TTL settings", func(_ []store.TextPrint, p *replayPlacement) { p.TTL.Guard = 210 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, place := slices.Clone(payload), placement
+			place.Messages = slices.Clone(placement.Messages)
+			tc.change(p, &place)
+			if got := replayRequestKey("old input", p, place, nil, rewriteFingerprint{}); got == want {
+				t.Fatal("changed request shared the key")
+			}
+		})
+	}
+	normalized := slices.Clone(payload)
+	normalized[0].Text = "  Wrapped\nreply from the previous turn "
+	if got := replayRequestKey("old input", normalized, placement, nil, rewriteFingerprint{}); got != want {
+		t.Fatal("equivalent window text changed the key")
+	}
+	ttl := store.CacheTTLSettings{Guard: 210, Window: 300}
+	placement.TTL = ttl
+	keyAt := func(elapsed float64) string {
+		seen := cacheObservation{elapsed: &elapsed}
+		if seen.nearExpiry(ttl) != (elapsed == 250) {
+			t.Fatal("fixture did not change TTL bypass")
+		}
+		return replayRequestKey("old input", payload, placement, nil, rewriteFingerprint{})
+	}
+	if keyAt(250) != keyAt(1) {
+		t.Fatal("a TTL bypass changed the replay key")
+	}
+	placement.Messages[0].CacheControl = make(chan int)
+	if got := replayRequestKey("old input", payload, placement, nil, rewriteFingerprint{}); got != "" {
+		t.Fatal("unencodable placement must disable replay")
+	}
+}
+
+func TestCacheGuardPlacementRewriteAndReplay(t *testing.T) {
+	messages := []memory.PayloadMessage{{Role: "system", Marker: true}, {Role: "user", CachePoint: true}, {Role: "system"}, {Role: "user"}}
+	payload := []store.TextPrint{cachePrint("system", "preset"), cachePrint("user", "original"), cachePrint("system", "preset suffix"), cachePrint("user", "trailing")}
+	p, check := memory.ResolveCachePlacement(messages, "auto", "anchor")
+	d := injectAnswer{Placement: p, Input: &inputRewrite{From: "original", To: "rewritten"}, Guide: &narrGuide{BeforeReply: "tail"},
+		Transport: &memoryTransport{Mode: "provider_manager_pdf", Status: "delegated", PDFText: "pdf", RetainedText: "retained"}}
+	prefix := &store.RequestPrefix{Same: 1, Total: 4, PrevTotal: 4}
+	o := cacheObservation{prefix: prefix, total: 4}
+	g := d.assessCache(messages, payload, check, o, false, false)
+	if g.Verdict != "risk" || g.PrefixMatchPct == nil || *g.PrefixMatchPct != 25 || *g.FirstDiffIndex != 1 {
+		t.Fatalf("guard response: %+v", g)
+	}
+	for _, reason := range []string{"anchor_before_cache_point", "prev_user_merge_risk", "terminal_cached_user_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point", "prefix_diverged_before_injection"} {
+		if !slices.Contains(g.Reasons, reason) {
+			t.Errorf("missing %s, got %v", reason, g.Reasons)
+		}
+	}
+	d.CacheGuard = g
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages = append(messages, memory.PayloadMessage{Role: "assistant"})
+	p, check = memory.ResolveCachePlacement(messages, "auto", "anchor")
+	prefix.Same, prefix.Total, prefix.PrevTotal = 4, 5, 4
+	o.total = 5
+	var got injectAnswer
+	replay := sentAnswer{body: body, rewriteRisk: true}
+	if err := json.Unmarshal(replay.again(p, "anchor", messages, check, o, true), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Input != nil || got.CacheGuard.Verdict != "risk" || got.CacheGuard.TTLGuardBypass || got.CacheGuard.InsertionIndex != 5 || *got.CacheGuard.FirstDiffIndex != 4 ||
+		slices.Contains(got.CacheGuard.Reasons, "terminal_cached_user_merge") || !slices.Contains(got.CacheGuard.Reasons, "ttl_near_expiry") ||
+		!slices.Contains(got.CacheGuard.Reasons, "input_rewrite_before_cache_point") {
+		t.Fatalf("replay used stale diagnostics: %+v", got.CacheGuard)
+	}
+}
+
+func TestCacheGuardTTLDelivery(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "TTL")
+	fake := newNarrFake(t)
+	narrSet(t, h, fake, store.GuideStrong, store.InputClarify, store.DefaultGuideChars)
+	if err := h.db.SetPreprocessSettings(h.st.mods.box, store.PreprocessSettings{Mode: store.PreprocessAI, AIOwn: true,
+		AI: provider.Config{Provider: "custom", Model: "fixture", URL: fake.srv.URL}}); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := callMem(t, settingsHandler(h.db), "POST", "/settings/memory", `{"cache_ttl_guard_seconds":210}`)
+	if settings.Code != 200 || settings.V["cache_ttl_window_seconds"] != float64(300) {
+		t.Fatalf("TTL settings: %d %s", settings.Code, settings.Raw)
+	}
+	var calls atomic.Int32
+	unblock := make(chan struct{})
+	embedding := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer embedding.Close()
+	defer close(unblock)
+	embed, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "openai", URL: embedding.URL, Model: "text-embedding-3-small", Key: "local only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.st.requests.begin("TTL", nil, nil, time.Now().Add(-220*time.Second))
+	inject := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return embed }, h.st)
+	got := callMem(t, inject, "POST", "/memory/inject", `{"chat_id":"TTL","input":"fixture","payload":[{"role":"user","h":"fixture","len":7}],"placement_messages":[{"role":"user","cachePoint":true}]}`)
+	if got.Code != 200 {
+		t.Fatalf("delivery: %d %s", got.Code, got.Raw)
+	}
+	cache := got.V["cache_guard"].(map[string]any)
+	if cache["ttl_guard_bypass"] != true || calls.Load() != 1 || got.V["embed_ms"].(float64) > 1250 || got.V["warning"] != "query_vector_ttl_skipped" ||
+		len(fake.take()) != 0 || got.V["guide"] != nil || got.V["input_rewrite"] != nil ||
+		!strings.HasPrefix(got.V["block"].(string), store.BlockTitle) {
+		t.Fatalf("did not take Go-only TTL path: %s embed calls=%d", got.Raw, calls.Load())
+	}
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	if h.st.query.Failing || slices.ContainsFunc(h.st.events, func(e event) bool { return e.Kind == "query_failed" }) {
+		t.Fatalf("TTL skip recorded as a query failure: %+v, events=%+v", h.st.query, h.st.events)
+	}
+}
+
+func TestCacheGuardReplaysRewriteRiskAfterPrefill(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "RewriteRisk")
+	fake := newNarrFake(t)
+	fake.input = `{"input":"리나에게 약속을 묻는다"}`
+	narrSet(t, h, fake, store.GuideOff, store.InputClarify, store.DefaultGuideChars)
+	inject := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st)
+	const input = "리나의 약속과 생각"
+	ask := func(payload []store.TextPrint, placement []memory.PayloadMessage, back []string) injectAnswer {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"chat_id": "RewriteRisk", "input": input, "payload": payload,
+			"placement_messages": placement, "handed_back": back})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := callMem(t, inject, "POST", "/memory/inject", string(raw))
+		var a injectAnswer
+		if r.Code != 200 || json.Unmarshal([]byte(r.Raw), &a) != nil {
+			t.Fatalf("inject: %d %s", r.Code, r.Raw)
+		}
+		return a
+	}
+	messages := []memory.PayloadMessage{{Role: "user", CachePoint: true}}
+	first := ask([]store.TextPrint{cachePrint("user", input)}, messages, nil)
+	if first.Input == nil || !slices.Contains(first.CacheGuard.Reasons, "input_rewrite_before_cache_point") || len(fake.take()) != 1 {
+		t.Fatalf("fixture did not rewrite cached user: %+v", first)
+	}
+	unchanged := ask([]store.TextPrint{cachePrint("user", first.Input.To)}, messages, first.prints()[0])
+	if unchanged.DeliveryID != first.DeliveryID || unchanged.Window != first.Window || unchanged.Block != first.Block ||
+		unchanged.Input != nil || !slices.Contains(unchanged.CacheGuard.Reasons, "input_rewrite_before_cache_point") || len(fake.take()) != 0 {
+		t.Fatalf("verified rewrite did not replay: %+v", unchanged)
+	}
+	replay := ask([]store.TextPrint{cachePrint("user", first.Input.To), cachePrint("assistant", "prefill")},
+		append(messages, memory.PayloadMessage{Role: "assistant"}), first.prints()[0])
+	if replay.DeliveryID == first.DeliveryID || replay.Window != first.Window || replay.Input != nil || replay.Block != first.Block || !slices.Contains(replay.CacheGuard.Reasons, "input_rewrite_before_cache_point") ||
+		slices.Contains(replay.CacheGuard.Reasons, "terminal_cached_user_merge") || len(fake.take()) != 0 {
+		t.Fatalf("prefill did not recompute placement or retain the existing rewrite risk: %+v", replay)
+	}
+}
+
+func TestCacheGuardRevisionInvalidatesReplay(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Revision")
+	var scope []memory.ScopedTurn
+	if err := h.pipe.WithSession("chat:Revision", func(s *lifecycle.Session) { scope = memory.ScopeOf(s) }); err != nil {
+		t.Fatal(err)
+	}
+	// A branch or attached reader has the source chat in its scope.
+	scope[0].Inherited = true
+	before, err := h.db.ScopeRevisionMark(context.Background(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st)
+	first := callMem(t, handler, "POST", "/memory/inject", `{"chat_id":"Revision","input":"fixture"}`)
+	if first.Code != 200 {
+		t.Fatalf("first: %d %s", first.Code, first.Raw)
+	}
+	print := titlePrint(first.V["block"].(string), store.BlockTitle)
+	oldID := first.V["delivery_id"]
+	again := func() memAnswer {
+		req, _ := json.Marshal(map[string]any{"chat_id": "Revision", "input": "fixture", "handed_back": []string{print}})
+		return callMem(t, handler, "POST", "/memory/inject", string(req))
+	}
+	if got := again(); got.V["delivery_id"] != oldID {
+		t.Fatalf("same request did not replay: %d %s", got.Code, got.Raw)
+	}
+	id := first.V["ids"].([]any)[0].(string)
+	body := "Updated dependency fixture"
+	if err := h.db.EditMemory("chat:Revision", id, &body, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := h.db.ScopeRevisionMark(context.Background(), scope)
+	if err != nil || before == after {
+		t.Fatalf("dependent watermark did not change: %s %s %v", before, after, err)
+	}
+	sql := dbSQL(t, h.db)
+	res, err := sql.Exec("DELETE FROM awareness WHERE session_key=? AND kind=? LIMIT 1", "chat:Revision", "hide_from")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := res.RowsAffected()
+	if err != nil || removed != 1 {
+		t.Fatalf("removed %d awareness rows: %v", removed, err)
+	}
+	awarenessMark, err := h.db.ScopeRevisionMark(context.Background(), scope)
+	if err != nil || awarenessMark == after {
+		t.Fatalf("awareness removal did not change watermark: %v", err)
+	}
+	if got := again(); got.Code != 200 || got.V["delivery_id"] == oldID {
+		t.Fatalf("stale replay after edit: %d %s", got.Code, got.Raw)
+	}
+}

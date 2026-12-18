@@ -1090,3 +1090,50 @@ func TestEditOfSeveralInputsAndAssignedID(t *testing.T) {
 		t.Fatalf("edit with a new chatId: %v", s.Events)
 	}
 }
+
+// A turn with several active user rows is off only when every one of them is
+// disabled (and no reply is left on); one enabled user row keeps it on. Since
+// 1.10 a disabled user row with an enabled reply keeps the turn on (the host
+// still sends the reply): only both disabled take the turn out.
+func TestMultiUserRowTurnOffOnlyWhenAllDisabled(t *testing.T) {
+	dis := func(r Row) Row { r.Disabled = "true"; return r }
+	// two user rows in one turn (as TestPreparationFailureThenInput builds
+	// it), then the host's disabled marks
+	two := func(first, second, reply Row) *Turn {
+		t.Helper()
+		s := NewSession("chat-1")
+		s.Apply(snap(SourceBeforeRequest, u("u1", "one")))
+		s.Apply(snap(SourceBeforeRequest, u("u1", "one"), u("u2", "two")))
+		s.Apply(snap(SourceOutputEvent, u("u1", "one"), u("u2", "two"), c("a1", "g1", "reply")))
+		s.Apply(snap(SourceLoad, first, second, reply))
+		tr := mustTurns(t, s, 1)[0]
+		if len(tr.Members) != 2 {
+			t.Fatalf("members %d, want 2", len(tr.Members))
+		}
+		return tr
+	}
+	reply := c("a1", "g1", "reply")
+	if tr := two(u("u1", "one"), dis(u("u2", "two")), dis(reply)); tr.Off {
+		t.Fatal("enabled+disabled user rows must stay on")
+	}
+	if tr := two(dis(u("u1", "one")), u("u2", "two"), dis(reply)); tr.Off {
+		t.Fatal("disabled+enabled user rows must stay on")
+	}
+	if tr := two(dis(u("u1", "one")), dis(u("u2", "two")), dis(reply)); !tr.Off {
+		t.Fatal("all disabled user rows with the reply disabled must be off")
+	}
+	// 1.10: every user row disabled, the reply enabled: the turn stays on
+	if tr := two(dis(u("u1", "one")), dis(u("u2", "two")), reply); tr.Off || !tr.Members[0].Off || !tr.Members[1].Off {
+		t.Fatalf("all disabled user rows with an enabled reply must stay on, rows off: %+v", tr)
+	}
+	s := NewSession("chat-1")
+	s.Apply(snap(SourceLoad, dis(u("u1", "(OOC)")), dis(c("a1", "g1", "답"))))
+	if !mustTurns(t, s, 1)[0].Off {
+		t.Fatal("single disabled user row with a disabled reply must be off")
+	}
+	s = NewSession("chat-1")
+	s.Apply(snap(SourceLoad, dis(u("u1", "(OOC)")), c("a1", "g1", "답")))
+	if tr := mustTurns(t, s, 1)[0]; tr.Off || !tr.Members[0].Off {
+		t.Fatalf("single disabled user row with an enabled reply must stay on (row off): %+v", tr)
+	}
+}

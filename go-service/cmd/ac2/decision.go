@@ -27,7 +27,11 @@ import (
 // The connection is not used by delivery yet (preprocessing modes, plan
 // step 3).
 func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFunc {
-	var save sync.Mutex
+	var localSave sync.Mutex
+	save := &localSave
+	if mods != nil {
+		save = &mods.save
+	}
 	view := func(s store.DecisionSettings) map[string]any {
 		url, model := s.URL, s.Model
 		if p, ok := provider.FindDecision(s.Provider); ok {
@@ -42,11 +46,13 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 		// with it stays shown, so a save never drops it unseen
 		offered := []provider.DecisionProvider{}
 		for _, p := range provider.DecisionProviders {
-			if p.ID != "ollama" || s.Provider == "ollama" {
+			if p.ID != provider.HostProviderID && (p.ID != "ollama" || s.Provider == "ollama") {
 				offered = append(offered, p)
 			}
 		}
-		return map[string]any{"provider": s.Provider, "url": url, "model": model, "key_set": s.Key != "", "key_last4": last4(s.Key), "providers": offered}
+		o, reasoning, _ := db.DecisionOptions(s.Provider, s.Model)
+		return map[string]any{"provider": s.Provider, "url": url, "model": model, "key_set": s.Key != "", "has_key": s.Key != "", "key_last4": last4(s.Key),
+			"providers": offered, "host_provider": provider.HostDecisionProvider, "host_modes": provider.HostModes, "options": o, "reasoning": reasoning}
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		test := strings.HasSuffix(r.URL.Path, "/test")
@@ -84,6 +90,9 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 			var d provider.DecisionClient = base
 			if mods != nil {
 				d = mods.interactiveDecision(d)
+			} else if s.Provider == provider.HostProviderID {
+				o, _, _ := db.DecisionOptions(s.Provider, s.Model)
+				d = provider.NewHostDecision(s.Model, o)
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 			defer cancel()
@@ -100,11 +109,13 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 			json.NewEncoder(w).Encode(out)
 		case r.Method == http.MethodPost:
 			var req struct {
-				Provider string `json:"provider"`
-				URL      string `json:"url"`
-				Model    string `json:"model"`
-				Key      string `json:"key"`
-				ClearKey bool   `json:"clear_key"`
+				Provider  string            `json:"provider"`
+				URL       string            `json:"url"`
+				Model     string            `json:"model"`
+				Key       string            `json:"key"`
+				ClearKey  bool              `json:"clear_key"`
+				Options   *provider.Options `json:"options"`
+				Reasoning *string           `json:"reasoning"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				settingsError(w, http.StatusBadRequest, "bad_request")
@@ -123,11 +134,27 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 				storeFailed(w, http.StatusInternalServerError, err)
 				return
 			}
+			options, reasoning, err := db.DecisionOptions(s.Provider, s.Model)
+			if err != nil {
+				settingsError(w, 500, "store_failed")
+				return
+			}
 			p, _ := provider.FindDecision(req.Provider)
 			originChanged := req.Provider == s.Provider && endpointOrigin(s.URL, p.DefaultURL) != endpointOrigin(req.URL, p.DefaultURL)
 			previousKey := s.Key
 			if req.Provider != s.Provider || originChanged {
 				s.Key = ""
+				options, reasoning = provider.Options{}, ""
+			}
+			if req.Options != nil {
+				options = *req.Options
+			}
+			if req.Reasoning != nil {
+				reasoning = *req.Reasoning
+			}
+			if err := options.Check(); err != nil {
+				settingsError(w, 400, err.Error())
+				return
 			}
 			s.Provider, s.URL, s.Model = req.Provider, strings.TrimSpace(req.URL), strings.TrimSpace(req.Model)
 			if req.ClearKey {
@@ -136,7 +163,17 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 			if k := strings.TrimSpace(req.Key); k != "" {
 				s.Key = k
 			}
-			if s.Provider != "" {
+			if s.Provider == provider.HostProviderID {
+				s.URL, s.Key = "", ""
+				if s.Model == "" {
+					s.Model = provider.HostDecisionProvider.DefaultModel
+				}
+				cfg := provider.Config{Provider: s.Provider, Model: s.Model, Options: options}
+				if err := cfg.Check(); err != nil {
+					settingsError(w, 400, err.Error())
+					return
+				}
+			} else if s.Provider != "" {
 				key := s.Key
 				if originChanged && key == "" {
 					key = previousKey
@@ -146,7 +183,7 @@ func decisionHandler(db *store.DB, box *secret.Box, mods *models) http.HandlerFu
 					return
 				}
 			}
-			if err := db.SetDecisionSettings(box, s); err != nil {
+			if err := db.SetDecisionConnection(box, s, options, reasoning); err != nil {
 				storeFailed(w, http.StatusInternalServerError, err)
 				return
 			}

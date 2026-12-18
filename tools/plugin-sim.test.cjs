@@ -127,6 +127,11 @@ const chat = (rows) => ({ id: "chat-1", message: rows, scriptstate: { "$__yumi_t
 // The observation-failure helpers (Issue 7) and the outbox state they read,
 // for tests that run a slice of the plugin (a test sets the state on ctx).
 const OBS_REGION = SRC.slice(SRC.indexOf("  // Observation send failures (Issue 7)"), SRC.indexOf("  // ---- hooks ----"));
+// Settings slices share the live monitor and relay definitions. Their host
+// API is supplied by each harness, and storage restore belongs to full load.
+const SETTINGS_RUNTIME = SRC.slice(SRC.indexOf("  const CACHE_MON_KEY"), SRC.indexOf("  await restoreCacheMonitor();"));
+const CACHE_SUMMARY = SRC.slice(SRC.indexOf("  const CACHE_VERDICT"), SRC.indexOf("  const cacheBarColor"));
+const settingsGlobals = () => ({ api: {}, unloaded: false, lastCacheGuard: null, recordPluginError: (e) => { throw e; }, URL });
 const obsGlobals = () => ({ FETCH_TIMEOUT_MS: 8000, BATCH_BYTES: 8 << 20, RETRY_MS: 10000, queue: [], observeFailCount: 0, observeLastError: "", observePacketTooLarge: false, observeFailBytes: 0, observeBackoffStep: 0,
   retryTimer: null, utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), ...(() => { const flushed = []; return { flushed, flush: async () => { flushed.push(1); } }; })() });
 
@@ -696,6 +701,30 @@ test("with text capture off the input text is not sent for delivery", async () =
   assert.strictEqual(state.injects[0].input, "", "input text sent with capture off");
   assert.ok(!JSON.stringify(state.injects[0]).includes("private words"));
   await state.unload();
+});
+
+test("a disabled stored user leaves the enabled reply's host payload fingerprints intact", async (t) => {
+  const reply = "리나의 답변 🌿";
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([
+    { role: "user", chatId: "u1", data: "disabled input", disabled: true },
+    { role: "char", chatId: "a1", data: reply, disabled: false },
+  ]) };
+  const hooks = await loadPlugin(state);
+  t.after(state.unload);
+  const signature = (s) => memoryBlock(s).match(/([0-9a-f]{16})\]/)[1];
+  const messages = [{ role: "system", content: "preset" }, { role: "assistant", content: reply, cachePoint: true }];
+  const expected = messages.map(({ role, content }) => ({ role, len: content.length, h: signature(content), text: content }));
+  assert.deepStrictEqual(await hooks.beforeRequest[0](messages, "model"), messages);
+  const inject = state.injects.at(-1);
+  assert.strictEqual(inject.input, "");
+  assert.deepStrictEqual(inject.payload, expected);
+  assert.deepStrictEqual(inject.placement_messages, [{ role: "system", marker: false }, { role: "assistant", marker: false, cachePoint: true }]);
+  const observed = inject.observation.events.find((event) => event.hook === "beforeRequest");
+  assert.deepStrictEqual(observed.stored_chat.rows.map(({ role, disabled }) => [role, disabled]), [["user", true], ["char", false]]);
+  assert.deepStrictEqual(observed.payload.messages.map(({ role, content }) => ({ role, ...content })), expected.map(({ text, ...print }) => print));
+  state.captureOff = true;
+  await hooks.beforeRequest[0](messages, "model");
+  assert.deepStrictEqual(state.injects.at(-1).payload, expected.map(({ text, ...print }) => print));
 });
 
 test("capture fails closed after a successful plaintext setting read", async () => {
@@ -1362,9 +1391,9 @@ test("a key typed for one provider is not sent with another", async () => {
     providers: [{ id: "openai", label: "OpenAI", needs_key: true }, { id: "vertex", label: "Vertex", needs_key: true }, { id: "custom", label: "Custom", needs_key: true, needs_url: true }] };
   const posts = [];
   const code = SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)"));
-  const ctx = vm.createContext({ document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
+  const ctx = vm.createContext({ ...settingsGlobals(), document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
     bridge: async (u, i) => { if (i.method === "POST") posts.push(JSON.parse(i.body)); return { ok: true, json: JSON.parse(JSON.stringify(view)) }; } });
-  vm.runInContext(code + "\nthis.run = modelsTab;", ctx);
+  vm.runInContext(SETTINGS_RUNTIME + code + "\nthis.run = modelsTab;", ctx);
   const save = async (typed, field, to, again) => {
     const body = new E("div");
     await ctx.run(body);
@@ -1951,20 +1980,55 @@ test("cold start preview (1.7 라): the range and estimated input the backend co
   assert.ok(!text(box).includes("처리 대상"), text(box));
 });
 
-// U1: run the real chatsTab with only the host, transport and U2 boundaries replaced.
-async function u5Screen() {
+test("cold start: turns off in the host (disabled / OOC) are counted in the preview and in Start's answer, not told as a chat never read", async () => {
   class E {
-    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; }
+    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.isConnected = true; }
     setAttribute(k, v) { if (k === "value") this.value = v; else this[k] = String(v); }
     addEventListener(k, v) { this.listeners[k] = v; }
-    append(...v) { this.children.push(...v); }
-    replaceChildren(...v) { this.children = v; }
-    get value() { return this.tag === "select" ? ((this.children.find((c) => c.selected) || this.children[0] || {}).value || "") : this._value; }
-    set value(v) { if (this.tag === "select") for (const c of this.children) c.selected = c.value === v; else this._value = String(v); }
-    querySelector() { return all(this).find((e) => e.role === "status"); }
+    append(...v) { this.children.push(...v.filter((x) => x != null)); }
+    replaceChildren(...v) { this.children = v.filter((x) => x != null); }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); }
   }
   const all = (e) => [e, ...e.children.filter((c) => c instanceof E).flatMap(all)];
-  const text = (e) => typeof e === "string" ? e : e.textContent + e.children.map(text).join("");
+  const text = (e) => (typeof e === "string" ? e : (e.textContent || "") + e.children.map(text).join(""));
+  let start = { turns: [], off_turns: 3 };
+  const ctx = vm.createContext({ ...obsGlobals(), document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
+    setTimeout: (fn, ms) => ({ fn, ms }), clearTimeout: () => {},
+    bridge: async (u, i) => {
+      if (i.method === "GET" && u.startsWith("/memory/backfill/preview?")) return { ok: true, json: { preview: { total_turns: 0, already_made: 0, total_eligible: 0, turns: [], inherited_past_turns: 0, off_turns: 3 } } };
+      if (i.method === "GET") return { ok: true, json: { total: 0 } };
+      return { ok: true, json: start };
+    } });
+  ctx.__snap = async () => ({ contract: "observation.v1", events: [{ hook: "load" }] });
+  vm.runInContext(OBS_REGION + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\ncoldSnapshot = __snap; this.run = coldStart; this.planText = coldPlanText;", ctx);
+  // every turn off: not "never read", the count and a hint
+  const allOff = ctx.planText({ total_turns: 0, already_made: 0, total_eligible: 0, turns: [], inherited_past_turns: 0, off_turns: 3 }).join("\n");
+  assert.ok(!allOff.includes("아직 읽지 않았어요") && allOff.includes("처리 대상: 만들 턴 없음") && allOff.includes("사용 안 함(비활성화/OOC) 제외 3턴") && allOff.includes("자동 비활성화 플러그인을 확인해 주세요"), allOff);
+  // some off: counted, no hint while turns are asked
+  const someOff = ctx.planText({ total_turns: 2, already_made: 0, total_eligible: 2, turns: [1, 2], first_turn: 1, last_turn: 2, remaining_after: 0, inherited_past_turns: 0, off_turns: 1, estimated_input_tokens: 10 }).join("\n");
+  assert.ok(someOff.includes("대상 2턴") && someOff.includes("사용 안 함(비활성화/OOC) 제외 1턴") && !someOff.includes("자동 비활성화 플러그인"), someOff);
+  // none off: the text is as before
+  const noneOff = ctx.planText({ total_turns: 0, already_made: 0, total_eligible: 0, turns: [], inherited_past_turns: 0, off_turns: 0 }).join("\n");
+  assert.ok(noneOff.includes("아직 읽지 않았어요") && !noneOff.includes("사용 안 함"), noneOff);
+  const box = ctx.run("chat-1", "수요일의 모험");
+  await tick(5);
+  assert.ok(text(box).includes("사용 안 함(비활성화/OOC) 제외 3턴") && !text(box).includes("아직 읽지 않았어요"), text(box));
+  const btn = (label) => all(box).find((e) => e.tag === "button" && text(e) === label);
+  const msg = () => all(box).find((e) => e.role === "status");
+  btn("콜드 스타트 실행").listeners.click();
+  await btn("실행").listeners.click();
+  assert.ok(text(msg()).includes("사용 안 함(비활성화/OOC) 상태인 턴 3개가 제외되었어요") && text(msg()).includes("만들 지난 턴이 없어요"), text(msg()));
+  // no turn off: the earlier message, unchanged
+  start = { turns: [] };
+  btn("콜드 스타트 실행").listeners.click();
+  await btn("실행").listeners.click();
+  assert.ok(text(msg()).includes("모든 턴의 기억이 이미 있거나") && !text(msg()).includes("사용 안 함"), text(msg()));
+});
+
+// U1: run the real chatsTab with only the host, transport and U2 boundaries replaced.
+async function u5Screen(answers = {}) {
+  const all = uiAll, text = uiText;
   const view = { critic: { provider: "openai", model: "test", retries: 3 }, embedding: { provider: "voyageai", model: "fake" },
     providers: ["openai", "claude", "gemini", "custom"].map((id) => ({ id, label: id })), embed_providers: [], service_tier_providers: ["openai", "custom"] };
   let prompt = "Default instructions including JSON shape", promptStored = false;
@@ -1977,9 +2041,13 @@ async function u5Screen() {
     "/settings/narrative": { level: "", levels: [{ id: "", label: "끔" }, { id: "weak", label: "약하게" }, { id: "mid", label: "중간" }, { id: "strong", label: "강하게" }], chars: 3000, input: "", inputs: [{ id: "", label: "끔" }, { id: "clarify", label: "뜻만 분명하게" }, { id: "blend", label: "기억 녹이기" }], ai_own: true, ai: { provider: "openai", model: "pub", key_set: true, key_last4: "9z9z" }, providers, service_tier_providers: ["openai", "custom"], deadline_s: 95 },
   };
   const posts = []; let fail = "", failGet = "", failPost = "", holdUrl = "", gate = null;
-  const ctx = vm.createContext({ document: { createElement: (tag) => new E(tag) }, refreshChip() {}, bridge: async (url, init) => {
+  const calls = [];
+  const ctx = vm.createContext({ ...settingsGlobals(), document: { createElement: (tag) => new UiEl(tag) },
+    currentChatId: async () => "", cacheGuardFor: () => null, refreshChip() {}, bridge: async (url, init) => {
     const b = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method: init.method, body: b });
     if (b) { posts.push({ url, body: b }); if (fail) return { ok: false, code: fail }; if (url === failPost) return { ok: false, code: "store_failed" }; }
+    if (answers[url]) return answers[url](b);
     if (url === "/settings/prompt") { if (b) { prompt = b.reset ? "Default instructions including JSON shape" : b.content; promptStored = !b.reset; } return { ok: true, json: { content: prompt, custom: promptStored } }; }
     if (url === "/settings/publisher-prompt") { if (b) { pubPrompt = b.reset ? "Default guide rules" : b.content; pubStored = !b.reset; } return { ok: true, json: { content: pubPrompt, custom: pubStored } }; }
     if (url === "/settings/memory") { if (b) Object.assign(budget, b); return { ok: true, json: JSON.parse(JSON.stringify(budget)) }; }
@@ -1990,9 +2058,10 @@ async function u5Screen() {
     if (b) { Object.assign(view.critic, b.critic); if (b.request_concurrency) view.request_concurrency = b.request_concurrency; }
     return { ok: true, json: JSON.parse(JSON.stringify(view)) };
   } });
-  vm.runInContext(SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)")) + "\nthis.models = modelsTab; this.budget = budgetTab; this.prep = prepTab;", ctx);
-  const body = new E("body");
-  return { body, posts, view, all, text, f: (id) => all(body).find((e) => e.id === id),
+  vm.runInContext(SETTINGS_RUNTIME + CACHE_SUMMARY + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)")) +
+    "\nthis.models = modelsTab; this.budget = budgetTab; this.prep = prepTab;", ctx);
+  const body = Object.assign(new UiEl("body"), { root: true });
+  return { body, posts, calls, view, all, text, budgetView: budget, f: (id) => all(body).find((e) => e.id === id),
     click: (label) => all(body).find((e) => e.tag === "button" && text(e) === label).listeners.click(),
     models: () => ctx.models(body), budget: () => ctx.budget(body), prep: () => ctx.prep(body), prepView: prep, failGet: (u) => { failGet = u; }, hold: (u) => { holdUrl = u; let rel; gate = new Promise((r) => { rel = r; }); return rel; }, failPost: (u) => { failPost = u; }, fail: (code) => { fail = code; } };
 }
@@ -2488,7 +2557,8 @@ const u6View = (active, failed = false) => {
 async function u6Host(options = {}) {
   const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), ...options };
   const host = makeHost(state), originalFetch = host.api.nativeFetch;
-  const root = new U6Element("body"), frame = new U6Element("body", false);
+  const iframeEl = (tag) => options.settingsDOM ? new UiEl(tag) : new U6Element(tag, false);
+  const root = new U6Element("body"), frame = Object.assign(iframeEl("body"), { root: true });
   const timers = [], settings = [], asks = [], posts = [], warnings = [];
   let hostReads = 0, permissions = 0;
   const doc = { querySelector: async (s) => { assert.strictEqual(s, "body"); return root; }, createElement: async (tag) => new U6Element(tag) };
@@ -2497,7 +2567,10 @@ async function u6Host(options = {}) {
   host.api.registerSetting = async (name, fn, icon, type, id) => { settings.push({ name, fn, id }); };
   host.api.showContainer = async (mode) => assert.strictEqual(mode, "fullscreen");
   host.api.hideContainer = async () => {};
+  Object.assign(host.api, options.hostMethods);
   host.api.nativeFetch = async (url, init) => {
+    const response = options.route && options.route(new URL(url), init);
+    if (response !== undefined) return response;
     if (url.includes("/status")) return { ok: true, status: 200, text: async () => JSON.stringify({ chip: "done", chat: "chat-1", version: "synthetic", generation: { critic: {}, chat: {} }, embedding: {}, activity: [] }) };
     if (url.includes("/hud?")) {
       asks.push(url);
@@ -2516,9 +2589,9 @@ async function u6Host(options = {}) {
     }
     return originalFetch(url, init);
   };
-  const set = (fn, ms) => { if (ms === 2000 || ms === 15000 || ms === 10000) { const h = { fn, ms, cleared: false }; timers.push(h); return h; } return setTimeout(fn, ms); };
+  const set = (fn, ms) => { if (ms === 400 || ms === 2000 || ms === 15000 || ms === 10000) { const h = { fn, ms, cleared: false }; timers.push(h); return h; } return setTimeout(fn, ms); };
   const clear = (h) => { if (h && typeof h === "object" && "cleared" in h) h.cleared = true; else clearTimeout(h); };
-  const ctx = vm.createContext({ Risuai: host.api, document: { body: frame, createElement: (tag) => new U6Element(tag, false), getElementById: () => null, head: new U6Element("head", false) },
+  const ctx = vm.createContext({ URL, Risuai: host.api, document: { body: frame, createElement: iframeEl, getElementById: () => null, head: iframeEl("head") },
     console: { warn: (...args) => warnings.push(args), log() {} }, setTimeout: set, clearTimeout: clear, AbortController, TextEncoder, Date, Math, JSON, Promise, Map });
   await vm.runInContext(SRC, ctx);
   await tick(30);
@@ -2592,7 +2665,7 @@ test("turn HUD: dragged by its chip, kept on this device, put back from the sett
 // small DOM and a bridge that records every request and answers from the
 // test's table; nothing here is a copy of the plugin's logic.
 class UiEl {
-  constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.hidden = false; this.disabled = false; this.checked = false; this.parent = null; }
+  constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.hidden = false; this.disabled = false; this.checked = false; this.parent = null; this.dataset = {}; }
   setAttribute(k, v) { if (k === "value") this.value = v; else if (k === "class") this.className = v; else this[k] = String(v); }
   getAttribute(k) { return this[k] === undefined ? null : this[k]; }
   addEventListener(k, fn) { this.listeners[k] = fn; }
@@ -2629,6 +2702,7 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
   let hudChanges = 0;
   const ctx = vm.createContext({
     ...obsGlobals(),
+    ...settingsGlobals(),
     document: { createElement: (t) => {
       const e = new UiEl(t);
       if (t === "a") e.click = () => {
@@ -2654,7 +2728,7 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
       throw new Error("unexpected request " + path);
     },
   });
-  vm.runInContext(SRC.slice(SRC.indexOf("  const pluginErrors"), SRC.indexOf("  // Each plugin load")) + OBS_REGION +
+  vm.runInContext(SETTINGS_RUNTIME + SRC.slice(SRC.indexOf("  const pluginErrors"), SRC.indexOf("  // Each plugin load")) + OBS_REGION +
     SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf('  await register("settings"')) +
     // the host reads and the HUD are the test's (the slice defines its own)
     "\nchatInView = __stub.chatInView; currentChat = __stub.currentChat; currentChatId = __stub.currentChatId; showChat = __stub.showChat; refreshChip = __stub.refreshChip; hudSettingsChanged = __stub.hudSettingsChanged;" +
@@ -2668,6 +2742,953 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
     posts: (p) => calls.filter((c) => c.method === "POST" && c.path === p).map((c) => c.body) };
 }
 const OK = (json) => ({ ok: true, json });
+
+const httpReply = (json, status = 200) => ({ ok: status < 300, status, text: async () => status === 204 ? "" : JSON.stringify(json) });
+const afterTasks = () => new Promise(setImmediate);
+const hudButton = (h, label) => u6All(h.root).find((e) => e.tag === "button" && e.text === label);
+
+test("1.10 cache guard shows backend verdicts, placement evidence, and optional reasons", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view });
+  t.after(h.close);
+  for (const [verdict, label] of [["safe", "안전"], ["warn", "주의"], ["risk", "위험"]]) {
+    h.state.injectReply = { block: "", cache_guard: { verdict, prefix_match_pct: 82.4, elapsed_seconds: 212, ttl_guard_bypass: verdict === "warn", reasons: ["ttl_near_expiry"] } };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], "model");
+    await afterTasks();
+    const rendered = u6Text(h.root);
+    assert.ok(rendered.includes("캐시 " + label), rendered);
+    assert.match(rendered, /프리픽스 일치 82%.*직전 요청 뒤 212초/);
+    assert.ok(rendered.includes("최근 AC2 배치 추정 (현재 채팅 기준)"));
+    assert.strictEqual(u6All(h.root).filter((e) => e.text === "TTL 우회").length, verdict === "warn" ? 1 : 0);
+  }
+  assert.doesNotMatch(u6Text(h.root), /캐시 만료가 가까워요/);
+  await hudButton(h, "이유").click();
+  assert.match(u6Text(h.root), /캐시 만료가 가까워요/);
+  await hudButton(h, "이유 접기").click();
+  assert.doesNotMatch(u6Text(h.root), /캐시 만료가 가까워요/);
+});
+
+test("1.10 TTL budget reloads and saves both values with placement, transport and budgets", async () => {
+  const s = await u5Screen();
+  Object.assign(s.budgetView, { memory_chars: 3200, secret_chars: 450, placement: "after_anchor_marker", anchor: "marker", transport_mode: "google_pdf", cache_ttl_guard_seconds: 210, cache_ttl_window_seconds: 300 });
+  await s.budget();
+  assert.strictEqual(s.f("ac2-ttl-guard").value, "210");
+  assert.strictEqual(s.f("ac2-ttl-window").value, "300");
+  s.f("ac2-ttl-guard").value = "420";
+  await s.click("저장");
+  assert.deepStrictEqual(s.posts, [], "a guard at or above the window cannot take effect");
+  assert.match(s.text(s.body), /가드 시간이 창 시간보다 짧아야 해요/);
+  s.f("ac2-ttl-window").value = "600";
+  await s.click("저장");
+  assert.deepStrictEqual(s.posts, [{ url: "/settings/memory", body: { memory_chars: 3200, secret_chars: 450, placement: "after_anchor_marker", anchor: "marker", transport_mode: "google_pdf", cache_ttl_guard_seconds: 420, cache_ttl_window_seconds: 600 } }]);
+  s.body.replaceChildren();
+  await s.budget();
+  assert.strictEqual(s.f("ac2-ttl-guard").value, "420");
+  assert.strictEqual(s.f("ac2-ttl-window").value, "600");
+});
+
+test("1.10 monitor stays off until enabled and stops reading after it is switched off", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  let reads = 0;
+  const h = await u6Host({ hud: view, local: {}, settingsDOM: true, hostMethods: { getFetchLogs: async () => { reads++; return []; } },
+    route: (url) => url.pathname === "/settings/memory" ? httpReply({ memory_chars: 3000, secret_chars: 3000, placement: "auto", anchor: "", placements: ["auto"] }) : undefined });
+  t.after(h.close);
+  await h.settings.find((x) => x.id === "ac2-settings").fn();
+  await uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === "기억 예산").click();
+  await afterTasks();
+  const toggle = uiAll(h.frame).find((e) => e.id === "ac2-cache-mon");
+  assert.strictEqual(toggle.getAttribute("aria-checked"), "false");
+  await uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === "실측 스캔").click();
+  await h.host.handlers.output[0](chat([]));
+  assert.strictEqual(reads, 0);
+  assert.ok(!h.timers.some((timer) => timer.ms === 400));
+  assert.ok(!hudButton(h, "실측 스캔"));
+  await toggle.click();
+  assert.strictEqual(reads, 1, "enabling records a baseline");
+  assert.strictEqual(h.state.local.ac2_cache_monitor_v1, "1");
+  await h.host.handlers.output[0](chat([]));
+  const scan = h.timers.find((timer) => timer.ms === 400);
+  assert.ok(scan);
+  await toggle.click();
+  assert.strictEqual(h.state.local.ac2_cache_monitor_v1, "0");
+  assert.ok(scan.cleared);
+  scan.fn(); // even a queued callback may not read after the switch
+  await afterTasks();
+  assert.strictEqual(reads, 1);
+});
+
+test("1.10 monitor reads newest-first logs, provider JSON and SSE, and keeps raw logs local", async (t) => {
+  let logs = [], stamp = 0;
+  const posted = [];
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" },
+    hostMethods: { getFetchLogs: async () => logs },
+    route: (url, init) => { if (init.body) posted.push(init.body); } });
+  t.after(h.close);
+  const add = (response, url = "https://provider.example/v1", status = 200) => {
+    logs.unshift({ url, date: "12:10:00", timestamp: ++stamp, status, body: "PRIVATE_LOG_REQUEST", response });
+  };
+  const asJSON = (v) => JSON.stringify({ ...v, sentinel: "PRIVATE_LOG_RESPONSE" });
+  const sse = (...values) => values.map((v) => "data: " + asJSON(v)).join("\r\n\r\n") + "\r\n\r\ndata: [DONE]";
+  h.state.injectReply = { block: "", cache_guard: { verdict: "risk", prefix_match_pct: 64, reasons: ["prefix_diverged_in_cached_range"] } };
+  await h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], "model");
+  await afterTasks();
+  await hudButton(h, "실측 스캔").click(); // empty initial scan
+  add(asJSON({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 70 } }));
+  add(sse({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 90 } }, { usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 40 } }));
+  await h.host.handlers.output[0](chat([]));
+  h.timers.find((timer) => timer.ms === 400 && !timer.cleared).fn();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 40% \(40\/100\)/);
+  assert.strictEqual(u6All(h.root).find((e) => e.text.includes("급락")).text, "실측 적중 70% → 40% 급락");
+  assert.match(u6Text(h.root), /110 토큰 \/ 입력 200 토큰 \(55%\)/);
+  add(sse({ type: "message_start", message: { usage: { input_tokens: 10, cache_read_input_tokens: 60, cache_creation_input_tokens: 30 } } },
+    { type: "message_delta", usage: { output_tokens: 5 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 60% \(60\/100\)/);
+  assert.doesNotMatch(u6Text(h.root), /급락/);
+  add(asJSON({ usage: { input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 } }));
+  add(sse({ choices: [{}], usage: null }, { choices: [], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 25 }, prompt_cache_hit_tokens: 99 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 25% \(25\/100\)/);
+  assert.match(u6Text(h.root), /245 토큰 \/ 입력 500 토큰 \(49%\)/);
+  add(asJSON({ usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: null }, prompt_cache_hit_tokens: 80 } }));
+  add(asJSON({ usage: { prompt_tokens: 100, prompt_cache_hit_tokens: 99 } }), "http://backend/memory/inject");
+  add(asJSON({ usage: { prompt_tokens: 100, prompt_cache_hit_tokens: 99 } }), "http://127.0.0.1:28190/settings/models");
+  add(asJSON({ usage: { prompt_tokens: 100, prompt_cache_hit_tokens: 99 } }), undefined, 429);
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 80% \(80\/100\)/);
+  assert.match(u6Text(h.root), /325 토큰 \/ 입력 600 토큰 \(54.2%\)/);
+  assert.match(u6Text(h.root), /429 응답 1건/);
+  add(asJSON({ choices: [{}], usage: { prompt_tokens: 100 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 미제공/);
+  assert.doesNotMatch(u6Text(h.root), /실측 미제공 ·/);
+  assert.match(u6Text(h.root), /325 토큰 \/ 입력 600 토큰/);
+  assert.ok(posted.length > 0);
+  assert.doesNotMatch(posted.join("\n"), /PRIVATE_LOG_|provider\.example/);
+  assert.deepStrictEqual(h.warnings, []);
+});
+
+test("HUD keeps the open chat's estimate after an earlier chat's request and output finish", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  const chatA = chat([]), chatB = { ...chat([]), id: "chat-B" };
+  let startedA, finishA;
+  const started = new Promise((resolve) => { startedA = resolve; });
+  const delayed = new Promise((resolve) => { finishA = resolve; });
+  const estimate = (pct) => httpReply({ block: "", cache_guard: { verdict: "safe", prefix_match_pct: pct, reasons: [] } });
+  const h = await u6Host({ hud: view, rereadChat: chatA, route: (url, init) => {
+    if (url.pathname !== "/memory/inject") return;
+    const request = JSON.parse(init.body);
+    if (request.type === "otherAx") return httpReply({ skipped: "request_type" });
+    if (request.chat_id === chatA.id) { startedA(); return delayed; }
+    assert.strictEqual(request.chat_id, chatB.id);
+    return estimate(96);
+  } });
+  t.after(h.close);
+  const request = (type) => h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], type);
+  const pendingA = request("model");
+  await started;
+  h.state.rereadChat = chatB;
+  h.state.hud = { ...view, chat: chatB.id };
+  await request("model");
+  await afterTasks();
+  assert.match(u6Text(h.root), /프리픽스 일치 96%/);
+  const readsAfterSwitch = h.asks.length;
+
+  finishA(estimate(12));
+  await pendingA;
+  await afterTasks();
+  await h.host.handlers.afterRequest[0]("late auxiliary reply", "otherAx");
+  await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: chatA });
+  await afterTasks();
+  assert.ok(h.asks.slice(readsAfterSwitch).every((url) => new URL(url).searchParams.get("chat_id") === chatB.id));
+  assert.match(u6Text(h.root), /프리픽스 일치 96%/);
+  assert.doesNotMatch(u6Text(h.root), /프리픽스 일치 12%/);
+
+  h.state.rereadChat = chatA;
+  h.state.hud = view;
+  await request("otherAx");
+  await afterTasks();
+  assert.strictEqual(new URL(h.asks.at(-1)).searchParams.get("chat_id"), chatA.id);
+  assert.match(u6Text(h.root), /프리픽스 일치 12%/);
+});
+
+test("HUD ignores a delayed current-chat lookup after another chat takes ownership", async (t) => {
+  const chatA = chat([]), chatB = { ...chat([]), id: "chat-B" };
+  let open = chatA, readsUntilDelay = 0, finishA;
+  const delayed = new Promise((resolve) => { finishA = resolve; });
+  const h = await u6Host({ hud: u6View(false), hostMethods: {
+    getChatFromIndex: async () => readsUntilDelay > 0 && --readsUntilDelay === 0 ? delayed : open,
+  } });
+  t.after(h.close);
+  const output = (chat) => h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat });
+  readsUntilDelay = 2; // output reread first, then the HUD's current-chat lookup
+  await output(chatA);
+  await afterTasks();
+  assert.strictEqual(readsUntilDelay, 0);
+  open = chatB;
+  h.state.hud = { ...u6View(false), chat: chatB.id };
+  await output(chatB);
+  await afterTasks();
+  assert.strictEqual(new URL(h.asks.at(-1)).searchParams.get("chat_id"), chatB.id);
+  const readsAfterSwitch = h.asks.length;
+  finishA(chatA);
+  await afterTasks();
+  assert.strictEqual(h.asks.length, readsAfterSwitch);
+});
+
+test("HUD accepts the newer open-chat lookup when the older lookup finishes first", async (t) => {
+  const chatA = chat([]), chatB = { ...chat([]), id: "chat-B" };
+  let open = { ...chat([]), id: "chat-initial" }, readsUntilDelay = 0, release;
+  const h = await u6Host({ hud: { ...u6View(false), chat: open.id }, hostMethods: {
+    getChatFromIndex: async () => {
+      if (readsUntilDelay > 0 && --readsUntilDelay === 0) return new Promise((resolve) => { release = resolve; });
+      return open;
+    },
+  } });
+  t.after(h.close);
+  const outputWithPendingLookup = async (chat) => {
+    open = chat;
+    release = undefined;
+    readsUntilDelay = 2;
+    await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat });
+    await afterTasks();
+    assert.strictEqual(typeof release, "function");
+    return release;
+  };
+  const finishA = await outputWithPendingLookup(chatA);
+  const finishB = await outputWithPendingLookup(chatB);
+  const readsBeforeClaims = h.asks.length;
+  h.state.hud = u6View(false);
+  finishA(chatA);
+  await afterTasks();
+  h.state.hud = { ...u6View(false), chat: chatB.id };
+  finishB(chatB);
+  await afterTasks();
+  assert.deepStrictEqual(h.asks.slice(readsBeforeClaims).map((url) => new URL(url).searchParams.get("chat_id")), [chatA.id, chatB.id]);
+});
+
+test("HUD accepts a pending open-chat lookup after a newer background lookup finds a mismatch", async (t) => {
+  const chatA = chat([]), chatB = { ...chat([]), id: "chat-B" };
+  let open = { ...chat([]), id: "chat-initial" }, readsUntilDelay = 0, finishA;
+  const delayed = new Promise((resolve) => { finishA = resolve; });
+  const h = await u6Host({ hud: { ...u6View(false), chat: open.id }, hostMethods: {
+    getChatFromIndex: async () => readsUntilDelay > 0 && --readsUntilDelay === 0 ? delayed : open,
+  } });
+  t.after(h.close);
+  const output = (chat) => h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat });
+  open = chatA;
+  h.state.hud = u6View(false);
+  const readsBeforeClaims = h.asks.length;
+  readsUntilDelay = 2;
+  await output(chatA);
+  await afterTasks();
+  assert.strictEqual(readsUntilDelay, 0);
+  await output(chatB);
+  await afterTasks();
+  assert.strictEqual(h.asks.length, readsBeforeClaims);
+  finishA(chatA);
+  await afterTasks();
+  assert.deepStrictEqual(h.asks.slice(readsBeforeClaims).map((url) => new URL(url).searchParams.get("chat_id")), [chatA.id]);
+});
+
+test("HUD rejects a stale lookup after a newer lookup observed a return to the previous chat", async (t) => {
+  const chatA = chat([]), chatB = { ...chat([]), id: "chat-B" };
+  let open = { ...chat([]), id: "chat-initial" }, readsUntilDelay = 0, finishB;
+  const delayed = new Promise((resolve) => { finishB = resolve; });
+  const h = await u6Host({ hud: { ...u6View(false), chat: open.id }, hostMethods: {
+    getChatFromIndex: async () => readsUntilDelay > 0 && --readsUntilDelay === 0 ? delayed : open,
+  } });
+  t.after(h.close);
+  const output = (chat) => h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat });
+  // A -> B: B's open-chat lookup stays pending.
+  open = chatB;
+  h.state.hud = { ...u6View(false), chat: chatB.id };
+  const readsBeforeClaims = h.asks.length;
+  readsUntilDelay = 2;
+  await output(chatB);
+  await afterTasks();
+  assert.strictEqual(readsUntilDelay, 0);
+  // B -> A before B claims: a newer background lookup for B observes A.
+  open = chatA;
+  await output(chatB);
+  await afterTasks();
+  assert.strictEqual(h.asks.length, readsBeforeClaims);
+  // The older lookup resolves late with the chat the user already left.
+  finishB(chatB);
+  await afterTasks();
+  assert.strictEqual(h.asks.length, readsBeforeClaims);
+});
+
+test("cache monitor safely calls synchronous listeners", async () => {
+  const calls = [], errors = [];
+  const cacheMon = { listeners: new Set([
+    () => { throw new Error("sync listener"); },
+    () => { calls.push("listener"); },
+    async () => { throw new Error("async listener"); },
+  ]) };
+  const ctx = vm.createContext({ cacheMon, recordPluginError: (err) => errors.push(err.message), hudCache: () => {} });
+  const source = SRC.slice(SRC.indexOf("  function cacheMonChanged()"), SRC.indexOf("  // the switch (kept in this browser"));
+  vm.runInContext(source + "\ncacheMonChanged();", ctx);
+  await afterTasks();
+  assert.deepStrictEqual(calls, ["listener"]);
+  assert.deepStrictEqual(errors.sort(), ["async listener", "sync listener"]);
+});
+
+test("1.10 Settings and HUD keep delayed global cache drops separate across a chat switch", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  let logs = [], release, delayed = false, reads = 0;
+  const h = await u6Host({ hud: view, settingsDOM: true, local: { ac2_cache_monitor_v1: "1" },
+    hostMethods: { getFetchLogs: async () => {
+      reads++;
+      if (delayed) {
+        delayed = false;
+        return new Promise((resolve) => { release = resolve; });
+      }
+      return logs;
+    } },
+    route: (url) => url.pathname === "/settings/memory" ? httpReply({ memory_chars: 3000, secret_chars: 3000, placement: "auto", anchor: "", placements: ["auto"] }) : undefined });
+  t.after(h.close);
+  const providerLog = (timestamp, cached, url = "https://provider.example/chat", status = 200) => ({
+    timestamp, url, status, response: JSON.stringify({ choices: [{}], usage: cached == null ? undefined :
+      { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: cached } } }),
+  });
+  const request = (type = "model") => h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], type);
+  h.state.injectReply = { block: "", cache_guard: { verdict: "risk", prefix_match_pct: 12, reasons: ["prefix_diverged_in_cached_range"] } };
+  await request();
+  await h.settings.find((x) => x.id === "ac2-settings").fn();
+  await uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === "기억 예산").click();
+  await afterTasks();
+  const settingsScan = () => uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === "실측 스캔").click();
+  await settingsScan();
+  assert.match(uiText(h.frame), /캐시 위험.*프리픽스 일치 12%/);
+  logs = [providerLog(10, 70)];
+  await settingsScan();
+  delayed = true;
+  const pending = settingsScan();
+  await afterTasks();
+  h.state.rereadChat = { ...chat([]), id: "chat-B" };
+  h.state.hud.chat = "chat-B";
+  h.state.injectReply = { block: "", cache_guard: { verdict: "safe", prefix_match_pct: 96, reasons: [] } };
+  await request();
+  h.state.injectReply = { block: "", cache_guard: { verdict: "risk", prefix_match_pct: 1, reasons: [] } };
+  await request("otherAx");
+  await afterTasks();
+  const before = reads;
+  await hudButton(h, "실측 스캔").click();
+  assert.strictEqual(reads, before, "an overlapping scan cannot apply a second response");
+  release([providerLog(40, 99, undefined, 429), providerLog(30, null), providerLog(25, 40, "https://provider.example/translate"),
+    { timestamp: 20, url: "https://provider.example/status", status: 200, response: '{"status":"ready"}' }, ...logs]);
+  await pending;
+  await afterTasks();
+  const assertSeparated = () => {
+    for (const rendered of [uiText(h.frame), u6Text(h.root)]) {
+      assert.match(rendered, /실측 캐시 적중률 \(브라우저 전체 fetch 로그 기준\)/);
+      assert.match(rendered, /최근 AC2 배치 추정 \(현재 채팅 기준\).*프리픽스 일치 96%/);
+      assert.match(rendered, /실측 미제공/);
+      assert.match(rendered, /429 응답 1건/);
+      assert.match(rendered, /110 토큰 \/ 입력 200 토큰/);
+      assert.match(rendered, /70% → 40% 급락/);
+      assert.doesNotMatch(rendered, /캐시 위험|프리픽스 일치 1(?:2)?%|급락\s*·/);
+    }
+  };
+  assertSeparated();
+  logs = [providerLog(15, 90), ...logs]; // arrived later, but older than the displayed drop
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  for (const rendered of [uiText(h.frame), u6Text(h.root)]) {
+    assert.match(rendered, /실측 미제공/);
+    assert.match(rendered, /200 토큰 \/ 입력 300 토큰/);
+    assert.match(rendered, /70% → 40% 급락/);
+  }
+});
+
+test("1.10 monitor handles denied fetch-log permission and can read again", async (t) => {
+  let logs = null;
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, hostMethods: { getFetchLogs: async () => logs } });
+  t.after(h.close);
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /fetchLogs 권한이 없어 실측을 읽지 못했어요/);
+  logs = [{ date: "12:34:56", url: "https://vertex.example", response: '{"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":5}}' }];
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 25% \(5\/20\)/);
+});
+
+test("1.10 monitor distinguishes missing Anthropic/Responses cache fields and preserves split Gemini SSE cache counts", async (t) => {
+  let logs = [], stamp = 0;
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, hostMethods: { getFetchLogs: async () => logs } });
+  t.after(h.close);
+  const add = (response, url = "https://provider.example/v1") => {
+    logs.unshift({ url, date: "12:20:00", timestamp: ++stamp, status: 200, body: "{}", response });
+  };
+  const sse = (...values) => values.map((v) => "data: " + JSON.stringify(v)).join("\r\n\r\n") + "\r\n\r\ndata: [DONE]";
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+
+  // Baseline 90% Anthropic hit
+  add(JSON.stringify({ usage: { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 0 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 90% \(90\/100\)/);
+
+  // Anthropic/OpenAI Responses payload with no cache fields at all -> unmeasured, NOT a false 0% drop
+  add(JSON.stringify({ usage: { input_tokens: 100, output_tokens: 20 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 미제공/);
+  assert.doesNotMatch(u6Text(h.root), /급락/);
+  assert.match(u6Text(h.root), /90 토큰 \/ 입력 100 토큰/);
+
+  // Gemini explicit null cachedContentTokenCount -> unmeasured, NOT a false 0% drop
+  add(JSON.stringify({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: null } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 미제공/);
+  assert.doesNotMatch(u6Text(h.root), /급락/);
+
+  // Gemini SSE where an earlier chunk has cachedContentTokenCount and the final chunk omits it -> preserves 80%
+  add(sse({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80 } }, { usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 25 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 80% \(80\/100\)/);
+  assert.doesNotMatch(u6Text(h.root), /급락/);
+
+  // Real Gemini proto3 0-omission drop (80% -> 0%) is still detected
+  add(JSON.stringify({ usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 0% \(0\/100\)/);
+  assert.match(u6Text(h.root), /80% → 0% 급락/);
+
+  // Explicit Anthropic cache write with 0 read is still measured as 0%
+  add(JSON.stringify({ usage: { input_tokens: 20, cache_creation_input_tokens: 80 } }));
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 0% \(0\/100\)/);
+  assert.match(u6Text(h.root), /170 토큰 \/ 입력 400 토큰/);
+});
+
+test("1.10 monitor excludes AC2's own RisuAI model relay fetch logs while still catching real chat drops", async (t) => {
+  let logs = [], stamp = 0;
+  const longCriticPrompt = "You record the memory of a roleplay chat, one turn at a time. THIS TURN (T12): Alice met Bob at the north harbor and kept the sealed ledger.";
+  const jobs = [
+    { id: "relay-openai", prompt: "short-critic-prompt", mode: "otherAx" },
+    { id: "relay-gemini", prompt: longCriticPrompt, mode: "otherAx" },
+    { id: "relay-wrapped", prompt: longCriticPrompt + " [wrap-case]", mode: "otherAx", allow_plugins: true },
+  ];
+  let idx = 0, releaseRelay;
+  const relayReady = new Promise((resolve) => { releaseRelay = resolve; });
+  const completed = [];
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" },
+    hostMethods: {
+      getFetchLogs: async () => logs,
+      async runLLMModel(args) {
+        const prompt = args.messages[0].content;
+        if (prompt === "short-critic-prompt") {
+          logs.unshift({ timestamp: ++stamp, url: "https://api.openai.com/v1/chat/completions", status: 200,
+            body: JSON.stringify({ model: "gpt-mini", messages: [{ role: "user", content: prompt }] }),
+            response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 0 } } }) });
+          logs.unshift({ timestamp: ++stamp, url: "https://api.openai.com/v1/chat/completions", status: 429,
+            body: JSON.stringify({ model: "gpt-mini", messages: [{ role: "user", content: prompt }] }),
+            response: '{"error":"rate_limit"}' });
+        } else if (prompt === longCriticPrompt) {
+          logs.unshift({ timestamp: ++stamp, url: "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent", status: 200,
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }] }),
+            response: JSON.stringify({ usageMetadata: { promptTokenCount: 300 } }) });
+        } else {
+          logs.unshift({ timestamp: ++stamp, url: "https://api.anthropic.com/v1/messages", status: 200,
+            body: JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: "PREFIX\n" + prompt + "\nSUFFIX" }] }] }),
+            response: JSON.stringify({ usage: { input_tokens: 150, cache_read_input_tokens: 0 } }) });
+        }
+        return { type: "success", result: "{}" };
+      },
+    },
+    route: (url, init) => {
+      if (url.pathname === "/settings/models") return httpReply({ critic: { provider: "risuai_host", model: "otherAx" } });
+      if (url.pathname === "/settings/preprocess" || url.pathname === "/settings/narrative") return httpReply({ ai_own: false });
+      if (url.pathname === "/settings/decision") return httpReply({ provider: "" });
+      if (url.pathname === "/host-relay/poll") {
+        const req = JSON.parse(init.body);
+        if (idx === 0) return relayReady.then(() => httpReply({ ...jobs[idx++], boot_id: req.boot_id }));
+        if (idx < jobs.length) return httpReply({ ...jobs[idx++], boot_id: req.boot_id });
+        return new Promise((resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+      }
+      if (url.pathname === "/host-relay/complete") {
+        completed.push(JSON.parse(init.body));
+        return httpReply({ accepted: true });
+      }
+    } });
+  t.after(h.close);
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+
+  // Main chat achieves 90% cache hit
+  logs.unshift({ timestamp: ++stamp, url: "https://api.openai.com/v1/chat/completions", status: 200,
+    body: JSON.stringify({ model: "main-rp", messages: [{ role: "user", content: "normal roleplay message" }] }),
+    response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 90 } } }) });
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 90% \(90\/100\)/);
+
+  // Release all 3 relay jobs (0% cache + 429) and verify monitor ignores them completely
+  releaseRelay();
+  for (let i = 0; i < 20 && completed.length < jobs.length; i++) await afterTasks();
+  assert.strictEqual(completed.length, jobs.length);
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 90% \(90\/100\)/);
+  assert.match(u6Text(h.root), /90 토큰 \/ 입력 100 토큰/);
+  assert.doesNotMatch(u6Text(h.root), /급락|429/);
+
+  // Real main-chat drop to 20% is still detected cleanly
+  logs.unshift({ timestamp: ++stamp, url: "https://api.openai.com/v1/chat/completions", status: 200,
+    body: JSON.stringify({ model: "main-rp", messages: [{ role: "user", content: "next roleplay message" }] }),
+    response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 20 } } }) });
+  await hudButton(h, "실측 스캔").click();
+  await afterTasks();
+  assert.match(u6Text(h.root), /실측 적중 20% \(20\/100\)/);
+  assert.match(u6Text(h.root), /90% → 20% 급락/);
+});
+
+test("1.10 relay stays idle without the API or a role using its own Host connection", async () => {
+  for (const available of [false, true]) {
+    const routes = [];
+    const h = await u6Host({ hud: u6View(false),
+      hostMethods: available ? { runLLMModel: () => assert.fail("idle relay ran a model") } : {},
+      route: (url) => {
+        routes.push(url.pathname);
+        if (url.pathname === "/settings/models") return httpReply({ critic: { provider: "openai" } });
+        if (url.pathname === "/settings/preprocess" || url.pathname === "/settings/narrative") return httpReply({ ai_own: false, ai: { provider: "risuai_host" } });
+        if (url.pathname === "/settings/decision") return httpReply({ provider: available ? "ollama" : "risuai_host" });
+      } });
+    try {
+      assert.strictEqual(routes.filter((p) => /\/settings\/(models|preprocess|decision|narrative)$/.test(p)).length, available ? 4 : 0);
+      assert.ok(!routes.includes("/host-relay/poll"));
+    } finally { await h.close(); }
+  }
+});
+
+test("1.10 relay completes string, object, stream and failure jobs and aborts its long poll on unload", async (t) => {
+  const chunks = (values) => new ReadableStream({ start(controller) { for (const v of values) controller.enqueue(v); controller.close(); } });
+  const outputs = [
+    { type: "success", result: "success text" },
+    { type: "streaming", result: chunks([{ 0: "first" }, { 0: "first plus last" }]) },
+    { type: "streaming", result: chunks(["one", " two"]) },
+    "plain result",
+    { type: "fail", result: "provider failed" },
+    new Error("request rejected"),
+  ];
+  const jobs = outputs.map((_, i) => ({ id: "job-" + i, prompt: "prompt-" + i, ...(i === 1 ? { mode: "submodel", allow_plugins: true } : {}) }));
+  const invocations = [], completions = [], polls = [];
+  let pending;
+  const h = await u6Host({ hud: u6View(false),
+    hostMethods: {
+      sendChat() { assert.fail("relay used sendChat"); },
+      async runLLMModel(args) {
+        invocations.push(JSON.parse(JSON.stringify(args)));
+        const result = outputs[invocations.length - 1];
+        if (result instanceof Error) throw result;
+        return result;
+      },
+    },
+    route: (url, init) => {
+      switch (url.pathname) {
+        case "/settings/models": return httpReply({ critic: { provider: "risuai_host" } });
+        case "/host-relay/poll": {
+          const request = JSON.parse(init.body);
+          polls.push(request);
+          if (polls.length <= jobs.length) return httpReply({ ...jobs[polls.length - 1], boot_id: request.boot_id });
+          if (polls.length === jobs.length + 1) return httpReply(null, 204);
+          pending = init.signal;
+          return new Promise((resolve, reject) => pending.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+        }
+        case "/host-relay/complete": completions.push(JSON.parse(init.body)); return httpReply({ status: "ok" });
+      }
+    } });
+  t.after(() => pending && !pending.aborted && h.close());
+  assert.deepStrictEqual(invocations, jobs.map((j) => ({ mode: j.mode || "otherAx", messages: [{ role: "user", content: j.prompt }], allowPlugins: j.allow_plugins === true })));
+  const want = [[true, "success text", ""], [true, "first plus last", ""], [true, "one two", ""], [true, "plain result", ""], [false, "", "provider failed"], [false, "", "request rejected"]];
+  const boot = polls[0].boot_id;
+  assert.ok(boot);
+  assert.deepStrictEqual(polls, Array.from({ length: 8 }, () => ({ boot_id: boot })));
+  assert.deepStrictEqual(completions.sort((a, b) => a.id.localeCompare(b.id)), jobs.map((j, i) => ({ id: j.id, boot_id: boot, ok: want[i][0], content: want[i][1], error: want[i][2] })));
+  assert.ok(pending && !pending.aborted);
+  await h.close();
+  assert.ok(pending.aborted);
+  assert.strictEqual(polls.length, 8);
+});
+
+test("1.10 relay follows model saves, preset apply, and a partially saved preprocessing tab", async (t) => {
+  const hostProvider = { id: "risuai_host" };
+  const models = { critic: { provider: "openai", model: "ordinary" }, embedding: {}, providers: [{ id: "openai", label: "OpenAI" }], host_provider: hostProvider };
+  const decision = { provider: "", providers: [], host_provider: hostProvider };
+  const polls = [], writes = [];
+  const h = await u6Host({ hud: u6View(false), settingsDOM: true, hostMethods: { runLLMModel() { assert.fail("no job was offered"); } },
+    route: (url, init) => {
+      const b = init.body && JSON.parse(init.body);
+      switch (url.pathname) {
+        case "/settings/models":
+          if (b) { writes.push(b.critic); models.critic = b.critic; }
+          return httpReply(models);
+        case "/settings/decision":
+          if (b) { writes.push(b); Object.assign(decision, b); }
+          return httpReply(decision);
+        case "/settings/preprocess": return b ? httpReply({ code: "store_failed" }, 500) : httpReply({ ai_own: false, ai: {}, modes: [{ id: "", label: "끔" }] });
+        case "/settings/narrative": return httpReply({ ai_own: false, ai: {} });
+        case "/models/presets": return httpReply({ presets: [{ id: "p", name: "local", provider: "openai", model: "ordinary" }] });
+        case "/models/presets/apply":
+          assert.deepStrictEqual(b, { id: "p", target: "critic" });
+          models.critic = { provider: "openai", model: "ordinary" };
+          return httpReply({});
+        case "/host-relay/poll":
+          polls.push(init.signal);
+          return new Promise((resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+      }
+    } });
+  t.after(h.close);
+  const field = (id) => uiAll(h.frame).find((e) => e.id === id);
+  const click = (label) => uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === label).click();
+  const choose = (id, value) => { const select = field(id); select.value = value; return select.listeners.change(); };
+  assert.strictEqual(polls.length, 0);
+  await h.settings.find((s) => s.id === "ac2-settings").fn();
+  await click("모델");
+  await afterTasks();
+  await choose("ac2-cprov", "risuai_host");
+  assert.strictEqual(field("ac2-chost-hplug").checked, false);
+  await click("평론가·임베딩 저장");
+  await afterTasks();
+  assert.strictEqual(writes[0].allow_plugins, false);
+  assert.strictEqual(polls.length, 1);
+  await click("평론가");
+  await click("적용");
+  await afterTasks();
+  assert.ok(polls[0].aborted, "preset switching away aborts the poll");
+  await click("전처리");
+  await afterTasks();
+  await choose("ac2-dec-prov", "risuai_host");
+  assert.strictEqual(field("ac2-dec-host-hplug").checked, false);
+  await click("저장");
+  await afterTasks();
+  assert.match(uiText(h.frame), /판정 모델 설정은 저장했고/);
+  assert.strictEqual(writes[1].options.allow_plugins, false);
+  assert.strictEqual(polls.length, 2, "successful decision save applies despite failed preprocess save");
+});
+
+test("1.10 named presets create, list, edit, apply to every role, and delete without exposing saved keys or losing unrelated drafts", async () => {
+  let preset = null, secret = "";
+  const geminiURL = "https://generativelanguage.googleapis.com/v1beta";
+  const vault = [{ provider: "openai", origin: "https://api.openai.com", has_key: true },
+    { provider: "gemini", origin: new URL(geminiURL).origin, has_key: true }];
+  const s = await u5Screen({
+    "/models/presets": (b) => {
+      if (b) {
+        const { key, ...record } = b;
+        if (key) secret = key;
+        preset = { ...record, id: "p1", url: record.url || geminiURL, has_key: !!secret, origin: vault[1].origin };
+      }
+      return OK({ vault, presets: preset ? [preset] : [] });
+    },
+    "/models/presets/apply": (b) => {
+      if (b.target === "critic") Object.assign(s.view.critic, { model: preset.model, provider: preset.provider });
+      if (b.target === "narrative") Object.assign(s.prepView["/settings/narrative"], { ai_own: true, ai: { model: preset.model, provider: preset.provider } });
+      return OK({});
+    },
+    "/models/presets/delete": () => { preset = null; return OK({}); },
+  });
+  Object.assign(s.view.providers[0], { default_url: "https://api.openai.com/v1", needs_key: true });
+  Object.assign(s.view.providers.find((p) => p.id === "gemini"), { default_url: geminiURL, needs_key: true });
+  s.view.service_tier_support = { openai: "openai", gemini: "gemini" };
+  await s.models();
+  assert.match(s.text(s.body), /비워 두면 저장된 키를 써요/);
+  assert.match(s.text(s.f("ac2-presets")), /저장한 프리셋이 없어요/);
+  s.f("ac2-model").value = "critic draft";
+  s.f("ac2-emodel").value = "embedding draft";
+  s.f("ac2-guide-chars").value = "4350";
+  await s.click("+ 새 프리셋");
+  s.f("ac2-pre-prov").value = "gemini";
+  s.f("ac2-pre-prov").listeners.change();
+  assert.match(s.text(s.f("ac2-presets")), /프리셋은 여기에 넣은 키만 써요/);
+  s.f("ac2-pre-name").value = "Day";
+  s.f("ac2-pre-model").value = "model-a";
+  s.f("ac2-pre-key").value = "fixture-private-key";
+  s.f("ac2-pre-tier").value = "flex";
+  assert.strictEqual(s.f("ac2-pre-tier-flexfb").checked, true);
+  await s.click("프리셋 저장");
+  assert.strictEqual(s.posts.at(-1).body.key, "fixture-private-key");
+  assert.deepStrictEqual(s.posts.at(-1).body.options, { service_tier: "flex", flex_fallback_standard: true, allow_plugins: false });
+  assert.match(s.text(s.f("ac2-presets")), /Day.*키 저장됨/);
+  assert.doesNotMatch(s.text(s.body), /fixture-private-key/);
+  assert.strictEqual(s.f("ac2-model").value, "critic draft");
+  assert.strictEqual(s.f("ac2-guide-chars").value, "4350");
+  await s.click("수정");
+  assert.strictEqual(s.f("ac2-pre-key").value, "");
+  s.f("ac2-pre-name").value = "Night";
+  s.f("ac2-pre-model").value = "model-b";
+  await s.click("프리셋 저장");
+  assert.strictEqual(s.posts.at(-1).body.id, "p1");
+  assert.ok(!Object.hasOwn(s.posts.at(-1).body, "key"));
+  assert.match(s.text(s.f("ac2-presets")), /Night.*키 저장됨/);
+  for (const [label, target] of [["전처리", "preprocess"], ["판정", "decision"], ["서술 가이드", "narrative"], ["평론가", "critic"]]) {
+    await s.click(label);
+    await s.click("적용");
+    assert.deepStrictEqual(s.posts.at(-1), { url: "/models/presets/apply", body: { id: "p1", target } });
+    assert.strictEqual(s.f("ac2-model").value, target === "critic" ? "model-b" : "critic draft");
+    assert.strictEqual(s.f("ac2-emodel").value, "embedding draft");
+    assert.strictEqual(s.f("ac2-guide-chars").value, "4350");
+  }
+  assert.strictEqual(s.f("ac2-pub-ai-model").value, "model-b");
+  await s.click("삭제");
+  await s.all(s.body).find((e) => e.role === "group" && e.className.includes("ac2-confirm")).children.find((e) => e.tag === "button" && s.text(e) === "삭제").click();
+  assert.deepStrictEqual(s.posts.at(-1), { url: "/models/presets/delete", body: { id: "p1" } });
+  assert.match(s.text(s.f("ac2-presets")), /저장한 프리셋이 없어요/);
+  assert.ok(s.calls.filter((c) => c.url === "/models/presets" && c.method === "GET").length >= 8);
+});
+
+test("1.10 preset draft keys stay on their effective origin", async () => {
+  const defaultUrl = "https://example.test/v1";
+  const s = await u5Screen({
+    "/models/presets": () => OK({ presets: [{ id: "p1", name: "Fixture", provider: "openai",
+      model: "fixture", url: defaultUrl, has_key: true, origin: new URL(defaultUrl).origin }] }),
+  });
+  Object.assign(s.view.providers.find((p) => p.id === "openai"), { default_url: defaultUrl, needs_key: true });
+  await s.models();
+  await s.click("수정");
+  const key = s.f("ac2-pre-key"), url = s.f("ac2-pre-url");
+  key.value = "replacement-for-a";
+  url.value = "https://EXAMPLE.test:443/other";
+  url.listeners.input();
+  assert.strictEqual(key.value, "replacement-for-a", "same origin keeps the draft");
+  url.value = "";
+  url.listeners.input();
+  assert.strictEqual(key.value, "replacement-for-a", "blank URL uses the same default origin");
+  url.value = "https://other.test/v1";
+  url.listeners.input();
+  assert.strictEqual(key.value, "", "cross-origin input immediately clears the draft");
+  await s.click("프리셋 저장");
+  const { body } = s.posts.at(-1);
+  assert.strictEqual(body.url, "https://other.test/v1");
+  assert.ok(!Object.hasOwn(body, "key"), "the key typed for A never reaches B");
+});
+
+test("1.10 embedding draft key stays on its effective origin", async () => {
+  const s = await u5Screen();
+  s.view.embed_providers = [{ id: "voyageai", label: "Voyage", default_url: "https://example.test/v1" }];
+  await s.models();
+  const key = s.f("ac2-ekey"), url = s.f("ac2-eurl");
+  key.value = "draft-for-a";
+  url.value = "https://example.test/other";
+  url.listeners.input();
+  assert.strictEqual(key.value, "draft-for-a");
+  url.value = "https://other.test/v1";
+  url.listeners.input();
+  assert.strictEqual(key.value, "");
+  await s.click("평론가·임베딩 저장");
+  assert.deepStrictEqual(s.posts.at(-1).body.embedding, { provider: "voyageai", model: "fake", url: "https://other.test/v1" });
+});
+
+test("1.10 Flex follows backend capability across critic, publisher, preprocess and preset controls", async () => {
+  const support = { openai: "openai", gemini: "gemini", vertex: "vertex", copilot: "", claude: "", ollama: "", risuai_host: "" };
+  const host_provider = { id: "risuai_host", label: "Host" };
+  const providers = Object.keys(support).filter((id) => id !== host_provider.id).map((id) => ({ id, label: id }));
+  const advertised = { providers, host_provider, service_tier_support: support, service_tier_providers: Object.keys(support) };
+  const s = await u5Screen({ "/models/presets": () => OK({ presets: [] }) });
+  Object.assign(s.view, advertised);
+  Object.assign(s.prepView["/settings/narrative"], advertised);
+  Object.assign(s.prepView["/settings/preprocess"], advertised, { mode: "ai_jev", ai_own: true });
+  const verify = (providerID, tierID) => {
+    const pick = s.f(providerID), tier = s.f(tierID), fallback = s.f(tierID + "-flexfb");
+    assert.strictEqual(fallback.checked, true);
+    for (const [id, wire] of Object.entries(support)) {
+      pick.value = id;
+      pick.listeners.change();
+      assert.strictEqual(uiShown(tier), !!wire, providerID + " tier for " + id);
+      assert.strictEqual(uiShown(fallback), !!wire, providerID + " fallback for " + id);
+      if (!wire) assert.ok(s.all(s.body).some((e) => uiShown(e) && e.textContent === "" && e.children.includes("이 제공자는 Flex 미지원")), providerID + " unsupported notice");
+    }
+  };
+  await s.models();
+  verify("ac2-cprov", "ac2-tier");
+  verify("ac2-pub-ai-prov", "ac2-pub-ai-tier");
+  await s.click("+ 새 프리셋");
+  verify("ac2-pre-prov", "ac2-pre-tier");
+  assert.strictEqual(s.f("ac2-pre-host-hplug").checked, false);
+  s.f("ac2-tier").value = "flex"; // the old value must not be written for Host
+  await s.click("평론가·임베딩 저장");
+  assert.strictEqual(s.posts.at(-1).body.critic.service_tier, "");
+  s.body.replaceChildren();
+  await s.prep();
+  verify("ac2-prep-ai-prov", "ac2-prep-ai-tier");
+  assert.strictEqual(s.f("ac2-prep-ai-host-hplug").checked, false);
+  s.f("ac2-prep-ai-tier").value = "flex";
+  await s.click("저장");
+  assert.strictEqual(s.posts.at(-1).body.ai.service_tier, "");
+  assert.strictEqual(s.posts.at(-1).body.ai.flex_fallback_standard, true);
+});
+
+for (const [op, firstLabel, confirmLabel] of [
+  ["attach", "지금 채팅 앞에 이어붙이기", "이어붙이기"],
+  ["copy", "지금 채팅으로 복사", "지금 채팅으로 복사"],
+  ["move", "지금 채팅으로 이동", "지금 채팅으로 이동"],
+]) {
+  test("1.10 " + op + " previews pending trailing, sends consent only on execute, and renders confirmed turns", async () => {
+    const path = "/chats/" + op;
+    const result = { chats: [{ chat_id: "B", turns: 4, memories: 7 }], turns: 4, memories: 7, copied_turns: 4, copied_memories: 7, deleted_turns: 4, deleted_memories: 7 };
+    const pending = [{ chat_id: "B", turn_id: 14, display_turn: 4, has_reply: true }];
+    const request = op === "attach" ? { chat_id: "A", chats: ["B"] } : { from: "B", to: "A" };
+    const handler = (b) => !b ? OK({ chats: [] }) : b.dry_run ? OK({ ...result, pending_trailing: pending }) : OK({ ...result, ...(b.confirm_trailing ? { confirmed_trailing: pending } : {}) });
+    for (const checked of [false, true]) {
+      const routes = [["/chats", OK(CHATS)], ["/chats/attach", op === "attach" ? handler : OK({ chats: [] })]];
+      if (op !== "attach") routes.push([path, handler]);
+      const s = uiSim(routes);
+      await s.ctx.chatsTab(s.body, () => {});
+      if (op === "attach") await s.btn("이어붙일 목록에 넣기", s.items()[0]).click();
+      await (op === "attach" ? s.btn(firstLabel) : s.btn(firstLabel, s.items()[0])).click();
+      assert.deepStrictEqual(s.posts(path), [{ ...request, dry_run: true }]);
+      assert.match(uiText(s.confirm()), /아직 확정되지 않은 마지막 턴.*4턴/);
+      const check = uiAll(s.confirm()).find((e) => e.type === "checkbox");
+      assert.strictEqual(check.checked, op === "attach");
+      check.checked = checked;
+      await s.btn(confirmLabel, s.confirm()).click();
+      assert.deepStrictEqual(s.posts(path).at(-1), { ...request, ...(checked ? { confirm_trailing: true } : {}) });
+      const completedLabel = op === "attach" ? "확정한 턴:" : "확정·요약한 턴:";
+      assert.strictEqual(uiText(s.body).includes(completedLabel), checked);
+      if (op === "attach") assert.doesNotMatch(uiText(s.body), /확정·요약한 턴:/);
+      if (checked) {
+        assert.strictEqual(s.calls.find((c) => c.path === path && c.body?.confirm_trailing).timeoutMs, 0);
+        assert.match(uiText(s.body), new RegExp(completedLabel + " .*4턴"));
+      }
+    }
+  });
+}
+
+test("1.10 Copy/Move offer an unchecked retry for unfinished trailing memory", async () => {
+  for (const [op, label] of [["copy", "지금 채팅으로 복사"], ["move", "지금 채팅으로 이동"]]) {
+    const path = "/chats/" + op;
+    const request = { from: "B", to: "A" };
+    const result = { copied_turns: 4, copied_memories: 7, deleted_turns: 4, deleted_memories: 7 };
+    const unfinished = [{ chat_id: "B", turn_id: 14, display_turn: 4, has_reply: true }];
+    const handler = (b) => b.dry_run
+      ? OK({ ...result, pending_trailing: null, unfinished_trailing: unfinished })
+      : OK(result);
+    for (const checked of [false, true]) {
+      const s = uiSim([["/chats", OK(CHATS)], ["/chats/attach", OK({ chats: [] })], [path, handler]]);
+      await s.ctx.chatsTab(s.body, () => {});
+      await s.btn(label, s.items()[0]).click();
+      assert.deepStrictEqual(s.posts(path), [{ ...request, dry_run: true }]);
+      assert.match(uiText(s.confirm()), /기억 생성이 끝나지 않았어요.*4턴/);
+      const check = uiAll(s.confirm()).find((e) => e.type === "checkbox");
+      assert.strictEqual(check?.checked, false);
+      if (checked) check.checked = true;
+      await s.btn(label, s.confirm()).click();
+      assert.deepStrictEqual(s.posts(path).at(-1), { ...request, ...(checked ? { confirm_trailing: true } : {}) });
+    }
+  }
+});
+
+test("1.10 trailing conflicts explain re-preview and failed generation in the confirmation", async () => {
+  for (const [op, code, display] of [
+    ["attach", "trailing_changed", /그 사이 바뀌었어요.*다시 확인/],
+    ["copy", "trailing_changed", /그 사이 바뀌었어요.*다시 확인/],
+    ["move", "trailing_confirm_failed", /확정·요약하지 못해.*체크를 끄고/],
+    ["move", "trailing_unmatched", /대상 채팅에 마지막 턴과 짝이 맞는 턴이 없어/],
+  ]) {
+    const path = "/chats/" + op;
+    const handler = (b) => !b ? OK({ chats: [] }) : b.dry_run ? OK({ chats: [], turns: 1, memories: 0, copied_turns: 1, copied_memories: 0, deleted_turns: 1, deleted_memories: 0,
+      pending_trailing: [{ chat_id: "B", turn_id: 4 }] }) : { ok: false, status: 409, code };
+    const routes = [["/chats", OK(CHATS)], ["/chats/attach", op === "attach" ? handler : OK({ chats: [] })]];
+    if (op !== "attach") routes.push([path, handler]);
+    const s = uiSim(routes);
+    await s.ctx.chatsTab(s.body, () => {});
+    const label = op === "copy" ? "지금 채팅으로 복사" : "지금 채팅으로 이동";
+    if (op === "attach") {
+      await s.btn("이어붙일 목록에 넣기", s.items()[0]).click();
+      await s.btn("지금 채팅 앞에 이어붙이기").click();
+    } else await s.btn(label, s.items()[0]).click();
+    await s.btn(op === "attach" ? "이어붙이기" : label, s.confirm()).click();
+    assert.match(uiText(s.confirm()), display);
+    assert.doesNotMatch(uiText(s.body), /확정(?:·요약)?한 턴:/);
+  }
+});
+
+test("1.10 memory detail edits direct awareness and jumps across chats to a locked origin", async () => {
+  const memory = { id: "M10", turn: 2, turn_id: 12, kind: "event", body: "a scene" };
+  const direct = [{ target: "M10.0", kind: "knows", person_id: "N1", name: "리나", editable: true },
+    { target: "M10", kind: "hide_from", person_id: "N2", name: "카일", editable: false, origin_turn: 3 }];
+  const inherited = [{ kind: "unaware", person_id: "N3", name: "도윤", origin_id: "M3", origin_chat: "P", origin_turn: 9, reason: "secret_below" }];
+  const known_people = [{ id: "N1", name: "리나" }, { id: "N2", name: "카일" }];
+  let locked = false, deny = false;
+  const s = uiSim([
+    ["/memory/list", OK({ total: 1, memories: [memory] })],
+    ["/memory/detail", (_, path) => {
+      const q = new URL(path, "http://backend").searchParams;
+      if (q.get("id") === "M3") {
+        assert.strictEqual(q.get("chat_id"), "P");
+        assert.strictEqual(q.get("turn_id"), "9");
+        return OK({ memory: { id: "M3", kind: "event", body: "원본의 내용" }, source: {} });
+      }
+      return OK({ memory, awareness_edit: { editable: !locked, direct, inherited, known_people } });
+    }],
+    ["/memory/edit", (b) => {
+      if (deny) return { ok: false, status: 400, code: "inherited_awareness_read_only", json: { origin_id: "M3" } };
+      const [op] = b.awareness_ops;
+      if (op.op === "remove") direct.shift();
+      else direct.push({ ...op, target: "M10", editable: true, manual: true });
+      return OK({});
+    }],
+  ]);
+  s.ctx.setSub("list");
+  await s.ctx.memoriesTab(s.body);
+  await s.btn("원문·근거").click();
+  await afterTasks();
+  assert.match(uiText(s.body), /리나 · 앎\.0/);
+  assert.match(uiText(s.body), /도윤 · 모름 · 비밀 아래 기록/);
+  assert.strictEqual(s.btns("×").length, 1);
+  assert.deepStrictEqual(uiAll(s.btn("원본 M3 (T9)").parent).filter((e) => e.tag === "button").map(uiText), ["원본 M3 (T9)"]);
+  await s.btn("원본 M3 (T9)").click();
+  await afterTasks();
+  assert.match(uiText(s.body), /원본의 내용/);
+  await s.btn("×").click();
+  assert.deepStrictEqual(s.posts("/memory/edit").at(-1), { chat_id: "A", id: "M10", awareness_ops: [{ op: "remove", target: "M10.0", kind: "knows", person_id: "N1" }] });
+  assert.doesNotMatch(uiText(s.body), /리나 · 앎\.0/);
+  const select = (label) => uiAll(s.body).find((e) => e.tag === "select" && e["aria-label"] === label);
+  for (const kind of ["unaware", "hide_from", "knows"]) {
+    select("인물").value = "N1";
+    select("인지 종류").value = kind;
+    await s.btn("+ 추가").click();
+    assert.deepStrictEqual(s.posts("/memory/edit").at(-1), { chat_id: "A", id: "M10", awareness_ops: [{ op: "add", kind, person_id: "N1" }] });
+  }
+  assert.strictEqual(s.calls.filter((c) => c.path.includes("limit=1")).length, 4);
+  assert.match(uiText(s.body), /직접 추가/);
+  deny = true;
+  await s.btn("×").click();
+  assert.match(uiText(s.body), /물려받은 보호 경계예요.*\(원본 M3\)/);
+  assert.strictEqual(s.btns("×").length, 3, "a rejected edit keeps the current rows");
+  locked = true;
+  await s.btn("원문·근거 닫기").click();
+  await s.btn("원문·근거").click();
+  await afterTasks();
+  assert.strictEqual(s.btns("×").length, 0);
+  assert.ok(!s.btn("+ 추가"));
+  assert.ok(s.btn("원본 M3 (T9)"));
+});
 
 test("E12 HypaMemory import reads the open chat's summaries, shows Go's count and cost first, and sends them all as they are", async () => {
   const sums = [{ text: "리나가 용을 만났다", isImportant: true, tags: ["용"], categoryId: "c1", chatMemos: ["m1"] }, { text: "리나가 용을 만났다" }, { text: "" }];
@@ -3547,6 +4568,22 @@ test("memories: stored turns are read only; remaking a turn asks first and names
   assert.deepStrictEqual(s.posts("/memory/turn/remake"), [{ chat_id: "A", turn: 2 }]);
   assert.ok(!s.btn("이 턴 기억 지우기", s.items()[0]), "the current UI has one remake action after deletion also triggers regeneration");
   assert.strictEqual(s.posts("/memory/turn/clear").length, 0);
+  uiNoNull(s.body);
+});
+
+test("memories: a turn off in the host (disabled / OOC) shows its badge and notice, and has no remake button", async () => {
+  const turns = { total: 2, turns: [{ turn: 2, user: "(OOC) 잠깐", reply: "네", memories: 0, state: "none", off: true }, { turn: 1, user: "안녕", reply: "반가워", memories: 1, state: "made" }] };
+  const s = uiSim([["/chats/turns", OK(turns)]]);
+  s.ctx.setSub("turns");
+  await s.ctx.memoriesTab(s.body);
+  await tick(5);
+  const rows = s.items();
+  assert.ok(uiText(rows[0]).includes("사용 안 함(OOC)") && uiText(rows[0]).includes("사용 안 함(OOC)으로 꺼진 턴이라 기억을 만들지 않아요"), uiText(rows[0]));
+  assert.ok(!s.btn("이 턴 다시 만들기", rows[0]), "an off turn has no remake");
+  assert.ok(s.btn("이 턴 다시 만들기", rows[1]) && !uiText(rows[1]).includes("사용 안 함"), "an on turn is unchanged");
+  const turnOff = vm.runInContext("ERR_TEXT.turn_off", s.ctx);
+  assert.ok(typeof turnOff === "string" && turnOff.includes("사용 안 함(비활성화/OOC)"), String(turnOff));
+  assert.strictEqual(s.posts("/memory/turn/remake").length, 0);
   uiNoNull(s.body);
 });
 

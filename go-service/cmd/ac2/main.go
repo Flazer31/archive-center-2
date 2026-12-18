@@ -186,6 +186,9 @@ func runBackend() int {
 		}
 		// the generation worker always runs; it waits while no critic is set
 		worker := generate.NewWorker(db, nil, "", 10*time.Minute)
+		relay := newRelayBroker()
+		provider.SetHostRelay(relay)
+		defer provider.SetHostRelay(nil)
 		mods := &models{db: db, box: box, worker: worker, flagEmbed: *embedModel, envKey: os.Getenv("VOYAGE_API_KEY"), flagRetries: *genRetries}
 		decision := decisionHandler(db, box, mods) // one save lock for both paths
 		if *genModel != "" {
@@ -232,6 +235,11 @@ func runBackend() int {
 			"/memory/inject":             injectHandler(server, pipe, db, mods.query, st),
 			"/settings/memory":           settingsHandler(db),
 			"/settings/models":           mods.handler(),
+			"/models/presets":            mods.presetsHandler(""),
+			"/models/presets/delete":     mods.presetsHandler("delete"),
+			"/models/presets/apply":      mods.presetsHandler("apply"),
+			"/host-relay/poll":           hostRelayAuth(server, relay.pollHandler),
+			"/host-relay/complete":       hostRelayAuth(server, relay.completeHandler),
 			"/settings/decision":         decision,
 			"/settings/decision/test":    decision,
 			"/settings/preprocess":       preprocessHandler(mods),

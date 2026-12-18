@@ -97,13 +97,14 @@ func (v *vertexChat) Chat(ctx context.Context, prompt string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		return geminiChat{c: v.c, endpoint: vertexEndpoint(base, v.c.Model), bearer: tok, vertex: v}.Chat(ctx, prompt)
+		chat := geminiChat{c: v.c, endpoint: vertexEndpoint(base, v.c.Model), bearer: tok, vertex: v}
+		return chat.Chat(ctx, prompt)
 	}
 	return vertexRetry401(call)
 }
 
-// vertexUnauthorized marks a Vertex model 401 (e.g. ACCESS_TOKEN_EXPIRED);
-// the token it was sent with is already forgotten.
+// vertexUnauthorized marks a retryable Vertex model 401 (e.g.
+// ACCESS_TOKEN_EXPIRED). The rejected token is already forgotten.
 type vertexUnauthorized struct{ error }
 
 func (e vertexUnauthorized) Unwrap() error { return e.error }

@@ -14,7 +14,38 @@ const Budget = 3000
 // goes on from the reply itself.
 const PendingLine = "- body note: the latest reply is not read yet; the days it moved on and the body events in it are not counted in these lines, so follow the reply where they differ"
 
-const Header = "[Archive Center: body state — no character knows a body fact unless the story shows it; calculated and modeled values are known to no one]"
+//
+// 1.10: a calculated or modeled line is silent background continuity; a
+// line being present is never a reason to show a period, a symptom or a
+// pregnancy (a person met for the first time was made to bleed at once).
+const Header = "[Archive Center: body state — no character knows a body fact unless the story shows it; calculated and modeled values are known to no one; a calculated or modeled line is silent background continuity: never force or invent menstruation, symptoms or a pregnancy because a line is present; reflect one only when it is naturally relevant or the story shows it]"
+
+// premenstrualDays are the days before a next period read as its onset
+// (the premenstrual phase: the last five cycle days, phaseOf).
+const premenstrualDays = 5
+
+// quietCycle reports a routine cycle day (1.10): no period now or possible,
+// not in the days before the next one, no pregnancy or recovery, and no
+// period start the story observed today. Its line keeps the cycle day and
+// the phase but no period wording, so a neutral day does not bait the main
+// model into a period (a Chekhov's gun on a first encounter).
+func quietCycle(st State, c *Cycle) bool {
+	if c == nil || c.Status != "estimated" || c.Menstruation || c.MenstruationPossible {
+		return false
+	}
+	if st.Pregnancy != nil || st.Recovery || st.Recovering != nil {
+		return false
+	}
+	if c.NextPeriod.Min-st.Now.N <= premenstrualDays {
+		return false
+	}
+	for _, r := range st.Facts {
+		if r.Kind == "period_start" && r.current() && r.Day.Same(st.Now) && r.Day.N == st.Now.N {
+			return false
+		}
+	}
+	return true
+}
 
 func dayRange(axis string, r Range) string {
 	a, b := Day{axis, r.Min}.Text(), Day{axis, r.Max}.Text()
@@ -363,7 +394,11 @@ func personLines(st State, name func(string) string) []bodyLine {
 	if line := constitutionLine(st, who); line != "" {
 		add(line, lineConstitution)
 	}
-	if c := st.Cycle; c != nil && c.Status == "estimated" {
+	// a person just met with nothing of her body observed (State.
+	// FirstEncounter, set for delivery only): her calculated cycle, routine
+	// or not, is held back with her tendency (1.10); the state and the screen
+	// keep it, and an observed fact or the screen's tracking on clears it
+	if c := st.Cycle; c != nil && c.Status == "estimated" && !st.FirstEncounter {
 		ref := "model start"
 		if st.RefKind == "observed_period_start" {
 			ref = "period started " + st.CycleRef.Text()
@@ -373,10 +408,18 @@ func personLines(st State, name func(string) string) []bodyLine {
 		if st.Species != "" {
 			kind = "species " + st.Species + "; "
 		}
-		line := fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
-			who, kind, st.Now.Text(), span(c.CycleDay), ref,
-			map[bool]string{true: "now", false: map[bool]string{true: "possible", false: "no"}[c.MenstruationPossible]}[c.Menstruation],
-			yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
+		var line string
+		if quietCycle(st, c) {
+			// a routine day: the cycle day and when the next cycle starts,
+			// without period wording (1.10)
+			line = fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); fertile window possible: %s; next cycle starts %s",
+				who, kind, st.Now.Text(), span(c.CycleDay), ref, yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
+		} else {
+			line = fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
+				who, kind, st.Now.Text(), span(c.CycleDay), ref,
+				map[bool]string{true: "now", false: map[bool]string{true: "possible", false: "no"}[c.MenstruationPossible]}[c.Menstruation],
+				yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
+		}
 		if c.PeriodDays > 0 {
 			// one drawn cycle: its days, so the main model can place a
 			// scene a day or two on

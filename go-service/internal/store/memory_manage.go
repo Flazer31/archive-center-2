@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -376,6 +377,466 @@ func deleteMemory(tx *sql.Tx, chatKey, id string) error {
 		}
 	}
 	return nil
+}
+
+// 1.10 per-person awareness on the memory screen. Direct awareness is the
+// stored rows of the memory and its effects (M7, M7.1: kept apart, never
+// flattened) read in the chat's read scope, by the exact (target, kind,
+// person); a row on the memory's own job in the chat is editable, a row a
+// later turn or a parent chat wrote is shown read only. Inherited awareness
+// is what the evaluator carries from other records (RecordProvenance), with
+// the record it comes from; it is never edited here.
+
+var (
+	// ErrBadAwarenessOp: an awareness op that names no target, kind, person
+	// or row of the memory
+	ErrBadAwarenessOp = errors.New("bad_awareness_op")
+	// ErrInheritedAwareness: a removal names a boundary the memory carries
+	// from another record (InheritedAwarenessError gives the record)
+	ErrInheritedAwareness = errors.New("inherited_awareness_read_only")
+)
+
+// InheritedAwarenessError is ErrInheritedAwareness with the record the
+// boundary comes from.
+type InheritedAwarenessError struct{ OriginID string }
+
+func (e *InheritedAwarenessError) Error() string { return ErrInheritedAwareness.Error() }
+func (e *InheritedAwarenessError) Unwrap() error { return ErrInheritedAwareness }
+
+// awarenessKinds are the kinds a person's awareness of a record has.
+var awarenessKinds = []string{"knows", "unaware", "hide_from", "allow_to"}
+
+// AwarenessEdit is a memory's awareness as the memory screen edits it.
+type AwarenessEdit struct {
+	// Editable: the memory is the chat's own (not read from a parent)
+	Editable    bool                 `json:"editable"`
+	Direct      []DirectAwareness    `json:"direct"`
+	Inherited   []InheritedAwareness `json:"inherited"`
+	KnownPeople []AwarenessPerson    `json:"known_people"`
+}
+
+// DirectAwareness is one stored row of the memory or one of its effects.
+type DirectAwareness struct {
+	Target   string `json:"target"` // M7, or M7.1 for an effect
+	Kind     string `json:"kind"`   // knows | unaware | hide_from | allow_to
+	PersonID string `json:"person_id"`
+	Name     string `json:"name"`
+	// Manual: added on the memory screen, as recorded by the user's ops
+	Manual bool `json:"manual,omitempty"`
+	// Editable: on the memory's own turn in this chat; a row a later turn or
+	// a parent chat wrote is read only here
+	Editable   bool `json:"editable"`
+	OriginTurn int  `json:"origin_turn,omitempty"` // the turn that wrote it, from 1
+}
+
+// InheritedAwareness is one boundary the memory carries from another record.
+// OriginTurn is the turn id GET /memory/detail opens the origin with;
+// OriginChat names the chat that made it (without "chat:") when that is not
+// this chat (an attached past), and OriginTurn is then that chat's turn.
+type InheritedAwareness struct {
+	PersonID   string `json:"person_id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"` // unaware | hide_from
+	OriginID   string `json:"origin_id"`
+	OriginChat string `json:"origin_chat,omitempty"`
+	OriginTurn int    `json:"origin_turn,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+// AwarenessPerson is a person the chat's read scope names.
+type AwarenessPerson struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// AwarenessOp is one change of a memory's direct awareness: add or remove
+// the row (target, kind, person); target "" is the memory itself.
+type AwarenessOp struct {
+	Op       string `json:"op"` // add | remove
+	Target   string `json:"target,omitempty"`
+	Kind     string `json:"kind"`
+	PersonID string `json:"person_id"`
+}
+
+// AwarenessSummary is a memory's awareness in short, for the list: how many
+// direct rows it has and how many boundaries it inherits.
+type AwarenessSummary struct {
+	Direct    int `json:"direct"`
+	Inherited int `json:"inherited"`
+}
+
+// memoryRefs are a memory's own target and its effects' (M7, M7.1, ...).
+func memoryRefs(id string, m memory.Memory) []string {
+	refs := []string{id}
+	for k := range m.Effects {
+		refs = append(refs, fmt.Sprintf("%s.%d", id, k+1))
+	}
+	return refs
+}
+
+// MemoryAwarenessEdit reads a memory's awareness for the memory screen in
+// the chat's read scope (memory.ScopeOf); it writes nothing.
+func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (AwarenessEdit, error) {
+	out := AwarenessEdit{Direct: []DirectAwareness{}, Inherited: []InheritedAwareness{}, KnownPeople: []AwarenessPerson{}}
+	_, err := d.MemoryEditLocator(chat, id)
+	switch {
+	case errors.Is(err, ErrInheritedOnly):
+	case err != nil:
+		return out, err
+	default:
+		out.Editable = true
+	}
+	n, _ := detailID(id, 'M')
+	var job int64
+	var detail string
+	if err := d.sql.QueryRow(`SELECT job_id, detail FROM memories WHERE id=?`, n).Scan(&job, &detail); err != nil {
+		if err == sql.ErrNoRows {
+			return out, ErrMemoryNotFound
+		}
+		return out, err
+	}
+	var m memory.Memory
+	if err := json.Unmarshal([]byte(detail), &m); err != nil {
+		return out, fmt.Errorf("memory %d detail: %w", n, err)
+	}
+	refs := memoryRefs(id, m)
+	// the jobs of the read scope, by turn place (as the list numbers turns)
+	turnOf := map[int64]int{}
+	ownOf := map[int64]memory.Source{} // the chat's own source of each job's turn
+	var jobs []int64
+	for i, t := range scope {
+		if t.Off {
+			continue
+		}
+		js, _, err := d.turnJobs(t)
+		if err != nil {
+			return out, err
+		}
+		for _, j := range js {
+			turnOf[j] = i + 1
+			if !t.Past { // an attached past's turn is not one of this chat's
+				ownOf[j] = t.OwnSource()
+			}
+			jobs = append(jobs, j)
+		}
+	}
+	if _, ok := turnOf[job]; !ok {
+		// the memory's own turn is not read now (turned off): nothing to edit
+		jobs = append(jobs, job)
+	}
+	manual := map[[3]string]bool{}
+	var origin sql.NullString
+	if err := d.sql.QueryRow(`SELECT origin FROM memory_user_marks WHERE memory_id=?`, n).Scan(&origin); err != nil && err != sql.ErrNoRows {
+		return out, err
+	}
+	for _, op := range manualAwarenessOf(origin.String) {
+		manual[[3]string{id + op.Target, op.Kind, op.Who}] = op.Op == "add"
+	}
+	in, args := inJobs(jobs)
+	type row struct {
+		job               int64
+		target, kind, who string
+	}
+	var rows []row
+	q := `SELECT job_id, target, kind, who FROM awareness WHERE job_id IN ` + in + ` AND kind IN ('knows','unaware','hide_from','allow_to') AND (target=?` + strings.Repeat(` OR target=?`, len(refs)-1) + `) ORDER BY id`
+	for _, ref := range refs {
+		args = append(args, ref)
+	}
+	if err := d.each(q, args, func(r *sql.Rows) error {
+		var x row
+		if err := r.Scan(&x.job, &x.target, &x.kind, &x.who); err != nil {
+			return err
+		}
+		rows = append(rows, x)
+		return nil
+	}); err != nil {
+		return out, err
+	}
+	// names: of the rows, and the people of the read scope
+	k, _, err := d.readKnownScope(scope, true, false)
+	if err != nil {
+		return out, err
+	}
+	var whos []string
+	for _, x := range rows {
+		whos = append(whos, x.who)
+	}
+	book := NewAwarenessBook(k)
+	provenance := book.RecordProvenance(id)
+	for _, p := range provenance {
+		whos = append(whos, p.Who)
+	}
+	names, _, err := d.namesAndTypes(whos)
+	if err != nil {
+		return out, err
+	}
+	name := func(who string) string {
+		if n, ok := names[who]; ok {
+			return n
+		}
+		return who
+	}
+	// one entry per (target, kind, person) of each job: the same row a later
+	// job wrote again (a later disclosure) is its own entry with its turn
+	type key struct {
+		target, kind, who string
+		job               int64
+	}
+	shown := map[key]int{}
+	for _, x := range rows {
+		rk := key{x.target, x.kind, x.who, x.job}
+		editable := out.Editable && x.job == job
+		if _, ok := shown[rk]; ok {
+			continue
+		}
+		shown[rk] = len(out.Direct)
+		out.Direct = append(out.Direct, DirectAwareness{Target: x.target, Kind: x.kind, PersonID: x.who, Name: name(x.who),
+			Manual: x.job == job && manual[[3]string{x.target, x.kind, x.who}], Editable: editable, OriginTurn: turnOf[x.job]})
+	}
+	// the turn that made each origin, as GET /memory/detail opens it: the
+	// chat's own turn id when the chat reads that job (its own turn or a
+	// recorded branch copy), else the maker chat's gen_jobs turn (an attached
+	// past or another chat), with that chat named
+	type place struct {
+		chat string
+		turn int
+	}
+	places := map[string]place{}
+	for _, p := range provenance {
+		origin, _, _ := strings.Cut(p.Target, ".")
+		if _, done := places[origin]; done {
+			continue
+		}
+		on, ok := detailID(origin, 'M')
+		if !ok {
+			places[origin] = place{}
+			continue
+		}
+		var oj int64
+		var session string
+		var turn int
+		err := d.sql.QueryRow(`SELECT m.job_id, g.session_key, g.turn_id FROM memories m JOIN gen_jobs g ON g.job_id=m.job_id WHERE m.id=?`, on).Scan(&oj, &session, &turn)
+		switch {
+		case err == sql.ErrNoRows:
+			places[origin] = place{}
+		case err != nil:
+			return out, err
+		case ownOf[oj].Session == chat:
+			places[origin] = place{turn: ownOf[oj].Turn}
+		case session == chat:
+			places[origin] = place{turn: turn}
+		default:
+			places[origin] = place{chat: strings.TrimPrefix(session, "chat:"), turn: turn}
+		}
+	}
+	for _, p := range provenance {
+		origin, _, _ := strings.Cut(p.Target, ".")
+		at := places[origin]
+		out.Inherited = append(out.Inherited, InheritedAwareness{PersonID: p.Who, Name: name(p.Who), Kind: p.Kind, OriginID: origin, OriginChat: at.chat, OriginTurn: at.turn, Reason: p.Reason})
+	}
+	people := map[string]bool{}
+	for _, nm := range k.Names {
+		if (nm.Type == "person" || nm.Type == "인물" || nm.Type == "") && strings.TrimSpace(nm.Name) != "" && !people[nm.ID] {
+			people[nm.ID] = true
+			out.KnownPeople = append(out.KnownPeople, AwarenessPerson{ID: nm.ID, Name: nm.Name})
+		}
+	}
+	for _, x := range out.Direct {
+		if !people[x.PersonID] {
+			people[x.PersonID] = true
+			out.KnownPeople = append(out.KnownPeople, AwarenessPerson{ID: x.PersonID, Name: x.Name})
+		}
+	}
+	sort.SliceStable(out.KnownPeople, func(i, j int) bool { return out.KnownPeople[i].Name < out.KnownPeople[j].Name })
+	return out, nil
+}
+
+// checkAwarenessOps checks the ops against the memory's awareness and
+// returns them with their targets given (the memory's id for "").
+func checkAwarenessOps(id string, view AwarenessEdit, refs []string, ops []AwarenessOp) ([]AwarenessOp, error) {
+	if !view.Editable {
+		return nil, ErrInheritedOnly
+	}
+	people := map[string]bool{}
+	for _, p := range view.KnownPeople {
+		people[p.ID] = true
+	}
+	out := make([]AwarenessOp, 0, len(ops))
+	for _, op := range ops {
+		if op.Target == "" {
+			op.Target = id
+		}
+		op.PersonID = strings.TrimSpace(op.PersonID)
+		if (op.Op != "add" && op.Op != "remove") || !slices.Contains(awarenessKinds, op.Kind) || !slices.Contains(refs, op.Target) || op.PersonID == "" {
+			return nil, ErrBadAwarenessOp
+		}
+		if op.Op == "add" && !people[op.PersonID] {
+			return nil, ErrBadAwarenessOp
+		}
+		if op.Op == "remove" {
+			// the memory's own row is removed; the same row of a later turn
+			// or a parent is its own entry, read only
+			found, editable := false, false
+			for _, x := range view.Direct {
+				if x.Target == op.Target && x.Kind == op.Kind && x.PersonID == op.PersonID {
+					found = true
+					editable = editable || x.Editable
+				}
+			}
+			if found && !editable {
+				return nil, ErrBadAwarenessOp // only a later turn's or a parent's row
+			}
+			if !found {
+				for _, x := range view.Inherited {
+					if x.PersonID == op.PersonID && x.Kind == op.Kind {
+						return nil, &InheritedAwarenessError{OriginID: x.OriginID}
+					}
+				}
+				return nil, ErrBadAwarenessOp
+			}
+		}
+		out = append(out, op)
+	}
+	return out, nil
+}
+
+// applyAwarenessOps changes the memory's direct rows on its own job, by
+// exact (target, kind, person): a removal deletes that row; an addition
+// writes it (once) and takes away the same person's row of the other side
+// on that target (knows against unaware and hide_from), so the added row is
+// what the evaluator reads. Each op is recorded in memory_revisions.
+func applyAwarenessOps(tx *sql.Tx, chat string, job int64, ops []AwarenessOp) error {
+	for _, op := range ops {
+		if op.Op == "remove" {
+			res, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, op.Kind, op.PersonID)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				if err == nil {
+					err = ErrBadAwarenessOp // changed meanwhile
+				}
+				return err
+			}
+		} else if err := setAwarenessRow(tx, chat, job, op); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,? FROM gen_jobs WHERE job_id=?`, "awareness_"+op.Op, job); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// awarenessOpposite: an added row takes away the same person's rows of the
+// other side on its target.
+var awarenessOpposite = map[string][]string{"knows": {"unaware", "hide_from"}, "allow_to": {"hide_from"}, "unaware": {"knows"}, "hide_from": {"knows", "allow_to"}}
+
+// setAwarenessRow applies one op to a job's rows by exact (target, kind,
+// person): a removal deletes the row (none: nothing), an addition takes
+// away the opposite rows and writes the row once.
+func setAwarenessRow(tx *sql.Tx, chat string, job int64, op AwarenessOp) error {
+	switch op.Op {
+	case "remove":
+		_, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, op.Kind, op.PersonID)
+		return err
+	case "add":
+		for _, kind := range awarenessOpposite[op.Kind] {
+			if _, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, kind, op.PersonID); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q)
+		 SELECT ?,?,?,?,?,'','','','','','' WHERE NOT EXISTS (SELECT 1 FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?)`,
+			chat, job, op.Target, op.Kind, op.PersonID, job, chat, op.Target, op.Kind, op.PersonID)
+		return err
+	}
+	return nil
+}
+
+// awarenessOnMemory applies the ops on the memory itself (target id) to its
+// stored detail, so the detail reads as its rows do.
+func awarenessOnMemory(m *memory.Memory, id string, ops []AwarenessOp) {
+	drop := func(list memory.Who, who string) memory.Who {
+		return slices.DeleteFunc(list, func(w string) bool { return w == who })
+	}
+	opposite := awarenessOpposite
+	set := func(kind, who string, on bool) {
+		switch kind {
+		case "knows":
+			m.Knows = slices.DeleteFunc(m.Knows, func(k memory.Knows) bool { return k.Who == who })
+			if on {
+				m.Knows = append(m.Knows, memory.Knows{Who: who})
+			}
+		case "unaware":
+			m.Unaware = drop(m.Unaware, who)
+			if on {
+				m.Unaware = append(m.Unaware, who)
+			}
+		case "hide_from":
+			m.HideFrom = drop(m.HideFrom, who)
+			if on {
+				m.HideFrom = append(m.HideFrom, who)
+			}
+		case "allow_to":
+			m.AllowTo = drop(m.AllowTo, who)
+			if on {
+				m.AllowTo = append(m.AllowTo, who)
+			}
+		}
+	}
+	for _, op := range ops {
+		if op.Target != id {
+			continue
+		}
+		if op.Op == "remove" {
+			set(op.Kind, op.PersonID, false)
+			continue
+		}
+		for _, kind := range opposite[op.Kind] {
+			set(kind, op.PersonID, false)
+		}
+		if op.Kind == "knows" && slices.ContainsFunc(m.Knows, func(k memory.Knows) bool { return k.Who == op.PersonID }) {
+			continue // a stored knows keeps its details
+		}
+		set(op.Kind, op.PersonID, true)
+	}
+}
+
+// EditMemoryAwareness is EditMemoryPatch with awareness ops (1.10), in one
+// transaction: the body, importance and patch as before (absent = kept),
+// then the ops on the memory's direct rows. The ops are persisted on the
+// memory's mark (recordManualAwareness); only a change of its content marks
+// it edited. A remake writes the record's awareness again as the new output
+// gives it (a grant it retracts is gone) and replays the ops over it
+// (saveGeneration): a person added stays, one removed is not written back,
+// an edited body is kept. Inherited boundaries are never changed. No op:
+// EditMemoryPatch. scope is the chat's read scope.
+func (d *DB) EditMemoryAwareness(chat, id string, body *string, imp *float64, patch MemoryPatch, ops []AwarenessOp, scope []memory.ScopedTurn) (bool, error) {
+	if len(ops) == 0 {
+		return d.EditMemoryPatch(chat, id, body, imp, patch)
+	}
+	if _, err := d.MemoryEditLocator(chat, id); err != nil {
+		return false, err
+	}
+	view, err := d.MemoryAwarenessEdit(chat, id, scope)
+	if err != nil {
+		return false, err
+	}
+	n, _ := detailID(id, 'M')
+	var detail string
+	if err := d.sql.QueryRow(`SELECT detail FROM memories WHERE id=?`, n).Scan(&detail); err != nil {
+		return false, err
+	}
+	var m memory.Memory
+	if err := json.Unmarshal([]byte(detail), &m); err != nil {
+		return false, err
+	}
+	checked, err := checkAwarenessOps(id, view, memoryRefs(id, m), ops)
+	if err != nil {
+		return false, err
+	}
+	return againOnConflict(func() (bool, error) { return d.editMemoryPatchOps(chat, id, body, imp, patch, checked) })
 }
 
 // MemoryCounts counts the memories of a chat's turns (memory.Own), by turn

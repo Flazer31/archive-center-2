@@ -28,6 +28,16 @@ const TendencyEvery = 3
 // turn (1, 4, 7, …): the same turn, rerolled, decides the same.
 func TendencyTurn(turn int) bool { return turn%TendencyEvery == 1%TendencyEvery }
 
+// FirstEncounterTurns (1.10): a person first recorded fewer than this many
+// chat turns ago, with nothing of her body observed yet, is newly met; her
+// calculated tendency is not delivered (State.FirstEncounter). Counted per
+// person from her own first record, never from the chat's first turn.
+const FirstEncounterTurns = 2
+
+// NewlyMet reports a person first recorded at chat turn first (1-based, 0
+// when unknown) as newly met at chat turn now.
+func NewlyMet(first, now int) bool { return first > 0 && now >= first && now-first < FirstEncounterTurns }
+
 // Intensity is how strongly a person feels each kind of change: 0 none, 1
 // mild, 2 moderate, 3 severe. Drawn once per person (random), kept, and
 // editable on the body screen.
@@ -421,7 +431,8 @@ func TendencyLines(states []State, name func(string) string) []string {
 	used := len([]rune(TendencyHeader)) + 1
 	for _, st := range states {
 		t := st.Tendency
-		if t == nil {
+		if t == nil || st.FirstEncounter {
+			// a person just met: her calculated tendency waits (1.10)
 			continue
 		}
 		words := "few noticeable changes"

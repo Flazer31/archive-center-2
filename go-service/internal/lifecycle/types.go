@@ -86,6 +86,9 @@ type Member struct {
 	Data  string
 	State RowState
 	Cut   bool // left the front of the host chat and kept (ResponseRow.Cut)
+	// Off: the user row is disabled in the host. Its text is not read into
+	// the turn's memory; an enabled reply of the turn still is (Turn.Off).
+	Off bool
 }
 
 // Turn is a logical turn with a Go-issued ID.
@@ -96,10 +99,13 @@ type Turn struct {
 	Confirmed bool
 	Inactive  bool // every row of the turn was deleted from the host tail
 	Greeting  bool // turn 0: assistant rows before the first user row
-	// Off: the turn's user row is disabled in the host (the user turned it
-	// off, e.g. a one-turn OOC). The turn is kept, but its memory is not
-	// made or read; turning it on again brings it back. A disabled reply
-	// alone turns only that reply off (ResponseRow.Off).
+	// Off: the turn's user rows are disabled in the host and no active reply
+	// is left enabled (the user turned it off, e.g. a one-turn OOC). The
+	// turn is kept, but its memory is not made or read; turning it on again
+	// brings it back. A disabled user row with an enabled reply turns only
+	// that row off (Member.Off): the host still sends the reply, so the
+	// turn's memory reads the reply alone. A disabled reply alone turns only
+	// that reply off (ResponseRow.Off).
 	Off bool
 	// Dates are the date variables last seen while this turn was the newest
 	// one (after its reply, the story date the reply left).

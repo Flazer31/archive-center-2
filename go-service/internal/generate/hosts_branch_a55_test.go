@@ -191,12 +191,14 @@ func TestA55CAndBControls(t *testing.T) {
 		t.Fatal("reenabling full source did not reuse original parent job")
 	}
 	cr[0].Disabled = "true"
+	cr[1].Disabled = "true"
+	cr[2].Disabled = "true"
 	c = a55apply(t, p, db, "C", 7, cr...)
 	run(w, c)
 	if got := a28Bodies(t, db, c); got != "" || !c.Turns[0].Off || m.calls() != 2 {
-		t.Fatal("user Off failed")
+		t.Fatal("turn Off failed")
 	}
-	t.Logf("A55: C/B controls full/partial/all-off/on/user-off passed, calls=%d", m.calls())
+	t.Logf("A55: C/B controls full/partial/all-off/on/turn-off passed, calls=%d", m.calls())
 }
 
 func TestA55LateDirectMarker(t *testing.T) {

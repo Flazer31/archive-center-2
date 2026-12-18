@@ -548,6 +548,13 @@ type State struct {
 	// not tracked (1.8 ⑤): her observed facts only, no cycle, no pregnancy
 	// model, no tendency
 	Excluded bool
+	// FirstEncounter (1.10): the person was first recorded in the read scope
+	// within FirstEncounterTurns of the chat's turn now, with no body fact or
+	// constitution the story observed of her. Delivery holds back her
+	// calculated tendency then (the first encounter is not the chat's first
+	// turn: a woman met at turn 100 met the tendency cadence at once); the
+	// state and the screen are unchanged. Set by the store for delivery only.
+	FirstEncounter bool
 	// Read is the settings as the state was read with them, for the screen
 	// (1.8 ⑫); set by the reader, never kept
 	Read *Reading

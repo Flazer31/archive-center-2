@@ -6,6 +6,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -252,6 +253,117 @@ func (p *Pipeline) WithSession(key string, fn func(s *lifecycle.Session)) error 
 	}
 	fn(s)
 	return nil
+}
+
+// PendingTrailing is a chat's final active turn that is not confirmed yet
+// and has a reply with text (1.10): attached, copied or moved as it is now,
+// the chat's latest turn would have no memory (a turn is made once the next
+// input confirms it).
+type PendingTrailing struct {
+	ChatID      string `json:"chat_id"`
+	TurnID      int    `json:"turn_id"`
+	DisplayTurn int    `json:"display_turn"` // its place among the active turns, 1-based
+	HasReply    bool   `json:"has_reply"`
+}
+
+// ErrTrailingChanged: the trailing turn to confirm is not the one read (a
+// reroll, an edit or a new input came), or is confirmed or gone.
+var ErrTrailingChanged = errors.New("trailing_changed")
+
+// TrailingOf reads a chat's pending trailing turn; it changes nothing.
+func TrailingOf(s *lifecycle.Session) (PendingTrailing, bool) {
+	pt, confirmed, ok := FinalOf(s)
+	if !ok || confirmed {
+		return PendingTrailing{}, false
+	}
+	return pt, true
+}
+
+// FinalOf reads a chat's final active turn with a readable reply, confirmed
+// or not (confirmed reports which); it changes nothing. A confirm_trailing
+// copy or move retried after a failed one finds its final turn confirmed
+// already, its memory maybe still not made.
+func FinalOf(s *lifecycle.Session) (pt PendingTrailing, confirmed, ok bool) {
+	if s == nil {
+		return PendingTrailing{}, false, false
+	}
+	turns := s.ActiveTurns()
+	if len(turns) == 0 {
+		return PendingTrailing{}, false, false
+	}
+	last := turns[len(turns)-1]
+	if last.Off || !memory.SourceOf(s.Key, last).Readable() {
+		return PendingTrailing{}, false, false
+	}
+	return PendingTrailing{ChatID: strings.TrimPrefix(s.Key, "chat:"), TurnID: last.ID, DisplayTurn: len(turns), HasReply: true}, last.Confirmed, true
+}
+
+// Locked is the observation lock held once (Pipeline.Locked), for a chat
+// operation that reads or changes several chats: never WithSession inside
+// it (the lock is not reentrant). Lock order: the generation worker's
+// chat operation, then this lock, then a store transaction; never wait for
+// a generation while holding it.
+type Locked struct{ p *Pipeline }
+
+// Locked runs fn with the observation lock held.
+func (p *Pipeline) Locked(fn func(l Locked) error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return fn(Locked{p})
+}
+
+// Session is a stored chat's session: the one the pipeline holds, else the
+// stored one, loaded and not kept (reading other chats does not grow what
+// is held); found is false for a chat never stored.
+func (l Locked) Session(key string) (*lifecycle.Session, bool, error) {
+	if s, ok := l.p.sessions[key]; ok {
+		return s, true, nil
+	}
+	loaded, found, err := l.p.store.LoadSession(key)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return loaded, true, nil
+}
+
+// Chat is the chat's session as WithSession gives it (loaded and kept, a
+// new one for a chat never stored).
+func (l Locked) Chat(key string) (*lifecycle.Session, error) { return l.p.session(key) }
+
+// Forget is ForgetLocked.
+func (l Locked) Forget(key string) { l.p.ForgetLocked(key) }
+
+// ConfirmTrailing confirms a chat's pending trailing turn, the turn id read
+// (lifecycle.Session.ConfirmLast), and saves the chat as an observation
+// does; on a save failure the stored state stays and the chat is reloaded
+// next time. ErrTrailingChanged when the turn is no longer that pending
+// turn. The caller tells the generation worker (Changed is told too).
+func (l Locked) ConfirmTrailing(key string, turnID int) (*lifecycle.Session, error) {
+	p := l.p
+	started := time.Now()
+	s, found, err := l.Session(key)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrTrailingChanged
+	}
+	if pt, ok := TrailingOf(s); !ok || pt.TurnID != turnID || !s.ConfirmLast(turnID, "confirm_trailing") {
+		return s, ErrTrailingChanged
+	}
+	events := s.TakeEvents()
+	if err := p.store.SaveSession(s, events, s.TakeRenames()); err != nil {
+		// the stored state is the last good one; reload it next time
+		delete(p.sessions, key)
+		return nil, err
+	}
+	if p.Observed != nil {
+		p.Observed(s, events, started, time.Since(started).Milliseconds())
+	}
+	if len(events) > 0 && p.Changed != nil {
+		p.Changed(s)
+	}
+	return s, nil
 }
 
 // Diagnostics reports processing counts for /diagnostics.

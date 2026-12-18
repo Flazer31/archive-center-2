@@ -58,7 +58,9 @@ func TestColdStartRemakesExhaustedTurns(t *testing.T) {
 	}
 	fail(own[1].Source, 5, time.Now())                // calls used up (retries 3)
 	fail(own[3].Source, 1, time.Now().Add(time.Hour)) // waiting to retry
-	if _, err := p.Process([]observe.Record{attEvent(2, "load", "C", append(rows[:4:4], `{"i":4,"role":"user","chat_id":"u3","generation_id":"","disabled":true,"data":{"text":"셋째 입력"}}`, rows[5], rows[6], rows[7], rows[8], rows[9])...)}); err != nil {
+	// 1.10: the turn is off only with its reply disabled too
+	offReply := strings.TrimSuffix(rows[5], "}") + `,"disabled":true}`
+	if _, err := p.Process([]observe.Record{attEvent(2, "load", "C", append(rows[:4:4], `{"i":4,"role":"user","chat_id":"u3","generation_id":"","disabled":true,"data":{"text":"셋째 입력"}}`, offReply, rows[6], rows[7], rows[8], rows[9])...)}); err != nil {
 		t.Fatal(err)
 	}
 	p.WithSession("chat:C", func(s *lifecycle.Session) { own = memory.Own(s) })
@@ -111,6 +113,81 @@ func TestColdStartRemakesExhaustedTurns(t *testing.T) {
 	// can remain, if it was not made yet
 	if got := post(`{"chat_id":"C"}`); len(got) > 1 || (len(got) == 1 && got[0] != 5) {
 		t.Fatalf("asked again %v", got)
+	}
+}
+
+// The chat's own turns off in the host (disabled / OOC) are counted in the
+// preview and in Start's answer as off_turns: a chat whose turns are all off
+// answers no turns with the count, not as a chat the backend never read.
+func TestColdStartCountsOffTurns(t *testing.T) {
+	db := modelsDB(t)
+	p := pipeline.New(db)
+	disabled := func(row string) string { return strings.TrimSuffix(row, "}") + `,"disabled":true}` }
+	off := func(i int, id, text string) string { return disabled(memRow(i, "user", id, "", text)) }
+	// 1.10: a turn is off only with its reply disabled too
+	offReply := func(i int, id, gen, text string) string { return disabled(memRow(i, "char", id, gen, text)) }
+	rows := []string{off(0, "u1", "(OOC) 첫"), offReply(1, "a1", "g1", "첫 응답"),
+		memRow(2, "user", "u2", "", "둘째 입력"), memRow(3, "char", "a2", "g2", "둘째 응답"),
+		off(4, "u3", "(OOC) 셋째"), offReply(5, "a3", "g3", "셋째 응답")}
+	if _, err := p.Process([]observe.Record{attEvent(1, "load", "C", rows...)}); err != nil {
+		t.Fatal(err)
+	}
+	worker := generate.NewWorker(db, &pastRecorder{}, "recording", time.Second)
+	h := backfillHandler(p, worker, db)
+	call := func(method, path, body string) map[string]any {
+		t.Helper()
+		r := httptest.NewRecorder()
+		h(r, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if r.Code != 200 {
+			t.Fatalf("%s %s: %d %s", method, path, r.Code, r.Body.String())
+		}
+		var v map[string]any
+		if err := json.Unmarshal(r.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	plan := call(http.MethodGet, "/memory/backfill/preview?chat_id=C", "")["preview"].(map[string]any)
+	if plan["off_turns"] != float64(2) || plan["total_turns"] != float64(1) {
+		t.Fatalf("some off: preview %v", plan)
+	}
+	v := call(http.MethodPost, "/memory/backfill", `{"chat_id":"C"}`)
+	if v["off_turns"] != float64(2) || len(v["turns"].([]any)) != 1 {
+		t.Fatalf("some off: start %v", v)
+	}
+	// every turn off: no turns to ask, and the count says why
+	all := []string{off(0, "u1", "(OOC) 첫"), offReply(1, "a1", "g1", "첫 응답"),
+		off(2, "u2", "둘째 입력"), offReply(3, "a2", "g2", "둘째 응답"),
+		off(4, "u3", "(OOC) 셋째"), offReply(5, "a3", "g3", "셋째 응답")}
+	if _, err := p.Process([]observe.Record{attEvent(2, "load", "C", all...)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UngrantAll("chat:C"); err != nil {
+		t.Fatal(err)
+	}
+	plan = call(http.MethodGet, "/memory/backfill/preview?chat_id=C", "")["preview"].(map[string]any)
+	if plan["off_turns"] != float64(3) || plan["total_turns"] != float64(0) || len(plan["turns"].([]any)) != 0 {
+		t.Fatalf("all off: preview %v", plan)
+	}
+	v = call(http.MethodPost, "/memory/backfill", `{"chat_id":"C"}`)
+	if v["off_turns"] != float64(3) || len(v["turns"].([]any)) != 0 {
+		t.Fatalf("all off: start %v", v)
+	}
+
+	// 1.10: a disabled user row with an enabled reply is a reply-only turn:
+	// counted on and asked; both disabled stays off
+	mixed := []string{off(0, "d1", "(OOC) 끈 턴"), offReply(1, "e1", "h1", "끈 응답"),
+		off(2, "d2", "(OOC) 입력만 끔"), memRow(3, "char", "e2", "h2", "켜진 응답")}
+	if _, err := p.Process([]observe.Record{attEvent(3, "load", "D", mixed...)}); err != nil {
+		t.Fatal(err)
+	}
+	plan = call(http.MethodGet, "/memory/backfill/preview?chat_id=D", "")["preview"].(map[string]any)
+	if plan["off_turns"] != float64(1) || plan["total_turns"] != float64(1) {
+		t.Fatalf("reply-only: preview %v", plan)
+	}
+	v = call(http.MethodPost, "/memory/backfill", `{"chat_id":"D"}`)
+	if turns := v["turns"].([]any); v["off_turns"] != float64(1) || len(turns) != 1 || turns[0] != float64(2) {
+		t.Fatalf("reply-only: start %v", v)
 	}
 }
 

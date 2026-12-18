@@ -58,7 +58,7 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 		` ON DUPLICATE KEY UPDATE data=VALUES(data), state=VALUES(state), cut=VALUES(cut)`)
 	for _, t := range s.Turns {
 		for i, m := range t.Members {
-			if err := member.add(s.Key, m.Key, t.ID, i, m.Data, string(m.State), m.Cut); err != nil {
+			if err := member.add(s.Key, m.Key, t.ID, i, m.Data, memberState(m), m.Cut); err != nil {
 				return err
 			}
 		}
@@ -263,12 +263,15 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 			if err := rows.Scan(&id, &m.Key, &m.Data, &st, &m.Cut); err != nil {
 				return err
 			}
-			m.State = lifecycle.RowState(st)
+			decodeMemberState(m, st)
 			byID[id].Members = append(byID[id].Members, m)
 			return nil
 		})
 	if err != nil {
 		return nil, false, err
+	}
+	for _, t := range turns {
+		restoreLegacyMemberOff(t)
 	}
 	rowByKey := map[string]*lifecycle.ResponseRow{}
 	err = eachOn(tx, `SELECT turn_id, row_key, state, generation_id, awaiting_replacement, off, cut FROM response_rows WHERE session_key=? ORDER BY turn_id, ord`,
@@ -471,6 +474,52 @@ func eachOn(db querier, q string, args []any, fn func(*sql.Rows) error) error {
 		}
 	}
 	return rows.Err()
+}
+
+// Disabled user rows carry their mark in state (VARCHAR(16)).
+const (
+	memberOffState    = string(lifecycle.Active) + ":off"
+	memberCutOffState = "cut:off"
+)
+
+// memberState is the stored state of a member.
+func memberState(m *lifecycle.Member) string {
+	if m.State == lifecycle.Active && m.Off {
+		if m.Cut {
+			return memberCutOffState
+		}
+		return memberOffState
+	}
+	return string(m.State)
+}
+
+// A front-cut member is an active member with the Cut flag in the lifecycle.
+func decodeMemberState(m *lifecycle.Member, st string) {
+	switch st {
+	case memberCutOffState, "cut":
+		m.State, m.Cut, m.Off = lifecycle.Active, true, st == memberCutOffState
+	case memberOffState:
+		m.State, m.Off = lifecycle.Active, true
+	default:
+		m.State = lifecycle.RowState(st)
+	}
+}
+
+// Legacy off turns stored the disabled mark only on the turn.
+func restoreLegacyMemberOff(t *lifecycle.Turn) {
+	if !t.Off {
+		return
+	}
+	for _, m := range t.Members {
+		if m.Off {
+			return
+		}
+	}
+	for _, m := range t.Members {
+		if m.State == lifecycle.Active {
+			m.Off = true
+		}
+	}
 }
 
 func datesJSON(d map[string]string) any {

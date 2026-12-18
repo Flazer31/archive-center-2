@@ -78,6 +78,12 @@ var Providers = []Info{
 
 // Find returns the provider with this id.
 func Find(id string) (Info, bool) {
+	if id == HostProviderID {
+		return HostChatProvider, true
+	}
+	if id == "openai-compat" {
+		id = "custom"
+	}
 	for _, p := range Providers {
 		if p.ID == id {
 			return p, true
@@ -104,6 +110,9 @@ func (c Config) Check() error {
 	p, ok := Find(c.Provider)
 	if !ok {
 		return ErrUnknownProvider
+	}
+	if c.Provider == "risuai_host" {
+		return checkHostMode(c.Model)
 	}
 	if strings.TrimSpace(c.Model) == "" {
 		return ErrModelRequired
@@ -154,6 +163,8 @@ func newChat(c Config) (Chatter, error) {
 	}
 	c.URL = base
 	switch c.Provider {
+	case "risuai_host":
+		return hostChat{mode: hostMode(c.Model), allowPlugins: c.AllowPlugins}, nil
 	case "ollama":
 		// the typed address is followed: an OpenAI-style one
 		// (…/v1/chat/completions, …/v1) is called as it is, Ollama's
@@ -662,9 +673,10 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	}
 	started := time.Now()
 	status, raw, err := requestJSON(ctx, o.c, "gemini", o.endpoint, withProvider(ctx, o.c, headers), body, o.c.Key)
-	if status == http.StatusUnauthorized && o.vertex != nil {
+	var fallback standardFallbackError
+	if status == http.StatusUnauthorized && o.vertex != nil && !errors.As(err, &fallback) {
 		o.vertex.forgetToken(o.bearer)
-		if err != nil {
+		if err != nil && headers[vertexSharedRequestType] != "flex" {
 			return Result{}, vertexUnauthorized{err} // vertexChat retries once
 		}
 	}
