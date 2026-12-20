@@ -1265,6 +1265,39 @@ test("a message with the memory title but a wrong fingerprint is not taken out",
   await state.unload();
 });
 
+test("editprocess invisibles preserve delivered-block recognition and rewrite idempotence", async () => {
+  const block = memoryBlock("- 👩‍🚀 recorded memory\n"), guide = guideMsg("- narrative guide\n");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]),
+    injectReply: { block, guide: { after_memory: guide }, input_rewrite: { from: "ask again", to: "please ask again" } } };
+  const h = await loadPlugin(state);
+  try {
+    const original = [{ role: "user", content: "ask again" }];
+    const first = await h.beforeRequest[0](original, "model");
+    for (const invisible of ["\u200B", "\u200C", "\u2060", "\uFEFF", "\u00AD"]) {
+      const foreign = { role: "system", content: block.replace("recorded", "forged" + invisible) };
+      const ordinary = { role: "assistant", content: block.replace("Archive", "Ar" + invisible + "chive") };
+      const altered = first.map((m) => ({ ...m, content: m.content.replace("Archive", "Ar" + invisible + "chive")
+        .replace("recorded", "re" + invisible + "corded").replace("narrative guide\n", "narrative" + invisible + " guide\n")
+        .replace("please", "ple" + invisible + "ase") }));
+      const again = await h.beforeRequest[0]([foreign, ordinary, ...altered], "model");
+      assert.equal(again.filter((m) => m.content === block).length, 1);
+      assert.equal(again.filter((m) => m.content === guide).length, 1);
+      assert.deepEqual(again.filter((m) => m.role === "user").map((m) => m.content), ["ple" + invisible + "ase ask again"]);
+      assert.ok(again.some((m) => m.content === foreign.content));
+      assert.ok(again.some((m) => m.content === ordinary.content));
+      assert.equal(state.injects.at(-1).handed_back.length, 3, "block, guide, and rewrite recognized");
+      const skipped = await h.beforeRequest[0]([{ role: "user", content: "as" + invisible + "k again" }], "model");
+      assert.equal(skipped.find((m) => m.role === "user").content, "as" + invisible + "k again");
+      const withPreset = [{ role: "user", content: "as" + invisible + "k again" }, { role: "user", content: "preset: ask again" }];
+      const skippedPreset = await h.beforeRequest[0](withPreset, "model");
+      assert.deepEqual(skippedPreset.filter((m) => m.role === "user"), withPreset, "the altered input's unmodified preset quote is not rewritten");
+    }
+    const changedEmoji = { role: "system", content: block.replace("👩‍🚀", "👩🚀") };
+    const out = await h.beforeRequest[0]([changedEmoji, ...original], "model");
+    assert.ok(out.some((m) => m.content === changedEmoji.content), "ZWJ change invalidates the original fingerprint");
+  } finally { await state.unload(); }
+});
+
 // The chat chip shows the backend's state: one floating button, replaced in
 // place by its id when the state changes; asked again by itself only while
 // the state changes by itself, and after each memory request.

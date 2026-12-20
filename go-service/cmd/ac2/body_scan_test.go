@@ -1,11 +1,70 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 
+	"archivecenter2/goservice/internal/ingest"
+	"archivecenter2/goservice/internal/lifecycle"
+	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/store"
 )
+
+func TestBodyScanResendMissingTextMariaDB(t *testing.T) {
+	f := newBodyScanFixture(t)
+	bodyOn(t, f.pipe, f.db)
+	const chat = "resend-scan"
+	const reply = "Mina is a woman. She smiled."
+	user := memRow(0, "user", "u1", "", "Continue")
+	full := memRow(1, "char", "a1", "g1", reply)
+	n, hash := ingest.Fingerprint(reply)
+	missing := strings.Replace(full, fmt.Sprintf(`"text":%q`, reply), fmt.Sprintf(`"len":%d,"h":%q`, n, hash), 1)
+	srv := observe.NewServer(store.RawSink{DB: f.db})
+	srv.After = f.pipe
+	post := func(seq int, row string, wantResend bool) {
+		t.Helper()
+		event := attEvent(seq, "output", chat, user, row)
+		raw, err := json.Marshal(observe.Batch{Contract: observe.ContractVersion, Events: []json.RawMessage{event.Event}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := callMem(t, srv.Handler().ServeHTTP, "POST", "/observe", string(raw))
+		if got.Code != http.StatusOK || (got.V["resend_text"] == true) != wantResend {
+			t.Fatalf("observe: %d %s", got.Code, got.Raw)
+		}
+	}
+	var who string
+	m := f.critic(t, func(w http.ResponseWriter, _ *http.Request, prompt string) {
+		if who == "" || !strings.Contains(prompt, reply) {
+			t.Errorf("scan lacked resent source evidence: %q", prompt)
+		}
+		scanCriticReply(w, fmt.Sprintf(`{"profiles":[{"who":%q,"turn":1,"sex":"female","q":"Mina is a woman."}]}`, who))
+	})
+	post(1, missing, true)
+	scan := bodyScanHandler(f.pipe, f.db, m)
+	scanResult(t, scanPOST(t, scan, chat, 200), 0, 0)
+	if f.calls.Load() != 0 {
+		t.Fatal("scan sent an unreadable source to the critic")
+	}
+	post(2, full, false)
+	var scope []memory.ScopedTurn
+	if err := f.pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { scope = memory.ScopeOf(s) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(scope) != 1 || len(scope[0].Source.Responses) != 1 || scope[0].Source.Responses[0].Data != reply {
+		t.Fatalf("resend did not restore one complete turn: %+v", scope)
+	}
+	job := u3Save(t, f.db, scope[0].Source, `{"entities":[{"id":"n1","name":"Mina","type":"person","q":"Mina"}]}`)
+	who = f.name(t, job.ID, "Mina")
+	scanResult(t, scanPOST(t, scan, chat, 200), 1, 1, "Mina")
+	if f.calls.Load() != 1 || f.count(t, "SELECT COUNT(*) FROM body_events WHERE job_id=? AND kind='profile'", job.ID) != 1 {
+		t.Fatal("resend did not produce exactly one scanned profile")
+	}
+}
 
 func TestBodyScanPassiveAgeChild(t *testing.T) {
 	for _, tc := range []struct {

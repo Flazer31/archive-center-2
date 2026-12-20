@@ -14,11 +14,12 @@ const Budget = 3000
 // goes on from the reply itself.
 const PendingLine = "- body note: the latest reply is not read yet; the days it moved on and the body events in it are not counted in these lines, so follow the reply where they differ"
 
-//
 // 1.10: a calculated or modeled line is silent background continuity; a
 // line being present is never a reason to show a period, a symptom or a
 // pregnancy (a person met for the first time was made to bleed at once).
-const Header = "[Archive Center: body state — no character knows a body fact unless the story shows it; calculated and modeled values are known to no one; a calculated or modeled line is silent background continuity: never force or invent menstruation, symptoms or a pregnancy because a line is present; reflect one only when it is naturally relevant or the story shows it]"
+// 1.11: the same rules in fewer words (the "[Archive Center: body state —"
+// opening stays: the plugin and the scorer find the section by it).
+const Header = "[Archive Center: body state — body facts not shown are known to no one; calculated/modeled lines are silent background continuity; never force or invent menstruation, symptoms or pregnancy; mention only if naturally relevant or the story shows it]"
 
 // premenstrualDays are the days before a next period read as its onset
 // (the premenstrual phase: the last five cycle days, phaseOf).
@@ -394,10 +395,11 @@ func personLines(st State, name func(string) string) []bodyLine {
 	if line := constitutionLine(st, who); line != "" {
 		add(line, lineConstitution)
 	}
-	// a person just met with nothing of her body observed (State.
-	// FirstEncounter, set for delivery only): her calculated cycle, routine
-	// or not, is held back with her tendency (1.10); the state and the screen
-	// keep it, and an observed fact or the screen's tracking on clears it
+	// a person with nothing of her body observed (State.FirstEncounter, set
+	// for delivery only, 1.10; however long she has been in the story since
+	// 1.11): her calculated cycle, routine or not, is held back with her
+	// tendency; the state and the screen keep it, and an observed fact or
+	// the screen's tracking on clears it
 	if c := st.Cycle; c != nil && c.Status == "estimated" && !st.FirstEncounter {
 		ref := "model start"
 		if st.RefKind == "observed_period_start" {

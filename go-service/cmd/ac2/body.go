@@ -33,13 +33,70 @@ type bodyPerson struct {
 }
 
 type bodyStateOut struct {
-	Now       string          `json:"now,omitempty"`
-	Cycle     *body.Cycle     `json:"cycle,omitempty"`
-	CycleRef  string          `json:"cycle_ref,omitempty"`
-	RefKind   string          `json:"ref_kind,omitempty"`
-	Pregnancy *body.Pregnancy `json:"pregnancy,omitempty"`
-	Recovery  bool            `json:"recovery,omitempty"`
-	Lines     []string        `json:"lines"` // as delivered
+	Now       string            `json:"now,omitempty"`
+	Cycle     *body.Cycle       `json:"cycle,omitempty"`
+	CycleRef  string            `json:"cycle_ref,omitempty"`
+	RefKind   string            `json:"ref_kind,omitempty"`
+	Pregnancy *bodyPregnancyOut `json:"pregnancy,omitempty"`
+	Recovery  bool              `json:"recovery,omitempty"`
+	Lines     []string          `json:"lines"` // as delivered
+	// PregnancyNames are the people Pregnancy names by id, as their names
+	// (1.11 RP v3 S4-P6: a partner or a viewer who is no card of the screen,
+	// a man, was shown as an id only). Read only; Pregnancy is unchanged.
+	PregnancyNames *bodyPregnancyNames `json:"pregnancy_names,omitempty"`
+}
+
+// bodyPregnancyNames holds each id list of a pregnancy as names, in the same
+// order (an id with no name stays the id).
+type bodyPregnancyNames struct {
+	KnownBy    []string `json:"known_by,omitempty"`
+	HiddenFrom []string `json:"hidden_from,omitempty"`
+	Unaware    []string `json:"unaware,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+}
+
+// bodyPregnancyOut is a pregnancy on the screen: every field of
+// body.Pregnancy under its own key as before (KnownBy, HiddenFrom, Unaware,
+// Candidates, ... by id), and beside them the same people as names (1.11
+// RP v3 S4-P6, additive): visible_to are the people who know of it.
+type bodyPregnancyOut struct {
+	*body.Pregnancy
+	VisibleTo       []string `json:"visible_to,omitempty"`
+	HiddenFromNames []string `json:"hidden_from_names,omitempty"`
+	UnawareNames    []string `json:"unaware_names,omitempty"`
+	CandidateNames  []string `json:"candidate_names,omitempty"`
+}
+
+// pregnancyOut is a pregnancy for the screen (nil for none).
+func pregnancyOut(p *body.Pregnancy, name func(string) string) *bodyPregnancyOut {
+	if p == nil {
+		return nil
+	}
+	out := &bodyPregnancyOut{Pregnancy: p}
+	if n := pregnancyNames(p, name); n != nil {
+		out.VisibleTo, out.HiddenFromNames, out.UnawareNames, out.CandidateNames = n.KnownBy, n.HiddenFrom, n.Unaware, n.Candidates
+	}
+	return out
+}
+
+// pregnancyNames reads the people of a pregnancy as names (nil for none, or
+// for a pregnancy that names nobody).
+func pregnancyNames(p *body.Pregnancy, name func(string) string) *bodyPregnancyNames {
+	if p == nil {
+		return nil
+	}
+	names := func(ids []string) []string {
+		var out []string
+		for _, id := range ids {
+			out = append(out, name(id))
+		}
+		return out
+	}
+	out := bodyPregnancyNames{KnownBy: names(p.KnownBy), HiddenFrom: names(p.HiddenFrom), Unaware: names(p.Unaware), Candidates: names(p.Candidates)}
+	if out.KnownBy == nil && out.HiddenFrom == nil && out.Unaware == nil && out.Candidates == nil {
+		return nil
+	}
+	return &out
 }
 
 type bodyFact struct {
@@ -126,7 +183,8 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					return
 				}
 				out := bodyPerson{Who: st.Who, Name: name(st.Who), Spec: p.Spec, Facts: []bodyFact{}, State: bodyStateOut{Now: st.Now.Text(), Cycle: st.Cycle,
-					CycleRef: st.CycleRef.Text(), RefKind: st.RefKind, Pregnancy: st.Pregnancy, Recovery: st.Recovery, Lines: append(append([]string{}, body.Lines([]body.State{st}, name)...), body.TendencyLines([]body.State{st}, name)...)}}
+					CycleRef: st.CycleRef.Text(), RefKind: st.RefKind, Pregnancy: pregnancyOut(st.Pregnancy, name), Recovery: st.Recovery, Lines: append(append([]string{}, body.Lines([]body.State{st}, name)...), body.TendencyLines([]body.State{st}, name)...)}}
+				out.State.PregnancyNames = pregnancyNames(st.Pregnancy, name)
 				out.Intensity, out.Traits, out.Excluded = p.Intensity, p.Traits, st.Excluded
 				if rd := st.Read; rd != nil {
 					out.Intensity, out.Traits, out.Sources = rd.Intensity, rd.Traits, rd.Sources

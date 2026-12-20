@@ -2,6 +2,7 @@ package memory
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -60,6 +61,52 @@ func WithoutReasoning(text string) string {
 	}
 	clean = filterComplete.ReplaceAllString(clean, "")
 	return strings.TrimSpace(manyBreaks.ReplaceAllString(clean, "\n\n"))
+}
+
+// ReasoningSpans returns byte ranges hidden by reasoning envelopes and whether
+// the last envelope is unclosed. Callers matching original text can retain
+// its offsets without stripping every prefix independently.
+func ReasoningSpans(text string) (spans [][2]int, unclosed bool) {
+	if !strings.Contains(text, "<") {
+		return nil, false
+	}
+	closes := reasoningClose.FindAllStringSubmatchIndex(text, -1)
+	end, closeAt := 0, 0
+	for _, m := range reasoningOpen.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < end || !isReasoningName(text[m[2]:m[3]]) {
+			continue
+		}
+		end = len(text)
+		found := false
+		for closeAt < len(closes) {
+			c := closes[closeAt]
+			closeAt++
+			if c[0] >= m[1] && strings.EqualFold(text[m[2]:m[3]], text[c[2]:c[3]]) {
+				end, found = c[1], true
+				break
+			}
+		}
+		spans = append(spans, [2]int{m[0], end})
+		if !found {
+			unclosed = true
+			break
+		}
+	}
+	// The reasoning cleanup also removes the filter-completion markers.
+	// Merge those ranges with envelopes so every hidden byte maps once.
+	for _, m := range filterComplete.FindAllStringIndex(text, -1) {
+		spans = append(spans, [2]int{m[0], m[1]})
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	merged := spans[:0]
+	for _, span := range spans {
+		if i := len(merged) - 1; i >= 0 && span[0] < merged[i][1] {
+			merged[i][1] = max(merged[i][1], span[1])
+		} else {
+			merged = append(merged, span)
+		}
+	}
+	return merged, unclosed
 }
 
 // Postprocessor final output (AC1 extractPostprocessorCanonicalAssistantText):

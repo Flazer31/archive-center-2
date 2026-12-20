@@ -207,26 +207,55 @@ func TestDeliveryDateUnknownAndRelative(t *testing.T) {
 }
 
 func TestDeliveryDateReservesRoomBeforeSelecting(t *testing.T) {
-	db := fixtureDB(t, &contrastFixture{
-		memories: []memory.Memory{
-			{Kind: "event", Body: "동쪽의 오래된 성문이 굳게 잠겨 있었다."},
-			{Kind: "event", Body: "서쪽의 오래된 다리는 어제 크게 무너졌다."},
-		},
-		holds: map[int64]string{1: HoldPin, 2: HoldPin},
-	})
-	scope := append(syntheticScope(), memory.ScopedTurn{Source: memory.Source{Dates: map[string]string{"clock": "2028/03/18 (토)"}}})
-	req := DeliveryRequest{Input: "문이 열렸나요?", Payload: []TextPrint{{Role: "user"}}, Chars: 1000}
-	wide := bundleDelivery(t, db, scope, req)
-	if len(wide.Lines) != 2 {
-		t.Fatalf("expected both records with room to spare: %+v", wide)
-	}
-	req.Chars = lineSize(wide.Lines[0]) + lineSize(wide.Lines[1])
-	tight := bundleDelivery(t, db, scope, req)
 	const date = "현재 날짜: 2028/03/18 (토)"
-	if len(tight.IDs) != 1 || tight.IDs[0] != wide.IDs[0] ||
-		tight.Chars != lineSize(tight.Lines[0])+lineSize(date) || tight.Chars > req.Chars ||
-		!strings.Contains(tight.Block, "\n"+date+"\n") || !strings.Contains(tight.PDFBlock, "\n"+date+"\n") {
-		t.Fatalf("date did not get its reserved room at %d chars: %+v", req.Chars, tight)
+	for _, tc := range []struct {
+		name   string
+		holds  map[int64]string
+		pinned bool
+	}{
+		// ordinary records give their room to the date header
+		{name: "ordinary"},
+		// 1.11: the date header never displaces a pinned record
+		{name: "pinned", holds: map[int64]string{1: HoldPin, 2: HoldPin}, pinned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mems := []memory.Memory{
+				{Kind: "event", Scene: "S1", Body: "동쪽의 오래된 성문이 굳게 잠겨 있었다."},
+				{Kind: "event", Scene: "S1", Body: "서쪽의 작은 문이 어제 크게 열렸다."},
+			}
+			db := fixtureDB(t, &contrastFixture{memories: mems, holds: tc.holds})
+			scope := append(syntheticScope(), memory.ScopedTurn{Source: memory.Source{Dates: map[string]string{"clock": "2028/03/18 (토)"}}})
+			req := DeliveryRequest{Input: "문이 열렸나요?", Payload: []TextPrint{{Role: "user"}}, Chars: 1000}
+			wide := bundleDelivery(t, db, scope, req)
+			if len(wide.Lines) != 2 || !strings.Contains(wide.Block, "\n"+date+"\n") {
+				t.Fatalf("expected both records and the date with room to spare: %+v", wide)
+			}
+			both := lineSize(wide.Lines[0]) + lineSize(wide.Lines[1])
+			for _, extra := range []int{0, lineSize(date) - 1} {
+				req.Chars = both + extra
+				tight := bundleDelivery(t, db, scope, req)
+				if tight.Chars > req.Chars || tight.BlockChars != len([]rune(tight.Block)) {
+					t.Fatalf("ceiling %d broken: %+v", req.Chars, tight)
+				}
+				if tc.pinned {
+					if !slices.Equal(tight.IDs, wide.IDs) || tight.Chars != both || strings.Contains(tight.Block, date) {
+						t.Fatalf("the date displaced a pinned record at %d chars: %+v", req.Chars, tight)
+					}
+					continue
+				}
+				if len(tight.IDs) != 1 || tight.IDs[0] != wide.IDs[0] ||
+					tight.Chars != lineSize(tight.Lines[0])+lineSize(date) ||
+					!strings.Contains(tight.Block, "\n"+date+"\n") || !strings.Contains(tight.PDFBlock, "\n"+date+"\n") {
+					t.Fatalf("date did not get its reserved room at %d chars: %+v", req.Chars, tight)
+				}
+			}
+			// with room for both records and the date, both keep the date
+			req.Chars = both + lineSize(date)
+			if got := bundleDelivery(t, db, scope, req); !slices.Equal(got.IDs, wide.IDs) || got.Chars != req.Chars ||
+				!strings.Contains(got.Block, "\n"+date+"\n") {
+				t.Fatalf("exact fit with the date at %d chars: %+v", req.Chars, got)
+			}
+		})
 	}
 }
 

@@ -90,12 +90,20 @@ const maxRelativeDays = 3660
 
 var (
 	relativeFixed = map[string]int{
+		"today": 0, "today morning": 0, "today afternoon": 0, "today evening": 0, "today night": 0,
+		"tonight": 0, "this morning": 0, "this afternoon": 0, "this evening": 0,
+		"오늘": 0, "오늘 아침": 0, "오늘 오전": 0, "오늘 오후": 0, "오늘 저녁": 0, "오늘 밤": 0, "오늘 새벽": 0,
 		"yesterday": -1, "last night": -1, "the day before yesterday": -2,
+		"yesterday morning": -1, "yesterday afternoon": -1, "yesterday evening": -1, "yesterday night": -1, "last evening": -1,
 		"tomorrow": 1, "the day after tomorrow": 2,
+		"tomorrow morning": 1, "tomorrow afternoon": 1, "tomorrow evening": 1, "tomorrow night": 1,
 		"어제": -1, "어젯밤": -1, "어제 밤": -1, "어제 저녁": -1, "어제 아침": -1,
+		"어제 오전": -1, "어제 오후": -1, "어제 새벽": -1, "어제 낮": -1,
 		"그저께": -2, "그제": -2, "내일": 1, "모레": 2,
+		"내일 아침": 1, "내일 오전": 1, "내일 오후": 1, "내일 저녁": 1, "내일 밤": 1,
 		"하루 전": -1, "이틀 전": -2, "사흘 전": -3, "나흘 전": -4,
 		"일주일 전": -7, "a week ago": -7, "a day ago": -1,
+		"하루 후": 1, "이틀 후": 2, "사흘 후": 3, "나흘 후": 4, "일주일 후": 7,
 	}
 	relativeYearOffset = map[string]int{
 		"last year": -1, "a year ago": -1, "작년": -1, "지난해": -1, "지난 해": -1, "일년 전": -1, "일 년 전": -1,
@@ -107,8 +115,10 @@ var (
 		"this month": 0, "이번 달": 0, "이번달": 0,
 		"next month": 1, "다음 달": 1, "다음달": 1,
 	}
-	relativeCount = regexp.MustCompile(`^(\d{1,4})\s*(?:(일|주|개월|달|년)\s*(전|후)|(days?|weeks?|months?|years?)\s+ago)$`)
-	relativeIn    = regexp.MustCompile(`^in\s+(\d{1,4})\s+(days?|weeks?|months?|years?)$`)
+	relativeCount = regexp.MustCompile(`^(\d{1,4}|` + koreanNumber + `|` + englishNumber + `)\s*(?:(일|주일|주|개월|달|년)\s*(전|후)|(days?|weeks?|months?|years?)\s+ago)$`)
+	relativeIn    = regexp.MustCompile(`^in\s+(\d{1,4}|` + englishNumber + `)\s+(days?|weeks?|months?|years?)$`)
+	previousMonth = regexp.MustCompile(`^지난\s*(\d{1,2})월$`)
+	weekendsAgo   = regexp.MustCompile(`^(\d{1,2}|` + englishNumber + `) weekends? ago$`)
 	// The locations preserve precision through RelativeDay and DayText.
 	relativeMonth    = time.FixedZone("relative-month", 0)
 	relativeYear     = time.FixedZone("relative-year", 0)
@@ -120,18 +130,51 @@ var (
 		"last friday": time.Friday, "지난 금요일": time.Friday,
 		"last saturday": time.Saturday, "지난 토요일": time.Saturday,
 		"last sunday": time.Sunday, "지난 일요일": time.Sunday,
+		"last mon": time.Monday,
+		"last tue": time.Tuesday, "last tues": time.Tuesday,
+		"last wed": time.Wednesday,
+		"last thu": time.Thursday, "last thur": time.Thursday, "last thurs": time.Thursday,
+		"last fri": time.Friday,
+		"last sat": time.Saturday,
+		"last sun": time.Sunday,
 	}
 )
 
+const (
+	englishNumber = `one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a|an`
+	koreanNumber  = `한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|일`
+)
+
+var spelledNumbers = map[string]int{
+	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+	"seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "a": 1, "an": 1,
+	"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10, "일": 1,
+}
+
+func relativeNumber(text string) int {
+	if n, ok := spelledNumbers[text]; ok {
+		return n
+	}
+	n, _ := strconv.Atoi(text)
+	return n
+}
+
+func relativeText(text string) string {
+	v := strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), ".!,")))
+	return strings.Join(strings.Fields(v), " ")
+}
+
 // RelativeDay reads a plain relative time against its turn's day, preserving
 // day, month, or year precision. A previous weekday is strictly 1..7 days earlier.
-// Ambiguous times ("last week", "며칠 전", "recently") give false.
+// Multi-day periods and ambiguous times give false.
 func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	if base.IsZero() {
 		return time.Time{}, false
 	}
-	v := strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), ".!,")))
-	v = strings.Join(strings.Fields(v), " ")
+	v := relativeText(text)
+	if v == "" {
+		return time.Time{}, false
+	}
 	if n, ok := relativeYearOffset[v]; ok {
 		return time.Date(base.Year()+n, time.January, 1, 0, 0, 0, 0, relativeYear), true
 	}
@@ -148,6 +191,25 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	if d, ok := relativeFixed[v]; ok {
 		return base.AddDate(0, 0, d), true
 	}
+	var month time.Month
+	if name, ok := strings.CutPrefix(v, "last "); ok {
+		for m := time.January; m <= time.December; m++ {
+			if name == strings.ToLower(m.String()) {
+				month = m
+				break
+			}
+		}
+	} else if match := previousMonth.FindStringSubmatch(v); match != nil {
+		mo, _ := strconv.Atoi(match[1])
+		month = time.Month(mo)
+	}
+	if month >= time.January && month <= time.December {
+		year := base.Year()
+		if month >= base.Month() {
+			year--
+		}
+		return time.Date(year, month, 1, 0, 0, 0, 0, relativeMonth), true
+	}
 	digits, unit, sign := "", "", -1
 	if m := relativeCount.FindStringSubmatch(v); m != nil {
 		digits, unit = m[1], m[2]+m[4]
@@ -159,7 +221,11 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 	} else {
 		return time.Time{}, false
 	}
-	n, _ := strconv.Atoi(digits)
+	n := relativeNumber(digits)
+	// The length limit on numeric years/months predates spelled numbers.
+	if _, ok := spelledNumbers[digits]; ok {
+		digits = strconv.Itoa(n)
+	}
 	switch unit {
 	case "년", "year", "years":
 		if n < 1 || n > 100 || len(digits) > 3 {
@@ -171,13 +237,122 @@ func RelativeDay(text string, base time.Time) (time.Time, bool) {
 			return time.Time{}, false
 		}
 		return time.Date(base.Year(), base.Month()+time.Month(sign*n), 1, 0, 0, 0, 0, relativeMonth), true
-	case "주", "week", "weeks":
+	case "주", "주일", "week", "weeks":
 		n *= 7
 	}
 	if n == 0 || n > maxRelativeDays {
 		return time.Time{}, false
 	}
 	return base.AddDate(0, 0, sign*n), true
+}
+
+// RelativePeriod resolves an entire week, weekend or season against the turn
+// day. Both endpoints are inclusive and the label preserves period precision.
+func RelativePeriod(text string, base time.Time) (start, end time.Time, label string, ok bool) {
+	if base.IsZero() {
+		return time.Time{}, time.Time{}, "", false
+	}
+	v := relativeText(text)
+	if v == "" {
+		return time.Time{}, time.Time{}, "", false
+	}
+	day := time.Date(base.Year(), base.Month(), base.Day(), 0, 0, 0, 0, base.Location())
+	monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
+	switch v {
+	case "last week", "the previous week", "지난주", "지난 주":
+		start, end = monday.AddDate(0, 0, -7), monday.AddDate(0, 0, -1)
+	case "this week", "이번주", "이번 주":
+		start, end = monday, monday.AddDate(0, 0, 6)
+	case "next week", "the following week", "다음주", "다음 주":
+		start, end = monday.AddDate(0, 0, 7), monday.AddDate(0, 0, 13)
+	case "last weekend", "지난 주말":
+		start, end = monday.AddDate(0, 0, -2), monday.AddDate(0, 0, -1)
+	case "this weekend", "이번 주말":
+		start, end = monday.AddDate(0, 0, 5), monday.AddDate(0, 0, 6)
+	case "next weekend", "다음 주말":
+		start, end = monday.AddDate(0, 0, 12), monday.AddDate(0, 0, 13)
+	default:
+		if match := weekendsAgo.FindStringSubmatch(v); match != nil {
+			n := relativeNumber(match[1])
+			if n < 1 || n > 12 {
+				return time.Time{}, time.Time{}, "", false
+			}
+			start, end = monday.AddDate(0, 0, 5-7*n), monday.AddDate(0, 0, 6-7*n)
+		} else {
+			return relativeSeason(v, day)
+		}
+	}
+	endLayout := "01/02"
+	if start.Year() != end.Year() {
+		endLayout = "2006/01/02"
+	}
+	return start, end, start.Format("2006/01/02") + "~" + end.Format(endLayout), true
+}
+
+func relativeSeason(text string, day time.Time) (time.Time, time.Time, string, bool) {
+	prefix, season, _ := strings.Cut(text, " ")
+	var month time.Month
+	switch season {
+	case "spring", "봄":
+		month = time.March
+	case "summer", "여름":
+		month = time.June
+	case "fall", "autumn", "가을":
+		month = time.September
+	case "winter", "겨울":
+		month = time.December
+	default:
+		return time.Time{}, time.Time{}, "", false
+	}
+	start := time.Date(day.Year(), month, 1, 0, 0, 0, 0, day.Location())
+	if month == time.December && day.Month() <= time.February {
+		start = start.AddDate(-1, 0, 0)
+	}
+	end := start.AddDate(0, 3, -1)
+	switch prefix {
+	case "last", "지난":
+		if !end.Before(day) {
+			start = start.AddDate(-1, 0, 0)
+		}
+	case "this", "이번":
+	case "next", "다음":
+		if !start.After(day) {
+			start = start.AddDate(1, 0, 0)
+		}
+	default:
+		return time.Time{}, time.Time{}, "", false
+	}
+	end = start.AddDate(0, 3, -1)
+	endLayout := "01"
+	if start.Year() != end.Year() {
+		endLayout = "2006/01"
+	}
+	return start, end, start.Format("2006/01") + "~" + end.Format(endLayout), true
+}
+
+// RelativeDayText writes a relative time at its available calendar precision.
+func RelativeDayText(text string, base time.Time) (string, bool) {
+	if d, ok := RelativeDay(text, base); ok {
+		return DayText(d), true
+	}
+	_, _, label, ok := RelativePeriod(text, base)
+	return label, ok
+}
+
+// RelativeCalendarBounds returns the inclusive extent of a resolved time.
+func RelativeCalendarBounds(text string, base time.Time) (start, end time.Time, ok bool) {
+	if d, ok := RelativeDay(text, base); ok {
+		switch d.Location() {
+		case relativeYear:
+			return d, d.AddDate(1, 0, -1), true
+		case relativeMonth:
+			return d, d.AddDate(0, 1, -1), true
+		default:
+			return d, d, true
+		}
+	}
+	start, end, _, ok = RelativePeriod(text, base)
+	return start, end, ok
 }
 
 // DayText writes only the available calendar precision.

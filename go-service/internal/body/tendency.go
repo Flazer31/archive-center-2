@@ -15,8 +15,9 @@ import (
 // apart from the body facts' Budget). A ceiling, not a target.
 const TendencyBudget = 3000
 
-// TendencyHeader opens the tendency lines.
-const TendencyHeader = "[Archive Center: body tendencies — modeled, typical for the phase; the person feels them, others notice only what shows; show one only when it fits the scene, in your own words, never as a label or diagnosis; a tendency, not a rule — most turns show none, and her own character decides whether and how it shows]"
+// TendencyHeader opens the tendency lines (1.11: the same rules in fewer
+// words; the "[Archive Center: body tendencies —" opening stays).
+const TendencyHeader = "[Archive Center: body tendencies — modeled; felt by her, others notice only what shows; most turns show none; if one fits, show it in your own words, never as a label or diagnosis]"
 
 // TendencyEvery: the tendencies go with one turn in this many (a line
 // sent every turn was shown every turn, and asking for less in the header
@@ -28,15 +29,13 @@ const TendencyEvery = 3
 // turn (1, 4, 7, …): the same turn, rerolled, decides the same.
 func TendencyTurn(turn int) bool { return turn%TendencyEvery == 1%TendencyEvery }
 
-// FirstEncounterTurns (1.10): a person first recorded fewer than this many
-// chat turns ago, with nothing of her body observed yet, is newly met; her
-// calculated tendency is not delivered (State.FirstEncounter). Counted per
-// person from her own first record, never from the chat's first turn.
-const FirstEncounterTurns = 2
-
-// NewlyMet reports a person first recorded at chat turn first (1-based, 0
-// when unknown) as newly met at chat turn now.
-func NewlyMet(first, now int) bool { return first > 0 && now >= first && now-first < FirstEncounterTurns }
+// State.FirstEncounter holds back a person's calculated cycle line and
+// tendency in delivery. 1.10 set it for the first two chat turns of a person
+// with nothing of her body observed; since 1.11 (PRECODE #12, RP v3 S4) the
+// store sets it for as long as nothing of her body is observed (no body
+// fact, constitution or load of the story) and the screen's tracking is not
+// on: from the third turn on, 1.10 delivered "period now", cramps and libido
+// of every casual woman the story never showed. The screen reads her whole.
 
 // Intensity is how strongly a person feels each kind of change: 0 none, 1
 // mild, 2 moderate, 3 severe. Drawn once per person (random), kept, and
@@ -432,7 +431,8 @@ func TendencyLines(states []State, name func(string) string) []string {
 	for _, st := range states {
 		t := st.Tendency
 		if t == nil || st.FirstEncounter {
-			// a person just met: her calculated tendency waits (1.10)
+			// nothing of her body observed and not tracked on the screen:
+			// her calculated tendency waits (1.10, 1.11 PRECODE #12)
 			continue
 		}
 		words := "few noticeable changes"

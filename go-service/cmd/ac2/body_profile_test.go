@@ -336,10 +336,12 @@ func TestBodyProfileDeliveredWhenNamed(t *testing.T) {
 	db := modelsDB(t)
 	p := pipeline.New(db)
 	bodyOn(t, p, db)
+	// 1.11: a woman with nothing of her body observed delivers no line, so
+	// each of the three has an observed period start; the order is the test
 	profileChat(t, p, db, "Y",
 		func(map[string]string) string {
 			return `{"elapsed_days":0,"entities":[{"id":"n1","name":"아델","type":"person"},{"id":"n2","name":"에린","type":"person"},{"id":"n3","name":"세라 감마","type":"person"}],"memories":[{"id":"m1","kind":"event","body":"모였다"}],
-			"body_events":[{"kind":"profile","who":"n1","sex":"female"},{"kind":"profile","who":"n2","sex":"female"},{"kind":"profile","who":"n3","sex":"female"},{"kind":"period_start","who":"n2"}]}`
+			"body_events":[{"kind":"profile","who":"n1","sex":"female"},{"kind":"profile","who":"n2","sex":"female"},{"kind":"profile","who":"n3","sex":"female"},{"kind":"period_start","who":"n2"},{"kind":"period_start","who":"n1"},{"kind":"period_start","who":"n3"}]}`
 		},
 		func(ids map[string]string) string {
 			return `{"elapsed_days":1,"entities":[{"id":"n1","name":"세라","type":"person","same_as":"` + ids["세라 감마"] + `","how":"Alias"}],"memories":[{"id":"m1","kind":"event","body":"불렀다"}]}`

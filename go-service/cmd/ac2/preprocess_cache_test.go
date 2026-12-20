@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -196,6 +197,68 @@ func TestPreprocessDecisionCacheSelection(t *testing.T) {
 	if !slices.Equal(retry.IDs, first.IDs) || reused != len(wide.IDs)-len(missing)-1 {
 		t.Fatalf("partial retry: %v, reused %d", retry.IDs, reused)
 	}
+}
+
+func TestPreprocessDecisionCacheSharedBasis(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	scope, _ := injectionSeed(t, h, "basis-cache")
+	ids := injectionSave(t, h.db, scope[0].Source, `{"entities":[{"id":"n1","name":"Mina"}],"memories":[
+		{"id":"m1","kind":"view","owner":"n1","body":"An earlier thought","basis":{"ref":"m4"}},
+		{"id":"m2","kind":"view","owner":"n1","body":"First inference","basis":{"ref":"m5"}},
+		{"id":"m3","kind":"view","owner":"n1","body":"Second inference","basis":{"ref":"m5"}},
+		{"id":"m4","kind":"view","owner":"n1","body":"Other evidence"},
+		{"id":"m5","kind":"view","owner":"n1","body":"Shared evidence"}]}`)
+	targets := []string{ids["memories/1"], ids["memories/2"]}
+	dr := r18Request()
+	dr.Input = "What does Mina think?"
+	deliver := func() store.Delivery {
+		t.Helper()
+		d, err := h.db.Deliver(scope, dr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	first := deliver()
+	checkBasis := func(d store.Delivery, mark, basis string) map[string]string {
+		t.Helper()
+		whole, displayed := wholeLines(d), deliveryLines(d)
+		for _, id := range targets {
+			if !strings.Contains(whole[id], `based on "`+basis+`"`) || strings.Contains(whole[id], "based on B") ||
+				!strings.Contains(displayed[id], "based on "+mark) {
+				t.Fatalf("basis for %s: whole=%q, displayed=%q", id, whole[id], displayed[id])
+			}
+		}
+		return whole
+	}
+	s := newDecisionScript(t)
+	dec := s.deps().decider
+	ask := func(lines map[string]string, reuse int) {
+		t.Helper()
+		s.mu.Lock()
+		s.state, s.lines, s.calls, s.packets = "same scene", lines, 0, nil
+		if reuse == 0 {
+			packet := slices.Clone(targets)
+			slices.Sort(packet)
+			s.packets = [][]string{packet}
+		}
+		s.mu.Unlock()
+		var rec store.PreprocessRecord
+		out, err := askUnrelated(context.Background(), dec, "same scene", targets, lines, &rec)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err != nil || len(out) != len(targets) || rec.Reused != reuse || len(s.packets) != 0 {
+			t.Fatalf("basis decisions: %+v record=%+v err=%v missing=%v", out, rec, err, s.packets)
+		}
+	}
+	ask(checkBasis(first, "B2", "Shared evidence"), 0)
+	dr.Only = map[string]bool{targets[0]: true, targets[1]: true}
+	ask(checkBasis(deliver(), "B1", "Shared evidence"), 2)
+	changed := "Changed evidence"
+	if err := h.db.EditMemory("chat:basis-cache", ids["memories/4"], &changed, nil); err != nil {
+		t.Fatal(err)
+	}
+	ask(checkBasis(deliver(), "B1", changed), 0)
 }
 
 func TestPreprocessDecisionCacheFailureAndEviction(t *testing.T) {

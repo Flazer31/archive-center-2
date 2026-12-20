@@ -59,7 +59,9 @@ const PlaceSlot = "위치"
 // stored.
 //
 //   - a boundary on an event of this answer that says the secret (what) is
-//     a new identity fact with the awareness, the event recorded at it;
+//     a new identity fact with the awareness, the event recorded at it; when
+//     the event is already recorded at another item, that stays and the
+//     event keeps the awareness as well;
 //   - a boundary on another item of this answer is that item's awareness; on a
 //     stored item it is an awareness update of it ({ref}); with no item it is
 //     a new identity fact that says the hidden thing, with the awareness;
@@ -123,6 +125,18 @@ func Fold(out Output, k Known) (Output, []string) {
 				out.Memories[i].At = id
 				out.Memories = append(out.Memories, Memory{ID: id, Kind: "fact", Mode: IdentityMode,
 					About: b.Whose, Body: b.What, Q: b.Q, Awareness: a})
+			case b.On != "" && here && b.What != "" && out.Memories[i].Kind == "event":
+				// the event is already recorded at another item (its own
+				// provenance or an earlier secret of it): that stays, the secret
+				// is still a fact of its own with its awareness, and the event
+				// keeps the awareness too, as it may say the secret (1.11)
+				out.Memories = append(out.Memories, Memory{ID: fmt.Sprintf("bd%d", n+1), Kind: "fact", Mode: IdentityMode,
+					About: b.Whose, Body: b.What, Q: b.Q, Awareness: a})
+				protectItem(i, Awareness{Unaware: a.Unaware, HideFrom: a.HideFrom})
+				m := &out.Memories[i]
+				m.Knows = slices.DeleteFunc(slices.Clone(m.Knows), func(k Knows) bool {
+					return slices.Contains(a.Unaware, k.Who) || slices.Contains(a.HideFrom, k.Who)
+				})
 			case b.On != "" && here:
 				protectItem(i, a)
 			case b.On != "":
@@ -223,8 +237,11 @@ func Fold(out Output, k Known) (Output, []string) {
 	// Replace prior-turn single-valued states (replacesState). Facts emitted
 	// together can describe different details of the same aspect; a state
 	// the answer names under "was" is replaced as named.
+	// A subject is read as its people (1.11): two names of one person (an
+	// alias, a disguise, a true name) are one subject, two people never are.
 	type state struct{ id, slot string }
 	var current map[string][]state // subject -> its current states in k
+	var subjects subjectClasses
 	for i, m := range out.Memories {
 		// a state of a scope (a flashback, a plan) replaces nothing and is
 		// replaced by nothing on its own, even by one of the same scope
@@ -233,14 +250,16 @@ func Fold(out Output, k Known) (Output, []string) {
 		}
 		if current == nil {
 			current = map[string][]state{}
+			subjects = newSubjectClasses(k)
 			sup := Superseded(k)
 			for _, km := range k.Memories {
-				if km.Kind == "fact" && km.Mode == "상태" && stateSlot(km.Slot) && strings.TrimSpace(km.Scope) == "" && !sup[km.ID] {
-					current[km.About] = append(current[km.About], state{km.ID, km.Slot})
+				if km.Kind == "fact" && km.Mode == "상태" && stateSlot(km.Slot) && strings.TrimSpace(km.Scope) == "" && !sup[km.ID] && km.About != "" {
+					key := subjects.key(km.About)
+					current[key] = append(current[key], state{km.ID, km.Slot})
 				}
 			}
 		}
-		for _, st := range current[m.About] {
+		for _, st := range current[subjects.key(m.About)] {
 			if !replacesState(m.Slot, st.slot) {
 				continue
 			}

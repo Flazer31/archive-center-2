@@ -131,3 +131,49 @@ func TestDeliverFormerlyTruncated(t *testing.T) {
 		t.Fatalf("not cut to %d runes: %q", formerlyRunes, shown)
 	}
 }
+
+func TestFormerlyDatedPredecessor(t *testing.T) {
+	prior := memory.KnownMemory{ID: "M1", Turn: 5, Memory: memory.Memory{Kind: "fact", Body: "A witness"}}
+	cur := memory.KnownMemory{ID: "M2", Turn: 40, Memory: memory.Memory{Kind: "fact", Body: "An archivist", Was: []string{"M1"}}}
+	byID := map[string]*memory.KnownMemory{"M1": &prior, "M2": &cur}
+	sup := map[string]bool{"M1": true}
+	public := func(string) ([]memory.KnownAwareness, bool) { return nil, false }
+	for _, tc := range []struct{ date, want string }{
+		{"date = 2025/04/22 18:30", " (formerly T5, 2025/04/22: A witness)"},
+		{"", " (formerly T5: A witness)"},
+		{"Day 4", " (formerly T5: A witness)"},
+	} {
+		prior.Date = tc.date
+		if got := formerlyText(cur, nil, byID, sup, nil, public, nil); got != tc.want {
+			t.Fatalf("date %q: %q, want %q", tc.date, got, tc.want)
+		}
+	}
+	prior.Date = "date = 2025/04/22"
+	aware := []memory.KnownAwareness{{Kind: "hide_from", Knows: memory.Knows{Who: "N1"}}}
+	protected := func(string) ([]memory.KnownAwareness, bool) { return aware, true }
+	if got := formerlyText(cur, nil, byID, sup, nil, protected, nil); got != "" {
+		t.Fatalf("secret predecessor leaked to general line: %q", got)
+	}
+	if got := formerlyText(cur, aware, byID, sup, nil, protected, nil); got != " (formerly T5, 2025/04/22: A witness)" {
+		t.Fatalf("same boundary lost dated suffix: %q", got)
+	}
+}
+
+func TestFormerlyDatedBudget(t *testing.T) {
+	prior := memory.Memory{Kind: "fact", About: "N1", Slot: "identity", Body: "A witness"}
+	cur := memory.Memory{Kind: "fact", About: "N1", Slot: "identity", Body: "An archivist", Was: []string{"M1"}}
+	db := fixtureDB(t, &contrastFixture{memories: []memory.Memory{prior, cur}})
+	scope := syntheticScope()
+	scope[0].Source.Dates = map[string]string{"date": "2025/04/22"}
+	req := DeliveryRequest{Input: "대상", Payload: []TextPrint{{Role: "user"}}, Chars: 2000, Secret: 4000}
+	wide := bundleDelivery(t, db, scope, req)
+	const suffix = " (formerly T1, 2025/04/22: A witness)"
+	if !strings.Contains(wide.Block, suffix) || has(wide.IDs, "M1") || !has(wide.IDs, "M2") {
+		t.Fatalf("dated fixture: IDs %v, block %q", wide.IDs, wide.Block)
+	}
+	req.Chars = wide.Chars - 1
+	tight := bundleDelivery(t, db, scope, req)
+	if strings.Contains(tight.Block, "formerly") || tight.Chars > req.Chars || has(tight.IDs, "M1") || !has(tight.IDs, "M2") {
+		t.Fatalf("dated budget: IDs %v, chars %d/%d, block %q", tight.IDs, tight.Chars, req.Chars, tight.Block)
+	}
+}

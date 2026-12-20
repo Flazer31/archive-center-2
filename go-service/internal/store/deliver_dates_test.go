@@ -38,11 +38,11 @@ func TestDeliverDatesRelativeDay(t *testing.T) {
 }
 
 func TestDeliverDatesPreviousWeekdayAndMonth(t *testing.T) {
-	for weekday, names := range [][2]string{
-		{"last Sunday", "지난 일요일"}, {"last Monday", "지난 월요일"},
-		{"last Tuesday", "지난 화요일"}, {"last Wednesday", "지난 수요일"},
-		{"last Thursday", "지난 목요일"}, {"last Friday", "지난 금요일"},
-		{"last Saturday", "지난 토요일"},
+	for weekday, names := range [][]string{
+		{"last Sunday", "지난 일요일", "last sun"}, {"last Monday", "지난 월요일", "last mon"},
+		{"last Tuesday", "지난 화요일", "last tue", "last Tues"}, {"last Wednesday", "지난 수요일", "last wed"},
+		{"last Thursday", "지난 목요일", "last thu", "last thur", "last thurs"}, {"last Friday", "지난 금요일", "last fri"},
+		{"last Saturday", "지난 토요일", "last sat"},
 	} {
 		for offset := 0; offset < 7; offset++ {
 			base := calDay(2023, 7, 2+offset)
@@ -122,14 +122,54 @@ func TestDeliverDatesLine(t *testing.T) {
 			t.Fatalf("relative %q: %q", text, got)
 		}
 	}
-	m.Time = "last week" // kept as written
-	if got := deliveryLineOn(today, m, nil, "", nil); !strings.Contains(got, "time last week") || strings.Contains(got, "time last week (") {
-		t.Fatalf("ambiguous %q", got)
-	}
 	// a later day (a branch, a date set back) shows no count
 	m.Date, m.Time = "date = 2023/09/01 15:19", ""
 	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/09/01 15:19) ") {
 		t.Fatalf("later %q", got)
+	}
+}
+
+func TestDeliverDatesRelativeWeekAnchor(t *testing.T) {
+	for _, tc := range []struct {
+		texts  []string
+		en, ko string
+	}{
+		{[]string{"last week", "the previous week", "지난주", "지난 주", "Last Week."}, "week before 2023/07/06", "2023/07/06 이전 주"},
+		{[]string{"last weekend", "this past weekend", "지난 주말"}, "weekend before 2023/07/06", "2023/07/06 이전 주말"},
+		{[]string{"next week", "the following week", "다음주", "다음 주"}, "week after 2023/07/06", "2023/07/06 다음 주"},
+		{[]string{"next weekend", "다음 주말"}, "weekend after 2023/07/06", "2023/07/06 다음 주말"},
+	} {
+		for _, phrase := range tc.texts {
+			m := memory.KnownMemory{Turn: 15, Date: "date = 2023/07/06", Memory: memory.Memory{Kind: "event", Body: "Rain fell", Time: phrase}}
+			english, hangul := englishDelivery("Inspect", []renderedRecord{{memory: &m}}, nil, nil, Delivery{}, nil)
+			wantEnglish := phrase[0] < 128
+			if english != wantEnglish || hangul == wantEnglish {
+				t.Fatalf("locale for %q: English %t, Hangul %t", phrase, english, hangul)
+			}
+			for _, locale := range []bool{false, english} {
+				anchor := tc.ko
+				if locale {
+					anchor = tc.en
+				}
+				got := deliveryLineOn(calDay(2023, 8, 28), m, nil, "", nil, locale)
+				if !strings.HasSuffix(got, "time "+phrase+" ("+anchor+")") {
+					t.Fatalf("relative week %q: %q", phrase, got)
+				}
+			}
+			if m.Time != phrase {
+				t.Fatal("stored time changed")
+			}
+		}
+	}
+	for _, tc := range []struct{ date, text string }{
+		{"2023/07/06", "this week"}, {"2023/07/06", "last week at the gate"},
+		{"2023/07/06", "last summer"}, {"2023/07/06", "recently"},
+		{"", "last week"}, {"Day 4", "next weekend"},
+	} {
+		m := memory.KnownMemory{Turn: 15, Date: tc.date, Memory: memory.Memory{Kind: "event", Body: "Rain fell", Time: tc.text}}
+		if got := deliveryLineOn(time.Time{}, m, nil, "", nil, true); !strings.HasSuffix(got, "time "+tc.text) {
+			t.Fatalf("unexpected anchor for %q on %q: %q", tc.text, tc.date, got)
+		}
 	}
 }
 

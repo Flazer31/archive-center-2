@@ -30,7 +30,8 @@ type sentRecord struct {
 	line, groupBodies string
 }
 
-// A grouped line gets its header's awareness and its group's displayed bodies.
+// A grouped line gets its header's awareness or date and, for awareness,
+// its group's displayed bodies.
 func sentLines(block string) []sentRecord {
 	if block == "" {
 		return nil
@@ -42,6 +43,23 @@ func sentLines(block string) []sentRecord {
 		lines = lines[1:]
 		header, grouped := strings.CutPrefix(line, "- [for the lines below] ")
 		if !grouped {
+			if date, ok := strings.CutPrefix(line, "["); ok && strings.HasSuffix(date, "]") {
+				date = strings.TrimSuffix(date, "]")
+				n := 0
+				for date != "" && n < len(lines) {
+					stamp, ok := strings.CutPrefix(lines[n], "- (T")
+					turn, rest, found := strings.Cut(stamp, ") ")
+					if !ok || !found || turn == "" || strings.Trim(turn, "0123456789") != "" {
+						break
+					}
+					out = append(out, sentRecord{line: "- (T" + turn + ", " + date + ") " + rest})
+					n++
+				}
+				if n > 0 {
+					lines = lines[n:]
+					continue
+				}
+			}
 			out = append(out, sentRecord{line: line})
 			continue
 		}
@@ -58,6 +76,25 @@ func sentLines(block string) []sentRecord {
 	return out
 }
 
+func TestPhase8SentLinesDateGroups(t *testing.T) {
+	lines := []string{
+		"[Day 0]", "- (T2) event at the gate", "- (T3) fact Ada hid the key",
+		"[empty]", "[malformed]", "- (Tx) event bad stamp", "[]", "- (T4) event undated",
+		"[2025/04/22, 2d ago]", "- (T5) event Ada returned",
+		"- [for the lines below] hide from: Ben", "  - (T6, Day 1) event secret",
+	}
+	want := []sentRecord{
+		{line: "- (T2, Day 0) event at the gate"}, {line: "- (T3, Day 0) fact Ada hid the key"},
+		{line: "[empty]"}, {line: "[malformed]"}, {line: "- (Tx) event bad stamp"},
+		{line: "[]"}, {line: "- (T4) event undated"},
+		{line: "- (T5, 2025/04/22, 2d ago) event Ada returned"},
+		{line: "- (T6, Day 1) event secret | hide from: Ben", groupBodies: "  - (T6, Day 1) event secret"},
+	}
+	if got := sentLines(deliveryBlock(lines)); !slices.Equal(got, want) {
+		t.Fatalf("expanded lines %q, want %q", got, want)
+	}
+}
+
 // awarenessCut splits a line at its awareness: the text before it and the
 // people it names.
 func awarenessCut(l string) (string, []string) {
@@ -68,14 +105,16 @@ func awarenessCut(l string) (string, []string) {
 		}
 	}
 	var who []string
-	for _, part := range strings.Split(l[cut:], " | ") {
-		if people, subject, ok := strings.Cut(part, " (what: "); ok {
+	for _, group := range strings.Split(l[cut:], " | ") {
+		if people, subject, ok := strings.Cut(group, " (what: "); ok {
 			who = append(who, "what: "+subject)
-			part = people
+			group = people
 		}
-		if _, rest, ok := strings.Cut(part, ": "); ok {
-			for _, w := range strings.Split(rest, ", ") {
-				who = append(who, strings.TrimSpace(w))
+		for _, part := range strings.Split(group, "; ") {
+			if _, rest, ok := strings.Cut(part, ": "); ok {
+				for _, w := range strings.Split(rest, ", ") {
+					who = append(who, strings.TrimSpace(w))
+				}
 			}
 		}
 	}

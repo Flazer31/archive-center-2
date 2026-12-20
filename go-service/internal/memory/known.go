@@ -2,6 +2,7 @@ package memory
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,8 +212,15 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 		}
 		partly[id] = append(partly[id], slot)
 	}
+	subjects := newSubjectClasses(k)
 	for _, m := range k.Memories {
 		for _, w := range m.Was {
+			// a was that cannot replace what it names replaces nothing
+			// (wasNamesOther): another person's fact, or a current state
+			// named by a state of a scope
+			if subjects.wasNamesOther(m.Memory, wasTarget(byID, w)) {
+				continue
+			}
 			// a record that is not an event does not replace an event: what
 			// happened stays (a later place, clothes or state named the
 			// event by was); the values the event set are replaced
@@ -245,6 +253,8 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 				}
 				t := byID[w]
 				switch {
+				case subjects.wasNamesOther(effectWasMemory(m.Memory, e), wasTarget(byID, w)):
+					// a value of one person does not replace another's fact
 				case otherSlot(t, e.Slot):
 					part(w, e.Slot)
 				case t != nil && t.Kind == "event":
@@ -280,6 +290,218 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 		}
 	}
 	return out, partly
+}
+
+// subjectClasses reads the names of a Known as people (1.11): names a stated
+// identity relation links (same_as: an alias, a disguise, a true name) are
+// one, and that one is a person when any of its names is of type person.
+type subjectClasses struct {
+	root   map[string]string // name id -> its class
+	person map[string]bool   // class -> a person
+}
+
+func newSubjectClasses(k Known) subjectClasses {
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		p, ok := parent[x]
+		if !ok || p == x {
+			return x
+		}
+		r := find(p)
+		parent[x] = r
+		return r
+	}
+	for _, r := range k.Relations {
+		if r.Name == "" || r.SameAs == "" {
+			continue
+		}
+		a, b := find(r.Name), find(r.SameAs)
+		if a == b {
+			continue
+		}
+		if b < a {
+			a, b = b, a
+		}
+		parent[b] = a
+	}
+	c := subjectClasses{root: map[string]string{}, person: map[string]bool{}}
+	for id := range parent {
+		c.root[id] = find(id)
+	}
+	for _, n := range k.Names {
+		r := find(n.ID)
+		c.root[n.ID] = r
+		if n.Type == "person" {
+			c.person[r] = true
+		}
+	}
+	return c
+}
+
+// key is about with each of its subjects read as its class, in a stable
+// order: two names of one person give one key ("" for none).
+func (c subjectClasses) key(about string) string {
+	var parts []string
+	for _, p := range SplitAbout(strings.TrimSpace(about)) {
+		if r, ok := c.root[p]; ok {
+			p = r
+		}
+		parts = append(parts, p)
+	}
+	sort.Strings(parts)
+	return strings.Join(slices.Compact(parts), ",")
+}
+
+// people are the person classes about names; ok only when it names at least
+// one subject and every one is a stored name of a person (a place, a thing, a
+// group, a record or an unknown id gives no people).
+func (c subjectClasses) people(about string) (map[string]bool, bool) {
+	parts := SplitAbout(strings.TrimSpace(about))
+	if len(parts) == 0 {
+		return nil, false
+	}
+	out := map[string]bool{}
+	for _, p := range parts {
+		r, ok := c.root[p]
+		if !ok || !c.person[r] {
+			return nil, false
+		}
+		out[r] = true
+	}
+	return out, true
+}
+
+// otherPeople reports a value about one set of people (about, with to) that
+// names by was a fact about other people only (1.11 PRECODE #4): both name
+// people and only people, no person is on both sides, and neither names one
+// of the other's people in its to (a promise to, a transfer to). Such a was
+// replaces nothing: replacing it hid the other person's true fact and made
+// the record inherit the other person's secret. A fact about a thing, a
+// place or a group, or one whose subject is not a stored person, is replaced
+// as named (a holder or an owner changes).
+func (c subjectClasses) otherPeople(about string, to []string, t *KnownMemory) bool {
+	if t == nil || t.Kind != "fact" {
+		return false
+	}
+	mine, ok := c.people(about)
+	if !ok {
+		return false
+	}
+	theirs, ok := c.people(t.About)
+	if !ok {
+		return false
+	}
+	for r := range mine {
+		if theirs[r] {
+			return false
+		}
+	}
+	names := func(to []string, set map[string]bool) bool {
+		for _, w := range to {
+			for _, p := range SplitAbout(strings.TrimSpace(w)) {
+				r, ok := c.root[p]
+				if !ok {
+					r = p
+				}
+				if set[r] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return !names(to, theirs) && !names(t.To, mine)
+}
+
+// wasNamesOther reports a was of fact m that cannot replace t, the record it
+// names: t is a fact about other people only (otherPeople), or t is a state
+// with no scope (or another scope) and m a state of a scope (a flashback or
+// a plan does not end the current state; Fold infers none either).
+func (c subjectClasses) wasNamesOther(m Memory, t *KnownMemory) bool {
+	if m.Kind != "fact" || t == nil || t.Kind != "fact" {
+		return false
+	}
+	if scope := strings.TrimSpace(m.Scope); scope != "" && m.Mode == "상태" && t.Mode == "상태" && strings.TrimSpace(t.Scope) != scope {
+		return true
+	}
+	return c.otherPeople(m.About, m.To, t)
+}
+
+// wasTarget resolves an effect reference to the subject and slot it changes.
+func wasTarget(byID map[string]*KnownMemory, ref string) *KnownMemory {
+	id, suffix, effect := strings.Cut(ref, ".")
+	target := byID[id]
+	if target == nil || !effect {
+		return target
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n < 1 || n > len(target.Effects) {
+		return nil
+	}
+	e := target.Effects[n-1]
+	return &KnownMemory{Memory: Memory{Kind: "fact", Mode: "상태", About: e.About, Slot: e.Slot, Scope: target.Scope}}
+}
+
+func effectWasMemory(m Memory, e Effect) Memory {
+	return Memory{Kind: "fact", Mode: "상태", About: e.About, Slot: e.Slot, Scope: m.Scope, To: m.To}
+}
+
+// OtherPeopleWas lists records whose was references are all invalid for
+// the source record, including cross-person effects and scoped states.
+// Those records are neither replaced nor sources of inherited awareness.
+func OtherPeopleWas(k Known) map[string]map[string]bool {
+	inherited, _ := InvalidWasEdges(k)
+	return inherited
+}
+
+// InvalidWasEdges also returns rejected direct edges for consumers such as
+// formerly, which must check the specific predecessor even if a valid effect
+// on the same source record names that predecessor too.
+func InvalidWasEdges(k Known) (inherited, direct map[string]map[string]bool) {
+	byID := map[string]*KnownMemory{}
+	for i := range k.Memories {
+		byID[k.Memories[i].ID] = &k.Memories[i]
+	}
+	subjects := newSubjectClasses(k)
+	out := map[string]map[string]bool{}
+	direct = map[string]map[string]bool{}
+	for _, m := range k.Memories {
+		other, valid := map[string]bool{}, map[string]bool{}
+		mark := func(w string, cross bool) {
+			id, _, _ := strings.Cut(w, ".")
+			if cross {
+				other[id] = true
+			} else {
+				valid[id] = true
+			}
+		}
+		for _, w := range m.Was {
+			invalid := subjects.wasNamesOther(m.Memory, wasTarget(byID, w))
+			mark(w, invalid)
+			if invalid {
+				if direct[m.ID] == nil {
+					direct[m.ID] = map[string]bool{}
+				}
+				direct[m.ID][w] = true
+			}
+		}
+		for _, e := range m.Effects {
+			for _, w := range e.Was {
+				mark(w, subjects.wasNamesOther(effectWasMemory(m.Memory, e), wasTarget(byID, w)))
+			}
+		}
+		for id := range other {
+			if valid[id] {
+				continue
+			}
+			if out[m.ID] == nil {
+				out[m.ID] = map[string]bool{}
+			}
+			out[m.ID][id] = true
+		}
+	}
+	return out, direct
 }
 
 // obligationMode reports a fact that is an obligation, question or shared

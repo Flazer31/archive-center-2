@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,16 @@ import (
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
+
+func marshalRawJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
 
 // scrubDropped removes the bodies a reroll or an edit dropped from the
 // chat's raw observations and from its generation jobs, so no copy of an
@@ -200,7 +211,7 @@ func scrubBareEvent(body, text string, current map[string]bool) (string, bool, e
 		return body, false, err
 	}
 	ev["content"] = out
-	b, err := json.Marshal(ev)
+	b, err := marshalRawJSON(ev)
 	if err != nil {
 		return body, false, err
 	}
@@ -231,7 +242,7 @@ func scrubChatEvent(body, chat, text string, current map[string]bool) (string, b
 	if !changed {
 		return body, false, nil
 	}
-	b, err := json.Marshal(ev)
+	b, err := marshalRawJSON(ev)
 	if err != nil {
 		return body, false, err
 	}
@@ -251,7 +262,7 @@ func dropText(raw json.RawMessage, text string, current map[string]bool) (json.R
 		return raw, false, nil
 	}
 	delete(field, "text")
-	b, err := json.Marshal(field)
+	b, err := marshalRawJSON(field)
 	return b, err == nil, err
 }
 
@@ -285,7 +296,7 @@ func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) 
 			}
 		}
 		if rowsChanged {
-			b, err := json.Marshal(rows)
+			b, err := marshalRawJSON(rows)
 			if err != nil {
 				return raw, false, err
 			}
@@ -305,7 +316,7 @@ func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) 
 			}
 		}
 		if varsChanged {
-			b, err := json.Marshal(vars)
+			b, err := marshalRawJSON(vars)
 			if err != nil {
 				return raw, false, err
 			}
@@ -315,7 +326,7 @@ func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) 
 	if !changed {
 		return raw, false, nil
 	}
-	out, err := json.Marshal(c)
+	out, err := marshalRawJSON(c)
 	return out, err == nil, err
 }
 
@@ -327,14 +338,22 @@ func scrubSources(tx *sql.Tx, sessionKey string, turns map[int]bool, text string
 	plain := memory.PlainText(text)
 	plainPart := fragment(plain)
 	raw := fragment(text)
+	var rawJSON string
 	if plainPart == "" || raw == "" {
 		// JobFor stores the source with json.Marshal. The exact JSON string
 		// also distinguishes two different images that share an HTML tag.
 		encoded, _ := json.Marshal(text)
 		raw = string(encoded)
+		// A source previously scrubbed can use literal HTML characters.
+		unescaped, _ := marshalRawJSON(text)
+		rawJSON = string(unescaped)
 	}
 	q := `SELECT job_id, source FROM gen_jobs WHERE session_key=? AND (INSTR(source, ?)>0`
 	args := []any{sessionKey, raw}
+	if rawJSON != "" && rawJSON != raw {
+		q += ` OR INSTR(source, ?)>0`
+		args = append(args, rawJSON)
+	}
 	if plainPart != "" && plainPart != raw {
 		q += ` OR INSTR(source, ?)>0`
 		args = append(args, plainPart)
@@ -375,7 +394,7 @@ func scrubSources(tx *sql.Tx, sessionKey string, turns map[int]bool, text string
 		if !changed {
 			continue
 		}
-		b, err := json.Marshal(src)
+		b, err := marshalRawJSON(src)
 		if err != nil {
 			return err
 		}
@@ -481,7 +500,7 @@ func scrubJob(tx *sql.Tx, job int64, keep []string) error {
 			for i, a := range answers {
 				answers[i] = removedString(a)
 			}
-			b, err := json.Marshal(answers)
+			b, err := marshalRawJSON(answers)
 			if err != nil {
 				return err
 			}
@@ -542,7 +561,7 @@ func scrubJobIndex(tx *sql.Tx, job int64, kept func(string) bool) error {
 	for _, it := range items {
 		var v any
 		if json.Unmarshal([]byte(it.detail), &v) == nil && dropQuotes(v, kept) {
-			b, err := json.Marshal(v)
+			b, err := marshalRawJSON(v)
 			if err != nil {
 				return err
 			}

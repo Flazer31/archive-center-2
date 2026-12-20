@@ -215,6 +215,9 @@ func runBackend() int {
 			return err
 		}
 		st := newStatus(db, mods, worker)
+		if err := st.requests.AttachClockFile(filepath.Join(*dataDir, "cache-clock.json")); err != nil {
+			log.Printf("cache clock: load: %s", diagnostics.ErrorSummary(err.Error()))
+		}
 		st.observe = server
 		server.ReportSettings = mods.diagnosticSettings
 		server.ReportFailures = st.diagnosticFailures

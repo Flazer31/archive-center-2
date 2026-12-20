@@ -12,6 +12,20 @@ import (
 	"archivecenter2/goservice/internal/observe"
 )
 
+func TestScrubRawObservationKeepsLiteralHTML(t *testing.T) {
+	kept := strings.Repeat("<Thoughts>a & b</Thoughts>", 4096)
+	raw := fmt.Sprintf(`{"stored_chat":{"chat_id":"A","rows":[{"data":{"text":"old body","h":"old","len":8}},{"data":{"text":%q,"h":"kept"}}],"scriptstate":{"old":{"text":"old body"},"kept":{"text":"<Thoughts>a & b</Thoughts>"}}}}`, kept)
+	got, changed, err := scrubChatEvent(raw, "A", "old body", nil)
+	if err != nil || !changed || !json.Valid([]byte(got)) {
+		t.Fatalf("scrub changed=%v: %v", changed, err)
+	}
+	if !strings.Contains(got, kept) || strings.Contains(got, "old body") ||
+		strings.Contains(got, `\u003c`) || strings.Contains(got, `\u003e`) || strings.Contains(got, `\u0026`) ||
+		!strings.Contains(got, `"h":"old"`) || len(got) >= len(raw) {
+		t.Fatalf("scrub expanded or lost retained text: before=%d after=%d", len(raw), len(got))
+	}
+}
+
 // A body an edit or a reroll replaced leaves no copy: it is gone from the
 // chat's raw observations (the text only; that row's length and fingerprint
 // stay) and from the generation job sources. A text the chat still holds

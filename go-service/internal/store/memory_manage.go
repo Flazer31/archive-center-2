@@ -529,8 +529,18 @@ func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (Aw
 	if err := d.sql.QueryRow(`SELECT origin FROM memory_user_marks WHERE memory_id=?`, n).Scan(&origin); err != nil && err != sql.ErrNoRows {
 		return out, err
 	}
-	for _, op := range manualAwarenessOf(origin.String) {
-		manual[[3]string{id + op.Target, op.Kind, op.Who}] = op.Op == "add"
+	// A remake replays each op on the canonical person of the user's name
+	// merges (manualAwarenessOps), so an op and a row are matched by the
+	// canonical person on both sides: a manual row on a merged name keeps
+	// its badge.
+	var aliases map[string]string
+	if ops := manualAwarenessOf(origin.String); len(ops) > 0 {
+		if aliases, err = d.userAliases(); err != nil {
+			return out, err
+		}
+		for _, op := range ops {
+			manual[[3]string{id + op.Target, op.Kind, canonicalBodyID(op.Who, aliases)}] = op.Op == "add"
+		}
 	}
 	in, args := inJobs(jobs)
 	type row struct {
@@ -591,7 +601,7 @@ func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (Aw
 		}
 		shown[rk] = len(out.Direct)
 		out.Direct = append(out.Direct, DirectAwareness{Target: x.target, Kind: x.kind, PersonID: x.who, Name: name(x.who),
-			Manual: x.job == job && manual[[3]string{x.target, x.kind, x.who}], Editable: editable, OriginTurn: turnOf[x.job]})
+			Manual: x.job == job && manual[[3]string{x.target, x.kind, canonicalBodyID(x.who, aliases)}], Editable: editable, OriginTurn: turnOf[x.job]})
 	}
 	// the turn that made each origin, as GET /memory/detail opens it: the
 	// chat's own turn id when the chat reads that job (its own turn or a
@@ -734,24 +744,56 @@ var awarenessOpposite = map[string][]string{"knows": {"unaware", "hide_from"}, "
 
 // setAwarenessRow applies one op to a job's rows by exact (target, kind,
 // person): a removal deletes the row (none: nothing), an addition takes
-// away the opposite rows and writes the row once.
+// away the opposite rows and writes the row once. The opposite rows taken
+// away are the person's under every name the user merged into one with
+// theirs (1.11): a row kept under a merged-away name is read as the same
+// person, so it would otherwise outlive the edit.
 func setAwarenessRow(tx *sql.Tx, chat string, job int64, op AwarenessOp) error {
 	switch op.Op {
 	case "remove":
 		_, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, op.Kind, op.PersonID)
 		return err
 	case "add":
+		same, err := samePersonIDs(tx, op.PersonID)
+		if err != nil {
+			return err
+		}
 		for _, kind := range awarenessOpposite[op.Kind] {
-			if _, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, kind, op.PersonID); err != nil {
-				return err
+			for _, who := range same {
+				if _, err := tx.Exec(`DELETE FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?`, job, chat, op.Target, kind, who); err != nil {
+					return err
+				}
 			}
 		}
-		_, err := tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q)
+		_, err = tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q)
 		 SELECT ?,?,?,?,?,'','','','','','' WHERE NOT EXISTS (SELECT 1 FROM awareness WHERE job_id=? AND session_key=? AND target=? AND kind=? AND BINARY who=?)`,
 			chat, job, op.Target, op.Kind, op.PersonID, job, chat, op.Target, op.Kind, op.PersonID)
 		return err
 	}
 	return nil
+}
+
+// samePersonIDs is a person id with every name id the user's name merges
+// make one with it (its canonical name and the names merged into that),
+// the person's own id first.
+func samePersonIDs(tx *sql.Tx, who string) ([]string, error) {
+	r, err := userNameResolver(tx)
+	if err != nil {
+		return nil, err
+	}
+	canon := canonicalBodyID(who, r.ids)
+	out := []string{who}
+	if canon != who {
+		out = append(out, canon)
+	}
+	var merged []string
+	for alias, keep := range r.ids {
+		if keep == canon && alias != who && alias != canon {
+			merged = append(merged, alias)
+		}
+	}
+	slices.Sort(merged)
+	return append(out, merged...), nil
 }
 
 // awarenessOnMemory applies the ops on the memory itself (target id) to its

@@ -149,6 +149,104 @@ func TestBoundaryKnowledgeTurns(t *testing.T) {
 	}
 }
 
+// 1.11 F2 (user feedback 2): " | " separates a line's fields, so one secret
+// subject's own clauses are bound by "; " right up to its (what: ...). Who
+// knows a subject never reads as the line's own awareness or another
+// subject's. Ordinary awareness keeps " | ".
+func TestNamedBoundaryBindsSubjectClauses(t *testing.T) {
+	names := map[string]string{"N1": "진미도", "N2": "윤채린", "N3": "시현", "N4": "도윤"}
+	aw := func(target, kind, who string) memory.KnownAwareness {
+		return memory.KnownAwareness{Target: target, Kind: kind, Knows: memory.Knows{Who: who}}
+	}
+	view := memory.KnownMemory{ID: "M9", Turn: 1, Memory: memory.Memory{Kind: "view", Aspect: "intent", Owner: "N4", Body: "의도를 숨긴다"}}
+	bodies := map[string]string{"M1": "첫 비밀", "M2": "둘째 비밀"}
+	f2 := []memory.KnownAwareness{aw("M1", "knows", "N1"), aw("M1", "knows", "N2"), aw("M1", "unaware", "N3"), aw("M1", "hide_from", "N3")}
+	const f2Clause = "knows: 진미도, 윤채린; unaware, hide from: 시현 (what: 첫 비밀)"
+	const f2Suffix = " | knows: 진미도; knows: 윤채린; unaware: 시현; hide from: 시현 (what: 첫 비밀)"
+	for _, tc := range []struct {
+		name                     string
+		carried                  []memory.KnownAwareness
+		secret                   map[string]bool
+		bodies                   map[string]string
+		compact, suffix, without string
+	}{
+		{name: "feedback_case", carried: f2, secret: map[string]bool{"M1": true}, bodies: bodies,
+			compact: f2Clause, suffix: f2Suffix},
+		{name: "two_subjects",
+			carried: append(slices.Clone(f2), aw("M2", "knows", "N1"), aw("M2", "hide_from", "N4")),
+			secret:  map[string]bool{"M1": true, "M2": true}, bodies: bodies,
+			compact: f2Clause + " | knows: 진미도; hide from: 도윤 (what: 둘째 비밀)",
+			suffix:  f2Suffix + " | knows: 진미도; hide from: 도윤 (what: 둘째 비밀)"},
+		{name: "own_and_inherited",
+			carried: []memory.KnownAwareness{aw("M9", "knows", "N1"), aw("M9", "unaware", "N3"), aw("M9", "hide_from", "N3"),
+				aw("M1", "unaware", "N3"), aw("M1", "unaware", "N2"), aw("M1", "hide_from", "N3"), aw("M1", "hide_from", "N2")},
+			secret: map[string]bool{"M1": true, "M9": true}, bodies: bodies,
+			// the line's own clauses carry no subject: they are its own
+			compact: "knows: 진미도; unaware, hide from: 시현 | unaware, hide from: 시현, 윤채린 (what: 첫 비밀)",
+			suffix:  " | knows: 진미도; unaware: 시현; hide from: 시현 | unaware: 시현; unaware: 윤채린; hide from: 시현; hide from: 윤채린 (what: 첫 비밀)"},
+		{name: "ordinary_keeps_bar", carried: []memory.KnownAwareness{aw("M9", "knows", "N1"), aw("M9", "allow_to", "N4")},
+			secret: map[string]bool{}, compact: "knows: 진미도 | allow to: 도윤", suffix: " | knows: 진미도 | allow to: 도윤"},
+		// one compact clause is as before; its listed suffix is bound by "; "
+		{name: "single_clause_compact_unchanged", carried: []memory.KnownAwareness{aw("M1", "unaware", "N3"), aw("M1", "hide_from", "N3")},
+			secret: map[string]bool{"M1": true}, bodies: bodies,
+			compact: "unaware, hide from: 시현 (what: 첫 비밀)", suffix: " | unaware: 시현; hide from: 시현 (what: 첫 비밀)"},
+		{name: "qualified",
+			carried: []memory.KnownAwareness{{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N1", Via: "직접"}}, aw("M1", "hide_from", "N3")},
+			secret:  map[string]bool{"M1": true}, bodies: bodies,
+			compact: "", suffix: " | knows: 진미도 (직접); hide from: 시현 (what: 첫 비밀)"},
+		{name: "muted_subject",
+			carried: append(slices.Clone(f2), aw("M2", "hide_from", "N4")),
+			secret:  map[string]bool{"M1": true, "M2": true}, bodies: map[string]string{"M2": "둘째 비밀"},
+			compact: "knows: 진미도, 윤채린; unaware, hide from: 시현 | hide from: 도윤 (what: 둘째 비밀)",
+			suffix:  " | knows: 진미도; knows: 윤채린; unaware: 시현; hide from: 시현 | hide from: 도윤 (what: 둘째 비밀)",
+			without: "첫 비밀"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := renderedRecord{memory: &view, carried: tc.carried}
+			label := namedBoundary(r, names, tc.secret, tc.bodies)
+			if label.compact != tc.compact || label.suffix != tc.suffix {
+				t.Fatalf("compact %q\nsuffix  %q\nwant    %q\n        %q", label.compact, label.suffix, tc.compact, tc.suffix)
+			}
+			if tc.compact != "" && label.header != tc.compact {
+				t.Fatalf("header %q, want %q", label.header, tc.compact)
+			}
+			if tc.without != "" && strings.Contains(label.header+label.suffix+label.compact, tc.without) {
+				t.Fatalf("a muted subject was quoted: %+v", label)
+			}
+			// the subject text English locale reads is still the clause's own
+			for _, s := range label.subjects {
+				if _, ok := strings.CutPrefix(s.full, s.people+" (what: "); !ok && s.full != s.people {
+					t.Fatalf("subject %+v no longer splits at its (what: ...)", s)
+				}
+			}
+		})
+	}
+	// grouped under one header and alone on its line
+	line := func(id string, turn int) string {
+		m := view
+		m.ID, m.Turn = id, turn
+		return deliveryLine(m, names, "", nil)
+	}
+	r := renderedRecord{memory: &view, carried: f2}
+	label := namedBoundary(r, names, map[string]bool{"M1": true}, bodies)
+	lines := []string{line("M8", 1) + label.suffix, line("M9", 2) + label.suffix}
+	other := label
+	other.record = "M8"
+	got := groupLines(lines, []boundaryLabel{other, label}, []int{0, 1})
+	want := []string{
+		"- [for the lines below] " + f2Clause,
+		"  - (T1) view/intent 도윤: 의도를 숨긴다",
+		"  - (T2) view/intent 도윤: 의도를 숨긴다",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("grouped\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	alone := groupLines(lines[:1], []boundaryLabel{other}, []int{0})
+	if want := "- (T1) view/intent 도윤: 의도를 숨긴다 | " + f2Clause; len(alone) != 1 || alone[0] != want {
+		t.Fatalf("alone %q, want %q", alone, want)
+	}
+}
+
 // Lines sharing one boundary show it once under a header; a line alone keeps
 // it compact on its line; the text never grows. Names are made up.
 func TestGroupLines(t *testing.T) {

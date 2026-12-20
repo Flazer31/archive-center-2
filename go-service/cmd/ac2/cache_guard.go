@@ -1,13 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"archivecenter2/goservice/internal/ingest"
 	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/osfile"
 	"archivecenter2/goservice/internal/store"
 )
 
@@ -21,12 +27,138 @@ type cacheGuard struct {
 	InsertionIndex int      `json:"insertion_index"`
 	ElapsedSeconds *float64 `json:"elapsed_seconds"`
 	TTLGuardBypass bool     `json:"ttl_guard_bypass"`
+	DiffActor      string   `json:"diff_actor,omitempty"`
+	TTLWindow      string   `json:"ttl_window,omitempty"`
+	GuardWindow    string   `json:"guard_window,omitempty"`
 }
 
 type cacheObservation struct {
-	prefix  *store.RequestPrefix
-	elapsed *float64
-	total   int
+	prefix      *store.RequestPrefix
+	elapsed     *float64
+	total       int
+	ttlWindow   string
+	guardWindow string
+	ttlChanged  bool
+}
+
+// The last explicit provider TTL takes precedence over the configured window.
+func cacheTTLWindow(messages []memory.PayloadMessage, ttl store.CacheTTLSettings) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if control, ok := messages[i].CacheControl.(map[string]any); ok {
+			if label, ok := control["ttl"].(string); ok {
+				if duration, err := time.ParseDuration(label); err == nil && duration >= time.Second {
+					return ttlWindowLabel(int(duration / time.Second))
+				}
+			}
+		}
+	}
+	return ttlWindowLabel(ttl.Window)
+}
+
+func ttlWindowLabel(seconds int) string {
+	switch {
+	case seconds <= 0:
+		return ""
+	case seconds == 300:
+		return "5m"
+	case seconds == 3600:
+		return "1h"
+	case seconds%60 == 0:
+		return fmt.Sprintf("%dm", seconds/60)
+	default:
+		return fmt.Sprintf("%ds", seconds)
+	}
+}
+
+// Only the clock and stripped fingerprints survive a restart. The list is in
+// LRU order, so restoring it also restores the eviction order.
+type cacheClockEntry struct {
+	Chat      string            `json:"chat_id"`
+	Started   time.Time         `json:"started"`
+	TTLWindow string            `json:"ttl_window"`
+	Payload   []store.TextPrint `json:"payload"`
+}
+
+func (h *requestHistory) AttachClockFile(path string) error {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.clockFile = path
+	h.lastSaved = nil
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var entries []cacheClockEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+	h.lastSaved = data
+	h.chats = make(map[string]*chatRequestHistory)
+	h.order = nil
+	for _, saved := range entries[max(0, len(entries)-injectionsKept):] {
+		if saved.Chat == "" || saved.Started.IsZero() {
+			continue
+		}
+		if i := slices.Index(h.order, saved.Chat); i >= 0 {
+			h.order = slices.Delete(h.order, i, i+1)
+		}
+		h.order = append(h.order, saved.Chat)
+		h.chats[saved.Chat] = &chatRequestHistory{
+			started: saved.Started, ttlWindow: saved.TTLWindow,
+			payload: cachePayload(saved.Payload, nil, nil, rewriteFingerprint{}),
+		}
+	}
+	return nil
+}
+
+// saveClock serializes file replacement, taking a fresh snapshot after
+// acquiring saveMu so concurrent saves cannot write an older clock last.
+func (h *requestHistory) saveClock() error {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	path := h.clockFile
+	entries := make([]cacheClockEntry, 0, len(h.order))
+	for _, chat := range h.order {
+		entry := h.chats[chat]
+		if !entry.started.IsZero() {
+			entries = append(entries, cacheClockEntry{chat, entry.started, entry.ttlWindow, slices.Clone(entry.payload)})
+		}
+	}
+	h.mu.Unlock()
+	var data bytes.Buffer
+	if err := json.NewEncoder(&data).Encode(entries); err != nil {
+		return err
+	}
+	if bytes.Equal(data.Bytes(), h.lastSaved) {
+		return nil
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".cache-clock-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data.Bytes())
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := osfile.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	h.lastSaved = data.Bytes()
+	return nil
 }
 
 func (o cacheObservation) nearExpiry(ttl store.CacheTTLSettings) bool {
@@ -182,8 +314,9 @@ func cachePayload(payload []store.TextPrint, handedBack []string, prior []store.
 	return out
 }
 
-func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []store.TextPrint, placement memory.CachePlacement, o cacheObservation, near, bypass bool) cacheGuard {
-	g := cacheGuard{Verdict: "unknown", Reasons: []string{}, TotalMessages: o.total, LastCacheIndex: placement.LastCacheIndex, InsertionIndex: a.Placement.Index, ElapsedSeconds: o.elapsed, TTLGuardBypass: bypass}
+func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []store.TextPrint, placement memory.CachePlacement, o cacheObservation, near, bypass bool) (g cacheGuard) {
+	g = cacheGuard{Verdict: "unknown", Reasons: []string{}, TotalMessages: o.total, LastCacheIndex: placement.LastCacheIndex, InsertionIndex: a.Placement.Index, ElapsedSeconds: o.elapsed, TTLGuardBypass: bypass, TTLWindow: o.ttlWindow, GuardWindow: o.guardWindow}
+	defer func() { g.attribute(o, placement.MergeRisk) }()
 	if g.LastCacheIndex >= 0 {
 		g.Verdict = "safe"
 	}
@@ -247,6 +380,35 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		g.add("risk", "input_rewrite_before_cache_point")
 	}
 	return g
+}
+
+func (g *cacheGuard) attribute(o cacheObservation, mergeRisk bool) {
+	ac2 := slices.ContainsFunc(g.Reasons, func(reason string) bool {
+		switch reason {
+		case "explicit_before_cache_point", "leading_system_cache_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point":
+			return true
+		case "prev_user_merge_risk":
+			return mergeRisk
+		}
+		return false
+	})
+	host := g.FirstDiffIndex != nil && *g.FirstDiffIndex < g.InsertionIndex
+	switch {
+	case slices.Contains(g.Reasons, "cold_first_request"):
+		g.DiffActor = "cold"
+	case o.ttlChanged:
+		g.DiffActor = "ttl_window"
+	case host && ac2:
+		g.DiffActor = "host+ac2"
+	case host:
+		g.DiffActor = "host"
+	case ac2:
+		g.DiffActor = "ac2"
+	case g.FirstDiffIndex == nil:
+		g.DiffActor = "none"
+	default:
+		g.DiffActor = ""
+	}
 }
 
 func (g *cacheGuard) add(verdict, reason string) {

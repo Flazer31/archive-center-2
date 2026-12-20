@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -261,17 +262,21 @@ func TestRecall19EnglishDoc(t *testing.T) {
 		{"unicode_space", "N1", "", "Sam\u2003is ready", "", "Sam\u2003is ready"},
 		{"longer_name", "N1", "", "Samantha is ready", "", "Sam Samantha is ready"},
 		{"digit", "N1", "", "Sam2 is ready", "", "Sam Sam2 is ready"},
-		{"possessive", "N2", "", "Evan's son is ready", "", "Evan Evan's son is ready"},
-		{"curly_possessive", "N2", "", "Evan’s son is ready", "", "Evan Evan’s son is ready"},
-		{"whole_body", "N1", "", "Sam", "", "Sam Sam"},
-		{"slot", "N1", "state", "Sam is ready", "", "Sam state: Sam is ready"},
+		// A subject that opens the body (including a possessive) is not repeated.
+		{"possessive", "N2", "", "Evan's son is ready", "", "Evan's son is ready"},
+		{"curly_possessive", "N2", "", "Evan’s son is ready", "", "Evan’s son is ready"},
+		{"whole_body", "N1", "", "Sam", "", "Sam"},
+		{"slot", "N1", "state", "Sam is ready", "", "state: Sam is ready"},
+		{"inside", "N2", "", "The son of Evan is ready", "", "Evan The son of Evan is ready"},
+		{"prefix_only", "N1", "", "Samuel met Evan", "", "Sam Samuel met Evan"},
 		{"record_id", "M4", "", "M4 is ready", "", "M4 is ready"},
 		{"relative", "N1", "", "Sam was ready", "yesterday", "Sam was ready time yesterday (2023/10/12)"},
 		{"relative_with_date", "N1", "", "Sam was ready", "yesterday (2023/10/13)", "Sam was ready time yesterday (2023/10/13)"},
-		{"week", "N1", "", "Sam was ready", "last week", "Sam was ready time last week"},
+		{"week", "N1", "", "Sam was ready", "last week", "Sam was ready time last week (week before 2023/10/13)"},
 		{"different", "N1", "", "Sam was ready", "2023/10/12", "Sam was ready time 2023/10/12"},
 		{"partial", "N1", "", "Sam was ready", "2023/10", "Sam was ready time 2023/10"},
-		{"composite", "N1, N2", "", "Sam and Evan are ready", "", "Sam, Evan Sam and Evan are ready"},
+		{"composite", "N1, N2", "", "Sam and Evan are ready", "", "Sam and Evan are ready"},
+		{"composite_partly_named", "N1, N2", "", "Sam is ready", "", "Sam, Evan Sam is ready"},
 		{"unknown", "N1,unknown", "", "A witness arrived", "", "N1,unknown A witness arrived"},
 		{"comma_name", "Seoul, South Korea", "", "A witness arrived", "", "Seoul, South Korea A witness arrived"},
 	} {
@@ -289,7 +294,8 @@ func TestRecall19EnglishDoc(t *testing.T) {
 		})
 	}
 	m := memory.KnownMemory{Turn: 3, Date: "2023/10/13", Memory: memory.Memory{Kind: "fact", About: "N1", Body: "Sam is ready", Time: "2023/10/13"}}
-	if got := deliveryLineOn(today, m, names, "", nil, false); got != "- (T3, 2023/10/13, 오늘) fact Sam Sam is ready time 2023/10/13" {
+	// 1.11: Korean drops the echoed subject and the record's own day as well
+	if got := deliveryLineOn(today, m, names, "", nil, false); got != "- (T3, 2023/10/13, 오늘) fact Sam is ready" {
 		t.Fatalf("Korean rendering changed: %q", got)
 	}
 	m.About = "N1,N3"
@@ -310,10 +316,13 @@ func TestRecall19ModeSlotSubjectEcho(t *testing.T) {
 		name, about, mode, slot, body, want string
 	}{
 		{"shared_goal", "N2", "공동 목표", "공동 목표", "Evan and N38 plan to ski", "fact/shared goal Evan and N38 plan to ski"},
-		{"habit", "N1", "습관", "습관", "Sam expresses himself through music", "fact/habit Sam expresses himself through music"},
-		{"habit_spaced", "N1", "습관", " 습관 ", "Sam expresses himself through music", "fact/habit Sam expresses himself through music"},
-		{"other_slot", "N1", "상태", "일", "Sam is ready", "fact/state Sam 일: Sam is ready"},
-		{"controlled_slot", "N1", "상태", "위치", "Sam is at the gate", "fact/state Sam location: Sam is at the gate"},
+		// decorative modes (habit, state) are left out of the delivery copy
+		{"habit", "N1", "습관", "습관", "Sam expresses himself through music", "fact Sam expresses himself through music"},
+		{"habit_spaced", "N1", "습관", " 습관 ", "Sam expresses himself through music", "fact Sam expresses himself through music"},
+		// 1.11: the subject the body names goes with or without a slot
+		{"other_slot", "N1", "상태", "일", "Sam is ready", "fact 일: Sam is ready"},
+		{"controlled_slot", "N1", "상태", "위치", "Sam is at the gate", "fact location: Sam is at the gate"},
+		{"unnamed_subject", "N1", "상태", "위치", "The gate is open", "fact Sam location: The gate is open"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := memory.KnownMemory{ID: "M1", Turn: 3, Date: "2023/10/13", Memory: memory.Memory{
@@ -347,10 +356,15 @@ func TestRecall19ModeSlotSubjectEcho(t *testing.T) {
 			}
 		})
 	}
-	// Korean delivery keeps the subject as before.
+	// 1.11: Korean delivery drops the echoed subject too; one the body does
+	// not name stays.
 	m := memory.KnownMemory{Turn: 3, Date: "2023/10/13", Memory: memory.Memory{Kind: "fact", About: "N1", Mode: "습관", Slot: "습관", Body: "Sam sings"}}
-	if got := deliveryLineOn(today, m, names, "", nil, false); got != "- (T3, 2023/10/13, 오늘) fact/습관 Sam Sam sings" {
+	if got := deliveryLineOn(today, m, names, "", nil, false); got != "- (T3, 2023/10/13, 오늘) fact Sam sings" {
 		t.Fatalf("Korean rendering changed: %q", got)
+	}
+	m.Body = "노래를 부른다"
+	if got := deliveryLineOn(today, m, names, "", nil, false); got != "- (T3, 2023/10/13, 오늘) fact Sam 노래를 부른다" {
+		t.Fatalf("Korean subject not named by the body: %q", got)
 	}
 }
 
@@ -369,7 +383,7 @@ func TestRecall19MariaDBModeSlotFormerly(t *testing.T) {
 	id := current.Memories[0].ID
 	scope := []memory.ScopedTurn{{Source: src}, {Source: second}}
 	got := bundleDelivery(t, db, scope, DeliveryRequest{Input: "How does Sam express himself?", Chars: 1000, Only: map[string]bool{id: true}})
-	const want = "- (T2, 2023/10/13, today) fact/habit Sam expresses himself through music (formerly T1: Sam hums)"
+	const want = "- (T2, 2023/10/13, today) fact Sam expresses himself through music (formerly T1, 2023/10/12: Sam hums)"
 	const dateLine = "Current date: 2023/10/13"
 	if lineOf(got, id) != want || got.Chars != lineSize(want)+lineSize(dateLine) || !strings.Contains(got.Block, dateLine) {
 		t.Fatalf("delivery %q (%d chars), want record %q and date header %q", got.Block, got.Chars, want, dateLine)
@@ -470,15 +484,15 @@ func TestRecall19MariaDBFormerlyAndSecret(t *testing.T) {
 	scope := []memory.ScopedTurn{{Source: src}, {Source: second}}
 	req := DeliveryRequest{Input: "Where is Évan's private rendezvous?", Chars: 1000, Secret: 1000, Only: map[string]bool{public: true, secret: true}}
 	got := bundleDelivery(t, db, scope, req)
-	const base = "- (T2, 2023/10/13, today) fact/identity Évan archives letters"
-	const formerly = " (formerly T1: A courier)"
+	const base = "- (T2, 2023/10/13, today) fact Évan archives letters"
+	const formerly = " (formerly T1, 2023/10/12: A courier)"
 	const dateLine = "Current date: 2023/10/13"
 	dateSize := lineSize(dateLine)
 	if !slices.Equal(got.IDs, []string{public, secret}) || lineOf(got, public) != base+formerly ||
 		got.Whole[0] != base+formerly || got.Chars != lineSize(base+formerly)+dateSize ||
 		!got.SecretIDs[secret] || got.SecretIDs[public] || got.SecretChars < lineSize(lineOf(got, secret)) ||
 		!strings.Contains(got.PDFBlock, base+formerly) || strings.Contains(got.PDFBlock, "Private rendezvous") ||
-		!strings.Contains(got.RetainedBlock, "fact/state Évan, Sam Private rendezvous") ||
+		!strings.Contains(got.RetainedBlock, "fact Évan, Sam Private rendezvous") ||
 		strings.Contains(got.RetainedBlock, "time 2023/10/13") {
 		t.Fatalf("delivery %+v", got)
 	}
@@ -662,20 +676,28 @@ func TestRecall19MariaDBLocaleFallback(t *testing.T) {
 	scope := []memory.ScopedTurn{{Source: src}, {Source: next}}
 	req := DeliveryRequest{Input: "Did Anastasia see the gate?", Chars: 1000, Only: map[string]bool{first: true, mixed: true}}
 	kr := bundleDelivery(t, db, scope, req)
+	// 1.11: the Korean line drops the subject its body names and the
+	// record's own day, as English does
+	const koreanFirst = "- (T1, 2023/10/13, 오늘) fact Anastasia saw the gate"
 	if !slices.Equal(kr.IDs, []string{first, mixed}) || !strings.Contains(lineOf(kr, mixed), "Anastasia, 가람") ||
-		!strings.Contains(lineOf(kr, first), "Anastasia Anastasia saw the gate time 2023/10/13") {
+		lineOf(kr, first) != koreanFirst {
 		t.Fatalf("Korean fixture: %+v", kr)
 	}
-	// Leave enough for both when English shortens the first record. The
-	// Hangul name on the second record sends delivery back to the first pass.
-	firstLine := lineOf(kr, first)
-	firstChars := lineSize(firstLine)
+	// Room for the first Korean line and its date only: the second record
+	// (with its Hangul name) does not fit in either locale. English no longer
+	// shortens the first record below its Korean line, so the selection
+	// without Hangul is delivered in English, within the ceiling.
 	const dateLine = "현재 날짜: 2023/10/13"
-	wantChars := firstChars + lineSize(dateLine)
-	req.Chars = wantChars + lineSize(lineOf(kr, mixed)) - 1
+	// Both records show the same date, so the second is charged its line
+	// less what sharing one date header saves (len(date)+1).
+	const sharedDate = "2023/10/13, 오늘"
+	req.Chars = lineSize(koreanFirst) + lineSize(dateLine) + lineSize(lineOf(kr, mixed)) - (utf8.RuneCountInString(sharedDate) + 1) - 1
 	fallback := bundleDelivery(t, db, scope, req)
-	if !slices.Equal(fallback.IDs, []string{first}) || lineOf(fallback, first) != firstLine ||
-		fallback.Chars != wantChars || !strings.Contains(fallback.Block, dateLine) {
-		t.Fatalf("Korean fallback: %+v", fallback)
+	const englishFirst = "- (T1, 2023/10/13, today) fact Anastasia saw the gate"
+	const englishDate = "Current date: 2023/10/13"
+	if !slices.Equal(fallback.IDs, []string{first}) || lineOf(fallback, first) != englishFirst ||
+		fallback.Chars != lineSize(englishFirst)+lineSize(englishDate) || fallback.Chars > req.Chars ||
+		!strings.Contains(fallback.Block, englishDate) || strings.Contains(fallback.Block, "가람") {
+		t.Fatalf("English selection without Hangul: %+v", fallback)
 	}
 }

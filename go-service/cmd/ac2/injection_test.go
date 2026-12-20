@@ -201,7 +201,8 @@ func TestInjectionInherited(t *testing.T) {
 		t.Fatalf("inherited delivery absent: %s / %s", a.Raw, delivered.Raw)
 	}
 	m := mems[0].(map[string]any)
-	if m["id"] != ids["memories/0"] || m["inherited"] != true || m["secret"] != true || m["about"] != "리나" || m["turn"] != float64(1) || m["mode"] != "state" {
+	// "state" is saved above and must arrive normalized to the canonical stored mode "상태" (memory.NormalizeMemoryMode).
+	if m["id"] != ids["memories/0"] || m["inherited"] != true || m["secret"] != true || m["about"] != "리나" || m["turn"] != float64(1) || m["mode"] != "상태" {
 		t.Fatalf("inherited metadata lost: %v", m)
 	}
 }

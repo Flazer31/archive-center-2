@@ -4,7 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -40,6 +43,13 @@ type carryItem struct {
 	// manual: the awareness ops the user made on the memory screen (1.10),
 	// replayed over the remake's refreshed awareness
 	manual []manualAwarenessOp
+}
+
+type unmatchedAwareness struct {
+	id        int64
+	targetIdx int
+	origin    memory.Memory
+	manual    []manualAwarenessOp
 }
 
 // manualAwarenessKey is the key, in a memory_user_marks origin (LONGTEXT
@@ -171,6 +181,150 @@ func replayManualAwareness(tx *sql.Tx, chat string, job int64, ops []AwarenessOp
 	return nil
 }
 
+// Replay edits from paraphrased records onto newly issued memories only.
+// The previous records remain in the retired job's history.
+func replayUnmatchedAwareness(tx *sql.Tx, j Job, unmatched []unmatchedAwareness, ids []int64) error {
+	canon, err := userNameResolver(tx)
+	if err != nil {
+		return err
+	}
+	for _, old := range unmatched {
+		id := ids[old.targetIdx]
+		pid := fmt.Sprintf("M%d", id)
+		var raw string
+		if err := tx.QueryRow("SELECT detail FROM memories WHERE id=? AND job_id=?", id, j.ID).Scan(&raw); err != nil {
+			return err
+		}
+		var m memory.Memory
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return err
+		}
+		// Keep the last occurrence of a repeated op, preserving intervening opposite ops.
+		ops := manualAwarenessOps(pid, old.manual, canon)
+		seen := map[AwarenessOp]bool{}
+		var manual []AwarenessOp
+		for i := len(ops) - 1; i >= 0; i-- {
+			if !seen[ops[i]] {
+				manual = append(manual, ops[i])
+				seen[ops[i]] = true
+			}
+		}
+		slices.Reverse(manual)
+		if err := recordManualAwareness(tx, j.Session, id, pid, m, manual); err != nil {
+			return err
+		}
+		if err := replayManualAwareness(tx, j.Session, j.ID, manual); err != nil {
+			return err
+		}
+		awarenessOnMemory(&m, pid, manual)
+		detail, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE memories SET detail=? WHERE id=?", string(detail), id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func replayBody(text string) []rune {
+	var out []rune
+	for _, r := range strings.ToLower(text) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func replaySimilarity(a, b []rune) float64 {
+	if string(a) == string(b) {
+		return 1
+	}
+	if len(a) < 4 || len(b) < 4 {
+		return 0
+	}
+	counts := map[string]int{}
+	for i := 1; i < len(a); i++ {
+		counts[string(a[i-1:i+1])]++
+	}
+	shared := 0
+	for i := 1; i < len(b); i++ {
+		key := string(b[i-1 : i+1])
+		if counts[key] > 0 {
+			shared++
+			counts[key]--
+		}
+	}
+	return float64(2*shared) / float64(len(a)+len(b)-2)
+}
+
+func qualifiedSubjectMatch(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if strings.Contains(a, ",") || strings.Contains(b, ",") {
+		return false
+	}
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+	return strings.HasSuffix(a, " "+b) || strings.HasSuffix(a, "의 "+b)
+}
+
+func replayScore(old, cand memory.Memory, body, other []rune) float64 {
+	if cand.Kind != old.Kind {
+		return 0
+	}
+	if old.Owner != "" && cand.Owner != "" && old.Owner != cand.Owner {
+		return 0
+	}
+	if old.About != "" && cand.About != "" && !qualifiedSubjectMatch(old.About, cand.About) {
+		return 0
+	}
+	return replaySimilarity(body, other)
+}
+
+type replayRecord struct {
+	id     int64
+	memory memory.Memory
+	body   []rune
+}
+
+func replayTarget(old memory.Memory, oldID int64, candidates []memory.Memory, eligible func(int) bool, parents ...replayRecord) int {
+	target := -1
+	best, second := 0.0, 0.0
+	body := replayBody(old.Body)
+	for i, cand := range candidates {
+		if !eligible(i) {
+			continue
+		}
+		sim := replayScore(old, cand, body, replayBody(cand.Body))
+		if sim < 0.50 {
+			continue
+		}
+		if sim > best {
+			second, best, target = best, sim, i
+		} else if sim > second {
+			second = sim
+		}
+	}
+	if second >= 0.50 && best-second < 0.15 {
+		return -1
+	}
+	if target >= 0 {
+		candidate := candidates[target]
+		body := replayBody(candidate.Body)
+		if slices.ContainsFunc(parents, func(q replayRecord) bool {
+			return q.id != oldID && replayScore(q.memory, candidate, q.body, body) >= best
+		}) {
+			return -1
+		}
+	}
+	return target
+}
+
 // Retired basis markers use a separate target namespace so the retired item is
 // neither a candidate nor a source of text. Part holds only the subject key.
 const retiredBasisPrefix = "retired:"
@@ -178,6 +332,11 @@ const retiredBasisKind = "retired_basis"
 const retiredSourceKind = "retired_source"
 
 func basisSubjectKey(m memory.Memory) string {
+	// Canonicalize both old detail rows and regenerated records at their
+	// shared coordinate boundary. The existing hash identifies the subject
+	// and slot independently of wording and mode.
+	m.Mode = memory.NormalizeMemoryMode(m.Mode)
+	m.Slot = memory.NormalizeMemorySlot(m.Slot)
 	if m.About == "" && m.Slot == "" {
 		return ""
 	}
@@ -237,7 +396,7 @@ func revisionParent(tx *sql.Tx, job int64) (sql.NullInt64, error) {
 
 // carryRevision moves surviving anchors into the remake with their original IDs.
 // Later-turn references are left as written.
-func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]carryItem, error) {
+func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation memory.Output, originKeys []string, nameIDs map[string]string, unmatched *[]unmatchedAwareness) (map[string]carryItem, error) {
 	parent, e := revisionParent(tx, j.ID)
 	if e != nil {
 		return nil, e
@@ -266,14 +425,77 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 	if e != nil {
 		return nil, e
 	}
-	rows, e := tx.Query(`SELECT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,''),
-	 u.memory_id IS NULL AND m.hold='' AND m.kind='fact' AND EXISTS(
-	  SELECT 1 FROM awareness a WHERE a.job_id=m.job_id AND a.target=CONCAT('M',m.id) AND a.kind IN ('hide_from','unaware'))
-	 FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? AND
-	 (u.memory_id IS NOT NULL OR m.hold<>'' OR EXISTS(SELECT 1 FROM search_refs r WHERE r.job_id<>m.job_id AND (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%')))
+	canon, e := userNameResolver(tx)
+	if e != nil {
+		return nil, e
+	}
+	replayNames := make(map[string]string, len(names))
+	for id, name := range names {
+		replayNames[id] = name
+	}
+	for alias, keep := range canon.ids {
+		if name, ok := names[keep]; ok {
+			replayNames[alias] = name
+		}
+	}
+	for _, entity := range generation.Entities {
+		if entity.ID != "" {
+			if name, ok := replayNames[nameIDs[entity.ID]]; ok {
+				replayNames[entity.ID] = name
+			} else {
+				replayNames[entity.ID] = entity.Name
+			}
+		}
+	}
+	normalize := func(m memory.Memory) memory.Memory {
+		m.About = aboutByName(m.About, replayNames)
+		m.Owner = aboutByName(m.Owner, replayNames)
+		return m
+	}
+	candidates := make([]memory.Memory, len(generation.Memories))
+	for i, m := range generation.Memories {
+		candidates[i] = normalize(m)
+	}
+	bodyExternalRefs := map[int64]bool{}
+	br, e := tx.Query("SELECT detail FROM body_events WHERE session_key=? AND job_id<>?", j.Session, parent.Int64)
+	if e != nil {
+		return nil, e
+	}
+	for br.Next() {
+		var raw string
+		var event memory.BodyEvent
+		if e = br.Scan(&raw); e != nil {
+			break
+		}
+		if e = json.Unmarshal([]byte(raw), &event); e != nil {
+			break
+		}
+		for _, k := range event.Knows {
+			base, _, _ := strings.Cut(k.Ref, ".")
+			if prefix, ok := strings.CutPrefix(base, "M"); ok {
+				if id, err := strconv.ParseInt(prefix, 10, 64); err == nil && id > 0 && strconv.FormatInt(id, 10) == prefix {
+					bodyExternalRefs[id] = true
+				}
+			}
+		}
+	}
+	if e == nil {
+		e = br.Err()
+	}
+	br.Close()
+	if e != nil {
+		return nil, e
+	}
+	external := `(EXISTS(SELECT 1 FROM search_refs r WHERE r.job_id<>m.job_id AND (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%')))
 	 OR EXISTS(SELECT 1 FROM awareness a WHERE a.job_id<>m.job_id AND (a.target=CONCAT('M',m.id) OR a.target LIKE CONCAT('M',m.id,'.%') OR a.ref=CONCAT('M',m.id) OR a.ref LIKE CONCAT('M',m.id,'.%')))
 	 OR EXISTS(SELECT 1 FROM mentions x WHERE x.job_id<>m.job_id AND (x.target=CONCAT('M',m.id) OR x.target LIKE CONCAT('M',m.id,'.%')))
-	 OR EXISTS(SELECT 1 FROM links l WHERE l.from_ref=CONCAT('M',m.id) OR l.from_ref LIKE CONCAT('M',m.id,'.%') OR l.to_ref=CONCAT('M',m.id) OR l.to_ref LIKE CONCAT('M',m.id,'.%')))`, parent.Int64)
+	 OR EXISTS(SELECT 1 FROM links l WHERE l.job_id<>m.job_id AND (l.from_ref=CONCAT('M',m.id) OR l.from_ref LIKE CONCAT('M',m.id,'.%') OR l.to_ref=CONCAT('M',m.id) OR l.to_ref LIKE CONCAT('M',m.id,'.%'))))`
+	rows, e := tx.Query(`SELECT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,''),
+	 u.memory_id IS NULL AND m.hold='' AND m.kind='fact' AND EXISTS(
+	  SELECT 1 FROM awareness a WHERE a.job_id=m.job_id AND a.target=CONCAT('M',m.id) AND a.kind IN ('hide_from','unaware')),
+	 u.memory_id IS NOT NULL AND NOT u.edited AND NOT u.deleted AND u.hold='' AND m.hold='' AND NOT `+external+`
+	, (u.memory_id IS NOT NULL OR m.hold<>'' OR `+external+`
+	 OR EXISTS(SELECT 1 FROM links l WHERE l.from_ref=CONCAT('M',m.id) OR l.from_ref LIKE CONCAT('M',m.id,'.%') OR l.to_ref=CONCAT('M',m.id) OR l.to_ref LIKE CONCAT('M',m.id,'.%'))) FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? ORDER BY m.id`, parent.Int64)
 	if e != nil {
 		return nil, e
 	}
@@ -281,7 +503,13 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 	included := map[int64]bool{}
 	duplicates := map[string]bool{}
 	retired := map[int64]string{}
-	add := func(id int64, raw string, preserve bool, key string, generatedSecret bool) error {
+	type pendingItem struct {
+		item     unmatchedAwareness
+		raw, key string
+		preserve bool
+	}
+	var pending []pendingItem
+	add := func(id int64, raw string, preserve bool, key string, generatedSecret, awarenessOnly bool) error {
 		if included[id] {
 			return nil
 		}
@@ -290,6 +518,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 			return e
 		}
 		subject := basisSubjectKey(m)
+		origin := m
 		if key == "" || key == originKey(m) {
 			m.About = aboutByName(m.About, names)
 			if name, ok := names[m.Owner]; ok {
@@ -303,22 +532,33 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 			retired[id] = subject
 			return nil
 		}
-		included[id] = true
-		if _, ok := out[key]; ok {
-			duplicates[key] = true
+		manual := manualAwarenessOf(raw)
+		if awarenessOnly && len(manual) > 0 && originCounts[key] == 0 && !slices.ContainsFunc(manual, func(op manualAwarenessOp) bool { return strings.Contains(op.Target, ".") }) {
+			pending = append(pending, pendingItem{unmatchedAwareness{id: id, origin: normalize(origin), manual: manual}, raw, key, preserve})
+			return nil
 		}
-		out[key] = carryItem{id: id, preserve: preserve, manual: manualAwarenessOf(raw)}
+		included[id] = true
+		if existing, ok := out[key]; ok {
+			duplicates[key] = true
+			if existing.deleted {
+				return nil
+			}
+		}
+		out[key] = carryItem{id: id, preserve: preserve, manual: manual}
 		return nil
 	}
 	for rows.Next() {
 		var id int64
 		var raw string
-		var edited, generatedSecret bool
+		var edited, generatedSecret, awarenessOnly, anchor bool
 		var key string
-		if e = rows.Scan(&id, &raw, &edited, &key, &generatedSecret); e != nil {
+		if e = rows.Scan(&id, &raw, &edited, &key, &generatedSecret, &awarenessOnly, &anchor); e != nil {
 			break
 		}
-		if e = add(id, raw, edited, key, generatedSecret); e != nil {
+		if !anchor && !bodyExternalRefs[id] {
+			continue
+		}
+		if e = add(id, raw, edited, key, generatedSecret && !bodyExternalRefs[id], awarenessOnly && !bodyExternalRefs[id]); e != nil {
 			break
 		}
 		if included[id] {
@@ -334,36 +574,43 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 	}
 	// Retain each anchor's same-revision evidence closure as well. In particular,
 	// a pinned view must not lose the event or condition named by its basis.
-	for at := 0; at < len(ids); at++ {
-		rows, e := tx.Query(`SELECT DISTINCT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,'')
+	at := 0
+	closure := func() error {
+		for ; at < len(ids); at++ {
+			rows, e := tx.Query(`SELECT DISTINCT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,'')
 	 FROM search_refs r JOIN memories m ON (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%'))
 	 LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE r.job_id=? AND r.item=? AND m.job_id=?`, parent.Int64, fmt.Sprintf("M%d", ids[at]), parent.Int64)
-		if e != nil {
-			return nil, e
-		}
-		for rows.Next() {
-			var id int64
-			var raw string
-			var edited bool
-			var key string
-			if e = rows.Scan(&id, &raw, &edited, &key); e != nil {
-				break
+			if e != nil {
+				return e
 			}
-			if included[id] {
-				continue
+			for rows.Next() {
+				var id int64
+				var raw string
+				var edited bool
+				var key string
+				if e = rows.Scan(&id, &raw, &edited, &key); e != nil {
+					break
+				}
+				if included[id] {
+					continue
+				}
+				ids = append(ids, id)
+				if e = add(id, raw, edited, key, false, false); e != nil {
+					break
+				}
 			}
-			ids = append(ids, id)
-			if e = add(id, raw, edited, key, false); e != nil {
-				break
+			if e == nil {
+				e = rows.Err()
+			}
+			rows.Close()
+			if e != nil {
+				return e
 			}
 		}
-		if e == nil {
-			e = rows.Err()
-		}
-		rows.Close()
-		if e != nil {
-			return nil, e
-		}
+		return nil
+	}
+	if e = closure(); e != nil {
+		return nil, e
 	}
 	// Tombstones have no memory row but retain the origin binding through all
 	// remakes of this logical turn.
@@ -378,7 +625,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 		if e = rows.Scan(&id, &raw, &key); e != nil {
 			break
 		}
-		if e = add(id, raw, true, key, false); e != nil {
+		if e = add(id, raw, true, key, false, false); e != nil {
 			break
 		}
 		var m memory.Memory
@@ -402,6 +649,96 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int) (map[string]c
 	rows.Close()
 	if e != nil {
 		return nil, e
+	}
+	// An unchanged or better-matching sibling owns its own regeneration.
+	pendingIDs := map[int64]bool{}
+	for _, p := range pending {
+		if !included[p.item.id] {
+			pendingIDs[p.item.id] = true
+		}
+	}
+	parentKeys := map[string]bool{}
+	var parentRecords []replayRecord
+	if len(pendingIDs) > 0 {
+		rows, e = tx.Query("SELECT m.id, COALESCE(u.origin, m.detail) FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=?", parent.Int64)
+		if e != nil {
+			return nil, e
+		}
+		for rows.Next() {
+			var id int64
+			var raw string
+			if e = rows.Scan(&id, &raw); e != nil {
+				break
+			}
+			var m memory.Memory
+			if e = json.Unmarshal([]byte(raw), &m); e != nil {
+				break
+			}
+			parentRecords = append(parentRecords, replayRecord{id, normalize(m), replayBody(m.Body)})
+			if pendingIDs[id] {
+				continue
+			}
+			origin := m
+			origin.About = aboutByName(origin.About, names)
+			if name, ok := names[origin.Owner]; ok {
+				origin.Owner = name
+			}
+			parentKeys[originKey(origin)] = true
+		}
+		if e == nil {
+			e = rows.Err()
+		}
+		rows.Close()
+		if e != nil {
+			return nil, e
+		}
+	}
+	eligible := func(i int) bool {
+		if mention(generation.Memories[i]) || parentKeys[originKeys[i]] {
+			return false
+		}
+		item, exists := out[originKeys[i]]
+		return !exists || (!item.deleted && originCounts[originKeys[i]] != 1)
+	}
+	targets := map[int]int{}
+	for i := range pending {
+		p := &pending[i]
+		p.item.targetIdx = -1
+		if !included[p.item.id] {
+			p.item.targetIdx = replayTarget(p.item.origin, p.item.id, candidates, eligible, parentRecords...)
+			targets[p.item.targetIdx]++
+		}
+	}
+	// Resolve conflicts before skipping any record. Carry failed bindings and
+	// their evidence; newly carried evidence may itself occupy a candidate.
+	for {
+		changed := false
+		for i := range pending {
+			p := &pending[i]
+			if included[p.item.id] {
+				continue
+			}
+			idx := p.item.targetIdx
+			if idx >= 0 && targets[idx] == 1 && eligible(idx) {
+				continue
+			}
+			if e = add(p.item.id, p.raw, p.preserve, p.key, false, false); e != nil {
+				return nil, e
+			}
+			ids = append(ids, p.item.id)
+			changed = true
+		}
+		if !changed {
+			break
+		}
+		if e = closure(); e != nil {
+			return nil, e
+		}
+	}
+	for _, p := range pending {
+		if !included[p.item.id] {
+			*unmatched = append(*unmatched, p.item)
+		}
 	}
 	for key := range duplicates {
 		if !out[key].deleted {

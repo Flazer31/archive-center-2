@@ -61,16 +61,21 @@ type RecordAwareness struct {
 // AwarenessBook indexes one active, alias-hydrated Known snapshot. The caller
 // should keep the snapshot immutable while using the book.
 type AwarenessBook struct {
-	names               map[string]string
-	aware               map[string][]memory.KnownAwareness
-	secret              map[string]bool
-	byID                map[string]*memory.KnownMemory
-	carried             map[string][]string
-	secretBelow         map[string][]string
-	atChildren          map[string][]string
-	jobQuotes           map[jobQuoteKey][]string
-	retiredLinks        map[string][]retiredSourceLink
-	closed              map[string]memory.StatusEffect
+	names        map[string]string
+	aware        map[string][]memory.KnownAwareness
+	secret       map[string]bool
+	byID         map[string]*memory.KnownMemory
+	carried      map[string][]string
+	secretBelow  map[string][]string
+	atChildren   map[string][]string
+	jobQuotes    map[jobQuoteKey][]string
+	jobSecrets   map[int64][]jobSecret
+	retiredLinks map[string][]retiredSourceLink
+	closed       map[string]memory.StatusEffect
+	// otherWas: sources named only by rejected was edges; they carry no
+	// inherited awareness. invalidDirectWas validates formerly's direct edge.
+	otherWas            map[string]map[string]bool
+	invalidDirectWas    map[string]map[string]bool
 	retiredBases        map[string][]memory.KnownAwareness
 	whoKey              func(string) string
 	protectObjectForJob objectProtector
@@ -113,17 +118,20 @@ func obligationQuoteKey(m *memory.KnownMemory) (jobQuoteKey, bool) {
 }
 
 func NewAwarenessBook(k memory.Known) *AwarenessBook {
+	otherWas, invalidDirectWas := memory.InvalidWasEdges(k)
 	b := &AwarenessBook{
-		names:        awarenessNames(k),
-		aware:        make(map[string][]memory.KnownAwareness),
-		secret:       make(map[string]bool),
-		byID:         make(map[string]*memory.KnownMemory, len(k.Memories)),
-		carried:      make(map[string][]string),
-		secretBelow:  make(map[string][]string),
-		atChildren:   make(map[string][]string),
-		jobQuotes:    make(map[jobQuoteKey][]string),
-		retiredLinks: make(map[string][]retiredSourceLink),
-		closed:       memory.StatusEffects(k),
+		names:            awarenessNames(k),
+		aware:            make(map[string][]memory.KnownAwareness),
+		secret:           make(map[string]bool),
+		byID:             make(map[string]*memory.KnownMemory, len(k.Memories)),
+		carried:          make(map[string][]string),
+		secretBelow:      make(map[string][]string),
+		atChildren:       make(map[string][]string),
+		jobQuotes:        make(map[jobQuoteKey][]string),
+		retiredLinks:     make(map[string][]retiredSourceLink),
+		closed:           memory.StatusEffects(k),
+		otherWas:         otherWas,
+		invalidDirectWas: invalidDirectWas,
 	}
 	var retired []memory.KnownAwareness
 	for _, a := range k.Awareness {
@@ -168,6 +176,7 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 	if len(retired) != 0 {
 		b.indexRetiredBases(k, retired)
 	}
+	b.indexJobSecrets(k)
 	objectOrigins := secretObjectProtectionWithOrigins(k, b.aware, b.whoKey, publicIDs)
 	b.objectOrigins = objectOrigins
 	b.protectObjectForJob = func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
@@ -212,6 +221,153 @@ func (b *AwarenessBook) indexRetiredBases(k memory.Known, retired []memory.Known
 			}
 		}
 	}
+}
+
+// jobSecret is one secret a job recorded about a person: a fact with an
+// unresolved audience boundary, or a pregnancy body boundary. An obligation
+// of the same job that is about the person and the secret's content keeps it
+// (1.11 J343: a promise to the pregnant person not to tell her partner).
+type jobSecret struct {
+	id        string   // the fact; empty for a body boundary
+	subjects  []string // whoKeys of the person the secret is about
+	names     []string // their names, for a mention in the obligation
+	text      string   // the fact's body and quote
+	pregnancy bool
+	rows      []memory.KnownAwareness
+}
+
+func (b *AwarenessBook) indexJobSecrets(k memory.Known) {
+	b.jobSecrets = make(map[int64][]jobSecret)
+	namesOf := func(subjects []string) []string {
+		var out []string
+		for id, name := range b.names {
+			if utf8.RuneCountInString(name) >= 2 && slices.Contains(subjects, b.whoKey(id)) && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	for i := range k.Memories {
+		sec := &k.Memories[i]
+		if sec.Kind != "fact" || !slices.ContainsFunc(b.refs(sec.ID), func(ref string) bool { return b.secret[ref] }) {
+			continue
+		}
+		var rows []memory.KnownAwareness
+		for _, ref := range b.refs(sec.ID) {
+			rows = append(rows, b.aware[ref]...)
+		}
+		rows = b.appendUnresolved(nil, rows)
+		subjects := b.aboutKeys(sec.About)
+		if len(rows) == 0 || len(subjects) == 0 {
+			continue
+		}
+		b.jobSecrets[sec.Job] = append(b.jobSecrets[sec.Job], jobSecret{
+			id: sec.ID, subjects: subjects, names: namesOf(subjects), text: sec.Body + " " + sec.Q,
+			pregnancy: pregnancyTopic(sec.Body), rows: rows,
+		})
+	}
+	if len(k.BodyBoundaries) == 0 {
+		return
+	}
+	turns, public := pregnancyKnowledgeTurns(k, b.aware, b.whoKey)
+	for _, body := range k.BodyBoundaries {
+		subject := b.whoKey(body.Who)
+		target := pregnancyAwarenessTarget(subject)
+		var rows []memory.KnownAwareness
+		for _, a := range body.Awareness {
+			if isAwarenessBoundary(a) && public[target] <= a.Turn && turns[knowledgeCoordinate{target, b.whoKey(a.Who)}] <= a.Turn {
+				a.Target = target
+				rows = append(rows, a)
+			}
+		}
+		if len(rows) > 0 && subject != "" {
+			subjects := []string{subject}
+			b.jobSecrets[body.Job] = append(b.jobSecrets[body.Job], jobSecret{
+				subjects: subjects, names: namesOf(subjects), pregnancy: true, rows: rows,
+			})
+		}
+	}
+}
+
+// obligationSecrets gives the boundaries of the same job's secrets that
+// obligation m keeps: m links to the secret's subject or explicitly targets
+// its concealed audience, and states the secret's content. A pregnancy secret
+// may also be paraphrased in a promise to conceal it from that audience.
+// The secrets are read directly from the index: a bounded pass with no recursion.
+func (e *awarenessEval) obligationSecrets(m *memory.KnownMemory, words []string) []memory.KnownAwareness {
+	b := e.b
+	secrets := b.jobSecrets[m.Job]
+	if m.Job <= 0 || len(secrets) == 0 {
+		return nil
+	}
+	holders := b.aboutKeys(m.About)
+	var linked []string
+	for _, to := range m.To {
+		if key := b.whoKey(to); key != "" && !slices.Contains(linked, key) {
+			linked = append(linked, key)
+		}
+	}
+	text := m.Body + " " + m.Q
+	pregnancy := pregnancyTopic(text)
+	conceals := concealmentCue.MatchString(text)
+	var out []memory.KnownAwareness
+	for _, sec := range secrets {
+		targetsBoundary := conceals && slices.ContainsFunc(sec.rows, func(a memory.KnownAwareness) bool {
+			if !isAwarenessBoundary(a) {
+				return false
+			}
+			who := b.whoKey(a.Who)
+			if slices.Contains(linked, who) || mentions(text, a.Who) {
+				return true
+			}
+			for id, name := range b.names {
+				if b.whoKey(id) == who && mentions(text, name) {
+					return true
+				}
+			}
+			return false
+		})
+		// A holder's own secret is read through the same quote or event
+		// (obligationSiblings), unless the obligation explicitly targets its audience.
+		if sec.id == m.ID || !targetsBoundary && slices.ContainsFunc(sec.subjects, func(s string) bool { return slices.Contains(holders, s) }) {
+			continue
+		}
+		if !targetsBoundary && !slices.ContainsFunc(sec.subjects, func(s string) bool { return slices.Contains(linked, s) }) &&
+			!slices.ContainsFunc(sec.names, func(name string) bool { return mentions(text, name) }) {
+			continue
+		}
+		content := sec.pregnancy && (pregnancy || targetsBoundary)
+		if !content && sec.text != "" && len(words) > 0 {
+			// Count canonical words only once even when their raw and
+			// particle-stripped forms both appear in the intersection.
+			shared := map[string]bool{}
+			for _, w := range b.obligationContentWords(sec.text) {
+				if slices.Contains(words, w) {
+					key := w
+					for {
+						stems := memory.Words(key)
+						if len(stems) != 1 || stems[0] == key {
+							break
+						}
+						key = stems[0]
+					}
+					shared[key] = true
+				}
+			}
+			content = len(shared) >= 2 || len(shared) >= 1 && conceals
+		}
+		if !content {
+			continue
+		}
+		for _, a := range sec.rows {
+			// The person the secret is about is not hidden from it.
+			if !slices.Contains(sec.subjects, b.whoKey(a.Who)) {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
 }
 
 func isAwarenessBoundary(a memory.KnownAwareness) bool {
@@ -847,10 +1003,15 @@ func (b *AwarenessBook) obligationProtection(m *memory.KnownMemory, path awarene
 	return b.newEval(path).obligationProtection(m)
 }
 
+func isObligation(m *memory.KnownMemory) bool {
+	slot := memory.NormalizeMemoryMode(m.Slot)
+	return m.Kind == "fact" && (m.Mode == "의무" || slot == "의무" || m.Mode == "공동 목표" || slot == "공동 목표")
+}
+
 // A holder's obligation can inherit a sibling fact's boundary through a
 // shared event reference or a shared quotation from the same generation.
 func (e *awarenessEval) obligationProtection(m *memory.KnownMemory) []memory.KnownAwareness {
-	if m.Kind != "fact" || (m.Mode != "의무" && m.Slot != "의무") {
+	if !isObligation(m) {
 		return nil
 	}
 	rows, _ := e.memo(awarenessMemoKey{kind: memoObligation, id: m.ID}, func() ([]memory.KnownAwareness, bool) {
@@ -894,6 +1055,12 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 	}
 	var words []string // the obligation's content words, read once
 	wordsRead := false
+	if len(b.jobSecrets[m.Job]) > 0 {
+		words, wordsRead = b.obligationContentWords(m.Body, m.Q), true
+		for _, a := range e.obligationSecrets(m, words) {
+			addBoundary(a)
+		}
+	}
 	for _, id := range slices.Concat(atSiblings, quoteSiblings) {
 		if id == m.ID || e.has(id) || seen[id] {
 			continue
@@ -1098,6 +1265,10 @@ func genericObligationWord(w string) bool {
 	case "약속", "약속함", "약속하", "약속한", "약속할", "약속해", "약속했", "약속했다", "약속한다", "약속했음",
 		"약속을", "약속이", "약속은", "약속도", "약속만", "약속의", "약속에", "약속드리", "약속드림", "약속드렸",
 		"약속하기로", "약속하겠", "약속하다", "약속합니다", "약속했습니다", "약속해요", "약속했어요",
+		"약속했지만", "약속했지", "약속했고", "약속했어", "약속하고", "약속하며", "약속하면서", "약속대로",
+		"약속하자", "약속할게", "약속할게요", "약속드릴게", "약속드릴게요", "약속드려요", "약속드립니다",
+		"맹세", "맹세함", "맹세하", "맹세한", "맹세할", "맹세해", "맹세했", "맹세했다", "맹세하기로", "맹세할게", "맹세코",
+		"다짐", "다짐함", "다짐하", "다짐한", "다짐할", "다짐해", "다짐했", "다짐했다", "다짐하기로", "다짐할게",
 		"하기로", "않기로", "했다", "한다", "하다", "했음", "함", "절대", "반드시", "꼭",
 		"오늘", "내일", "어제", "모레", "내년", "올해", "작년", "이번", "다음", "지난", "지금", "나중", "당장", "당분간",
 		"아침", "오전", "오후", "저녁", "새벽", "시간", "하루", "매일", "계속", "다시", "함께", "같이",
@@ -1114,7 +1285,9 @@ var englishObligationStopword = func() map[string]bool {
 		have has had was were are been being not but you your her his she him they them their our its
 		about into onto over under after before until while when where what who why how
 		today tomorrow yesterday tonight next last now then soon later here there
-		very just only also even still never always promise promised promises agree agreed swore swear`) {
+		very just only also even still never always promise promised promises agree agreed swore swear
+		vow vowed pledge pledged ll ve re don won didn doesn isn aren wasn weren haven hasn hadn
+		couldn wouldn shouldn mustn cannot`) {
 		m[w] = true
 	}
 	return m
@@ -1130,7 +1303,7 @@ func (e *awarenessEval) protectWas(id string, own []memory.KnownAwareness) []mem
 	if m == nil {
 		return nil
 	}
-	was := memoryWasIDs(m)
+	was := e.b.wasIDs(m)
 	if len(was) == 0 {
 		return nil
 	}
@@ -1241,7 +1414,7 @@ func (e *awarenessEval) wasWalk(ref string, before int) *awarenessMemo {
 		parts = append(parts, wasPart{rows: rows})
 		// follow the record's own was and its effects' was alike (hotfix 1.8.3:
 		// a chain through an effect lost the first secret's boundary)
-		for _, previous := range memoryWasIDs(m) {
+		for _, previous := range b.wasIDs(m) {
 			if sub := e.wasWalk(previous, m.Turn); sub != nil {
 				parts = append(parts, wasPart{sub: sub})
 			}
@@ -1298,6 +1471,17 @@ func memoryWasIDs(m *memory.KnownMemory) []string {
 		add(effect.Was)
 	}
 	return was
+}
+
+// wasIDs is memoryWasIDs without the records m's was names that are facts
+// about other people only (1.11 PRECODE #4): such a was replaces nothing
+// (memory.Superseded), so m takes over none of their awareness.
+func (b *AwarenessBook) wasIDs(m *memory.KnownMemory) []string {
+	was := memoryWasIDs(m)
+	if m == nil || len(b.otherWas[m.ID]) == 0 {
+		return was
+	}
+	return slices.DeleteFunc(was, func(id string) bool { return b.otherWas[m.ID][id] })
 }
 
 func isStateSlot(slot string) bool {
@@ -1671,9 +1855,11 @@ func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.Kno
 // are the same whether origins is asked for or not.
 func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectOriginProtector {
 	entities := map[string]memory.KnownName{}
+	people := map[string]bool{}
 	knownNames := map[string]string{}
 	idsByName := map[string]string{}
 	publicNames := map[string][]string{}
+	personNames := map[string][]string{}
 	for _, e := range k.Names {
 		name := strings.TrimSpace(e.Name)
 		knownNames[e.ID] = name
@@ -1682,7 +1868,13 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		} else {
 			idsByName[name] = e.ID
 		}
-		if e.Type != "" && e.Type != "person" && e.Type != "인물" && utf8.RuneCountInString(name) >= 2 {
+		if e.Type == "" || e.Type == "person" || e.Type == "인물" {
+			people[e.ID] = true
+			if name != "" && whoKey(name) == whoKey(e.ID) {
+				id := whoKey(e.ID)
+				personNames[id] = append(personNames[id], name)
+			}
+		} else if utf8.RuneCountInString(name) >= 2 {
 			entities[e.ID] = e
 		}
 		if utf8.RuneCountInString(name) >= 2 && whoKey(name) == whoKey(e.ID) {
@@ -1707,6 +1899,14 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		rows       []memory.KnownAwareness
 	}
 	jobs := map[int64][]boundary{}
+	type pregnancyBoundary struct {
+		job             int64
+		subject         string
+		target          string
+		row             memory.KnownAwareness
+		priorDisclosure int
+	}
+	var pregnancies []pregnancyBoundary
 	memoryJobs := make(map[string]int64, len(k.Memories))
 	for _, sec := range k.Memories {
 		memoryJobs[sec.ID] = sec.Job
@@ -1748,7 +1948,9 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 			target := pregnancyAwarenessTarget(subject)
 			var rows []memory.KnownAwareness
 			for _, a := range body.Awareness {
-				if isAwarenessBoundary(a) && public[target] <= a.Turn && turns[knowledgeCoordinate{target, whoKey(a.Who)}] <= a.Turn {
+				disclosure := max(public[target], turns[knowledgeCoordinate{target, whoKey(a.Who)}])
+				if subject != "" && isAwarenessBoundary(a) && disclosure <= a.Turn {
+					pregnancies = append(pregnancies, pregnancyBoundary{body.Job, subject, target, a, disclosure})
 					rows = append(rows, a)
 				}
 			}
@@ -1759,13 +1961,15 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 	}
 	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool, origins *[]string) ([]memory.KnownAwareness, bool) {
 		boundaries := jobs[sourceJob]
-		if len(boundaries) == 0 {
+		if len(boundaries) == 0 && len(pregnancies) == 0 {
 			return own, secret
 		}
 		compositeIDs := compositeAbout(m.About, knownNames)
 		aboutIDs := compositeIDs
 		if len(aboutIDs) == 0 {
-			aboutIDs = []string{resolveID(m.About)}
+			if id := resolveID(m.About); id != "" {
+				aboutIDs = []string{id}
+			}
 		}
 		targets := func(who string) bool {
 			return slices.ContainsFunc(aboutIDs, func(id string) bool { return id != "" && whoKey(id) == who })
@@ -1776,6 +1980,63 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		aboutJob, aboutMemory := memoryJobs[aboutBase]
 		selfOrSameJob := targets(ownerID) || (aboutMemory && aboutJob == m.Job)
 		turns := fullKnowledgeTurns(aware[m.ID], whoKey)
+		type appliedBoundary struct{ target, viewer, kind string }
+		applied := map[appliedBoundary]bool{}
+		if pregnancyTopic(m.Body) {
+			for _, b := range pregnancies {
+				a := b.row
+				if m.Job != b.job && (m.Turn > a.Turn || a.Turn-m.Turn > 5 ||
+					(b.priorDisclosure > 0 && b.priorDisclosure >= m.Turn)) {
+					continue
+				}
+				viewer := whoKey(a.Who)
+				otherPerson := slices.ContainsFunc(aboutIDs, func(id string) bool {
+					return people[id] && whoKey(id) != b.subject
+				})
+				attributedElsewhere := pregnancyAttributedElsewhere(m.Body, b.subject, viewer, personNames)
+				subjectMatch := false
+				switch m.Kind {
+				case "fact":
+					subjectMatch = targets(b.subject) && !otherPerson && !attributedElsewhere
+				case "view":
+					otherThirdPerson := slices.ContainsFunc(aboutIDs, func(id string) bool {
+						return people[id] && whoKey(id) != b.subject && whoKey(id) != viewer
+					})
+					subjectMatch = !otherThirdPerson && !attributedElsewhere && (targets(b.subject) ||
+						ownerID == b.subject && (len(aboutIDs) == 0 || targets(viewer)))
+				case "event":
+					subjectMatch = targets(b.subject) && !otherPerson && !attributedElsewhere
+					if !subjectMatch && !otherPerson && !attributedElsewhere && !slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] }) {
+						subjectMatch = slices.ContainsFunc(publicNames[b.subject], func(name string) bool { return mentions(m.Body, name) })
+						if r := m.Roles; r != nil {
+							isSubject := func(id string) bool { return whoKey(id) == b.subject }
+							subjectMatch = subjectMatch || slices.ContainsFunc(r.Actor, isSubject) || slices.ContainsFunc(r.Target, isSubject)
+						}
+					}
+				}
+				isViewer := func(id string) bool { return whoKey(id) == viewer }
+				if !subjectMatch || resolvesBoundary(turns, m.ID, viewer, a) ||
+					slices.ContainsFunc(m.SeenBy, isViewer) {
+					continue
+				}
+				if r := m.Roles; r != nil && (slices.ContainsFunc(r.Actor, isViewer) ||
+					slices.ContainsFunc(r.Target, isViewer) || slices.ContainsFunc(r.Speaker, isViewer) ||
+					slices.ContainsFunc(r.Listener, isViewer)) {
+					continue
+				}
+				key := appliedBoundary{b.target, viewer, a.Kind}
+				if applied[key] {
+					continue
+				}
+				applied[key] = true
+				a.Target = m.ID
+				own = append(own, a)
+				if origins != nil {
+					*origins = append(*origins, b.target)
+				}
+				secret = true
+			}
+		}
 		for _, b := range boundaries {
 			if m.ID == b.id {
 				continue
@@ -1810,6 +2071,17 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 						continue
 					}
 				}
+				if b.id == "" && b.pregnancy {
+					subject := b.subjectIDs[0]
+					if pregnancyTopic(m.Body) && (slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] && whoKey(id) != subject && whoKey(id) != viewer }) || pregnancyAttributedElsewhere(m.Body, subject, viewer, personNames)) {
+						continue
+					}
+					key := appliedBoundary{b.origin, viewer, a.Kind}
+					if applied[key] {
+						continue
+					}
+					applied[key] = true
+				}
 				if resolvesBoundary(turns, m.ID, viewer, a) {
 					continue
 				}
@@ -1825,11 +2097,71 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 	}
 }
 
+// A possessive or grammatical subject directly attached to pregnancy
+// phrasing identifies whose pregnancy the text describes.
+var otherPregnancyPrefix = regexp.MustCompile(`^(?:['’]s\s+pregnancy\b|\s+is\s+pregnan|의\s*임신|[가이]\s*임신\s*(?:(?:했다|했음|하였다|중이다|이다|되었다|됐다|했어|했어요|됐어|됐어요)(?:$|[\s.,!?])|중(?:$|[.,!?])))`)
+var relativePregnancy = regexp.MustCompile(`^(?:의\s*(?:언니|누나|동생|여동생|딸|어머니|엄마|아내|친구|형수|며느리)[가이은는]?\s*임신|['’]s\s+(?:sister|daughter|mother|wife|friend)\s+(?:is\s+)?pregnan)`)
+
+func pregnancyAttributedElsewhere(body, subject, viewer string, names map[string][]string) bool {
+	text := strings.ToLower(body)
+	masked := make([]bool, len(text))
+	matched := false
+	for id, aliases := range names {
+		if id == viewer {
+			continue
+		}
+		for _, name := range aliases {
+			name = strings.ToLower(name)
+			for from := 0; from < len(text); {
+				i := strings.Index(text[from:], name)
+				if i < 0 {
+					break
+				}
+				at := from + i
+				end := at + len(name)
+				tail := text[end:]
+				if nameBoundaryBefore(text, at) {
+					loc := relativePregnancy.FindStringIndex(tail)
+					if loc == nil && id != subject {
+						loc = otherPregnancyPrefix.FindStringIndex(tail)
+					}
+					if loc != nil {
+						matched = true
+						spanEnd := end + loc[1]
+						for j := at; j < spanEnd; j++ {
+							masked[j] = true
+						}
+					}
+				}
+				from = end
+			}
+		}
+	}
+	if !matched {
+		return false
+	}
+	var residual strings.Builder
+	for i, isMasked := range masked {
+		if !isMasked {
+			residual.WriteByte(text[i])
+		} else if i == 0 || !masked[i-1] {
+			residual.WriteByte(' ')
+		}
+	}
+	return !pregnancyTopic(residual.String())
+}
+
 func pregnancyAwarenessTarget(subject string) string { return "body:pregnancy:" + subject }
+
+var concealmentCue = regexp.MustCompile(`(?i)비밀|숨기|숨겼|말하지|밝히지|알리지|드러내지|입을\s*다물|누설|발설|\b(?:never|don['’]?t|do\s+not|not|mustn['’]?t|must\s+not|can['’]?t|cannot|shouldn['’]?t|should\s+not|without)\s+(?:ever\s+)?(?:reveal|disclose|divulge|mention|tell|speak\s+of|say\s+anything)\b|\b(?:secret|hide|hiding|conceal|keep\s+(?:it\s+|this\s+)?(?:secret|quiet|mum)|keep\b[^\n]*\bfrom|stay\s+silent|breathe\s+a\s+word)\b`)
+
+var pregnancyParaphrases = []string{"아기가 생겼", "아기를 가졌", "애가 생겼", "애를 가졌", "아이가 생겼", "아이를 가졌", "뱃속", "입덧", "산부인과", "출산", "분만", "유산했", "유산하", "유산된", "자연유산", "유산 위기", "유산 위험", "유산 기미", "유산 징후", "유산 가능성", "유산 후", "유산을 겪", "계류유산", "절박유산", "expecting a baby", "having a baby"}
 
 func pregnancyTopic(body string) bool {
 	text := strings.ToLower(body)
-	return slices.ContainsFunc(pregnancyTerms, func(term string) bool { return strings.Contains(text, term) })
+	return slices.ContainsFunc(pregnancyTerms, func(term string) bool { return strings.Contains(text, term) }) ||
+		slices.ContainsFunc(pregnancyParaphrases, func(term string) bool { return strings.Contains(text, term) }) ||
+		(strings.Contains(text, "테스트기") && strings.Contains(text, "두 줄"))
 }
 
 // The active snapshot supplies disclosure from confirmations and from
@@ -1935,7 +2267,7 @@ func (b *AwarenessBook) RecordProvenance(id string) []AwarenessProvenance {
 	ownRows := slices.Concat(direct, object, obligation)
 	ownTurns := fullKnowledgeTurns(ownRows, b.whoKey)
 	var was []memory.KnownAwareness
-	for _, ref := range memoryWasIDs(m) {
+	for _, ref := range b.wasIDs(m) {
 		for _, a := range e.wasSourceOrigins(ref, m.Turn, m) {
 			if isAwarenessBoundary(a) && !resolvesBoundary(ownTurns, base, b.whoKey(a.Who), a) {
 				was = append(was, a)

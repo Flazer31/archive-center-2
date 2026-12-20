@@ -25,12 +25,18 @@ func Parse(raw string) (Output, []string) {
 	for i := range out.Memories {
 		m := &out.Memories[i]
 		m.Time = CleanDate(m.Time)
+		m.Mode = NormalizeMemoryMode(m.Mode)
+		m.Slot = NormalizeMemorySlot(m.Slot)
 		if m.Kind != "" {
+			// An explicitly invalid kind is cleared and stays cleared.
 			norm, ok := NormalizeMemoryKind(m.Kind)
 			if !ok {
+				m.InvalidKind = true
 				notes = append(notes, fmt.Sprintf("memories: invalid kind %q was cleared", m.Kind))
 			}
 			m.Kind = norm
+		} else if InferMemoryKind(m) {
+			notes = append(notes, fmt.Sprintf("memories: missing kind was read as %q from its fields", m.Kind))
 		}
 	}
 	for i := range out.Scenes {
@@ -54,6 +60,77 @@ func NormalizeMemoryKind(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// factModes are the fact modes in the generation contract.
+var factModes = map[string]bool{
+	"정체": true, "상태": true, "성향": true, "말투": true, "습관": true, "관계": true,
+	"경계": true, "세계 규칙": true, "의무": true, "질문·위험": true, "공동 목표": true,
+}
+
+// englishModes maps the English delivery labels of the fact modes back to
+// the stored Korean modes.
+var englishModes = map[string]string{
+	"identity": "정체", "state": "상태", "trait": "성향", "speech": "말투",
+	"habit": "습관", "relation": "관계", "boundary": "경계", "world rule": "세계 규칙",
+	"obligation": "의무", "question/risk": "질문·위험", "shared goal": "공동 목표",
+}
+
+// englishSlots maps the English delivery labels of the state slots back to
+// the stored Korean slots.
+var englishSlots = map[string]string{
+	"now/location": PlaceStateSlot, "now/body": StateSlot + "/몸", "now/gear": StateSlot + "/차림·소지",
+	"now": StateSlot, "location": "위치",
+}
+
+// NormalizeMemoryMode reads a mode written as its English delivery label
+// ("obligation") as the stored mode ("의무"). Any other value is kept as is.
+func NormalizeMemoryMode(raw string) string {
+	if norm, ok := englishModes[strings.ToLower(strings.TrimSpace(raw))]; ok {
+		return norm
+	}
+	return raw
+}
+
+// NormalizeMemorySlot reads a slot written as its English delivery label
+// ("now/location", or "now/<mode>") as the stored slot. Any other value is
+// kept as is.
+func NormalizeMemorySlot(raw string) string {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if norm, ok := englishSlots[key]; ok {
+		return norm
+	}
+	if rest, ok := strings.CutPrefix(key, "now/"); ok {
+		if mode, ok := englishModes[rest]; ok {
+			return StateSlot + "/" + mode
+		}
+	}
+	return raw
+}
+
+// InferMemoryKind gives a memory whose kind was left out the kind its
+// fields state without doubt: a fact mode or a slot (with no view owner or
+// aspect) is a fact, an owner and aspect alone are a view. Anything else
+// stays without a kind. It reports whether it set one. Only a missing kind
+// is inferred; the caller must not use it for a kind it cleared as invalid.
+func InferMemoryKind(m *Memory) bool {
+	// A re-mention ({ref, q}) has no kind of its own.
+	if m == nil || m.Kind != "" || m.InvalidKind || strings.TrimSpace(m.Ref) != "" {
+		return false
+	}
+	mode := strings.TrimSpace(m.Mode)
+	slot := strings.TrimSpace(m.Slot)
+	owner := strings.TrimSpace(m.Owner)
+	aspect := strings.TrimSpace(m.Aspect)
+	switch {
+	case owner == "" && aspect == "" && (factModes[mode] || (mode == "" && slot != "")):
+		m.Kind = "fact"
+	case owner != "" && aspect != "" && mode == "" && slot == "":
+		m.Kind = "view"
+	default:
+		return false
+	}
+	return true
 }
 
 // NormalizeSceneChange accepts only the scene changes in the generation contract.

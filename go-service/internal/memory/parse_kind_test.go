@@ -7,6 +7,13 @@ import (
 	"testing"
 )
 
+func TestPhase6InvalidKindCannotBeInferred(t *testing.T) {
+	out, _ := Parse(`{"memories":[{"id":"m1","kind":"bogus","mode":"의무","body":"Invalid promise"},{"id":"m2","kind":"","mode":"의무","body":"Valid promise"}]}`)
+	if len(out.Memories) != 2 || !out.Memories[0].InvalidKind || out.Memories[0].Kind != "" || InferMemoryKind(&out.Memories[0]) || out.Memories[1].Kind != "fact" {
+		t.Fatalf("kind inference: %+v", out.Memories)
+	}
+}
+
 func TestNormalizeMemoryKind(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
 		{"event", "event"}, {" Fact ", "fact"}, {"\tVIEW\n", "view"},

@@ -118,7 +118,10 @@ func TestPreprocessFinalRenderKeepsPriority(t *testing.T) {
 		t.Fatalf("fixture basic=%v", b.IDs)
 	}
 	f := newPrepFakes(t)
-	f.decP["버릴 생각"], f.decP["남길 생각"], f.decP["우선할 기억"], f.decP["근거 원문"] = 0.9, 0.2, 0.1, 0.9
+	// A view now includes its full basis quote. Match the basis record's
+	// own rendered line so its score does not also match the views.
+	f.decP["버릴 생각"], f.decP["남길 생각"], f.decP["우선할 기억"] = 0.9, 0.2, 0.1
+	f.decP[wholeLines(w)[ids["memories/3"]]] = 0.9
 	dec, err := provider.NewDecider(provider.DecisionConfig{Provider: "ollama", URL: f.dec.URL})
 	if err != nil {
 		t.Fatal(err)

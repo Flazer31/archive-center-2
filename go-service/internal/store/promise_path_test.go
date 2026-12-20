@@ -61,8 +61,8 @@ func TestBaselinePromiseHistoryAndClosedCurrentFacts(t *testing.T) {
 	if l := lineOf(after, promise.ID); !strings.Contains(l, "status fulfilled") || strings.Contains(l, "status active") {
 		t.Fatalf("closed promise delivered without its closing status: %q", l)
 	}
-	if l := lineOf(before, promise.ID); !strings.Contains(l, "status active") {
-		t.Fatalf("open promise lost its status: %q", l)
+	if l := lineOf(before, promise.ID); l == "" || strings.Contains(l, " status ") {
+		t.Fatalf("open promise should use the implicit active status: %q", l)
 	}
 	known, err := db.CurrentKnown(s)
 	if err != nil {
@@ -115,7 +115,7 @@ func TestDeliverClosingStatusOnlyOnObligations(t *testing.T) {
 	if l == "" {
 		t.Fatalf("fixture: the boundary was not delivered: %s", d.Block)
 	}
-	if !strings.Contains(l, "status active") || strings.Contains(l, "status missed") {
+	if strings.Contains(l, " status ") {
 		t.Fatalf("a boundary took a later effect's status: %q", l)
 	}
 }

@@ -29,20 +29,23 @@ import (
 // A chat keeps its previous main request's fingerprints (1.1 A2) and
 // its last completed answer for provider retries (1.4 I081).
 type chatRequestHistory struct {
-	payload []store.TextPrint
-	started time.Time
-	answer  sentAnswer
+	payload   []store.TextPrint
+	started   time.Time
+	ttlWindow string
+	answer    sentAnswer
 }
 
 type requestHistory struct {
-	mu    sync.Mutex
-	chats map[string]*chatRequestHistory
-	order []string // least recently used first
+	mu        sync.Mutex
+	chats     map[string]*chatRequestHistory
+	order     []string // least recently used first
+	clockFile string
+	saveMu    sync.Mutex
+	lastSaved []byte
 }
 
-func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBack []string, now time.Time) (*chatRequestHistory, cacheObservation) {
+func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBack []string, now time.Time, window ...string) (*chatRequestHistory, cacheObservation) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	entry := h.chats[chat]
 	if entry == nil {
 		entry = &chatRequestHistory{}
@@ -53,15 +56,20 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 	}
 	cur := cachePayload(payload, handedBack, entry.payload, entry.answer.rewrite)
 	observation := cacheObservation{total: len(cur)}
+	if len(window) > 0 {
+		observation.ttlWindow = window[0]
+	}
 	if !entry.started.IsZero() {
 		elapsed := max(0, now.Sub(entry.started).Seconds())
 		p := store.ComparePrefix(entry.payload, cur)
 		observation.elapsed, observation.prefix = &elapsed, &p
+		observation.ttlChanged = entry.ttlWindow != observation.ttlWindow
 	}
 	// A handed-back request may already hold an improved input. It can
 	// inspect the baseline, but never replaces the baseline or its clock.
 	if len(handedBack) == 0 && !now.Before(entry.started) {
 		entry.payload, entry.started = cur, now
+		entry.ttlWindow = observation.ttlWindow
 	}
 	if i := slices.Index(h.order, chat); i >= 0 {
 		h.order = slices.Delete(h.order, i, i+1)
@@ -70,6 +78,13 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 	if len(h.order) > injectionsKept {
 		delete(h.chats, h.order[0])
 		h.order = h.order[1:]
+	}
+	save := h.clockFile != ""
+	h.mu.Unlock()
+	if save {
+		if err := h.saveClock(); err != nil {
+			log.Printf("cache clock: save: %s", diagnostics.ErrorSummary(err.Error()))
+		}
 	}
 	return entry, observation
 }
@@ -147,12 +162,15 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			return
 		}
 		// the main-model request against the chat's previous one (1.1 A2)
-		entry, cacheSeen := history.begin(req.ChatID, req.Payload, req.HandedBack, started)
-		prefix := cacheSeen.prefix
 		ttl, ttlErr := db.CacheTTLSettings()
 		if ttlErr != nil {
 			log.Printf("memory delivery: cache TTL settings: %s", diagnostics.ErrorSummary(ttlErr.Error()))
 		}
+		entry, cacheSeen := history.begin(req.ChatID, req.Payload, req.HandedBack, started, cacheTTLWindow(req.PlacementMessages, ttl))
+		if guard := ttlWindowLabel(ttl.Window); guard != cacheSeen.ttlWindow {
+			cacheSeen.guardWindow = guard
+		}
+		prefix := cacheSeen.prefix
 		nearExpiry := ttlErr == nil && cacheSeen.nearExpiry(ttl)
 		step("observe")
 		// the chat as last observed, read under the observation lock
@@ -425,6 +443,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		ans.CacheGuard = ans.assessCache(req.PlacementMessages, req.Payload, check, cacheSeen, nearExpiry, nearExpiry)
 		if rewrite == nil && heldIndex >= 0 && len(req.Payload) == len(req.PlacementMessages) && heldIndex <= check.LastCacheIndex {
 			ans.CacheGuard.add("risk", "input_rewrite_before_cache_point")
+			ans.CacheGuard.attribute(cacheSeen, check.MergeRisk)
 		}
 		body, err := json.Marshal(ans)
 		if err != nil {
@@ -604,6 +623,7 @@ func (a sentAnswer) again(p memory.Placement, marker string, messages []memory.P
 	guard := ans.assessCache(messages, nil, check, seen, near, ans.CacheGuard.TTLGuardBypass)
 	if a.rewriteRisk {
 		guard.add("risk", "input_rewrite_before_cache_point")
+		guard.attribute(seen, check.MergeRisk)
 	}
 	v["cache_guard"], _ = json.Marshal(guard)
 	out, err := json.Marshal(v)

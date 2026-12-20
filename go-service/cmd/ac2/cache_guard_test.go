@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -41,6 +44,149 @@ func TestCacheGuardHandedBackPrefixAndClock(t *testing.T) {
 	_, fresh := h.begin("chat", original, nil, start.Add(230*time.Second))
 	if fresh.prefix.Same != 2 || *fresh.elapsed != 230 || !fresh.nearExpiry(store.CacheTTLSettings{Guard: 210, Window: 300}) {
 		t.Fatalf("handed-back request changed baseline: %+v, elapsed=%v", fresh.prefix, *fresh.elapsed)
+	}
+}
+
+func TestCacheGuardPersistentClock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache-clock.json")
+	var h requestHistory
+	if err := h.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(500, 123)
+	payload := []store.TextPrint{cachePrint("system", "private preset"), cachePrint("user", "private input")}
+	h.begin("chat", payload, nil, start, "5m")
+	for i := 0; i < injectionsKept; i++ {
+		h.begin(fmt.Sprint(i), payload, nil, start, "5m")
+		if i == 0 {
+			h.begin("chat", payload, []string{"retry"}, start.Add(time.Second), "5m")
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []cacheClockEntry
+	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != injectionsKept {
+		t.Fatalf("clock length=%d: %v", len(rows), err)
+	}
+	if strings.Contains(string(data), "private") || strings.Contains(string(data), `"text"`) {
+		t.Fatal("raw text in cache clock")
+	}
+	var restarted requestHistory
+	if err := restarted.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.chats["0"] != nil || restarted.chats["chat"] == nil {
+		t.Fatal("LRU eviction was not preserved")
+	}
+	_, seen := restarted.begin("chat", payload, nil, start.Add(245*time.Second), "5m")
+	g := (injectAnswer{}).assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: -1}, seen, false, false)
+	if g.ElapsedSeconds == nil || *g.ElapsedSeconds != 245 || g.PrefixMatchPct == nil || *g.PrefixMatchPct != 100 ||
+		g.DiffActor != "none" || g.TTLWindow != "5m" {
+		t.Fatalf("restored diagnostics: %+v", g)
+	}
+	_, seen = restarted.begin("chat", payload, nil, start.Add(250*time.Second), "1h")
+	g = (injectAnswer{}).assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: -1}, seen, false, false)
+	if g.DiffActor != "ttl_window" || g.TTLWindow != "1h" {
+		t.Fatalf("changed cache window: %+v", g)
+	}
+}
+
+func TestCacheGuardTTLWindow(t *testing.T) {
+	for _, tc := range []struct {
+		configured int
+		explicit   string
+		want       string
+	}{
+		{0, "", ""}, {300, "", "5m"}, {3600, "", "1h"}, {600, "", "10m"}, {120, "", "2m"}, {7200, "", "120m"}, {121, "", "121s"},
+		{300, "1h", "1h"}, {3600, "5m", "5m"},
+	} {
+		msgs := []memory.PayloadMessage{{CacheControl: map[string]any{"ttl": tc.explicit}}}
+		if got := cacheTTLWindow(msgs, store.CacheTTLSettings{Window: tc.configured}); got != tc.want {
+			t.Errorf("configured %d, explicit %q: got %q, want %q", tc.configured, tc.explicit, got, tc.want)
+		}
+	}
+}
+
+func TestCacheGuardClockUnchangedAndGuardWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	var h requestHistory
+	if err := h.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(500, 0)
+	payload := []store.TextPrint{cachePrint("user", "first")}
+	h.begin("chat", payload, nil, start, "1h")
+	stamp := time.Unix(600, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	_, seen := h.begin("chat", payload, []string{"retry"}, start.Add(time.Second), "1h")
+	info, err := os.Stat(path)
+	if err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("unchanged clock rewritten: %v, %v", info, err)
+	}
+	seen.guardWindow = "2m"
+	guard := (injectAnswer{}).assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: -1}, seen, false, false)
+	if guard.TTLWindow != "1h" || guard.GuardWindow != "2m" {
+		t.Fatalf("TTL labels: %+v", guard)
+	}
+}
+
+func TestCacheGuardSaveDoesNotHoldHistoryMutex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	var h requestHistory
+	if err := h.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	h.saveMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.begin("chat", []store.TextPrint{cachePrint("user", "request")}, nil, time.Unix(500, 0), "5m")
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	updated := false
+	for time.Now().Before(deadline) {
+		if h.mu.TryLock() {
+			updated = h.chats["chat"] != nil
+			h.mu.Unlock()
+		}
+		if updated {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.saveMu.Unlock()
+	<-done
+	if !updated {
+		t.Fatal("history mutex remained locked while file save was blocked")
+	}
+}
+
+func TestCacheGuardDiffActor(t *testing.T) {
+	for _, tc := range []struct {
+		want                            string
+		prefix                          *store.RequestPrefix
+		insert, mergeRisk, mergeAvoided bool
+	}{
+		{"cold", nil, false, false, false},
+		{"none", &store.RequestPrefix{Same: 3, Total: 3, PrevTotal: 3}, false, false, false},
+		{"host", &store.RequestPrefix{Same: 0, Total: 3, PrevTotal: 3}, false, false, false},
+		{"ac2", &store.RequestPrefix{Same: 3, Total: 3, PrevTotal: 3}, true, true, false},
+		{"host+ac2", &store.RequestPrefix{Same: 0, Total: 3, PrevTotal: 3}, true, true, false},
+		{"none", &store.RequestPrefix{Same: 3, Total: 3, PrevTotal: 3}, true, false, true},
+	} {
+		ans := injectAnswer{Placement: memory.Placement{Index: 2}}
+		if tc.insert {
+			ans.Block = "memory"
+		}
+		g := ans.assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: 1, MergeRisk: tc.mergeRisk, MergeAvoided: tc.mergeAvoided},
+			cacheObservation{prefix: tc.prefix, total: 3}, false, false)
+		if g.DiffActor != tc.want {
+			t.Errorf("got %+v, want actor %q", g, tc.want)
+		}
 	}
 }
 

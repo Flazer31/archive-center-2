@@ -196,6 +196,12 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		if err := json.Unmarshal([]byte(detail), &m.Memory); err != nil {
 			return fmt.Errorf("memory %d detail: %w", id, err)
 		}
+		// A row stored before Parse read a missing kind from its fields
+		// (1.11 J400 M663, a 의무 fact without "kind") reads as Parse reads
+		// it now; the stored row is not changed.
+		m.Mode = memory.NormalizeMemoryMode(m.Mode)
+		m.Slot = memory.NormalizeMemorySlot(m.Slot)
+		memory.InferMemoryKind(&m.Memory)
 		if words.Valid {
 			// A missing/old projection takes the original calculation path.
 			_ = json.Unmarshal([]byte(words.String), &m.BodyWords)
@@ -332,9 +338,9 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 	if err := d.hydrateUserAliases(&k); err != nil {
 		return k, err
 	}
-	// Pregnancy audiences can affect only views with both an owner and an about reference.
+	// Pregnancy audiences can protect views, obligations and pregnancy records.
 	if len(jobs) > 0 && slices.ContainsFunc(k.Memories, func(m memory.KnownMemory) bool {
-		return m.Kind == "view" && strings.TrimSpace(m.Owner) != "" && strings.TrimSpace(m.About) != ""
+		return m.Kind == "view" || isObligation(&m) || pregnancyTopic(m.Body)
 	}) {
 		var now body.Day
 		for _, job := range jobs {

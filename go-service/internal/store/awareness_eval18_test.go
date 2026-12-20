@@ -572,7 +572,8 @@ func TestAwarenessEval18RP7PublicBasisKnowledge(t *testing.T) {
 	if got := book.PersonKnowsRecord("N2", fact, AwarenessPlacement{}); got.Status != Known || len(got.Unresolved) != 0 {
 		t.Errorf("T7 fact awareness: %+v", got)
 	}
-	if got := label(book, fact).suffix; !strings.Contains(got, "unaware at T5: 테오 | knows at T7: 테오") {
+	// 1.11 F2: one secret subject's own clauses are bound by "; "
+	if got := label(book, fact).suffix; !strings.Contains(got, "unaware at T5: 테오; knows at T7: 테오") {
 		t.Errorf("T7 fact history: %q", got)
 	}
 	if got := book.PersonKnowsRecord("N2", view, AwarenessPlacement{}); got.SecretLane || len(got.Unresolved) != 0 {
@@ -646,8 +647,12 @@ func TestAwarenessEval18LegacyBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Measured on adbe981 with this same fixture and MariaDB.
-	const want = "a8a8344e0dcdd82fc0076579b961cf7a04315a56cb30e0c4dd8a4624b35106cc"
+	// Measured with this same fixture on MariaDB 11.8.9 after the 1.11.0
+	// Phase 2B lossless format update, which drops the echoed subject from
+	// detail lines ("은열쇠 위치: 은열쇠는..." -> "위치: 은열쇠는...").
+	// All 9 cases were inspected verbatim: no awareness or secret-lane change.
+	// Previous value (adbe981): a8a8344e0dcdd82fc0076579b961cf7a04315a56cb30e0c4dd8a4624b35106cc
+	const want = "021dbb763b4510a7b04b8285d91cc51d775902e41df1881543978d6b2f0776dc"
 	if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want {
 		t.Fatalf("delivery blocks changed: sha256 %s, want %s\n%q", got, want, blocks)
 	}
@@ -1141,7 +1146,8 @@ func TestAwarenessEval18SuffixDedupKeepsSubjects(t *testing.T) {
 	}
 	label := namedBoundary(renderedRecord{memory: &memory.KnownMemory{ID: "M5"}, carried: rows}, nil, secrets,
 		map[string]string{"M3": "첫 사실", "M4": "둘째 사실"})
-	const clause = "knows: 이솔, 마르타 | unaware, hide from: 테오"
+	// 1.11 F2: each subject's clauses are bound by "; ", subjects by " | "
+	const clause = "knows: 이솔, 마르타; unaware, hide from: 테오"
 	want := clause + " | " + clause + " (what: 첫 사실) | " + clause + " (what: 둘째 사실)"
 	for _, got := range []string{label.compact, label.groupHeader(nil)} {
 		if got != want {

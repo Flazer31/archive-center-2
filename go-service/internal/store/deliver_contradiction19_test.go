@@ -97,10 +97,10 @@ func TestDeliverContradiction19Transport(t *testing.T) {
 		before.BlockChars != after.BlockChars || after.RetainedBlock != "" {
 		t.Fatalf("selection or charges changed: before %+v, after %+v, err %v", before, after, err)
 	}
+	want := []sentRecord{{line: before.Lines[1]}, {line: before.Lines[2]}, {line: before.Lines[0]}}
 	for _, block := range []string{after.Block, after.PDFBlock} {
-		want := strings.Join([]string{before.Lines[1], before.Lines[2], before.Lines[0]}, "\n")
-		if !strings.Contains(block, want) {
-			t.Errorf("transport %q, want %q", block, want)
+		if got := sentLines(block); !slices.Equal(got, want) {
+			t.Errorf("transport %q, want %q", got, want)
 		}
 	}
 }

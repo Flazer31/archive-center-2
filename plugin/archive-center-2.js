@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 1.10.0
+//@display-name Archive Center 2 1.11.0
 //@api 3.0
-//@version 1.10.0
+//@version 1.11.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "1.10.0";
+  const PLUGIN_VERSION = "1.11.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -21,11 +21,21 @@
     pluginErrors.push({ message: String(error && (error.stack || error.message) || error).slice(0, 8000), time: new Date().toISOString() });
     if (pluginErrors.length > 40) pluginErrors.splice(0, pluginErrors.length - 40);
   }
+  // 1.11: the last main memory request that failed (the status tab tells
+  // it), until one succeeds
+  let injectFailure = null;
 
   // Each plugin load gets a boot id; (boot_id, seq) orders observations.
   const BOOT_ID = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
   let OUTBOX_KEY = "ac2_outbox_v1";
   const OUTBOX_MAX = 2000;
+  // 1.11: the outbox's size (its events' JSON) is held under this too, so a
+  // long offline stretch of large snapshots cannot outgrow device storage.
+  // Over either limit the oldest events never sent go first (outputs last);
+  // events sent once (fate unknown) and the newest event are always kept, so
+  // one snapshot larger than this (a cold start over 8 MiB, Issue 7) still
+  // waits to be sent and a new snapshot is not lost behind 2,000 outputs
+  const OUTBOX_MAX_BYTES = 24 << 20;
   // a request carries at most this much JSON (the backend accepts 256 MiB);
   // a single larger event still goes alone
   const BATCH_BYTES = 8 << 20;
@@ -477,6 +487,7 @@
   let connWrites = Promise.resolve();
   function saveConn(next) {
     const saved = connCache = { url: String(next.url || "").trim().replace(/\/+$/, ""), token: String(next.token || "").trim() };
+    offlineReset(); // a new address or token is tried at once
     connWrites = connWrites.then(async () => {
       let kept = false;
       try { if (store) { await store.setItem(SHARED_TOKEN_KEY, saved.token); kept = true; } } catch (_) {}
@@ -613,6 +624,10 @@
     const messages = Array.isArray(chat.message) ? chat.message : [];
     const chatKey = String(chat.id ?? "");
     keepTextsOf(chatKey);
+    // the rows and variables this chat has now; texts acknowledged for ones
+    // since deleted are let go (lastSent only spares resending a text)
+    const live = new Set();
+    const keyOf = (k) => { const key = chatKey + "|" + k; live.add(key); return key; };
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i] || {};
       rows.push({
@@ -629,14 +644,15 @@
         generation_id: m.generationInfo && m.generationInfo.generationId ? m.generationInfo.generationId : null,
         generation_info_values: m.generationInfo ? fingerprint(m.generationInfo) : null,
         prompt_info: m.promptInfo ? m.promptInfo : null,
-        data: await chatText(chatKey + "|" + (m.chatId ? "c:" + m.chatId : "i:" + i), m.data, pending, capture),
+        data: await chatText(keyOf(m.chatId ? "c:" + m.chatId : "i:" + i), m.data, pending, capture),
       });
     }
     const vars = {};
     const ss = chat.scriptstate || {};
     for (const k of Object.keys(ss)) {
-      vars[k] = { type: typeof ss[k], ...(k.startsWith(TRANSLATION_VAR_PREFIX) ? { translation_record: true } : {}), ...chatText(chatKey + "|v:" + k, ss[k], pending, capture) };
+      vars[k] = { type: typeof ss[k], ...(k.startsWith(TRANSLATION_VAR_PREFIX) ? { translation_record: true } : {}), ...chatText(keyOf("v:" + k), ss[k], pending, capture) };
     }
+    for (const k of [...lastSent.keys()]) if (k.startsWith(chatKey + "|") && !live.has(k)) lastSent.delete(k);
     const gl = chat.GLGlobalVariables || {};
     const glVars = {};
     for (const k of Object.keys(gl)) glVars[k] = fingerprint(gl[k]);
@@ -672,20 +688,33 @@
     return out;
   }
 
+  // an event's JSON size, counted once (an event is not changed after it is recorded)
+  const eventSizes = new WeakMap();
+  function eventBytes(e) {
+    let n = eventSizes.get(e);
+    if (n === undefined) { n = utf8Bytes(JSON.stringify(e)); eventSizes.set(e, n); }
+    return n;
+  }
+
   async function record(hook, extra, pending) {
     seq += 1;
     const ev = { boot_id: BOOT_ID, seq, hook, host_time_ms: Date.now(), plugin_version: PLUGIN_VERSION, ...extra };
     if (pending && pending.length) pendingSent.set(eventId(ev), pending);
     queue.push(ev);
-    if (queue.length > OUTBOX_MAX) {
+    let excess = queue.length - OUTBOX_MAX;
+    let over = -OUTBOX_MAX_BYTES;
+    for (const e of queue) over += eventBytes(e);
+    if (excess > 0 || over > 0) {
       // drop the oldest events not sent yet; the gap is reported as a count.
       // Output events go last: a later snapshot shows the chat again, but an
-      // output is the only signal that a reply completed.
-      let excess = queue.length - OUTBOX_MAX;
+      // output is the only signal that a reply completed. Neither limit
+      // drops the newest event (the one just recorded).
+      const newest = queue[queue.length - 1];
       for (const keepOutputs of [true, false]) {
         queue = queue.filter((e) => {
-          if (excess > 0 && !attempted.has(eventId(e)) && !(keepOutputs && e.hook === "output")) {
+          if ((excess > 0 || over > 0) && e !== newest && !attempted.has(eventId(e)) && !(keepOutputs && e.hook === "output")) {
             excess--;
+            over -= eventBytes(e);
             dropped++;
             pendingSent.delete(eventId(e));
             return false;
@@ -704,6 +733,12 @@
 
   // over: an address and token to try before saving them (settings screen)
   async function bridge(path, init, over) {
+    const res = await bridgeOnce(path, init, over);
+    if (over) { if (res.ok) offlineReset(); } // an address only being tried tells nothing of the saved one
+    else offlineSeen(path, res, init);
+    return res;
+  }
+  async function bridgeOnce(path, init, over) {
     const c = over || (await conn());
     const base = c.url;
     // abort: a signal that ends the request early (the host relay's poll on unload)
@@ -747,6 +782,37 @@
       clearTimeout(timer);
     }
   }
+
+  // 1.11 offline circuit: a backend that cannot be reached (connection
+  // refused, network gone) would hold every chat turn for the memory
+  // request's long timeout. After two such failures in a row (or one of the
+  // memory request itself) a memory request first reads /version with a
+  // short timeout; when that fails too, memory requests skip the backend for
+  // a while (15 s, then 30 s, then 60 s) before the next such read. Any
+  // answer from the backend (even an error status) closes it at once. Only a
+  // timed-out /version read counts as unreachable: a slow answer elsewhere
+  // (the memory request's long preprocessing, an observation upload, a
+  // settings read) does not, so a held /observe never stops memory requests.
+  const OFFLINE_WAIT_MS = [15000, 30000, 60000];
+  const OFFLINE_PROBE_MS = 2500;
+  const INJECT_TIMEOUT_MS = 100000; // a preprocessing mode may take up to 90 s in the backend
+  const offline = { open: false, fails: 0, step: 0, until: 0 };
+  function offlineReset() { offline.open = false; offline.fails = 0; offline.step = 0; offline.until = 0; }
+  function offlineSeen(path, res, init) {
+    if (res.ok || res.status) { offlineReset(); return; }
+    const unreachable = res.kind === "connect_failed" || (res.kind === "timeout" && path === "/version");
+    if (!unreachable || (init && init.abort && init.abort.aborted)) return;
+    offline.fails++;
+    if (offline.fails >= 2 || (path === "/memory/inject" && res.kind === "connect_failed")) offline.open = true;
+  }
+  // the short read failed: memory requests skip the backend for the next wait
+  function offlineWait() {
+    offline.open = true;
+    offline.until = Date.now() + OFFLINE_WAIT_MS[Math.min(offline.step, OFFLINE_WAIT_MS.length - 1)];
+    offline.step++;
+  }
+  // "online", "open" (skip the backend) or "probe" (read /version first)
+  const offlineState = () => (!offline.open ? "online" : Date.now() < offline.until ? "open" : "probe");
 
   // Sending never blocks or alters the host flow. Unsent observations stay
   // in order in the outbox and are retried; the host output is never held.
@@ -920,22 +986,48 @@
   const BLOCK_TITLE = "[Archive Center: records of earlier turns of this story | ";
   const GUIDE_TITLE = "[Archive Center: narrative guide | "; // the backend's narrative guide (E03)
   const pdfRequests = new Map();
+  // a marked request whose body never came (the request failed or went
+  // another way) is not kept: entries end after 10 minutes (let go when one
+  // is kept or looked up), at most 32 kept; the last applied one too
+  const PDF_REQUEST_TTL_MS = 10 * 60 * 1000;
+  const PDF_REQUEST_MAX = 32;
+  function prunePdfRequests(now) {
+    for (const [k, v] of pdfRequests) if (!(now - v.at <= PDF_REQUEST_TTL_MS)) pdfRequests.delete(k);
+    if (lastAppliedPDF && !(now - lastAppliedPDF.at <= PDF_REQUEST_TTL_MS)) lastAppliedPDF = null;
+  }
+  function keepPDFRequest(id, value) {
+    const now = Date.now();
+    prunePdfRequests(now);
+    pdfRequests.set(id, { ...value, at: now });
+    while (pdfRequests.size > PDF_REQUEST_MAX) pdfRequests.delete(pdfRequests.keys().next().value);
+  }
   let lastAppliedPDF = null;
   let pdfSequence = 0;
   let pdfHook = null;
   const PDF_TOKEN = /(\[Archive Center: records of earlier turns of this story \| [0-9a-f]{16}) \| ac2-pdf:([a-z0-9-]+)(\]\n)/g;
+  const deliveryText = (text) => text.replace(/[\u200B\u200C\u2060\uFEFF\u00AD]/g, "");
   function isDelivered(m) {
     if (!m || m.role !== "system" || typeof m.content !== "string") return false;
-    let text = m.content;
-    if (text === "<pm-pdf>\n\n</pm-pdf>") return true;
-    if (text.startsWith("<pm-pdf>\n") && text.endsWith("\n</pm-pdf>")) text = text.slice(9, -10);
-    const title = text.startsWith(BLOCK_TITLE) ? BLOCK_TITLE : text.startsWith(GUIDE_TITLE) ? GUIDE_TITLE : "";
-    if (!title) return false;
+    return deliveredFingerprint(m.content);
+  }
+  // A host regex may put invisible characters into the message: they are
+  // ignored in its title line and wrapper, while the text after the title is
+  // checked as it is first (it may hold invisible characters of its own) and
+  // only then without them.
+  function deliveredFingerprint(text) {
+    if (deliveryText(text) === "<pm-pdf>\n\n</pm-pdf>") return true;
+    const open = text.indexOf("\n"), close = text.lastIndexOf("\n");
+    if (open >= 0 && close > open && deliveryText(text.slice(0, open)) === "<pm-pdf>" && deliveryText(text.slice(close + 1)) === "</pm-pdf>") text = text.slice(open + 1, close);
     const nl = text.indexOf("\n");
-    if (nl < 1 || text[nl - 1] !== "]") return false;
+    if (nl < 0) return false;
+    const header = deliveryText(text.slice(0, nl));
+    const title = header.startsWith(BLOCK_TITLE) ? BLOCK_TITLE : header.startsWith(GUIDE_TITLE) ? GUIDE_TITLE : "";
+    if (!title || !header.endsWith("]")) return false;
     // its fingerprint (truthy) when it is this plugin's message
-    const h = text.slice(title.length, nl - 1).replace(/ \| ac2-pdf:[a-z0-9-]+$/, "");
-    return fingerprint(text.slice(nl + 1)).h === h ? h : false;
+    const h = header.slice(title.length, -1).replace(/ \| ac2-pdf:[a-z0-9-]+$/, "");
+    const body = text.slice(nl + 1);
+    if (fingerprint(body).h === h) return h;
+    return fingerprint(deliveryText(body)).h === h ? h : false;
   }
 
   // Only the provider body exposes the final parts (Google, or OpenAI-compatible
@@ -979,6 +1071,7 @@
     if (!ids.size) return body;
     const geminiRoute = type === "gemini_base" || type === "gemini_base_stream";
     const openaiRoute = type === "openai_basic" || type === "openai_streaming";
+    prunePdfRequests(Date.now());
     for (const id of ids) {
       const transport = pdfRequests.get(id) || (lastAppliedPDF && lastAppliedPDF.id === id ? lastAppliedPDF.transport : null);
       pdfRequests.delete(id);
@@ -1015,7 +1108,7 @@
       }
       // Body callbacks have no request ID. Keep only the last applied exact
       // marker for raw-body retries, independently of completed-turn identity.
-      lastAppliedPDF = { id, transport };
+      lastAppliedPDF = { id, transport, at: Date.now() };
       console.info("[AC2] PDF transport", { mode: transport.mode, status: "applied", page_count: transport.page_count, pdf_bytes: transport.pdf_bytes, pdf_sha256: transport.pdf_sha256 });
     }
     return typeof body === "string" ? JSON.stringify(value) : value;
@@ -1063,9 +1156,17 @@
         break;
       }
     }
-    const res = await bridge("/memory/inject", {
+    // the backend known to be unreachable: the request goes on at once
+    // without memory (its observation stays in the outbox)
+    const gate = offlineState();
+    let res = null;
+    if (gate === "probe") {
+      const probe = await bridge("/version", { method: "GET", timeoutMs: OFFLINE_PROBE_MS });
+      if (!probe.ok && !probe.status) { offlineWait(); res = { ...probe, offline: true }; }
+    } else if (gate === "open") res = { ok: false, kind: "offline", offline: true };
+    if (!res) res = await bridge("/memory/inject", {
       method: "POST",
-      timeoutMs: 100000, // a preprocessing mode may take up to 90 s in the backend
+      timeoutMs: INJECT_TIMEOUT_MS,
       // this request's observation goes along, after the older ones still
       // unsent and in their order (the backend stores them in plugin order):
       // the backend applies them before choosing, so the choice reads the
@@ -1077,7 +1178,12 @@
         payload: shape.map((m) => ({ ...m.content, role: m.role, ...(capture && messages[m.i] && typeof messages[m.i].content === "string" ? { text: wellFormed(messages[m.i].content) } : {}) })), observation: unsentThrough(ev),
         placement_messages: messages.map((m) => ({ role: m && m.role, marker: !!anchor && !!m && typeof m.content === "string" && m.content.includes(anchor), cachePoint: m && m.cachePoint, cache_control: m && m.cache_control, isCache: m && m.isCache })) }),
     });
-    hudLink(chatId, res, type != null && type !== "" && type !== "model");
+    const aux = type != null && type !== "" && type !== "model";
+    // the last main memory request that failed (shown in the status tab;
+    // the HUD shows each chat's own), cleared by the next main one that
+    // arrives (an auxiliary request's answer tells nothing of it)
+    if (!aux) injectFailure = res.ok ? null : { chat: String(chatId), kind: res.kind, status: res.status, offline: !!res.offline, at: new Date().toISOString() };
+    hudLink(chatId, res, aux);
     // the main request's cache guard (an estimate of where memory went
     // against the cache points; auxiliary requests have none of their own)
     if (res.ok && res.json && res.json.cache_guard && typeof res.json.cache_guard === "object" && (type == null || type === "" || type === "model")) {
@@ -1119,7 +1225,8 @@
       // already applied: a message holds `to` (when `to` is a part of `from`, holding `from` is no sign of that)
       const part = !!rw.to && rw.from.includes(rw.to);
       const mine = lastRewrite && lastRewrite.from === rw.from && lastRewrite.to === rw.to; // handed back: a message is this plugin's own result
-      if (i !== undefined && !(mine && turn.some((j) => messages[j].content === lastRewrite.result)) && !turn.some((j) => messages[j].content.includes(rw.to) && !(part && messages[j].content.includes(rw.from)))) {
+      const altered = turn.some((j) => !messages[j].content.includes(rw.from) && deliveryText(messages[j].content).includes(deliveryText(rw.from)));
+      if (i !== undefined && !altered && !(mine && turn.some((j) => deliveryText(messages[j].content) === deliveryText(lastRewrite.result))) && !turn.some((j) => deliveryText(messages[j].content).includes(deliveryText(rw.to)) && !(part && messages[j].content.includes(rw.from)))) {
         const m = messages[i], k = m.content.lastIndexOf(rw.from);
         messages = messages.slice();
         messages[i] = { ...m, content: m.content.slice(0, k) + rw.to + m.content.slice(k + rw.from.length) };
@@ -1152,7 +1259,7 @@
         const nl = text.indexOf("\n");
         content = text.slice(0, nl - 1) + " | ac2-pdf:" + id + text.slice(nl - 1);
         retained = transport.retained_text || "";
-        pdfRequests.set(id, { ...transport, text, markedText: content });
+        keepPDFRequest(id, { ...transport, text, markedText: content });
       } else if (transport.status !== "text_only") console.warn("[AC2] PDF text retained:", transport.error || "body hook unavailable");
     }
     const out = messages.slice();
@@ -1169,7 +1276,7 @@
       const h = isDelivered(m);
       if (!h) return true;
       if (typeof h === "string") handedBack.push(h);
-      const header = m.content.slice(0, m.content.indexOf("\n") + 1);
+      const header = deliveryText(m.content.slice(0, m.content.indexOf("\n") + 1));
       for (const match of header.matchAll(PDF_TOKEN)) pdfRequests.delete(match[2]);
       return false;
     });
@@ -1224,7 +1331,7 @@
         let replyBefore = -1; // the last assistant message before the last user message
         for (let k = lastUser - 1; k >= 0; k--) if (messages[k] && messages[k].role === "assistant") { replyBefore = k; break; }
         const rewritten = [...(chatRewrites.get(String(chatId)) || [])].reverse().find((r) => {
-          const holds = (k) => k > replyBefore && !!messages[k] && messages[k].role === "user" && messages[k].content === r.result;
+          const holds = (k) => k > replyBefore && !!messages[k] && messages[k].role === "user" && typeof messages[k].content === "string" && deliveryText(messages[k].content) === deliveryText(r.result);
           return holds(r.at) || holds(messages.length - r.back);
         });
         // with the text it improved: the backend knows it for this turn's input
@@ -1302,6 +1409,7 @@
     for (const undo of cleanups) { try { await undo(); } catch (_) {} }
     pdfRequests.clear();
     lastAppliedPDF = null;
+    offlineReset();
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = null;
     await record("unload", {});
@@ -1379,6 +1487,7 @@
     if (res.code && ERR_TEXT[res.code]) return ERR_TEXT[res.code];
     if (res.kind === "timeout") return "백엔드 응답 시간이 초과됐어요. DB 작업이 오래 걸리고 있을 수 있으니 잠시 후 다시 시도해 주세요.";
     if (res.kind === "connect_failed") return "백엔드에 연결할 수 없어요. 주소와 백엔드가 켜져 있는지 확인해 주세요.";
+    if (res.kind === "offline") return "백엔드에 연결되지 않아 잠시 기억 요청을 건너뛰고 있어요. 곧 다시 확인해요.";
     // a code without a text of its own is shown with what the backend said
     // (errors are not hidden; only credential values are masked)
     const more = res.detail || (res.json && (res.json.detail || res.json.message)) || "";
@@ -2761,9 +2870,14 @@
     const msg = msgBox();
     const res = await bridge(statusPath(await currentChatId()), { method: "GET" });
     const refresh = el("button", { class: "ac2-btn", on: { click: async () => { body.replaceChildren(); await statusTab(body); } } }, "새로고침");
+    // 1.11: this device's last memory request that got no answer (until one does)
+    const f = injectFailure;
+    const injectFail = f ? el("div", { class: "ac2-box" },
+      el("div", { class: "ac2-msg ac2-err" }, "마지막 기억 요청이 실패해 기억 없이 보냈어요 · " + clock(f.at)),
+      el("div", { class: "ac2-help" }, errText(f) + (f.chat ? " (채팅 " + f.chat.slice(0, 8) + ")" : ""))) : null;
     if (!res.ok) {
       setChip("offline");
-      body.append(msg.node, diagnosticsBox(), el("div", { class: "ac2-row" }, refresh));
+      body.append(...(injectFail ? [injectFail] : []), msg.node, diagnosticsBox(), el("div", { class: "ac2-row" }, refresh));
       return msg.show(errText(res), false);
     }
     const v = res.json;
@@ -2812,7 +2926,7 @@
         a.chat ? el("span", { class: "ac2-help" }, a.chat.slice(0, 8)) : null,
         a.detail && a.kind !== "rearmed" ? el("div", { class: "ac2-help ac2-wide" }, WARNING_TEXT[a.detail] || a.detail) : null))
         : [el("div", { class: "ac2-help" }, "백엔드가 켜진 뒤 아직 활동이 없어요. 목록은 최근 20개만 백엔드 메모리에 둡니다.")]));
-    body.append(head, ...(obsBox ? [obsBox] : []), el("div", { class: "ac2-grid" }, gen, injBox, vec), list, maintenanceBox(), diagnosticsBox(), msg.node, el("div", { class: "ac2-row" }, refresh));
+    body.append(head, ...(injectFail ? [injectFail] : []), ...(obsBox ? [obsBox] : []), el("div", { class: "ac2-grid" }, gen, injBox, vec), list, maintenanceBox(), diagnosticsBox(), msg.node, el("div", { class: "ac2-row" }, refresh));
   }
 
   // Cold start (AC1's session normalize panel): the open chat's earlier
@@ -2820,6 +2934,25 @@
   // backend, in the background; which turns is the backend's choice. The
   // panel shows the run's progress and can cancel it.
   const COLD_POLL_MS = 5000;
+  // 1.11 I326: closing the settings screen only hides its frame (its
+  // elements stay connected), so a panel's poll waits while it is hidden and
+  // goes on when the screen is shown again
+  let settingsShown = false;
+  const settingsResume = new Set();
+  function settingsPoll(panel, fn, ms) {
+    const again = () => {
+      if (!panel.isConnected || unloaded) return;
+      if (settingsShown) fn(); else settingsResume.add(again);
+    };
+    return setTimeout(again, ms);
+  }
+  function settingsVisible(shown) {
+    settingsShown = shown;
+    if (!shown) return;
+    const waiting = [...settingsResume];
+    settingsResume.clear();
+    for (const fn of waiting) fn();
+  }
   const COLD_PREVIEW_DEBOUNCE_MS = 300; // the turn count's preview waits for typing to pause
   // A fresh snapshot of the open chat for the cold start, as an observation
   // batch (null for a chat not open: the host is read by coordinates). With
@@ -2929,7 +3062,7 @@
         left ? el("div", { class: "ac2-help" }, "이 화면을 닫아도 백엔드에서 계속 진행돼요. 만들어진 기억부터 바로 쓰여요.") : null,
         el("div", { class: "ac2-acts" }, sbtn("새로고침", show), left ? sbtn("작업 취소", stop, "ac2-danger") : null)));
       // while turns are left, asked again as long as the panel is shown
-      if (left && panel.isConnected) timer = setTimeout(show, COLD_POLL_MS);
+      if (left && panel.isConnected) timer = settingsPoll(panel, show, COLD_POLL_MS);
     };
     const stop = async () => {
       const res = await bridge("/memory/backfill/cancel", { method: "POST", body: JSON.stringify({ chat_id: chat }) });
@@ -3196,7 +3329,14 @@
         if (r.code === "bad_awareness_op") await reread(); // changed meanwhile
         return;
       }
+      // the change was saved: told even when the list could not be read again
       if (await reread()) note.show(label, true);
+      else note.show(label + " (바뀐 목록은 다시 읽지 못했어요. 새로고침해 주세요.)", true);
+    };
+    // which entry a confirmation is about (1.11 A5)
+    const awareName = (personId, kind) => {
+      const p = ((aw && aw.known_people) || []).find((x) => x.id === personId) || ((aw && aw.direct) || []).find((x) => x.person_id === personId);
+      return ((p && p.name) || personId) + " · " + (AWARE_KIND_TEXT[kind] || kind);
     };
     const draw = () => {
       const canEdit = !!(aw && aw.editable);
@@ -3209,7 +3349,7 @@
         const suffix = target.includes(".") ? target.slice(target.indexOf(".")) : "";
         const text = (row.name || row.person_id) + " · " + (AWARE_KIND_TEXT[row.kind] || row.kind) + suffix + (row.manual ? " · 직접 추가" : "") + (!row.editable && row.origin_turn ? " · " + row.origin_turn + "턴 기록" : "");
         const x = row.editable && canEdit ? el("button", { type: "button", class: "ac2-sbtn", style: "min-height:22px;padding:0 6px", "aria-label": (row.name || row.person_id) + " " + (AWARE_KIND_TEXT[row.kind] || row.kind) + " 지우기",
-          on: { click: () => send([{ op: "remove", target, kind: row.kind, person_id: row.person_id }], "인지 설정을 지웠어요. 다음 응답부터 적용돼요.") } }, "×") : null;
+          on: { click: () => send([{ op: "remove", target, kind: row.kind, person_id: row.person_id }], "인지 설정을 지웠어요 (" + awareName(row.person_id, row.kind) + "). 다음 응답부터 적용돼요.") } }, "×") : null;
         return chip(text, row.kind === "knows" || row.kind === "allow_to" ? "acc" : "vio", [x]);
       });
       let addRow = null;
@@ -3218,7 +3358,7 @@
         const kind = el("select", { "aria-label": "인지 종류" }, ...["unaware", "hide_from", "knows"].map((k) => el("option", { value: k }, AWARE_KIND_TEXT[k] + " (" + k + ")")));
         addRow = el("div", { class: "ac2-acts" }, el("span", { class: "ac2-help" }, "인물 추가"), who, kind, sbtn("+ 추가", () => {
           if (!who.value) return note.show("인물을 골라 주세요.", false);
-          return send([{ op: "add", kind: kind.value, person_id: who.value }], "인지 설정을 더했어요. 다음 응답부터 적용돼요.");
+          return send([{ op: "add", kind: kind.value, person_id: who.value }], "인지 설정을 더했어요 (" + awareName(who.value, kind.value) + "). 다음 응답부터 적용돼요.");
         }));
       }
       const inheritedChips = inherited.map((row) => chip("🔒 " + (row.name || row.person_id) + " · " + (AWARE_KIND_TEXT[row.kind] || row.kind) + " · " + (AWARE_REASON_TEXT[row.reason] || row.reason || ""), "gray",
@@ -4752,7 +4892,7 @@
   const HUD_REASON = { none_selected: "후보 중 고른 기억 없음", no_history: "아직 지난 턴 없음", all_in_window: "지난 턴이 모두 대화 창 안에 있음", no_candidates: "이번 장면에 맞는 기억 없음",
     generation_pending: "기억 만드는 중", generation_failed: "기억 만들기 실패한 턴만 있음", no_stored_memory: "저장된 기억 없음", reason_read_failed: "0개 이유를 읽지 못함",
     history_unmatched: "지난 턴 원문을 찾지 못해 창 0턴", hash_only_unmatched: "원문 없이 지문만 와서 창 0턴" };
-  const HUD_LINK = { timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
+  const HUD_LINK = { offline: "백엔드에 연결되지 않아 잠시 건너뜀", timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
   const secs = (ms) => (ms / 1000).toFixed(1) + "초";
   const hudTurnLabel = (row) => (row.display_turn || row.turn) + "턴";
   // 1.10 cache guard: the backend's estimate of where memory went against
@@ -4766,11 +4906,16 @@
     terminal_cached_user_merge: "캐시된 마지막 사용자 메시지와 합쳐져요", tail_guide_cached_user_merge: "끝에 붙인 가이드가 캐시된 메시지와 합쳐져요",
     input_rewrite_before_cache_point: "입력 개선이 캐시 지점 앞 메시지를 바꿔요", request_type: "보조 요청이라 판단하지 않아요",
   };
+  const CACHE_DIFF_ACTOR = { host: "호스트", ac2: "AC2", "host+ac2": "호스트·AC2" };
+  const CACHE_TTL_WINDOW = { "5m": "5분", "1h": "1시간" };
   function cacheGuardText(g) {
     const [label, tone] = CACHE_VERDICT[g && g.verdict] || CACHE_VERDICT.unknown;
     const parts = [];
     if (g && g.prefix_match_pct != null) parts.push("프리픽스 일치 " + Math.round(g.prefix_match_pct) + "%");
     if (g && g.elapsed_seconds != null) parts.push("직전 요청 뒤 " + Math.round(g.elapsed_seconds) + "초");
+    // 1.11 (optional): who changed the request before memory, and the cache window it was judged against
+    if (g && typeof g.diff_actor === "string" && g.diff_actor) parts.push("바꾼 쪽 " + (CACHE_DIFF_ACTOR[g.diff_actor] || g.diff_actor));
+    if (g && typeof g.ttl_window === "string" && g.ttl_window) parts.push("캐시 창 " + (CACHE_TTL_WINDOW[g.ttl_window] || g.ttl_window));
     const reasons = ((g && g.reasons) || []).map((r) => CACHE_REASON[r] || r);
     return { label, tone, detail: parts.join(" · "), reasons, bypass: !!(g && g.ttl_guard_bypass) };
   }
@@ -5217,11 +5362,12 @@
     };
     document.body.replaceChildren(el("div", { class: "ac2-wrap" }, el("div", { class: "ac2-card" },
       el("div", { class: "ac2-head" }, el("div", { class: "ac2-logo", "aria-hidden": "true" }, "AC"), el("div", { class: "ac2-title" }, "Archive Center 2 · 설정"),
-        el("button", { class: "ac2-btn", on: { click: () => api.hideContainer() } }, "닫기")),
+        el("button", { class: "ac2-btn", on: { click: () => { settingsVisible(false); return api.hideContainer(); } } }, "닫기")),
       tabBar, writeBar, viewBar, body)));
     // a failure told in a screen this opening replaced is told again here
     if (!writing && writeFailure && !failureHome.isConnected) showWrite(writeFailure, false);
     await api.showContainer("fullscreen");
+    settingsVisible(true);
     await draw();
   }
 

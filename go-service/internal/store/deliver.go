@@ -113,8 +113,8 @@ type Delivery struct {
 	// ("event [text B1]" in Lines is the whole event). The decision model is
 	// asked of one line at a time from Whole; asked of the stub, it called a
 	// needed secret event unrelated in every run (S-026 M6, 0.72-0.81; 0.24
-	// asked whole, 11-16). A view pointing to a mark another view defined
-	// shows "based on B1" in both.
+	// asked whole, 11-16). Every basis quote in Whole is self-contained
+	// and independent of the delivery's temporary B marks.
 	Whole []string `json:"-"`
 	// Names are the name relation lines (an alias, a true name) whose name
 	// the scene uses, in the room the records left and shown first, counted
@@ -168,9 +168,13 @@ type renderedRecord struct {
 	carried     []memory.KnownAwareness // before display deduplication, including each boundary's target
 	today       time.Time               // the scene's day the line was written against (deliveryLineOn)
 	english     bool
-	textMark    string // the B mark defined or referenced by a shared body
+	echo        echoAliases // the delivery's echo aliases the line was written with
+	textMark    string      // the B mark defined or referenced by a shared body
 	textDefines bool
 	basisShared bool // the quote in basis was moved into its source line
+	// the date an unrestricted general line's stamp shows, counted for date
+	// grouping when it was taken ("" for a line never grouped)
+	dateHdr string
 
 	// the at parent delivered on its own secret line in the same delivery:
 	// its subject is already shown there, so the boundary does not quote it
@@ -213,10 +217,20 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			text.WriteString(turnTexts[i])
 		}
 	}
-	var today time.Time
-	k, place, err := d.readKnownScope(scope, true, false, &today)
+	var clock sceneClock
+	k, place, err := d.readKnownScopeClock(scope, true, false, &clock)
 	if err != nil {
 		return out, err
+	}
+	today := clock.day
+	// F1 (1.11): the user moved the story past its last recorded day without
+	// naming the new one. That day is the last recorded one, not today: the
+	// header says so, and no line counts days from it ("오늘", "1일 전").
+	// Each record's own date and its relative time read against that date
+	// stay as they are.
+	stampToday := today
+	if clock.transitioned {
+		stampToday = time.Time{}
 	}
 	standing := memory.StandingTargets(k)
 	book := NewAwarenessBook(k)
@@ -251,13 +265,13 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		// a value a later record replaced is not delivered (current values
 		// only; measured 2026-10-25: Select's earlier values and current
 		// values of events shown alone were 1 needed of 40 lines judged)
-		if p := place[m.Job]; p < cut && !sup[m.ID] && holds[m.ID] == "" {
+		if p := place[m.Job]; !m.InvalidKind && p < cut && !sup[m.ID] && holds[m.ID] == "" {
 			cands = append(cands, candidate{id: m.ID, pos: p, mem: m})
 		}
 	}
 	for i := range k.Memories {
 		m := &k.Memories[i]
-		if p := place[m.Job]; holds[m.ID] == HoldPin && p < cut && !sup[m.ID] {
+		if p := place[m.Job]; !m.InvalidKind && holds[m.ID] == HoldPin && p < cut && !sup[m.ID] {
 			pinned = append(pinned, candidate{id: m.ID, pos: p, mem: m})
 		}
 	}
@@ -392,12 +406,13 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for _, nm := range k.Names {
 		names[nm.ID] = nm.Name
 	}
+	echo := deliveryEchoAliases(k, secret)
 	// what a view's basis can point to: a record, or a value an event set
 	bodies := map[string]string{}
 	for _, m := range k.Memories {
 		// a muted record's text is not shown as another line's basis either;
 		// its protection still goes with the texts recorded at it
-		muted := holds[m.ID] == HoldMute
+		muted := holds[m.ID] == HoldMute || m.InvalidKind
 		if !muted {
 			bodies[m.ID] = m.Body
 		}
@@ -506,9 +521,17 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	removed := func(id string) bool {
 		value, present := contrast[id]
 		m := inGeneral[id]
+		// the secret lane is never trimmed by contrast (1.2:
+		// TestDeliverContrastKeepsSecretLane)
+		if !present || value > 0 || holds[id] == HoldPin || m == nil {
+			return false
+		}
 		_, rankedGeneral := lanes[id]
-		return present && value <= 0 && holds[id] != HoldPin && m != nil &&
-			(!rankedGeneral || (!anchors.refersToAbsent(m) && !(cut < n && current[id] && generalLane(m) == laneOpen)))
+		// a current open obligation keeps its place while the request shows
+		// turns (1.9); with no window a standalone question is not flooded by
+		// unrelated open obligations the contrast set aside (1.11 Phase 3D:
+		// BEAM 100K/1M window 0)
+		return !rankedGeneral || (!anchors.refersToAbsent(m) && !(cut < n && current[id] && generalLane(m) == laneOpen))
 	}
 	order = nil
 	eventStarts := map[int][]int{} // bundle length -> positions in the general order
@@ -673,9 +696,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		// the records counted in the secret lane (a line shown as a secret may
 		// be counted in the general lane: a record only recorded at a secret)
 		secretCounted := map[string]bool{}
+		mandatoryBoundary := map[string]int{}
 		// A was boundary protects the replacement, but does not itself grant
 		// permission to quote the earlier value in a formerly suffix.
 		formerlyAware := map[string][]memory.KnownAwareness{}
+		// the unrestricted general lines taken per shown date: a later line
+		// of a date is charged what it adds once the lines of that date are
+		// written under one date header (dateGroupedLines)
+		dateTaken := dateGrouping{}
 		take := func(c candidate) bool {
 			boundary := book.resolveRecordAwareness(c.id, placement(c.mem, alone[c.id], parent[c.id] != ""))
 			closedBy, isClosed := closed[c.id]
@@ -702,33 +730,69 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 				values.Status = closedBy.Status
 			}
 			shown := memory.VisibleStandingMemory(standing, values)
-			line := deliveryLineOn(today, shown, names, basis, own, english)
-			size := lineSize(line) // the general lane counts the line sent
+			line := deliveryLineWith(stampToday, shown, names, echo, basis, own, english)
+			// only a general-lane line with no boundary of its own is grouped
+			// under its date; a secret or awareness line keeps its whole stamp
+			dateHdr := ""
+			if !isSecret && !boundary.shownSecret && len(own) == 0 {
+				dateHdr = deliveryGroupDate(line, shown.Turn, deliveryDateHeader(stampToday, shown, english))
+			}
+			// Trace keeps the standalone record size; only the general budget
+			// receives the credit for sharing a date header.
+			size := lineSize(line)
+			charge := size - dateTaken.discount(dateHdr)
 			if isSecret {
 				full := memory.RenderKnown(memory.Selection{Memories: []memory.KnownMemory{values}, Awareness: own, Standing: standing}, sup)
 				size = recordSize(full, line)
+				charge = size
 			}
-			if !isSecret && sourceAdded > 0 && out.Chars+size+sourceAdded > req.Chars {
+			if !isSecret && sourceAdded > 0 && out.Chars+charge+sourceAdded > req.Chars {
 				// the line and the chars it adds to its source line are counted
 				// together in the general lane; when both do not fit, the basis
 				// is quoted on this line as before
 				basis = "based on " + newMark + " \"" + bodies[c.mem.Basis.Ref] + "\""
 				sourceAdded = 0
-				line = deliveryLineOn(today, shown, names, basis, own, english)
+				line = deliveryLineWith(stampToday, shown, names, echo, basis, own, english)
 				size = lineSize(line)
+				charge = size - dateTaken.discount(dateHdr)
 			}
 			shownSecret := boundary.shownSecret
-			lastSize, lastSecret = size, shownSecret
+			extra := 0
+			if shownSecret {
+				r := renderedRecord{memory: &shown, carried: carriedAwareness}
+				if at := parent[c.id]; at != "" && out.SecretIDs[at] {
+					r.parentShown = at
+				}
+				inherited := map[string]bool{}
+				for _, a := range carriedAwareness {
+					record, _, _ := strings.Cut(a.Target, ".")
+					if secret[a.Target] && record != c.id {
+						inherited[a.Target] = true
+					}
+				}
+				if len(inherited) >= 2 {
+					label := namedBoundary(r, names, secret, bodies, book.whoKey)
+					extra = max(0, utf8.RuneCountInString(label.suffix)-utf8.RuneCountInString(plainBoundary(own, names).suffix))
+				}
+			}
+			lastSize, lastSecret = size+extra, shownSecret
+			if extra > 0 && extra > req.Secret-out.SecretChars {
+				return false
+			}
 			if isSecret {
-				if out.SecretChars+size > req.Secret {
+				if out.SecretChars+size+extra > req.Secret {
 					return false
 				}
 				out.SecretChars += size
 			} else {
-				if out.Chars+size > req.Chars {
+				if out.Chars+charge > req.Chars {
 					return false
 				}
-				out.Chars += size
+				out.Chars += charge
+			}
+			out.SecretChars += extra
+			if extra > 0 {
+				mandatoryBoundary[c.id] = extra
 			}
 			if newMark != "" {
 				marks[c.mem.Basis.Ref] = newMark
@@ -743,8 +807,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			if isSecret {
 				secretCounted[c.id] = true
 			}
+			dateTaken.add(dateHdr)
 			lines = append(lines, line)
-			rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness, today: today, english: english})
+			rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness, today: stampToday, english: english, echo: echo, dateHdr: dateHdr})
 			out.IDs = append(out.IDs, c.id)
 			if shownSecret {
 				if out.SecretIDs == nil {
@@ -797,6 +862,10 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			lines, rendered, out.IDs = nil, nil, nil
 			marks, out.SecretIDs = map[string]string{}, nil
 			generalShown, sourceDef, secretCounted = map[string]bool{}, map[string]string{}, map[string]bool{}
+			mandatoryBoundary = map[string]int{}
+			// the dates are counted again over the lines that remain: a date
+			// left with one line is charged its whole line
+			dateTaken = dateGrouping{}
 			out.Chars, out.SecretChars = dateReserve, 0
 			results := map[string]string{}
 			traceIndex := map[string]int{}
@@ -832,6 +901,12 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			out.Chars -= dateReserve
 		}
 		out.Whole = append([]string(nil), lines...)
+		for i, r := range rendered {
+			if bs := r.memory.Basis; bs != nil && bodies[bs.Ref] != "" {
+				basis := "based on \"" + bodies[bs.Ref] + "\""
+				out.Whole[i] = deliveryLineWith(r.today, *r.memory, names, r.echo, basis, r.aware, r.english)
+			}
+		}
 		shareDeliveryBasis(lines, out.IDs, rendered, marks, names, secretCounted, sourceDef)
 		// the name relations whose name the scene uses take the room the
 		// records left in their lane (they never push a record out: measured
@@ -851,7 +926,8 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 		// Records and aliases have their room already. Only the additional
 		// boundary text spends secret room, including on general-counted lines
-		// protected through at. A full lane still delivers the original line.
+		// protected through at. Multiple inherited subjects reserve their
+		// mandatory labels during take; single-subject labels are optional.
 		labels := make([]boundaryLabel, len(rendered))
 		for i, r := range rendered {
 			base := plainBoundary(r.aware, names)
@@ -870,11 +946,12 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			label := namedBoundary(r, names, secret, bodies, book.whoKey)
 			labels[i].targets = label.targets
 			extra := utf8.RuneCountInString(label.suffix) - utf8.RuneCountInString(base.suffix)
-			if extra <= req.Secret-out.SecretChars {
+			reserved := mandatoryBoundary[r.memory.ID]
+			if extra <= req.Secret-out.SecretChars+reserved {
 				lines[i] = strings.TrimSuffix(lines[i], base.suffix) + label.suffix
 				out.Whole[i] = strings.TrimSuffix(out.Whole[i], base.suffix) + label.suffix
 				labels[i] = label
-				out.SecretChars += extra
+				out.SecretChars += extra - reserved
 			}
 		}
 		// 12-02 formerly (deliver_formerly.go): a delivered fact that replaced an
@@ -885,14 +962,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		// the protection a line showing a record's text carries
 		protection := book.formerlyProtection
 		for i, r := range rendered {
-			suffix := formerlyText(*r.memory, distinctAwareness(formerlyAware[r.memory.ID]), byID, sup, holds, protection)
+			suffix := formerlyText(*r.memory, distinctAwareness(formerlyAware[r.memory.ID]), byID, sup, holds, protection, book.invalidDirectWas[r.memory.ID])
 			if suffix == "" {
 				continue
 			}
 			if r.textMark != "" {
 				continue // its body is shared by a mark: left as it is
 			}
-			prefix, m := deliveryDocRecord(r.today, *r.memory, names, r.english)
+			prefix, m := deliveryDocRecordWith(r.today, *r.memory, names, r.echo, r.english)
 			doc := prefix + memory.DocText(m, names)
 			if !strings.HasPrefix(lines[i], doc) {
 				continue
@@ -922,7 +999,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		dateLine := ""
 		dateReserve := 0
 		if !today.IsZero() {
-			line := deliveryDateLine(today, weekday, english)
+			line := deliveryDateLine(today, weekday, english, clock.transitioned)
 			if size := lineSize(line); size <= req.Chars {
 				dateLine, dateReserve = line, size
 			}
@@ -937,6 +1014,16 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 			// Keep the date for a secret-only delivery unless its space admits a general record.
 			retry, retryRecords, retryLabels := selectPass(english, 0)
 			if len(retry.IDs) > len(retry.SecretIDs) {
+				return retry, retryRecords, retryLabels, ""
+			}
+		}
+		// 1.11: the date header never displaces a record the user
+		// pinned. Ordinary records still give their room to it.
+		if dateLine != "" && slices.ContainsFunc(out.Trace, func(row TraceRow) bool {
+			return row.Result == "over_ceiling" && !row.Secret && row.Hold == HoldPin
+		}) {
+			retry, retryRecords, retryLabels := selectPass(english, 0)
+			if pinnedGeneralTaken(retry.Trace) > pinnedGeneralTaken(out.Trace) {
 				return retry, retryRecords, retryLabels, ""
 			}
 		}
@@ -962,11 +1049,18 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	// the text sent: shared awareness written once (1.3); out.Lines keep
 	// one whole line per record
 	var laneLines [2][]string
-	ordering := contradictionOrder(rendered, k.Links, out.SecretIDs, lines, labels)
+	ordering, keepDateOrder := contradictionTransportOrder(rendered, k.Links, out.SecretIDs, lines, labels)
 	lane := deliveryIndicesByLane(ordering, rendered, out.SecretIDs)
-	sent := deliveryLinesAt(lines, labels, ordering)
+	// unrestricted general lines of one date are written under that date
+	// once, as their selection counted them; out.Lines and out.Whole keep
+	// each record's whole line with its date
+	dated := make([]datedLine, len(rendered))
+	for i, r := range rendered {
+		dated[i] = datedLine{header: r.dateHdr, turn: r.memory.Turn}
+	}
+	sent := dateGroupedLines(lines, labels, ordering, dated, keepDateOrder)
 	for l := range lane {
-		laneLines[l] = deliveryLinesAt(lines, labels, lane[l])
+		laneLines[l] = dateGroupedLines(lines, labels, lane[l], dated, keepDateOrder)
 	}
 	var generalHeader []string
 	if dateLine != "" {
@@ -995,12 +1089,16 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 // the source marker.
 // Effect references remain distinct from whole-record IDs.
 func shareDeliveryBasis(lines []string, ids []string, rendered []renderedRecord, marks, names map[string]string, secret map[string]bool, sourceDef map[string]string) {
-	withBody := func(r renderedRecord, body string) memory.KnownMemory {
+	// withBody puts the shared text in place of the body. keep: what the
+	// original body says (subject, owner, roles) stays left out, as on the
+	// counted line; a definition ([text B1="..."]) still carries that body on
+	// this line. A bare reference ([text B1]) does not, so its line is read
+	// again against the reference (1.11) and used only when that is shorter
+	// than the counted line.
+	withBody := func(r renderedRecord, body string, keep bool) memory.KnownMemory {
 		m := *r.memory
-		// The shared text still contains the original body. Keep its subject
-		// omission when the line uses a quotation or a reference to it.
-		if r.english && deliverySubjectEcho(m, names) {
-			m.About = ""
+		if keep {
+			m = deliveryEcholessWith(m, names, r.echo)
 		}
 		m.Body = body
 		return m
@@ -1024,18 +1122,22 @@ func shareDeliveryBasis(lines []string, ids []string, rendered []renderedRecord,
 		}
 		if mark, ok := marks[id]; ok {
 			r := rendered[i]
-			m := withBody(r, "[text "+mark+"]")
-			line := deliveryLineOn(r.today, m, names, r.basis, r.aware, r.english)
-			if len([]rune(line)) < len([]rune(lines[i])) {
-				bodies[i] = m.Body
-				rendered[i].textMark = mark
+			reference := "[text " + mark + "]"
+			shorter := func(keep bool) bool {
+				line := deliveryLineWith(r.today, withBody(r, reference, keep), names, r.echo, r.basis, r.aware, r.english)
+				return len([]rune(line)) < len([]rune(lines[i]))
+			}
+			if shorter(true) {
 				// moved only within one counted lane: each lane's counted
 				// chars stay those of its lines (1.2: the general lane counts
 				// the line)
 				if j, ok := definitions[id]; ok && i < j && secret[ids[i]] == secret[ids[j]] {
 					bodies[i] = "[text " + mark + "=\"" + r.memory.Body + "\"]"
 					bases[j] = "based on " + mark
-					rendered[i].textDefines = true
+					rendered[i].textMark, rendered[i].textDefines = mark, true
+				} else if shorter(false) {
+					bodies[i] = reference
+					rendered[i].textMark = mark
 				}
 			}
 		}
@@ -1048,13 +1150,13 @@ func shareDeliveryBasis(lines []string, ids []string, rendered []renderedRecord,
 		}
 		m := *r.memory
 		if share {
-			m = withBody(r, body)
+			m = withBody(r, body, r.textDefines)
 		}
 		if !rebase {
 			basis = r.basis
 		}
 		rendered[i].basisShared = rebase
-		lines[i] = deliveryLineOn(r.today, m, names, basis, r.aware, r.english)
+		lines[i] = deliveryLineWith(r.today, m, names, r.echo, basis, r.aware, r.english)
 	}
 }
 
@@ -1084,6 +1186,11 @@ func deliveryLinesAt(lines []string, labels []boundaryLabel, order []int) []stri
 // contradictionOrder changes only the indices used to build transport
 // blocks. Candidate order, line contents and budget charges stay frozen.
 func contradictionOrder(records []renderedRecord, links []memory.KnownLink, secret map[string]bool, lines []string, labels []boundaryLabel) []int {
+	order, _ := contradictionTransportOrder(records, links, secret, lines, labels)
+	return order
+}
+
+func contradictionTransportOrder(records []renderedRecord, links []memory.KnownLink, secret map[string]bool, lines []string, labels []boundaryLabel) ([]int, map[int]bool) {
 	order := make([]int, len(records))
 	byID := make(map[string]int, len(records))
 	for i, r := range records {
@@ -1091,6 +1198,12 @@ func contradictionOrder(records []renderedRecord, links []memory.KnownLink, secr
 	}
 	type pair struct{ u, v int }
 	seen := map[pair]bool{}
+	keepDateOrder := map[int]bool{}
+	for i, r := range records {
+		if r.textDefines || r.textMark != "" || r.basisShared || r.basis != "" {
+			keepDateOrder[i] = true
+		}
+	}
 	var pairs []pair
 	add := func(u int, id string) {
 		v, ok := byID[id]
@@ -1102,6 +1215,7 @@ func contradictionOrder(records []renderedRecord, links []memory.KnownLink, secr
 		if !seen[key] {
 			seen[key] = true
 			pairs = append(pairs, pair{u, v})
+			keepDateOrder[u], keepDateOrder[v] = true, true
 		}
 	}
 	linked := map[string][]string{}
@@ -1119,7 +1233,7 @@ func contradictionOrder(records []renderedRecord, links []memory.KnownLink, secr
 		}
 	}
 	if len(pairs) == 0 {
-		return order
+		return order, keepDateOrder
 	}
 	// Fixed-width tags let the existing grouper reveal the actual emission
 	// order. The same extra width on each record preserves its size tests.
@@ -1269,7 +1383,7 @@ func contradictionOrder(records []renderedRecord, links []memory.KnownLink, secr
 			}
 		}
 	}
-	return order
+	return order, keepDateOrder
 }
 
 // GuideTitle opens a narrative guide message (E03); like the memory block it
@@ -1497,6 +1611,17 @@ func (d *DB) knownScope(scope []memory.ScopedTurn, story bool, clock ...*time.Ti
 }
 
 func (d *DB) readKnownScope(scope []memory.ScopedTurn, story, mentions bool, clock ...*time.Time) (memory.Known, map[int64]int, error) {
+	var sc sceneClock
+	k, place, err := d.readKnownScopeClock(scope, story, mentions, &sc)
+	if err == nil && len(clock) > 0 {
+		*clock[0] = sc.day
+	}
+	return k, place, err
+}
+
+// readKnownScopeClock is readKnownScope with the scene's whole clock: its day
+// and whether the user moved past it without naming the new day.
+func (d *DB) readKnownScopeClock(scope []memory.ScopedTurn, story, mentions bool, clock *sceneClock) (memory.Known, map[int64]int, error) {
 	sources := make([]memory.Source, 0, len(scope)*2)
 	indices := make([]int, len(scope))
 	for i, t := range scope {
@@ -1546,17 +1671,27 @@ func (d *DB) readKnownScope(scope []memory.ScopedTurn, story, mentions bool, clo
 			at[j] = p + 1
 		}
 	}
-	pendingDay := body.DayOf(memory.DateText(sourceWithBodyDate(pending).Dates))
 	turn, date, err := d.jobDates(jobs, at, dates, first)
 	if err != nil {
 		return memory.Known{}, nil, err
 	}
-	if len(clock) > 0 {
-		made := make(map[int]string, len(place))
-		for j, p := range place {
-			made[p] = date[j]
-		}
-		*clock[0] = sceneDayFromJobs(scope, 0, made)
+	made := make(map[int]string, len(place))
+	for j, p := range place {
+		made[p] = date[j]
+	}
+	sc := sceneClockFromJobs(scope, 0, made)
+	if clock != nil {
+		*clock = sc
+	}
+	// The body boundaries' day now is the scene's clock (1.11): a
+	// date a pending reply or the user's turn only mentions (a flashback, a
+	// quotation) no longer moves it. A chat counted in Days reads its pending
+	// turn's Day as before.
+	var pendingDay body.Day
+	if !sc.day.IsZero() {
+		pendingDay = body.DayOf(memory.DayText(sc.day))
+	} else if day := body.DayOf(memory.DateText(pending.Dates)); day.Known() && day.Axis != "calendar" {
+		pendingDay = day
 	}
 	k, err := d.readKnownWithDates(jobs, turn, date, pendingDay, mentions)
 	if err != nil {
@@ -1660,6 +1795,27 @@ func sceneDay(scope []memory.ScopedTurn, past int, k memory.Known) time.Time {
 
 // Use the canonical job dates, including made turns with no memory rows.
 func sceneDayFromJobs(scope []memory.ScopedTurn, past int, made map[int]string) time.Time {
+	return sceneClockFromJobs(scope, past, made).day
+}
+
+// sceneClock is the scene's day (1.11 F1) as delivery and the body states
+// read it. confirmed: the user's current turn names that day itself.
+// transitioned: the user's current turn moves the story past day without
+// naming the new day ("다음날 아침", "the next morning"), so day is only the
+// last recorded day, not the scene's.
+type sceneClock struct {
+	day          time.Time
+	confirmed    bool
+	transitioned bool
+}
+
+// sceneClockFromJobs reads the scene's day from the turns' dates, latest
+// first. The user's unanswered current turn comes first: its date variables,
+// else a date its own header or OOC note names (never one in its prose, a
+// quotation or a flashback). Then a reply not made yet, as a date variable or
+// a date header. Else the latest made turn's day. A date earlier than the
+// latest made day never rewinds the clock.
+func sceneClockFromJobs(scope []memory.ScopedTurn, past int, made map[int]string) sceneClock {
 	latestMade := time.Time{}
 	for i := len(scope) - 1; i >= past; i-- {
 		t := scope[i]
@@ -1672,17 +1828,35 @@ func sceneDayFromJobs(scope []memory.ScopedTurn, past int, made map[int]string) 
 			break
 		}
 	}
-	current := true
+	base := latestMade
+	current, transitioned := true, false
 	for i := len(scope) - 1; i >= past; i-- {
 		t := scope[i]
 		if t.Off || t.Past || t.Inherited {
 			continue
 		}
 		if len(t.Source.Responses) == 0 {
-			if !current || len(t.Source.Dates) == 0 {
-				current = false
+			if !current {
 				continue
 			}
+			current = false
+			variables := len(t.Source.Dates) > 0
+			userDay := pendingUserDay(t.Source.Members, latestMade)
+			transitioned = hasUserDateTransitionCue(t.Source.Members)
+			if variables {
+				if pending, ok := pendingVariableDay(t.Source.Dates); ok && !pending.Before(latestMade) {
+					if !pending.Equal(latestMade) || !userDay.After(latestMade) && !transitioned {
+						return sceneClock{day: pending, confirmed: true}
+					}
+				}
+			}
+			if !userDay.IsZero() && !userDay.Before(latestMade) {
+				return sceneClock{day: userDay, confirmed: true}
+			}
+			if variables {
+				break // its own date variables name no day it can use: as before
+			}
+			continue
 		} else if _, done := made[i]; done {
 			break
 		}
@@ -1693,11 +1867,273 @@ func sceneDayFromJobs(scope []memory.ScopedTurn, past int, made map[int]string) 
 			pending = pendingReplyDay(pendingFinalReply(t.Source))
 		}
 		if !pending.IsZero() && !pending.Before(latestMade) {
-			return pending
+			base = pending
 		}
 		break
 	}
-	return latestMade
+	return sceneClock{day: base, transitioned: transitioned && !base.IsZero()}
+}
+
+// userFrameDate is a date the user's own turn names in its frame: a leading
+// or trailing header line ("[2025/04/24 아침]", "날짜: 4월 24일") or an OOC
+// note ("(OOC: 4/24 아침부터)"). legacy: a whole date in a header line, which
+// the reply header reader (replyDateHeaders) also reads.
+type userFrameDate struct {
+	date    time.Time
+	weekday int
+	legacy  bool
+}
+
+var (
+	userOOCNote            = regexp.MustCompile(`(?i)[\(\[]\s*\(?\s*OOC\s*[:：]\s*([^\)\]\n]*)\)?[\)\]]`)
+	userOOCLine            = regexp.MustCompile(`(?i)^\(*\s*OOC\s*[:：]\s*(.*)$`)
+	userFullDate           = regexp.MustCompile(`(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일|(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})`)
+	userSlashDay           = regexp.MustCompile(`(\d+)/(\d+)`)
+	userKoreanDay          = regexp.MustCompile(`(\d+)\s*월\s*(\d+)\s*일`)
+	userQuoted             = regexp.MustCompile(`"[^"]*"|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|(^|\s)'[^']*'|([(\[])'[^'\n]*'`)
+	userOOCScoreBefore     = regexp.MustCompile(`(?i)(?:수위|강도|비율|확률|점수|등급|평점|rate|rating|score|level|intensity)\s*(?:는|은|이|가|을|를|is|of|at|:|=)?\s*$`)
+	userOOCScoreAfter      = regexp.MustCompile(`(?i)^\s*(?:점|정도|%|만점|out of|/|\d)`)
+	userOOCDateLabelBefore = regexp.MustCompile(`(?i)(?:scene date|date|datetime|날짜|일시|현재 날짜)\s*[:：]\s*$`)
+	userOOCDateContext     = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:(?:아침|오전|낮|점심|오후|저녁|밤|새벽)(?:부터|으로|로|에|이|가|은|는|까지|쯤)?|morning|afternoon|evening|night)(?:$|[^\p{L}\p{N}])`)
+	userOOCDateTransition  = regexp.MustCompile(`^(?:부터(?:\s*시작)?|로\s*(?:이동|전환|넘어|건너뛰)|에서\s*시작)`)
+	userOOCClock           = regexp.MustCompile(`^\s*(?:[01]?\d|2[0-3]):[0-5]\d(?:$|[^\p{L}\p{N}])`)
+	userFrameDivide        = regexp.MustCompile(`^(?:-{3,}|_{3,}|\*{3,}|={3,})$`)
+)
+
+// userFrameSegments are the frame texts of one user message: its leading
+// header lines (the first line may go on with prose after "]", as the host
+// writes it), its trailing header lines, and its OOC notes. A header block
+// that marks a flashback, memory or dream gives none. legacy: a header line,
+// which replyDateHeaders also reads; false for an OOC note.
+func userFrameSegments(text string) (segments []string, legacy []bool) {
+	text = userQuoted.ReplaceAllStringFunc(text, func(quote string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return r
+			}
+			return ' '
+		}, quote)
+	})
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	// frame reads one line: its frame text, whether it is a frame line, and
+	// whether prose follows its header on the same line
+	frame := func(raw string, first bool) (seg string, ok, prose bool) {
+		line := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "*_"))
+		if at := userOOCNote.FindStringIndex(line); at != nil && at[0] == 0 {
+			return "", true, false // read with the OOC notes below
+		}
+		switch {
+		case strings.HasPrefix(line, "["):
+			head, tail, found := strings.Cut(line[1:], "]")
+			if !found {
+				return "", false, false
+			}
+			prose = strings.TrimSpace(strings.Trim(tail, "*_ ")) != ""
+			if prose && !first {
+				return "", false, false
+			}
+			return head, true, prose
+		case userOOCLine.MatchString(line):
+			return "", true, false // read with the OOC notes below
+		case pendingDateLabel.MatchString(line):
+			return line, true, false
+		}
+		return "", false, false
+	}
+	read := func(order []int) {
+		var texts []string
+		aside := false
+		for _, i := range order {
+			line := strings.TrimSpace(lines[i])
+			if line == "" || userFrameDivide.MatchString(line) {
+				continue
+			}
+			seg, ok, prose := frame(line, i == 0)
+			if !ok {
+				break
+			}
+			aside = aside || pendingAside.MatchString(seg)
+			if seg != "" {
+				texts = append(texts, seg)
+			}
+			if prose {
+				break
+			}
+		}
+		if aside {
+			return
+		}
+		for _, s := range texts {
+			segments = append(segments, s)
+			legacy = append(legacy, true)
+		}
+	}
+	forward := make([]int, len(lines))
+	backward := make([]int, len(lines))
+	for i := range lines {
+		forward[i], backward[i] = i, len(lines)-1-i
+	}
+	read(forward)
+	if len(lines) > 1 {
+		read(backward)
+	}
+	for _, m := range userOOCNote.FindAllStringSubmatch(text, -1) {
+		if !pendingAside.MatchString(m[1]) {
+			segments = append(segments, m[1])
+			legacy = append(legacy, false)
+		}
+	}
+	for _, line := range lines {
+		if m := userOOCLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil && !userOOCNote.MatchString(line) && !pendingAside.MatchString(m[1]) {
+			segments = append(segments, m[1])
+			legacy = append(legacy, false)
+		}
+	}
+	return segments, legacy
+}
+
+// userFrameDates reads the dates of the user's frames. A date without its
+// year ("4/24", "4월 24일") is read only in a frame and only with a base day
+// (the latest made day): in the base day's year, or the next year when the
+// story crosses from December into January. A quotation inside a frame is
+// not read.
+func userFrameDates(members []memory.SourceMember, base time.Time) []userFrameDate {
+	var out []userFrameDate
+	for _, member := range members {
+		segments, legacy := userFrameSegments(member.Data)
+		for s, seg := range segments {
+			seg = userQuoted.ReplaceAllString(seg, "$1$2")
+			weekday := memory.ExplicitStoryWeekday(seg)
+			for _, m := range userFullDate.FindAllStringSubmatch(seg, -1) {
+				y, mo, d := m[1], m[2], m[3]
+				if y == "" {
+					y, mo, d = m[4], m[5], m[6]
+				}
+				if day, ok := userCalendarDay(y, mo, d); ok {
+					out = append(out, userFrameDate{date: day, weekday: weekday, legacy: legacy[s]})
+				}
+			}
+			if base.IsZero() {
+				continue
+			}
+			// whole dates are read above; blank them so their month and day
+			// are not read again without the year
+			rest := userFullDate.ReplaceAllStringFunc(seg, func(s string) string { return strings.Repeat(" ", len(s)) })
+			add := func(mo, d string) {
+				if len(mo) > 2 || len(d) > 2 {
+					return
+				}
+				month, _ := strconv.Atoi(mo)
+				year := base.Year()
+				if base.Month() == time.December && month == int(time.January) {
+					year++
+				}
+				if day, ok := userCalendarDay(strconv.Itoa(year), mo, d); ok {
+					out = append(out, userFrameDate{date: day, weekday: weekday})
+				}
+			}
+			for _, at := range userSlashDay.FindAllStringSubmatchIndex(rest, -1) {
+				// "4/24" alone: not a part of "1/2/3", "10.4/24" or "4/24-25"
+				if at[0] > 0 && strings.ContainsRune("/.-:", rune(rest[at[0]-1])) ||
+					at[1] < len(rest) && strings.ContainsRune("/.-:", rune(rest[at[1]])) {
+					continue
+				}
+				if !legacy[s] {
+					before, after := strings.TrimSpace(rest[:at[0]]), rest[at[1]:]
+					clock := userOOCClock.MatchString(after)
+					if userOOCScoreBefore.MatchString(before) || !clock && userOOCScoreAfter.MatchString(after) {
+						continue
+					}
+					if !clock && !userOOCDateLabelBefore.MatchString(before) && weekday == 0 && !userOOCDateContext.MatchString(rest) && !userOOCDateTransition.MatchString(after) {
+						continue
+					}
+				}
+				mo, d := rest[at[2]:at[3]], rest[at[4]:at[5]]
+				month, _ := strconv.Atoi(mo)
+				day, _ := strconv.Atoi(d)
+				// A bare, unpadded [2/3] header may be a part counter.
+				if legacy[s] && !pendingDateLabel.MatchString(seg) &&
+					strings.TrimSpace(rest) == rest[at[0]:at[1]] &&
+					month <= 12 && day <= 12 && mo[0] != '0' && d[0] != '0' {
+					continue
+				}
+				add(mo, d)
+			}
+			for _, m := range userKoreanDay.FindAllStringSubmatch(rest, -1) {
+				add(m[1], m[2])
+			}
+		}
+	}
+	return out
+}
+
+func userCalendarDay(y, mo, d string) (time.Time, bool) {
+	year, err1 := strconv.Atoi(y)
+	month, err2 := strconv.Atoi(mo)
+	day, err3 := strconv.Atoi(d)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return time.Time{}, false
+	}
+	t := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if t.Year() != year || int(t.Month()) != month || t.Day() != day {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// pendingUserDay is the one day the user's current turn names in its frames
+// (zero when it names none, or different days). A day before latestMade is
+// not taken: the clock never goes back.
+func pendingUserDay(members []memory.SourceMember, latestMade time.Time) time.Time {
+	var day time.Time
+	for _, d := range userFrameDates(members, latestMade) {
+		if !day.IsZero() && !day.Equal(d.date) {
+			return time.Time{}
+		}
+		day = d.date
+	}
+	if day.IsZero() || day.Before(latestMade) {
+		return time.Time{}
+	}
+	return day
+}
+
+var (
+	userSentenceEnd = regexp.MustCompile(`[.!?。…]+\s+|\n`)
+	userCueLead     = regexp.MustCompile(`^[\s*_#>\-\[\(「『~]+`)
+	// a new day the user moves the story to without naming it
+	userKoreanDayCue  = regexp.MustCompile(`^(?:그\s*)?(?:다음\s?날|이튿날)(?:\s*(?:아침|오전|낮|점심|오후|저녁|밤|새벽)|\s*(?:[,.…:\]\)*_~—–-]|(?:이|가)\s*(?:되|밝|왔|찾아)|$))`)
+	userKoreanSpanCue = regexp.MustCompile(`^(?:그\s*(?:후|뒤로?)\s*,?\s*)?(?:며칠|일주일|한\s*달)\s*(?:이\s*|가\s*)?(?:뒤|후|지나)`)
+	userEnglishCue    = regexp.MustCompile(`(?i)^(?:(?:the\s+)?next\s+(?:morning|day|evening|night)|the\s+following\s+(?:morning|day)|(?:a\s+few|several|\d+)\s+(?:days|weeks|months)\s+later)\b`)
+	// a flashback, memory or dream told in the same sentence
+	userCueAside = regexp.MustCompile(`(?i)회상|기억|떠올|꿈(?:\s*속|에서|에|을|이|처럼|같)|flashback|remember|recall|dream`)
+)
+
+// hasUserDateTransitionCue reports whether the user's turn opens a sentence
+// with a move to a later day ("다음날 아침,", "며칠 뒤", "The next morning")
+// outside quotations, and not in a flashback, memory or dream.
+func hasUserDateTransitionCue(members []memory.SourceMember) bool {
+	for _, member := range members {
+		text := strings.TrimSpace(member.Data)
+		if text == "" {
+			continue
+		}
+		// a message whose header marks a flashback or dream moves no day
+		if first, _, _ := strings.Cut(text, "\n"); strings.HasPrefix(strings.TrimSpace(first), "[") && pendingAside.MatchString(first) {
+			continue
+		}
+		text = userQuoted.ReplaceAllString(text, "$1$2")
+		for _, sentence := range userSentenceEnd.Split(text, -1) {
+			s := userCueLead.ReplaceAllString(strings.TrimSpace(sentence), "")
+			if s == "" || userCueAside.MatchString(s) {
+				continue
+			}
+			if userKoreanDayCue.MatchString(s) || userKoreanSpanCue.MatchString(s) || userEnglishCue.MatchString(s) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func pendingVariableDay(dates map[string]string) (time.Time, bool) {
@@ -1731,7 +2167,14 @@ var pendingDateYear = regexp.MustCompile(`^[1-9][0-9]{3}(?:[-/.]|\s*년)`)
 var pendingDateHeaderTail = regexp.MustCompile(`(?i)^\s*(?:\(([월화수목금토일]|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\)|([월화수목금토일]요일|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?`)
 var pendingHeaderTime = regexp.MustCompile(`^\s*(?:(?:오전|오후)\s*)?(?:\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:$|[|·–—])`)
 var pendingKoreanHeaderTime = regexp.MustCompile(`^\s*(?:(?:오전|오후|아침|낮|저녁|밤|새벽)\s*)?\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?\s*(?:$|[|·–—])`)
-var pendingAside = regexp.MustCompile(`(?i)\b(?:flashbacks?|memor(?:y|ies)|dreams?|visions?)\b|회상|기억\s*속|환상|꿈`)
+
+// pendingTimeOfDayTail is a time of day with no clock digits closing a date
+// header or opener ("[2025/04/23 밤]", "1423년 5월 20일 아침이다") (1.11).
+var pendingTimeOfDayTail = regexp.MustCompile(`(?i)^\s*(?:(?:오전|오후|아침|낮|점심|저녁|밤|새벽)(?:이다|이었다|였다)?|morning|afternoon|evening|night)\s*(?:$|[|·–—])`)
+
+// A dream header ("[꿈]", "[꿈 속]", "[꿈에서]", "상태: 꿈", "꿈 장면") is an
+// aside; a name that starts with 꿈 ("꿈나무 카페", "꿈결") is not (1.11).
+var pendingAside = regexp.MustCompile(`(?i)\b(?:flashbacks?|memor(?:y|ies)|dreams?|visions?)\b|회상|기억\s*속|환상|(?:^|[^\p{L}\p{N}])꿈(?:\s*속(?:에서)?|에서|에|\s*장면)?(?:$|[^\p{L}\p{N}])`)
 var pendingHeaderDivider = regexp.MustCompile(`^(?:-{3,}|_{3,}|\*{3,}|[─━═┌┐└┘╔╗╚╝╭╮╰╯+\-]{3,})$`)
 
 var deliveryWeekdays = [...][2]string{
@@ -1792,13 +2235,39 @@ func sceneWeekday(scope []memory.ScopedTurn, today time.Time) int {
 			return 0
 		}
 	}
+	// The user's current turn can name the day without its year, or in an OOC
+	// note ("[4/24 (목) 아침]", "(OOC: 4/24 목요일 아침)"); its weekday for that
+	// day counts as a header's does (1.11). Header lines with a whole date
+	// were read above.
+	for i := len(scope) - 1; i >= 0; i-- {
+		t := scope[i]
+		if t.Off || t.Past || t.Inherited {
+			continue
+		}
+		if len(t.Source.Responses) == 0 {
+			for _, d := range userFrameDates(t.Source.Members, today) {
+				if !d.legacy && !add(dateHeader{date: d.date, weekday: d.weekday}) {
+					return 0
+				}
+			}
+		}
+		break
+	}
 	return weekday
 }
 
-func deliveryDateLine(today time.Time, weekday int, english bool) string {
+// deliveryDateLine is the date header. After a move to a day the user did not
+// name (transitioned), today is only the last recorded day and says so.
+func deliveryDateLine(today time.Time, weekday int, english, transitioned bool) string {
 	label, lang := "현재 날짜: ", 0
 	if english {
 		label, lang = "Current date: ", 1
+	}
+	if transitioned {
+		label = "직전 기록 날짜: "
+		if english {
+			label = "Last recorded date: "
+		}
 	}
 	line := label + memory.DayText(today)
 	if weekday != 0 {
@@ -1898,7 +2367,10 @@ func parseDateHeader(line string, allowBareWeekday bool) dateHeader {
 	h := dateHeader{header: field != nil || status != nil ||
 		bracketed && (len(matches) > 0 && matches[0][0] == 0 || aside)}
 	h.aside = h.header && aside
-	if len(matches) != 1 || aside || !h.header && !allowBareWeekday {
+	// A line that opens with its date can be a bare header when only a time
+	// of day follows ("1423년 5월 20일 아침이다"); prose after the date is not.
+	opener := !h.header && len(matches) == 1 && matches[0][0] == 0
+	if len(matches) != 1 || aside || !h.header && !allowBareWeekday && !opener {
 		return h
 	}
 	m := matches[0]
@@ -1923,13 +2395,15 @@ func parseDateHeader(line string, allowBareWeekday bool) dateHeader {
 	if bracketed && explicit != "" {
 		rest, _, _ = strings.Cut(rest, ",")
 	}
-	if !pendingHeaderTime.MatchString(rest) && (explicit == "" || !pendingKoreanHeaderTime.MatchString(rest)) {
+	timeOfDay := pendingTimeOfDayTail.MatchString(rest)
+	if !timeOfDay && !pendingHeaderTime.MatchString(rest) && (explicit == "" || !pendingKoreanHeaderTime.MatchString(rest)) {
 		return h
 	}
-	if h.header || explicit != "" {
-		h.date, _ = turnCalendar(memory.StoryDateOf(token))
-		h.header = true
+	if !h.header && (explicit == "" || !allowBareWeekday) && !(opener && timeOfDay) {
+		return h
 	}
+	h.date, _ = turnCalendar(memory.StoryDateOf(token))
+	h.header = true
 	if explicit != "" {
 		h.weekday = memory.ExplicitStoryWeekday(line)
 	}
@@ -1946,23 +2420,63 @@ func deliveryLine(m memory.KnownMemory, names map[string]string, basis string, a
 // relative day ("yesterday", "3일 전") is given its calendar day, read
 // against the record's own turn day (the day it was said on), on the
 // record's own line only. Without a known turn day the line is as before.
+// Exact days, months and years use memory.RelativeDay. Plain relative weeks
+// and weekends are anchored to the record's turn day without assigning fixed
+// calendar endpoints. Period spans stay in search indexing (addCalendarWords).
 func deliveryStamp(today time.Time, m memory.KnownMemory, english bool) (string, memory.KnownMemory) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "- (T%d", m.Turn)
 	if m.Date != "" {
-		shown := memory.DateShown(m.Date)
 		if day, ok := turnCalendar(m.Date); ok {
-			if ago := deliveryDaysAgo(today, day, english); ago != "" {
-				shown = memory.DayText(day) + ", " + ago
-			}
-			if d, ok := memory.RelativeDay(m.Time, day); ok {
-				m.Time += " (" + memory.DayText(d) + ")"
+			if resolved, ok := memory.RelativeDay(m.Time, day); ok {
+				m.Time += " (" + memory.DayText(resolved) + ")"
+			} else {
+				m.Time = deliveryRelativeWeek(m.Time, day, english)
 			}
 		}
-		fmt.Fprintf(&b, ", %s", shown)
+		fmt.Fprintf(&b, ", %s", deliveryDateHeader(today, m, english))
 	}
 	b.WriteString(") ")
 	return b.String(), m
+}
+
+// deliveryRelativeWeek anchors plain week and weekend phrases to their turn day.
+func deliveryRelativeWeek(text string, day time.Time, english bool) string {
+	phrase := strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), ".!,")))
+	phrase = strings.Join(strings.Fields(phrase), " ")
+	var en, ko string
+	switch phrase {
+	case "last week", "the previous week", "지난주", "지난 주":
+		en, ko = "week before %s", "%s 이전 주"
+	case "last weekend", "this past weekend", "지난 주말":
+		en, ko = "weekend before %s", "%s 이전 주말"
+	case "next week", "the following week", "다음주", "다음 주":
+		en, ko = "week after %s", "%s 다음 주"
+	case "next weekend", "다음 주말":
+		en, ko = "weekend after %s", "%s 다음 주말"
+	default:
+		return text
+	}
+	if english {
+		return text + " (" + fmt.Sprintf(en, memory.DayText(day)) + ")"
+	}
+	return text + " (" + fmt.Sprintf(ko, memory.DayText(day)) + ")"
+}
+
+// deliveryDateHeader is the date a record's stamp shows after its turn
+// ("2023/07/17, 97d ago", "Day 4"; "" without a date). Lines of one date
+// can share it as one header (dateGroupedLines).
+func deliveryDateHeader(today time.Time, m memory.KnownMemory, english bool) string {
+	if m.Date == "" {
+		return ""
+	}
+	shown := memory.DateShown(m.Date)
+	if day, ok := turnCalendar(m.Date); ok {
+		if ago := deliveryDaysAgo(today, day, english); ago != "" {
+			shown = memory.DayText(day) + ", " + ago
+		}
+	}
+	return shown
 }
 
 // compositeAbout accepts a list only when every token identifies a named entity.
@@ -1981,31 +2495,399 @@ func compositeAbout(about string, entities map[string]string) []string {
 	return parts
 }
 
-func deliverySubjectEcho(m memory.KnownMemory, names map[string]string) bool {
-	// A fact slot that only repeats its mode is not shown (deliveryMetadata),
-	// so it does not stand between the subject and the body either.
-	if deliveryMetadata(m, false).Slot != "" || deliveryRecordRef.MatchString(m.About) || len(compositeAbout(m.About, names)) > 0 {
+// deliverySubjectEcho reports whether a record's body already names its
+// subject (1.11, both languages, with or without a slot): a single subject
+// by its name, a composite one by every name in it. A record id or an
+// unresolved composite is never left out.
+func deliverySubjectEcho(m memory.KnownMemory, names map[string]string, echo ...echoAliases) bool {
+	about := strings.TrimSpace(m.About)
+	if about == "" || deliveryRecordRef.MatchString(about) {
 		return false
 	}
-	subject := memory.ReferenceName(names, m.About)
-	body := strings.TrimSpace(m.Body)
-	if subject == "" || len(body) <= len(subject) || !strings.HasPrefix(body, subject) {
+	var aliases echoAliases
+	if len(echo) > 0 {
+		aliases = echo[0]
+	}
+	view := m.Kind == "view"
+	if view && slices.ContainsFunc([]string{"he ", "she ", "they ", "him ", "her ", "his ", "their ", "it ",
+		"he's ", "she's ", "they're ", "it's ", "he’s ", "she’s ", "they’re ", "it’s ",
+		"그 ", "그는", "그가", "그를", "그녀", "그들", "이 사람", "저 사람"}, func(pronoun string) bool {
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.Body)), pronoun)
+	}) {
 		return false
 	}
-	next, _ := utf8.DecodeRuneInString(body[len(subject):])
-	return unicode.IsSpace(next) || strings.ContainsRune(",;:.!?", next)
+	if parts := compositeAbout(about, names); len(parts) > 0 {
+		for _, id := range parts {
+			if !aliases.inText(m.Body, memory.ReferenceName(names, id), id, view) {
+				return false
+			}
+		}
+		return true
+	}
+	// a view is about what its body names anywhere ("Caroline feels accepted
+	// because of the support group" is about the support group); a fact's
+	// single subject goes only when the body opens with it
+	if m.Kind == "view" {
+		return aliases.inText(m.Body, memory.ReferenceName(names, about), about, true)
+	}
+	return aliases.leads(m.Body, memory.ReferenceName(names, about), about)
+}
+
+// echoAliases are the other names a delivered body may call a person by
+// (1.11, lossless): a name id's aliases that any reader takes for that one
+// person from the name itself. A body that writes one already says who it
+// is, so the label that repeats the full name is left out of the delivery
+// copy. nil: the full name only, as before.
+type echoAliases map[string][]string
+
+// deliveryKoreanSurnames start a three-syllable Korean person name whose
+// last two syllables are the given name ("도서하" -> "서하").
+var deliveryKoreanSurnames = map[rune]bool{}
+
+func init() {
+	for _, r := range "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국은편용예봉경사부가복태목형피두감음빈동온호범좌라" {
+		deliveryKoreanSurnames[r] = true
+	}
+}
+
+func hangulSyllables(name string) bool {
+	for _, r := range name {
+		if r < 0xAC00 || r > 0xD7A3 {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// derivableAlias reports whether alias is a part of full any reader reads
+// as the same person: a Korean full name's given name (its last syllables,
+// at least two), or a whole word of a name written in words.
+func derivableAlias(full, alias string) bool {
+	full, alias = strings.TrimSpace(full), strings.TrimSpace(alias)
+	if full == alias || utf8.RuneCountInString(alias) < 2 {
+		return false
+	}
+	if hangulSyllables(full) && hangulSyllables(alias) {
+		return utf8.RuneCountInString(full) == 3 && strings.HasSuffix(full, alias)
+	}
+	return slices.Contains(strings.Fields(full), alias)
+}
+
+// deliveryEchoAliases builds the echo aliases of a delivery once: a
+// three-syllable Korean person name's two-syllable given name, and a
+// registered alias or true name (not a secret one) that is such a part of
+// the name it stands for. A text that could be read as two people (another
+// name with the same given name or the same words, another entity called
+// so) is nobody's alias.
+func deliveryEchoAliases(k memory.Known, secret map[string]bool) echoAliases {
+	name := map[string]string{}
+	for _, nm := range k.Names {
+		name[nm.ID] = strings.TrimSpace(nm.Name)
+	}
+	// the people a registered alias or true name makes one
+	root := map[string]string{}
+	var find func(string) string
+	find = func(id string) string {
+		if r, ok := root[id]; ok && r != id {
+			r = find(r)
+			root[id] = r
+			return r
+		}
+		return id
+	}
+	type claim struct{ id, text string }
+	var claims []claim
+	for _, r := range k.Relations {
+		if secret[r.ID] || (r.How != "alias" && r.How != "true_name") {
+			continue
+		}
+		x, y := name[r.Name], name[r.SameAs]
+		if x == "" || y == "" {
+			continue
+		}
+		if a, b := find(r.Name), find(r.SameAs); a != b {
+			root[a] = b
+		}
+		if derivableAlias(y, x) {
+			claims = append(claims, claim{r.SameAs, x})
+		}
+		if derivableAlias(x, y) {
+			claims = append(claims, claim{r.Name, y})
+		}
+	}
+	// every text that reads as some entity: its name, and a three-syllable
+	// person name's given name (with any surname: a clash is never guessed)
+	readsAs := map[string]map[string]bool{}
+	add := func(text, id string) {
+		if readsAs[text] == nil {
+			readsAs[text] = map[string]bool{}
+		}
+		readsAs[text][find(id)] = true
+	}
+	for _, nm := range k.Names {
+		n := name[nm.ID]
+		if n == "" {
+			continue
+		}
+		add(n, nm.ID)
+		if nm.Type == "person" && hangulSyllables(n) && utf8.RuneCountInString(n) == 3 {
+			_, size := utf8.DecodeRuneInString(n)
+			add(n[size:], nm.ID)
+			if first, _ := utf8.DecodeRuneInString(n); deliveryKoreanSurnames[first] {
+				claims = append(claims, claim{nm.ID, n[size:]})
+			}
+		}
+		for _, w := range strings.Fields(n) {
+			if w != n && utf8.RuneCountInString(w) >= 2 {
+				add(w, nm.ID)
+			}
+		}
+	}
+	for _, c := range claims {
+		add(c.text, c.id)
+	}
+	out := echoAliases{}
+	for _, c := range claims {
+		if len(readsAs[c.text]) != 1 || c.text == name[c.id] || slices.Contains(out[c.id], c.text) {
+			continue
+		}
+		out[c.id] = append(out[c.id], c.text)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (a echoAliases) of(id string) []string {
+	if a == nil {
+		return nil
+	}
+	if got, ok := a[id]; ok {
+		return got
+	}
+	return a[memory.PersistentCase(id)]
+}
+
+// inText reports whether text writes the name id is shown as, or one of
+// its aliases, as a whole name.
+func (a echoAliases) inText(text, shown, id string, nonPossessive ...bool) bool {
+	if shown == "" {
+		return false
+	}
+	if nameInText(text, shown, nonPossessive...) {
+		return true
+	}
+	for _, alias := range a.of(id) {
+		if nameInText(text, alias, nonPossessive...) {
+			return true
+		}
+	}
+	return false
+}
+
+// leads reports whether text opens with the name id is shown as, or one of
+// its aliases.
+func (a echoAliases) leads(text, shown, id string) bool {
+	if shown == "" {
+		return false
+	}
+	if nameLeads(text, shown) {
+		return true
+	}
+	for _, alias := range a.of(id) {
+		if nameLeads(text, alias) {
+			return true
+		}
+	}
+	return false
+}
+
+// deliveryShownName is a name id as DocText writes it ("" for another
+// record's id, which DocText leaves out).
+func deliveryShownName(names map[string]string, id string) string {
+	if n := memory.ReferenceName(names, id); n != id {
+		return n
+	}
+	if deliveryRecordRef.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+// withoutEchoed keeps the people a body does not already name. The input
+// slice is never changed.
+func withoutEchoed(ids []string, body string, names map[string]string, echo ...echoAliases) []string {
+	var aliases echoAliases
+	if len(echo) > 0 {
+		aliases = echo[0]
+	}
+	var kept []string
+	dropped := false
+	for _, id := range ids {
+		if aliases.inText(body, deliveryShownName(names, id), id) {
+			dropped = true
+			continue
+		}
+		kept = append(kept, id)
+	}
+	if !dropped {
+		return ids
+	}
+	return kept
+}
+
+// deliveryEcholess leaves out of the delivery copy what its body already
+// says word for word (1.11, lossless): the subject, a view's owner when the
+// body opens with it, and the people of roles the body
+// names, by the full name or an echo alias ("서하" for "도서하"). The stored
+// record, its search words and its vector text (memory.DocText of the
+// stored record) are not changed.
+func deliveryEcholess(m memory.KnownMemory, names map[string]string) memory.KnownMemory {
+	return deliveryEcholessWith(m, names, nil)
+}
+
+func deliveryEcholessWith(m memory.KnownMemory, names map[string]string, echo echoAliases) memory.KnownMemory {
+	body := m.Body
+	if deliverySubjectEcho(m, names, echo) {
+		m.About = ""
+	}
+	// the owner goes only with nothing between it and the body: a subject
+	// left in front of the body would be read as its owner. A subject that
+	// is another record's id is not written (DocText), so it stands between
+	// nothing either.
+	if m.Kind == "view" && m.Owner != "" && (m.About == "" || deliveryShownName(names, m.About) == "") &&
+		echo.leads(body, deliveryShownName(names, m.Owner), m.Owner) {
+		m.Owner = ""
+	}
+	if r := m.Roles; r != nil {
+		roles := *r
+		roles.Actor = withoutEchoed(r.Actor, body, names, echo)
+		roles.Target = withoutEchoed(r.Target, body, names, echo)
+		roles.Object = withoutEchoed(r.Object, body, names, echo)
+		roles.Place = withoutEchoed(r.Place, body, names, echo)
+		roles.Speaker = withoutEchoed(r.Speaker, body, names, echo)
+		roles.Listener = withoutEchoed(r.Listener, body, names, echo)
+		m.Roles = &roles
+	}
+	return m
+}
+
+// deliveryKoreanParticles may follow a name the body writes ("가람이", "다온에게서").
+var deliveryKoreanParticles = []string{
+	"에게서", "한테서", "에서", "에게", "한테", "으로", "이랑", "보다", "부터", "까지", "처럼", "같이",
+	"은", "는", "이", "가", "의", "을", "를", "과", "와", "에", "께", "도", "만", "로", "랑",
+}
+
+// nameInText reports whether text writes name as a whole name: not a part of
+// a longer word ("Al" in "always", "채린" in "윤채린"). A name may be followed
+// by a possessive ("Evan's") or a Korean particle ("가람이", "다온에게도").
+// A name of one character is never matched.
+func nameInText(text, name string, nonPossessive ...bool) bool {
+	name = strings.TrimSpace(name)
+	if utf8.RuneCountInString(name) < 2 {
+		return false
+	}
+	for from := 0; from < len(text); {
+		i := strings.Index(text[from:], name)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		end := start + len(name)
+		tail := text[end:]
+		possessive := len(nonPossessive) > 0 && nonPossessive[0] &&
+			(strings.HasPrefix(tail, "'s") || strings.HasPrefix(tail, "’s") || strings.HasPrefix(tail, "의 ") ||
+				strings.HasSuffix(strings.ToLower(name), "s") && (tail == "'" || tail == "’" ||
+					strings.HasPrefix(tail, "' ") || strings.HasPrefix(tail, "’ ")))
+		if !possessive && nameBoundaryBefore(text, start) && nameBoundaryAfter(text, end) {
+			return true
+		}
+		_, width := utf8.DecodeRuneInString(text[start:])
+		from = start + width
+	}
+	return false
+}
+
+// nameLeads reports whether text opens with name as a whole name.
+func nameLeads(text, name string) bool {
+	text, name = strings.TrimSpace(text), strings.TrimSpace(name)
+	return utf8.RuneCountInString(name) >= 2 && strings.HasPrefix(text, name) && nameBoundaryAfter(text, len(name))
+}
+
+func nameBoundaryBefore(text string, at int) bool {
+	if at == 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(text[:at])
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.Is(unicode.Mn, r)
+}
+
+func nameBoundaryAfter(text string, at int) bool {
+	if at >= len(text) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(text[at:])
+	if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.Is(unicode.Mn, r) {
+		return true
+	}
+	if !unicode.Is(unicode.Hangul, r) {
+		return false
+	}
+	rest := text[at:]
+	for _, first := range deliveryKoreanParticles {
+		after, ok := strings.CutPrefix(rest, first)
+		if !ok {
+			continue
+		}
+		if particleEnds(after) {
+			return true
+		}
+		for _, second := range deliveryKoreanParticles {
+			if more, ok := strings.CutPrefix(after, second); ok && particleEnds(more) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func particleEnds(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
 func deliveryDocRecord(today time.Time, m memory.KnownMemory, names map[string]string, english bool) (string, memory.KnownMemory) {
-	if english {
-		if m.Date != "" && m.Time != "" {
-			if day, ok := turnCalendar(m.Date); ok && strings.ReplaceAll(memory.CleanDate(m.Time), "-", "/") == memory.DayText(day) {
-				m.Time = ""
-			}
+	return deliveryDocRecordWith(today, m, names, nil, english)
+}
+
+// deliveryDefaultOutcome is the outcome a record has unless its line says
+// otherwise (1.11): it is not written; "failed", "partial" and every other
+// outcome are.
+func deliveryDefaultOutcome(outcome string) bool {
+	o := strings.TrimSpace(outcome)
+	return strings.EqualFold(o, "success") || o == "성공"
+}
+
+func deliveryDocRecordWith(today time.Time, m memory.KnownMemory, names map[string]string, echo echoAliases, english bool) (string, memory.KnownMemory) {
+	m.Time = deliveryTime(m)
+	// a time that is the record's own day says nothing more (1.11: both
+	// languages; a clock time or another day stays)
+	if m.Date != "" && m.Time != "" {
+		if day, ok := turnCalendar(m.Date); ok && strings.ReplaceAll(memory.CleanDate(m.Time), "-", "/") == memory.DayText(day) {
+			m.Time = ""
 		}
-		if deliverySubjectEcho(m, names) {
-			m.About = ""
-		}
+	}
+	if deliveryDefaultOutcome(m.Outcome) {
+		m.Outcome = ""
+	}
+	m = deliveryEcholessWith(m, names, echo)
+	// "지금/..." already says the fact is a state (1.11)
+	if m.Kind == "fact" && m.Mode == "상태" && strings.HasPrefix(strings.TrimSpace(m.Slot), "지금/") {
+		m.Mode = ""
 	}
 	if parts := compositeAbout(m.About, names); len(parts) > 0 {
 		for i, id := range parts {
@@ -2014,18 +2896,101 @@ func deliveryDocRecord(today time.Time, m memory.KnownMemory, names map[string]s
 		m.About = strings.Join(parts, ", ")
 	}
 	prefix, m := deliveryStamp(today, m, english)
-	return prefix, deliveryMetadata(m, english)
+	m = deliveryMetadata(m, english)
+	if m.Kind == "fact" && deliveryDecorativeModes[strings.ToLower(strings.TrimSpace(m.Mode))] {
+		m.Mode = ""
+	}
+	return prefix, m
+}
+
+// deliveryDecorativeModes are the fact modes that only sort a fact (who or
+// what it is, a trait, a habit, a relation, a background, a state): the
+// body says it, so the delivery copy leaves them out. A mode that changes
+// what a fact asks of the story (obligation, boundary, rule, world rule,
+// promise, shared goal, question, secret, condition, taboo) is always
+// written; the stored mode, its search words and vector text are unchanged.
+var deliveryDecorativeModes = map[string]bool{
+	"정체": true, "특성": true, "성향": true, "습관": true, "공동": true, "관계": true, "배경": true, "상태": true,
+	"identity": true, "trait": true, "habit": true, "shared": true, "relation": true, "relationship": true,
+	"background": true, "state": true,
+}
+
+// deliveryTempTime is a time written against an unresolved temporary record
+// id of the extraction ("m1 중", "m526 이후 밤"): the id names nothing to a
+// reader, so it is left out with its relation word.
+var deliveryTempTime = regexp.MustCompile(`(?i)^m\d+(?:의)?\s*(?:날(?:\s+(?:중|이후|전|직후|직전))?|중|이후|전|직후|직전)?(?:\s+|$)`)
+
+// deliveryTime is a record's time as its line writes it: without an
+// unresolved temporary id in front, and "" when it only repeats the
+// record's own date ("day 4" on Day 4) or turn ("T21" on turn 21), which the
+// stamp already shows.
+func deliveryTime(m memory.KnownMemory) string {
+	t := strings.TrimSpace(m.Time)
+	if t == "" {
+		return m.Time
+	}
+	if rest := deliveryTempTime.ReplaceAllString(t, ""); rest != t {
+		t = strings.TrimSpace(rest)
+		base := time.Date(2025, 1, 15, 0, 0, 0, 0, time.UTC)
+		relative := func(s string) bool {
+			// These phrases are relative to the stripped record even where
+			// RelativeDay does not assign them a calendar date.
+			if s == "전날" || s == "다음날" || s == "다음 날" {
+				return true
+			}
+			if _, ok := memory.RelativeDay(s, base); ok {
+				return true
+			}
+			_, _, _, ok := memory.RelativePeriod(s, base)
+			return ok
+		}
+		if relative(t) {
+			return ""
+		}
+		parts := strings.Fields(t)
+		if len(parts) > 1 {
+			tail := parts[len(parts)-1]
+			switch strings.ToLower(tail) {
+			case "오전", "오후", "아침", "낮", "점심", "저녁", "밤", "새벽", "morning", "afternoon", "evening", "night":
+				if relative(strings.Join(parts[:len(parts)-1], " ")) {
+					t = tail
+				}
+			}
+		}
+	}
+	if t == "" ||
+		m.Date != "" && strings.EqualFold(t, strings.TrimSpace(memory.DateShown(m.Date))) ||
+		m.Turn > 0 && strings.EqualFold(t, fmt.Sprintf("T%d", m.Turn)) {
+		return ""
+	}
+	if t == strings.TrimSpace(m.Time) {
+		return m.Time
+	}
+	return t
 }
 
 func deliveryLineOn(today time.Time, m memory.KnownMemory, names map[string]string, basis string, aware []memory.KnownAwareness, locale ...bool) string {
 	english := len(locale) > 0 && locale[0]
-	prefix, m := deliveryDocRecord(today, m, names, english)
+	return deliveryLineWith(today, m, names, nil, basis, aware, english)
+}
+
+// deliveryDefaultViewVia is a view's own first-hand basis: its inner
+// narration or what its owner went through. With nothing more about it
+// (no source, confidence or basis text) it is not written (1.11); every
+// other basis is.
+var deliveryDefaultViewVia = map[string]bool{
+	"내면 서술": true, "internal narration": true, "경험": true, "experience": true,
+}
+
+func deliveryLineWith(today time.Time, m memory.KnownMemory, names map[string]string, echo echoAliases, basis string, aware []memory.KnownAwareness, english bool) string {
+	prefix, m := deliveryDocRecordWith(today, m, names, echo, english)
 	name := func(id string) string {
 		return memory.ReferenceName(names, id)
 	}
 	var b strings.Builder
 	b.WriteString(prefix + memory.DocText(m, names))
-	if bs := m.Basis; bs != nil {
+	if bs := m.Basis; bs != nil && !(m.Kind == "view" && deliveryDefaultViewVia[bs.Via] &&
+		bs.From == "" && bs.Confidence == "" && basis == "") {
 		var parts []string
 		if bs.Via != "" {
 			parts = append(parts, bs.Via)
@@ -2107,6 +3072,10 @@ func englishDelivery(input string, records []renderedRecord, names, bodies map[s
 	}
 	for _, r := range records {
 		m := deliveryMetadata(*r.memory, false)
+		m.Time = deliveryTime(m) // not written as it was stored (deliveryDocRecordWith)
+		if deliveryDefaultOutcome(m.Outcome) {
+			m.Outcome = "" // not written (deliveryDocRecordWith)
+		}
 		for _, text := range []string{m.Body, m.Time, m.Setting, m.Scope, m.Terms, m.Outcome, r.formerly} {
 			check(text)
 		}
@@ -2136,10 +3105,14 @@ func englishDelivery(input string, records []renderedRecord, names, bodies map[s
 		if bs := m.Basis; bs != nil {
 			check(bodies[bs.Ref])
 			checkNames(memory.SourceParts(bs.From)...)
-			check(bs.Confidence)
+			if _, controlled := deliveryConfidence[strings.TrimSpace(bs.Confidence)]; !controlled {
+				check(bs.Confidence)
+			}
 		}
 		if m.Affect != nil {
-			check(m.Affect.Intensity)
+			if _, controlled := deliveryIntensity[strings.TrimSpace(m.Affect.Intensity)]; !controlled {
+				check(m.Affect.Intensity)
+			}
 		}
 		for _, a := range r.aware {
 			check(nameOf(names, a.Who))
@@ -2163,11 +3136,21 @@ func deliveryDaysAgo(today, day time.Time, english bool) string {
 	switch n := (today.Unix() - day.Unix()) / 86400; n {
 	case 0:
 		return "today"
-	case 1:
-		return "1 day ago"
 	default:
-		return fmt.Sprintf("%d days ago", n)
+		return fmt.Sprintf("%dd ago", n) // 1.11: "1d ago", "12d ago"
 	}
+}
+
+// pinnedGeneralTaken counts the pinned records a pass delivered in the
+// general lane.
+func pinnedGeneralTaken(trace []TraceRow) int {
+	n := 0
+	for _, row := range trace {
+		if row.Result == "taken" && !row.Secret && row.Hold == HoldPin {
+			n++
+		}
+	}
+	return n
 }
 
 var deliveryModes = map[string]string{
@@ -2176,13 +3159,19 @@ var deliveryModes = map[string]string{
 	"의무": "obligation", "질문·위험": "question/risk", "공동 목표": "shared goal",
 }
 var deliverySlots = map[string]string{
-	"지금/위치": "now/location", "지금/몸": "now/body", "지금/차림·소지": "now/gear",
+	"지금/위치": "now/location", "지금/몸": "now/body", "지금/차림·소지": "now/gear", "지금/상태": "now/state",
 	"지금": "now", "위치": "location",
+	"내용": "content", "몸": "body", "차림·소지": "gear",
 }
 var deliveryVia = map[string]string{
 	"경험": "experience", "전언": "hearsay", "추론": "inference", "소문": "rumor",
 	"기억": "memory", "내면 서술": "internal narration",
 }
+var deliveryIntensity = map[string]string{
+	"낮음": "low", "약함": "weak", "중": "moderate", "중간": "moderate",
+	"보통": "moderate", "높음": "high", "강함": "strong",
+}
+var deliveryConfidence = map[string]string{"낮음": "low", "중간": "moderate", "높음": "high", "확신": "certain"}
 var deliveryPersistence = map[string]string{"순간": "brief", "남음": "lingering", "누적 태도": "lasting"}
 var deliveryExpression = map[string]string{"속으로만": "inward", "행동으로": "by action", "고백": "confessed", "억누름": "suppressed"}
 
@@ -2208,6 +3197,11 @@ func deliveryMetadata(m memory.KnownMemory, english bool) memory.KnownMemory {
 	if m.Kind == "fact" && m.Mode != "" && strings.TrimSpace(m.Slot) == strings.TrimSpace(m.Mode) {
 		m.Slot = ""
 	}
+	// a fact is active unless its line says otherwise (1.11: both languages;
+	// every other status is shown)
+	if m.Kind == "fact" && m.Status == "active" {
+		m.Status = ""
+	}
 	if !english {
 		return m
 	}
@@ -2219,9 +3213,6 @@ func deliveryMetadata(m memory.KnownMemory, english bool) memory.KnownMemory {
 	}
 	if m.Kind == "fact" {
 		m.Mode = label(m.Mode, deliveryModes)
-		if m.Status == "active" {
-			m.Status = ""
-		}
 	}
 	if slot, ok := deliverySlotLabel(m.Slot); ok {
 		m.Slot = slot
@@ -2241,10 +3232,12 @@ func deliveryMetadata(m memory.KnownMemory, english bool) memory.KnownMemory {
 	if m.Basis != nil {
 		basis := *m.Basis
 		basis.Via = label(basis.Via, deliveryVia)
+		basis.Confidence = label(basis.Confidence, deliveryConfidence)
 		m.Basis = &basis
 	}
 	if m.Affect != nil {
 		affect := *m.Affect
+		affect.Intensity = label(affect.Intensity, deliveryIntensity)
 		affect.Persistence = label(affect.Persistence, deliveryPersistence)
 		m.Affect = &affect
 	}

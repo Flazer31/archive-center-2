@@ -25,13 +25,13 @@ const formerlyRunes = 40
 // carry it (its own and its effects' awareness, what it was recorded at);
 // inherited reports protection reached through what it was recorded at.
 func formerlyText(cur memory.KnownMemory, lineAware []memory.KnownAwareness, byID map[string]*memory.KnownMemory, sup map[string]bool, holds map[string]string,
-	protection func(id string) ([]memory.KnownAwareness, bool)) string {
+	protection func(id string) ([]memory.KnownAwareness, bool), invalidWas map[string]bool) string {
 	if cur.Kind != "fact" {
 		return ""
 	}
 	prior := ""
 	for _, w := range cur.Was {
-		if strings.Contains(w, ".") {
+		if invalidWas[w] || strings.Contains(w, ".") {
 			continue // a value an event set, not a fact
 		}
 		if p := byID[w]; p != nil && p.Kind == "fact" {
@@ -59,7 +59,11 @@ func formerlyText(cur memory.KnownMemory, lineAware []memory.KnownAwareness, byI
 		r := []rune(text)
 		text = strings.TrimSpace(string(r[:formerlyRunes-1])) + "…"
 	}
-	return " (formerly T" + strconv.Itoa(p.Turn) + ": " + text + ")"
+	stamp := strconv.Itoa(p.Turn)
+	if day, ok := turnCalendar(p.Date); ok {
+		stamp += ", " + memory.DayText(day)
+	}
+	return " (formerly T" + stamp + ": " + text + ")"
 }
 
 func normalForm(s string) string {

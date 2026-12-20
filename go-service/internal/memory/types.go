@@ -229,10 +229,11 @@ type Memory struct {
 	// a re-mention or an awareness update of a stored item
 	Ref string `json:"ref,omitempty"`
 
-	ID   string `json:"id,omitempty"`
-	Kind string `json:"kind,omitempty"` // event | fact | view
-	Body string `json:"body,omitempty"`
-	Q    string `json:"q,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Kind        string `json:"kind,omitempty"` // event | fact | view
+	InvalidKind bool   `json:"invalid_kind,omitempty"`
+	Body        string `json:"body,omitempty"`
+	Q           string `json:"q,omitempty"`
 	// Imp is 0..10; nil is "not judged", which differs from 0
 	Imp   *float64 `json:"imp,omitempty"`
 	At    string   `json:"at,omitempty"`

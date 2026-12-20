@@ -157,6 +157,8 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 		if len(f.memories) > 0 && f.memories[0].Scene != "" {
 			r.rows = [][]driver.Value{{int64(1), f.memories[0].Scene, "open", ""}}
 		}
+	case strings.HasPrefix(q, "SELECT job_id, who, detail FROM body_events WHERE kind='pregnancy_confirmed'"):
+		// These synthetic scopes contain no body confirmations.
 	case strings.Contains(q, " FROM name_relations "), strings.Contains(q, " FROM mentions "), strings.Contains(q, " FROM links "):
 	case strings.HasPrefix(q, "SELECT id, hold FROM memories"):
 		r.cols = []string{"id", "hold"} // C18 flags: none unless a fixture sets them

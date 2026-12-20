@@ -21,7 +21,8 @@ func TestDeliverRender19Metadata(t *testing.T) {
 	names := map[string]string{"n1": "이름"}
 	doc := memory.DocText(m, names)
 	line := deliveryLineOn(calDay(2024, 4, 13), m, names, "", nil, true)
-	want := `- (T2, 2024/04/12, 1 day ago) fact/identity 이름 A-402호 said "상태 and 정체:" | basis hearsay | feeling lingering | expressed inward`
+	// the decorative identity mode is left out of the delivery copy
+	want := `- (T2, 2024/04/12, 1d ago) fact 이름 A-402호 said "상태 and 정체:" | basis hearsay | feeling lingering | expressed inward`
 	if line != want || memory.DocText(m, names) != doc || m.Basis.Via != "전언" || m.Affect.Persistence != "남음" {
 		t.Fatalf("line %q, doc %q", line, memory.DocText(m, names))
 	}
@@ -29,15 +30,16 @@ func TestDeliverRender19Metadata(t *testing.T) {
 	for _, status := range []string{"fulfilled", "partial", "paused", "resumed", "cancelled", "missed", "impossible", "refused", "changed", "resolved"} {
 		m.Status = status
 		got := deliveryLineOn(calDay(2024, 4, 15), m, names, "", nil, true)
-		for _, part := range []string{"3 days ago", "fact/state 이름 now/location:", "status " + status} {
+		// 1.11: "now/..." already says the fact is a state
+		for _, part := range []string{"3d ago", "fact 이름 now/location:", "status " + status} {
 			if !strings.Contains(got, part) {
 				t.Errorf("want %q in %q", part, got)
 			}
 		}
 	}
-	for _, mode := range []string{"identité", "정체", "世界設定"} {
+	for mode, head := range map[string]string{"identité": "fact/identité", "정체": "fact", "世界設定": "fact/世界設定"} {
 		m.Mode, m.Slot = mode, mode
-		if got := deliveryLine(m, names, "", nil); !strings.Contains(got, "fact/"+mode+" 이름 "+m.Body) {
+		if got := deliveryLine(m, names, "", nil); !strings.Contains(got, head+" 이름 "+m.Body) {
 			t.Errorf("duplicate label in %q", got)
 		}
 	}
@@ -70,7 +72,7 @@ func TestDeliverRender19ControlledSlots(t *testing.T) {
 			for _, stamp := range []struct {
 				day int
 				age string
-			}{{12, "today"}, {13, "1 day ago"}} {
+			}{{12, "today"}, {13, "1d ago"}} {
 				line := deliveryLineOn(calDay(2024, 4, stamp.day), m, nil, "", nil, english)
 				for _, want := range []string{
 					"2024/04/12, " + stamp.age, tc.want, "[Mina now/body -> rested]",
@@ -96,9 +98,10 @@ func TestDeliverRender19NowSlot(t *testing.T) {
 		slot, want string
 		english    bool
 	}{
-		{"지금/상태", "- (T2, 2024/04/12, today) fact/state Mina now/state: Resting", true},
-		{"지금/ 관계 ", "- (T2, 2024/04/12, today) fact/state Mina now/relation: Resting", true},
-		{"지금/별명", "- (T2, 2024/04/12, 오늘) fact/상태 Mina 지금/별명: Resting", false},
+		// 1.11: the state mode is not repeated before a "지금/" slot
+		{"지금/상태", "- (T2, 2024/04/12, today) fact Mina now/state: Resting", true},
+		{"지금/ 관계 ", "- (T2, 2024/04/12, today) fact Mina now/relation: Resting", true},
+		{"지금/별명", "- (T2, 2024/04/12, 오늘) fact Mina 지금/별명: Resting", false},
 	} {
 		t.Run(tc.slot, func(t *testing.T) {
 			m := memory.KnownMemory{Turn: 2, Date: "date = 2024/04/12", Memory: memory.Memory{
@@ -125,7 +128,8 @@ func TestDeliverRender19CustomKoreanSlot(t *testing.T) {
 		t.Fatalf("locale: english=%v, hangul=%v", english, hangul)
 	}
 	line := deliveryLineOn(calDay(2024, 4, 12), m, nil, "", nil, english)
-	want := "- (T2, 2024/04/12, 오늘) fact/정체 Mina 직업: An archivist status active [Mina 지금/몸 -> rested] | changed later: 지금/위치"
+	// 1.11: the default status active is not written in Korean either
+	want := "- (T2, 2024/04/12, 오늘) fact Mina 직업: An archivist [Mina 지금/몸 -> rested] | changed later: 지금/위치"
 	if line != want {
 		t.Fatalf("line %q, want %q", line, want)
 	}
@@ -187,7 +191,7 @@ func TestDeliverRender19LocalizedFormerly(t *testing.T) {
 	d, err := db.Deliver(scope, req)
 	const suffix = " (formerly T1: A witness)"
 	if err != nil || !slices.Equal(d.IDs, []string{current.Memories[0].ID}) ||
-		!strings.Contains(d.Block, "fact/identity Mina An archivist"+suffix) || !strings.Contains(d.Whole[0], suffix) || d.Chars > req.Chars {
+		!strings.Contains(d.Block, "fact Mina An archivist"+suffix) || !strings.Contains(d.Whole[0], suffix) || d.Chars > req.Chars {
 		t.Fatalf("delivery IDs %v, block %q, err %v", d.IDs, d.Block, err)
 	}
 	req.Chars = d.Chars - 1
@@ -204,7 +208,7 @@ func TestDeliverRender19MixedFreeText(t *testing.T) {
 		view                      bool
 	}{
 		{name: "unselected_basis", entity: "Mina", prior: "철문은 이미 열려 있었다.", want: "basis 추론", view: true},
-		{name: "about_name", entity: "가람", prior: "A witness", want: "fact/정체 가람"},
+		{name: "about_name", entity: "가람", prior: "A witness", want: "fact 가람 An archivist"},
 		{name: "formerly", entity: "Mina", prior: "목격자", want: "(formerly T1: 목격자)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,7 +269,7 @@ func TestDeliverRender19EnglishCeilingRefill(t *testing.T) {
 	req := DeliveryRequest{Input: "Check their location", Chars: 1000}
 	full, err := db.Deliver(scope, req)
 	if err != nil || !slices.Equal(full.IDs, []string{ids[1], ids[0]}) || !strings.Contains(full.Block, "now/location:") ||
-		!strings.Contains(full.Block, "3 days ago") {
+		!strings.Contains(full.Block, "3d ago") {
 		t.Fatalf("full delivery %+v, err %v", full, err)
 	}
 	req.Chars = lineSize(full.Lines[0]) - 1
@@ -298,10 +302,11 @@ func TestDeliverRender19AcceptedAliases(t *testing.T) {
 		name, canonical, audience, how, want string
 		tight                                bool
 	}{
-		{name: "general_alias", canonical: "가람", how: "alias", want: "fact/정체", tight: true},
-		{name: "secret_alias", canonical: "가람", audience: "Jon", how: "alias", want: "fact/정체"},
-		{name: "secret_audience", canonical: "Garam", audience: "도윤", how: "alias", want: "fact/정체"},
-		{name: "controlled_true_name_label", canonical: "Garam", how: "true_name", want: "fact/identity"},
+		// the decorative identity mode is not written in either locale
+		{name: "general_alias", canonical: "가람", how: "alias", want: "fact A witness", tight: true},
+		{name: "secret_alias", canonical: "가람", audience: "Jon", how: "alias", want: "fact A witness"},
+		{name: "secret_audience", canonical: "Garam", audience: "도윤", how: "alias", want: "fact A witness"},
+		{name: "controlled_true_name_label", canonical: "Garam", how: "true_name", want: "fact A witness"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const input = "What did Mina say?"
@@ -335,7 +340,7 @@ func TestDeliverRender19AcceptedAliases(t *testing.T) {
 				req.Chars = delivered.Chars - 1
 				tight, err := db.Deliver(scope, req)
 				if err != nil || !slices.Equal(tight.IDs, delivered.IDs) || len(tight.Names) != 0 ||
-					strings.Contains(tight.Block, tc.canonical) || !strings.Contains(tight.Block, "fact/identity") {
+					strings.Contains(tight.Block, tc.canonical) || !strings.Contains(tight.Block, "fact A witness") {
 					t.Fatalf("over-budget alias delivery %+v, err %v", tight, err)
 				}
 			}

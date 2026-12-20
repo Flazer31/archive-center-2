@@ -674,9 +674,12 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	started := time.Now()
 	status, raw, err := requestJSON(ctx, o.c, "gemini", o.endpoint, withProvider(ctx, o.c, headers), body, o.c.Key)
 	var fallback standardFallbackError
-	if status == http.StatusUnauthorized && o.vertex != nil && !errors.As(err, &fallback) {
+	if status == http.StatusUnauthorized && o.vertex != nil {
+		// A rejected token is never kept, also when the 401 came from the
+		// Standard fallback after a Flex 503; only the retry is withheld then,
+		// so a Flex request never pays for another attempt.
 		o.vertex.forgetToken(o.bearer)
-		if err != nil && headers[vertexSharedRequestType] != "flex" {
+		if err != nil && !errors.As(err, &fallback) && headers[vertexSharedRequestType] != "flex" {
 			return Result{}, vertexUnauthorized{err} // vertexChat retries once
 		}
 	}

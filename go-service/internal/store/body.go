@@ -702,12 +702,15 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	var jobs []int64
 	var first int64
 	started := false
-	// the chat turn (1-based, among the turns read) each job is of, and the
-	// turn now: a person's first encounter is counted from her own first
-	// record, never from the chat's first turn (1.10)
+	// the chat turn (1-based, among the turns read) each job is of: a
+	// person's first turn is counted from her own first record, never from
+	// the chat's first turn (1.10; read for a newborn's namesake)
 	jobTurn := map[int64]int{}
+	// the scope place of each job: the scene clock reads the made turns'
+	// dates by place, as delivery does (1.11)
+	jobPlace := map[int64]int{}
 	turnNow := 0
-	for _, t := range scope {
+	for i, t := range scope {
 		if t.Off {
 			continue
 		}
@@ -724,6 +727,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			scopeDates[j] = memory.DateText(src.Dates)
 			jobs = append(jobs, j)
 			jobTurn[j] = turnNow
+			jobPlace[j] = i
 		}
 	}
 	made, latest, err := d.latestReply(scope)
@@ -743,13 +747,25 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			}
 		}
 	}
+	// The scene's day is delivery's scene clock (1.11): the user's
+	// unanswered turn naming its day in its header or OOC note, else a
+	// pending reply's date variable or date header, else the latest made
+	// day. A date a turn only mentions (a flashback, a quotation, prose) no
+	// longer moves it. An earlier day never rewinds the day already reached,
+	// and a calendar date in a chat counted in Days is read with the turn
+	// once its memory is made.
+	madeDates := make(map[int]string, len(jobPlace))
+	for j, p := range jobPlace {
+		madeDates[p] = dates[j]
+	}
 	if pending {
-		// the latest reply is not made yet: a date it gives (a variable, or
-		// one its text writes) is the scene's day now on the axis the chat's
-		// days are read on: a calendar date in a chat counted in Days is
-		// read with the turn once its memory is made. An earlier date it
-		// mentions never rewinds the day already reached.
-		if day := body.DayOf(memory.DateText(sourceWithBodyDate(latest).Dates)); day.Known() && (!now.Known() || (day.Same(now) && day.N >= now.N)) {
+		// a chat counted in Days: the reply not made yet gives its Day as before
+		if day := body.DayOf(memory.DateText(latest.Dates)); day.Known() && day.Axis != "calendar" && (!now.Known() || (day.Same(now) && day.N >= now.N)) {
+			now = day
+		}
+	}
+	if clock := sceneClockFromJobs(scope, 0, madeDates); !clock.day.IsZero() {
+		if day := body.DayOf(memory.DayText(clock.day)); day.Known() && (!now.Known() || (day.Same(now) && day.N >= now.N)) {
 			now = day
 		}
 	}
@@ -1200,10 +1216,15 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			}
 		}
 		st.Pending = pending
-		// a person just met, nothing of her body observed yet: delivery holds
-		// back her calculated tendency (1.10); the screen reads her whole
-		st.FirstEncounter = !includeExcluded && !added[who] && len(byWho[who]) == 0 && len(obs[who]) == 0 && len(loads[who]) == 0 &&
-			body.NewlyMet(firstTurn[who], turnNow)
+		// nothing of her body observed yet (no body fact, constitution or
+		// load of the story) and not tracked on the screen: delivery holds
+		// back her calculated cycle and tendency however long she has been
+		// in the story (1.11 PRECODE #12: from the second turn on, 1.10 sent
+		// "period now" and cramps of casual women the story never showed);
+		// the screen reads her whole. Tracking on is the screen's own
+		// setting only: the model start and intensity kept above are not.
+		st.FirstEncounter = !includeExcluded && !added[who] && p.Traits.Tracking != "on" &&
+			len(byWho[who]) == 0 && len(obs[who]) == 0 && len(loads[who]) == 0
 		out = append(out, st)
 	}
 	return out, nil

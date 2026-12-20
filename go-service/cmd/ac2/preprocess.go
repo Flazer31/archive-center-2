@@ -405,7 +405,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			return fail(p.aiProblem, nil)
 		}
 		var err error
-		if ai, err = askAI(ctx, p.ai, state, basic.IDs, deliveryLines(basic), rec); err != nil {
+		if ai, err = askAI(ctx, p.ai, state, basic.IDs, wholeLines(basic), rec); err != nil {
 			return fail("ai_failed", err)
 		}
 		only = map[string]bool{}
@@ -416,7 +416,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		}
 		rec.Ran = store.PreprocessAI
 	case store.PreprocessAIJev:
-		lines := deliveryLines(basic)
+		lines := wholeLines(basic)
 		var aiErr, decErr error
 		var wg sync.WaitGroup
 		if p.ai != nil {

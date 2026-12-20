@@ -109,9 +109,9 @@ func TestAwarenessEditDirectExactRows(t *testing.T) {
 		t.Fatal("removed row stays")
 	}
 	for _, bad := range []AwarenessOp{
-		{Op: "remove", Kind: "knows", PersonID: ben},            // no such row
-		{Op: "add", Kind: "knows", PersonID: "N999999"},          // nobody in scope
-		{Op: "add", Kind: "mention", PersonID: ada},              // no awareness kind
+		{Op: "remove", Kind: "knows", PersonID: ben},                 // no such row
+		{Op: "add", Kind: "knows", PersonID: "N999999"},              // nobody in scope
+		{Op: "add", Kind: "mention", PersonID: ada},                  // no awareness kind
 		{Op: "add", Target: id + ".9", Kind: "knows", PersonID: ada}, // no such effect
 		{Op: "move", Kind: "knows", PersonID: ada},
 	} {

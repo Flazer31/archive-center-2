@@ -88,10 +88,11 @@ var lexCalendar = regexp.MustCompile(`\b(\d{4})[-/](\d{2})(?:[-/](\d{2}))?\b`)
 
 func dateQueryWord(w string) bool {
 	w = strings.ToLower(w)
-	if len(w) == 4 {
-		if _, err := strconv.Atoi(w); err == nil {
-			return true
-		}
+	if bareCalendarYear(w) {
+		return true
+	}
+	if len(w) == 7 && lexCalendar.MatchString(w) {
+		return true
 	}
 	for m := time.January; m <= time.December; m++ {
 		name := strings.ToLower(m.String())
@@ -100,6 +101,18 @@ func dateQueryWord(w string) bool {
 		}
 	}
 	return false
+}
+
+func bareCalendarYear(w string) bool {
+	if len(w) != 4 {
+		return false
+	}
+	for _, c := range w {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // documentWords adds each calendar token once, including the turn's date
@@ -130,13 +143,26 @@ func (l *lexicon) withCalendar(ws []memory.IndexEntry, recordTime string, dates 
 func addCalendarWords(recordTime string, dates []string, addDateWord func(string)) {
 	turnDates := strings.Join(dates, "; ")
 	texts := []string{turnDates, recordTime}
-	if turnDay, ok := turnCalendar(turnDates); ok {
-		if d, ok := memory.RelativeDay(recordTime, turnDay); ok {
-			resolved := memory.DayText(d)
-			if len(resolved) == 4 && d.Year() >= 1000 {
-				addDateWord(resolved)
-			} else {
-				texts = append(texts, resolved)
+	addMonth := func(day time.Time) {
+		name := strings.ToLower(day.Month().String())
+		for _, w := range []string{day.Format("2006"), day.Format("2006-01"), name, name[:3], strconv.Itoa(int(day.Month())) + "월"} {
+			addDateWord(w)
+		}
+	}
+	if strings.TrimSpace(recordTime) != "" {
+		if turnDay, ok := turnCalendar(turnDates); ok {
+			if start, end, ok := memory.RelativeCalendarBounds(recordTime, turnDay); ok {
+				if d, ok := memory.RelativeDay(recordTime, turnDay); ok && len(memory.DayText(d)) == 4 && d.Year() >= 1000 {
+					addDateWord(memory.DayText(d))
+				} else {
+					month := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, start.Location())
+					for i := 0; i < 13 && !month.After(end); i++ {
+						if month.Year() >= 1000 && month.Year() <= 9999 {
+							addMonth(month)
+						}
+						month = month.AddDate(0, 1, 0)
+					}
+				}
 			}
 		}
 	}
@@ -152,10 +178,7 @@ func addCalendarWords(recordTime string, dates []string, addDateWord func(string
 			if day.Year() != y || int(day.Month()) != mo || day.Day() != d {
 				continue
 			}
-			name := strings.ToLower(day.Month().String())
-			for _, w := range []string{match[1], match[1] + "-" + match[2], name, name[:3], strconv.Itoa(mo) + "월"} {
-				addDateWord(w)
-			}
+			addMonth(day)
 		}
 	}
 }
@@ -200,7 +223,15 @@ func newLexicon(k memory.Known, input, last string) *lexicon {
 	}
 	count()
 	for i, text := range []string{input, last} {
-		for _, w := range memory.Words(text) {
+		words := memory.Words(text)
+		// Words splits numeric dates at separators; retain their year-month
+		// token as well so a specific month can reach the calendar index.
+		addCalendarWords(text, nil, func(w string) {
+			if len(w) == 7 && lexCalendar.MatchString(w) {
+				words = append(words, w)
+			}
+		})
+		for _, w := range words {
 			if !slices.ContainsFunc(peopleNames, func(nm string) bool { return nm != "" && (strings.Contains(w, nm) || strings.Contains(nm, w)) }) &&
 				(i == 0 || l.df[w]*10 <= l.docs*3) {
 				if dateQueryWord(w) {
@@ -685,7 +716,19 @@ func (a sceneAnchors) sharesWords(m *memory.KnownMemory) bool {
 		return false
 	}
 	for _, w := range a.lex.baseWords(m) {
-		if a.saidWords[w] {
+		if a.saidWords[w] && !dateQueryWord(w) {
+			return true
+		}
+	}
+	for _, w := range a.lex.wordsOf(m) {
+		if !a.saidWords[w] {
+			continue
+		}
+		if bareCalendarYear(w) {
+			if a.lex.df[w]*10 <= a.lex.docs*3 {
+				return true
+			}
+		} else if a.lex.docs <= 4 || a.lex.df[w]*10 <= a.lex.docs*5 {
 			return true
 		}
 	}

@@ -90,7 +90,7 @@ func (d *DB) BodySettingsRevisionMark(ctx context.Context, chatKey string, scope
 		return "", err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT session_key, who, spec FROM body_settings
+	rows, err := tx.QueryContext(ctx, `SELECT session_key, who, SHA2(spec, 256) FROM body_settings
 		WHERE session_key IN (`+placeholders(len(args))+`) ORDER BY session_key, who`, args...)
 	if err != nil {
 		return "", err
@@ -106,7 +106,7 @@ func (d *DB) BodySettingsRevisionMark(ctx context.Context, chatKey string, scope
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	events, err := tx.QueryContext(ctx, `SELECT session_key, id, job_id, pos, kind, who, day_text, detail, COALESCE(result,'')
+	events, err := tx.QueryContext(ctx, `SELECT session_key, id, job_id, pos, kind, who, day_text, SHA2(detail, 256), COALESCE(SHA2(result, 256),'')
 		FROM body_events WHERE session_key IN (`+placeholders(len(args))+`) ORDER BY session_key, job_id, pos, id`, args...)
 	if err != nil {
 		return "", err

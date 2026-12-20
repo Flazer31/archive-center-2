@@ -376,9 +376,18 @@ func TestPreprocessModesThroughInject(t *testing.T) {
 	if len(order) != 4 {
 		t.Fatalf("fixture: %v", order)
 	}
+	var recLines []string
+	for _, l := range strings.Split(all.V["block"].(string), "\n") {
+		if strings.HasPrefix(l, "- ") {
+			recLines = append(recLines, l)
+		}
+	}
+	if len(recLines) != len(order) {
+		t.Fatalf("fixture: got %d record lines, want %d", len(recLines), len(order))
+	}
 	line := map[string]string{}
-	for i, l := range strings.Split(all.V["block"].(string), "\n")[1:5] {
-		line[order[i]] = l
+	for i, id := range order {
+		line[id] = recLines[i]
 	}
 	bodyOf := func(id string) string {
 		for _, b := range bodies {

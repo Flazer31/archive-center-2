@@ -395,7 +395,8 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			originCounts[originKeys[i]]++
 		}
 	}
-	carried, err := carryRevision(tx, j, originCounts)
+	var unmatched []unmatchedAwareness
+	carried, err := carryRevision(tx, j, originCounts, out, originKeys, ids, &unmatched)
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +414,8 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if m.Kind != "" {
 			kind, ok := memory.NormalizeMemoryKind(m.Kind)
 			if !ok {
+				m.InvalidKind = true
+				out.Memories[i].InvalidKind = true
 				notes = append(notes, fmt.Sprintf("memory: invalid kind %q was cleared", m.Kind))
 			}
 			m.Kind = kind
@@ -652,6 +655,11 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	}
 	if _, err := applyNameReferences(tx, j.ID, 0, &r); err != nil {
 		return nil, err
+	}
+	if len(unmatched) > 0 {
+		if err := replayUnmatchedAwareness(tx, j, unmatched, memIDs); err != nil {
+			return nil, err
+		}
 	}
 	bodyNotes, err := saveBodyEvents(tx, j, g.Output.BodyEvents, &r)
 	if err != nil {

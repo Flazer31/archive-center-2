@@ -6,10 +6,11 @@ import (
 )
 
 // 1.10 first-encounter restraint: a calculated line is background, a routine
-// cycle day carries no period wording, and a person just met gets no
-// calculated tendency, counted from her own first record (not the chat's
-// first turn). Observed facts, an active period, a pregnancy, a recovery and
-// the story's constitution stay as they were.
+// cycle day carries no period wording, and a person the store holds back
+// (State.FirstEncounter; since 1.11 for as long as nothing of her body is
+// observed) gets no calculated cycle line or tendency. Observed facts, an
+// active period, a pregnancy, a recovery and the story's constitution stay
+// as they were.
 
 func TestRestraintHeaderSaysBackground(t *testing.T) {
 	for _, want := range []string{"silent background continuity", "never force or invent menstruation", "naturally relevant or the story shows it", "known to no one"} {
@@ -124,20 +125,12 @@ func TestRestraintConstitutionKept(t *testing.T) {
 	}
 }
 
-// First encounter is per person: a woman first recorded at chat turn 100
-// meets the tendency cadence (turn 100 is a tendency turn), yet her
-// tendency waits; a person known for longer keeps hers on the same turn.
+// The hold is per person: a woman with nothing of her body observed gets no
+// calculated tendency on a tendency turn (100); a woman the store does not
+// hold (an observed fact, tracking on) keeps hers on the same turn.
 func TestRestraintFirstEncounterAtTurn100(t *testing.T) {
 	if !TendencyTurn(100) {
 		t.Fatalf("fixture: turn 100 carries the tendencies")
-	}
-	for _, tc := range []struct {
-		first, now int
-		want       bool
-	}{{100, 100, true}, {100, 101, true}, {100, 102, false}, {99, 100, true}, {98, 100, false}, {1, 100, false}, {0, 100, false}, {101, 100, false}} {
-		if got := NewlyMet(tc.first, tc.now); got != tc.want {
-			t.Fatalf("NewlyMet(%d, %d) = %v", tc.first, tc.now, got)
-		}
 	}
 	p := Person{Who: "NEW", Spec: DefaultSpec(), Ref: day(0)}
 	newcomer, _, _ := Assess(on, "seed", p, nil, day(100))
@@ -146,7 +139,7 @@ func TestRestraintFirstEncounterAtTurn100(t *testing.T) {
 	if newcomer.Tendency == nil || old.Tendency == nil {
 		t.Fatalf("fixture: both have a calculated tendency")
 	}
-	newcomer.FirstEncounter = NewlyMet(100, 100)
+	newcomer.FirstEncounter = true
 	name := func(id string) string { return id }
 	got := TendencyLines([]State{newcomer, old}, name)
 	if len(got) != 2 || got[0] != TendencyHeader || !strings.HasPrefix(got[1], "- body tendency OLD ") {
@@ -164,20 +157,22 @@ func TestRestraintFirstEncounterAtTurn100(t *testing.T) {
 	if newcomer.Cycle == nil || newcomer.Tendency == nil {
 		t.Fatal("the state lost her calculation")
 	}
-	// two turns on she is no longer new
-	newcomer.FirstEncounter = NewlyMet(100, 103)
+	// once the store stops holding her (an observed fact, tracking on), both
+	// lines are delivered
+	newcomer.FirstEncounter = false
 	if l := TendencyLines([]State{newcomer}, name); len(l) != 2 {
-		t.Fatalf("after the first encounter: %v", l)
+		t.Fatalf("after the hold: %v", l)
 	}
 	if l := Lines([]State{newcomer}, name); len(l) != 1 || !strings.HasPrefix(l[0], "- body NEW [calculated, private, not known to anyone]: on Day 100 cycle day ") {
-		t.Fatalf("newcomer cycle line after the first encounter: %v", l)
+		t.Fatalf("newcomer cycle line after the hold: %v", l)
 	}
 }
 
-// 1.10: the calculated cycle line, routine (quiet) or not, phase included,
-// waits while a person is newly met (offsets 0 and 1) and returns at offset
-// 2; an observed period start is not a first encounter (the store never sets
-// it then), and her story facts are told meanwhile.
+// The calculated cycle line, routine (quiet) or not, phase included, waits
+// while the store holds a person (nothing of her body observed, 1.11: at any
+// offset from her first turn) and is delivered when it does not; an observed
+// period start is never held (the store never sets it then), and her story
+// facts are told meanwhile.
 func TestFirstEncounterHoldsCalculatedCycleLine(t *testing.T) {
 	name := func(id string) string { return id }
 	quiet := State{Who: "P1", Now: day(200), Cycle: neutralCycle(), CycleRef: day(192), RefKind: "model_start"}
@@ -189,17 +184,17 @@ func TestFirstEncounterHoldsCalculatedCycleLine(t *testing.T) {
 		t.Fatal("fixture: the period day is not routine")
 	}
 	for label, st := range map[string]State{"routine": quiet, "period": period} {
-		for _, tc := range []struct {
-			offset int
-			held   bool
-		}{{0, true}, {1, true}, {2, false}} {
-			st.FirstEncounter = NewlyMet(100, 100+tc.offset)
+		for _, hold := range []bool{true, false} {
+			st.FirstEncounter = hold
 			all := strings.Join(Lines([]State{st}, name), "\n")
-			if held := !strings.Contains(all, "[calculated, private"); held != tc.held {
-				t.Fatalf("%s offset %d: held %v:\n%s", label, tc.offset, held, all)
+			if held := !strings.Contains(all, "[calculated, private"); held != hold {
+				t.Fatalf("%s hold %v: held %v:\n%s", label, hold, held, all)
 			}
-			if tc.held && (strings.Contains(all, "cycle day") || strings.Contains(all, "phase ")) {
-				t.Fatalf("%s offset %d: cycle text delivered:\n%s", label, tc.offset, all)
+			if hold && (strings.Contains(all, "cycle day") || strings.Contains(all, "phase ")) {
+				t.Fatalf("%s hold %v: cycle text delivered:\n%s", label, hold, all)
+			}
+			if tl := TendencyLines([]State{{Who: "P1", Tendency: &Tendency{Phase: "follicular"}, FirstEncounter: hold}}, name); (len(tl) == 0) != hold {
+				t.Fatalf("%s hold %v: tendency lines %v", label, hold, tl)
 			}
 		}
 	}

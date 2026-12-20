@@ -73,6 +73,9 @@ func TestDeliverDefinesForwardBasisOnSource(t *testing.T) {
 				}
 				if i == 0 {
 					km.Body = "[text B1]"
+					// The original body already names 대상, so the delivery
+					// copy omits the actor before the basis marker is applied.
+					km.Roles = nil
 					line = deliveryLine(km, names, basis, aware)
 				} else if secret {
 					subject := " (what: " + body + ")"

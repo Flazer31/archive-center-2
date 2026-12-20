@@ -76,10 +76,16 @@ func testDeliverSharesSelectedBasisBody(t *testing.T, sourceFirst, sameTextOther
 			t.Fatalf("forward definition repeated on view: %q", lines[vi])
 		}
 	}
-	for _, want := range []string{sourceBody, "speaker 도윤", "listener 리나", "첫날 밤", "국경 검문 중", "확인 전에는 단정하지 않는다", "hide from: 서진"} {
+	for _, want := range []string{sourceBody, "listener 리나", "첫날 밤", "국경 검문 중", "확인 전에는 단정하지 않는다", "hide from: 서진"} {
 		if !strings.Contains(lines[si], want) {
 			t.Fatalf("source qualifier lost: %q in %q", want, lines[si])
 		}
+	}
+	if sourceFirst && strings.Contains(lines[si], "speaker 도윤") {
+		t.Fatalf("speaker repeated from the inline source body: %q", lines[si])
+	}
+	if !sourceFirst && !strings.Contains(lines[si], "speaker 도윤") {
+		t.Fatalf("speaker lost on bare basis reference: %q", lines[si])
 	}
 	for _, want := range []string{viewBasis, "confidence 낮음", "feeling 강함 남음", "differs from the facts: unknown", "hide from: 서진"} {
 		if !strings.Contains(lines[vi], want) {
