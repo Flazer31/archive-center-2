@@ -29,38 +29,43 @@ var (
 
 // ListedMemory is one memory as the memory screen shows it.
 type ListedMemory struct {
-	ID        string            `json:"id"`
-	Turn      int               `json:"turn"` // its turn's place among the chat's turns, from 1
-	Kind      string            `json:"kind"`
-	About     string            `json:"about,omitempty"` // a name, as read
-	Owner     string            `json:"owner,omitempty"`
-	Slot      string            `json:"slot,omitempty"`
-	Body      string            `json:"body"`
-	Imp       *float64          `json:"imp,omitempty"`
-	Effects   []memory.Effect   `json:"effects,omitempty"`
-	Secret    bool              `json:"secret"`    // someone is kept unaware of it
-	Inherited bool              `json:"inherited"` // the parent chat's: read only here
-	Aware     []ListedAwareness `json:"awareness,omitempty"`
-	Q         string            `json:"q,omitempty"`
-	Ref       string            `json:"ref,omitempty"`
-	At        string            `json:"at,omitempty"`
-	Was       memory.Refs       `json:"was,omitempty"`
-	Scene     string            `json:"scene,omitempty"`
-	Roles     *memory.Roles     `json:"roles,omitempty"`
-	Time      string            `json:"time,omitempty"`
-	Outcome   string            `json:"outcome,omitempty"`
-	Setting   string            `json:"setting,omitempty"`
-	SeenBy    memory.Who        `json:"seen_by,omitempty"`
-	Mode      string            `json:"mode,omitempty"`
-	To        memory.Who        `json:"to,omitempty"`
-	Scope     string            `json:"scope,omitempty"`
-	Terms     string            `json:"terms,omitempty"`
-	Status    string            `json:"status,omitempty"`
-	Aspect    string            `json:"aspect,omitempty"`
-	Basis     *memory.Basis     `json:"basis,omitempty"`
-	Affect    *memory.Affect    `json:"affect,omitempty"`
-	Expressed string            `json:"expressed,omitempty"`
-	Differs   string            `json:"differs,omitempty"`
+	LogicalID   string            `json:"logical_id,omitempty"`
+	OriginJob   *int64            `json:"origin_job,omitempty"`
+	RevisionSeq int               `json:"revision_seq,omitempty"`
+	ID          string            `json:"id"`
+	Turn        int               `json:"turn"` // its turn's place among the chat's turns, from 1
+	DisplayTurn int               `json:"display_turn,omitempty"`
+	Kind        string            `json:"kind"`
+	About       string            `json:"about,omitempty"` // a name, as read
+	Owner       string            `json:"owner,omitempty"`
+	Slot        string            `json:"slot,omitempty"`
+	Body        string            `json:"body"`
+	Imp         *float64          `json:"imp,omitempty"`
+	Effects     []memory.Effect   `json:"effects,omitempty"`
+	Secret      bool              `json:"secret"`    // someone is kept unaware of it
+	Inherited   bool              `json:"inherited"` // the parent chat's: read only here
+	Aware       []ListedAwareness `json:"awareness,omitempty"`
+	Q           string            `json:"q,omitempty"`
+	Ref         string            `json:"ref,omitempty"`
+	At          string            `json:"at,omitempty"`
+	Was         memory.Refs       `json:"was,omitempty"`
+	Scene       string            `json:"scene,omitempty"`
+	Roles       *memory.Roles     `json:"roles,omitempty"`
+	Time        string            `json:"time,omitempty"`
+	Outcome     string            `json:"outcome,omitempty"`
+	Setting     string            `json:"setting,omitempty"`
+	SeenBy      memory.Who        `json:"seen_by,omitempty"`
+	Mode        string            `json:"mode,omitempty"`
+	Standing    bool              `json:"standing,omitempty"` // an obligation that stays open whatever its status
+	To          memory.Who        `json:"to,omitempty"`
+	Scope       string            `json:"scope,omitempty"`
+	Terms       string            `json:"terms,omitempty"`
+	Status      string            `json:"status,omitempty"`
+	Aspect      string            `json:"aspect,omitempty"`
+	Basis       *memory.Basis     `json:"basis,omitempty"`
+	Affect      *memory.Affect    `json:"affect,omitempty"`
+	Expressed   string            `json:"expressed,omitempty"`
+	Differs     string            `json:"differs,omitempty"`
 
 	TurnID     int `json:"turn_id,omitempty"` // local logical turn, independent of display order
 	SourceTurn int `json:"source_turn,omitempty"`
@@ -202,7 +207,7 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	for _, a := range it.Awareness {
 		refs = append(refs, a.Who)
 	}
-	names, types, err := d.namesAndTypes(refs)
+	names, types, err := d.scopedNamesAndTypes(refs, chatKey, story)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +249,10 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	out := make([]ListedMemory, 0, len(it.Memories))
 	for _, m := range it.Memories {
 		v := listedMemory(m.Memory, name)
+		v.Standing = bool(m.Standing)
 		v.ID, v.Turn = m.ID, turnOf[m.Job]
+		v.DisplayTurn = v.Turn
+		v.LogicalID, v.OriginJob, v.RevisionSeq = m.LogicalID, m.OriginJob, m.RevisionSeq
 		v.TurnID, v.SourceTurn = localOf[m.Job], sourceOf[m.Job]
 		v.Secret, v.Inherited, v.Aware = secret[m.ID], !own[m.Job], aware[m.ID]
 		v.Date, v.When = dates[m.Job], when[m.ID]
@@ -314,7 +322,7 @@ func ownMemory(tx *sql.Tx, chatKey, id string) (int64, int64, memory.Memory, err
 // indexGroups), so none of them holds its vector any more. A text whose
 // vector is stored already is not sent again.
 func unlinkVectors(tx *sql.Tx, job int64) error {
-	_, err := tx.Exec(`UPDATE memories SET doc_hash='' WHERE job_id=?`, job)
+	_, err := tx.Exec(`UPDATE memories SET doc_hash='',doc_revision=doc_revision+1 WHERE job_id=?`, job)
 	return err
 }
 
@@ -336,23 +344,197 @@ func (d *DB) DeleteMemory(chatKey, id string) error {
 
 // DeleteMemories uses the single-memory deletion in one transaction, so a
 // failed selection leaves every selected memory intact.
+// The rows are locked in ascending numeric order (M-57: "M10" before "M2" in
+// string order let two deletions lock the same rows the other way round),
+// at most memoryLockRows primary keys per locking read.
 func (d *DB) DeleteMemories(chatKey string, ids []string) error {
+	_, err := againOnConflict(func() (bool, error) { return true, d.deleteMemories(chatKey, ids) })
+	return err
+}
+
+func (d *DB) deleteMemories(chatKey string, ids []string) error {
+	ordered := memoryLockOrder(ids)
+	hints := make(map[string]int64, len(ordered))
+	var jobs []int64
+	for _, id := range ordered {
+		job, err := d.memoryJobHint(chatKey, id)
+		if err != nil {
+			return err
+		}
+		hints[id] = job
+		jobs = append(jobs, job)
+	}
+	slices.Sort(jobs)
+	jobs = slices.Compact(jobs)
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, id := range ids {
-		if err := deleteMemory(tx, chatKey, id); err != nil {
+	// Lock every selected job before locking any memory rows.
+	active := make(map[int64]bool, len(jobs))
+	for _, job := range jobs {
+		current, err := activeMemoryJob(tx, job)
+		if err != nil {
+			return err
+		}
+		active[job] = current
+	}
+	if err := lockMemoryRows(tx, ordered); err != nil {
+		return err
+	}
+	for _, id := range ordered {
+		if err := deleteMemory(tx, chatKey, id, hints[id], active[hints[id]]); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func deleteMemory(tx *sql.Tx, chatKey, id string) error {
-	n, job, m, err := ownMemory(tx, chatKey, id)
+// memoryLockRows is the most memory primary keys one locking read names.
+const memoryLockRows = 100
+
+// memoryLockOrder is ids in ascending order of their memory number (M2
+// before M10); an id that is not a memory's comes first, as given (it fails
+// before any row is locked).
+func memoryLockOrder(ids []string) []string {
+	out := slices.Clone(ids)
+	num := func(id string) (int64, bool) {
+		n, ok := detailID(id, 'M')
+		return n, ok
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, okA := num(out[i])
+		b, okB := num(out[j])
+		if okA != okB {
+			return !okA
+		}
+		return okA && a < b
+	})
+	return out
+}
+
+// lockMemoryRows locks the memories ids name, in ascending primary key
+// order, memoryLockRows keys per read.
+func lockMemoryRows(tx *sql.Tx, ordered []string) error {
+	var keys []any
+	for _, id := range ordered {
+		if n, ok := detailID(id, 'M'); ok && !slices.Contains(keys, any(n)) {
+			keys = append(keys, n)
+		}
+	}
+	for start := 0; start < len(keys); start += memoryLockRows {
+		part := keys[start:min(start+memoryLockRows, len(keys))]
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		if err := eachOn(tx, `SELECT id FROM memories WHERE id IN (`+marks+`) ORDER BY id FOR UPDATE`, part, func(*sql.Rows) error { return nil }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// materializeDeletedProtection keeps the concealment of a record being
+// deleted on the records of the chat that cite it (M-04): a view or fact
+// whose about, basis.ref or basis.from names it (or one of its effects,
+// M1.2), or an event whose effect is about it. Each such record gets the
+// unaware and hide_from rows protecting the deleted record, including those
+// on its cited ancestors, as its own, on its own job, so
+// the secret never reads as public once its source is gone. Only who is kept
+// from it is copied: no text, quote or reference of the deleted record is
+// written again. A record that cites one of those records (M3 on M2) keeps
+// the protection through it as before.
+func materializeDeletedProtection(tx *sql.Tx, chatKey, id string) error {
+	type derived struct {
+		id  string
+		job int64
+	}
+	ancestors := map[string][]string{}
+	var found []derived
+	if err := eachOn(tx, `SELECT id, job_id, detail FROM memories WHERE session_key=? ORDER BY id`, []any{chatKey}, func(r *sql.Rows) error {
+		var n, job int64
+		var detail string
+		if err := r.Scan(&n, &job, &detail); err != nil {
+			return err
+		}
+		var m memory.Memory
+		if json.Unmarshal([]byte(detail), &m) != nil {
+			return nil
+		}
+		refs := memory.SplitAbout(m.About)
+		if m.Basis != nil {
+			refs = append(refs, m.Basis.Ref)
+			refs = append(refs, memory.SourceParts(m.Basis.From)...)
+		}
+		for _, e := range m.Effects {
+			refs = append(refs, memory.SplitAbout(e.About)...)
+		}
+		key := fmt.Sprintf("M%d", n)
+		ancestors[key] = nil
+		for _, ref := range refs {
+			base, _, _ := strings.Cut(canonicalRecordID(strings.TrimSpace(ref)), ".")
+			if _, ok := detailID(base, 'M'); ok && !slices.Contains(ancestors[key], base) {
+				ancestors[key] = append(ancestors[key], base)
+			}
+		}
+		if key != id && slices.Contains(ancestors[key], id) {
+			found = append(found, derived{key, job})
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	// Follow the deleted record's own citations, including effect references,
+	// within this chat. Cyclic views must terminate and each boundary is copied once.
+	type conceal struct{ kind, who string }
+	var rows []conceal
+	seen := map[string]bool{}
+	pending := []string{id}
+	for len(pending) > 0 {
+		key := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		refs, exists := ancestors[key]
+		if seen[key] || !exists {
+			continue
+		}
+		seen[key] = true
+		pending = append(pending, refs...)
+		if err := eachOn(tx, `SELECT kind, who FROM awareness WHERE session_key=? AND (target=? OR target LIKE ?) AND kind IN ('unaware','hide_from') ORDER BY id`,
+			[]any{chatKey, key, key + ".%"}, func(r *sql.Rows) error {
+				var c conceal
+				if err := r.Scan(&c.kind, &c.who); err != nil {
+					return err
+				}
+				if !slices.Contains(rows, c) {
+					rows = append(rows, c)
+				}
+				return nil
+			}); err != nil {
+			return err
+		}
+	}
+	for _, f := range found {
+		for _, c := range rows {
+			if _, err := tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q)
+				SELECT ?,?,?,?,?,'','','','','','' WHERE NOT EXISTS (SELECT 1 FROM awareness WHERE session_key=? AND job_id=? AND target=? AND kind=? AND who=?)`,
+				chatKey, f.job, f.id, c.kind, c.who, chatKey, f.job, f.id, c.kind, c.who); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func deleteMemory(tx *sql.Tx, chatKey, id string, hint int64, active bool) error {
+	n, job, m, err := ownMemoryOnJob(tx, chatKey, id, hint, active)
 	if err != nil {
+		return err
+	}
+	// one id per record: M01 deletes the rows saved on M1 (M-54)
+	id = fmt.Sprintf("M%d", n)
+	if err := materializeDeletedProtection(tx, chatKey, id); err != nil {
 		return err
 	}
 	if err := markMemory(tx, chatKey, n, m, "deleted", true); err != nil {
@@ -366,7 +548,6 @@ func deleteMemory(tx *sql.Tx, chatKey, id string) error {
 		args []any
 	}{
 		{`DELETE FROM memories WHERE id=?`, []any{n}},
-		{`DELETE FROM effects WHERE memory_id=?`, []any{n}},
 		{`DELETE FROM memory_was WHERE memory_id=?`, []any{n}},
 		{`DELETE FROM awareness WHERE session_key=? AND (target=? OR target LIKE ?)`, []any{chatKey, id, id + ".%"}},
 		{`DELETE FROM search_words WHERE session_key=? AND item=?`, []any{chatKey, id}},
@@ -458,18 +639,11 @@ type AwarenessOp struct {
 	PersonID string `json:"person_id"`
 }
 
-// AwarenessSummary is a memory's awareness in short, for the list: how many
-// direct rows it has and how many boundaries it inherits.
-type AwarenessSummary struct {
-	Direct    int `json:"direct"`
-	Inherited int `json:"inherited"`
-}
-
 // memoryRefs are a memory's own target and its effects' (M7, M7.1, ...).
 func memoryRefs(id string, m memory.Memory) []string {
 	refs := []string{id}
 	for k := range m.Effects {
-		refs = append(refs, fmt.Sprintf("%s.%d", id, k+1))
+		refs = append(refs, fmt.Sprintf("%s.%d", id, m.EffectSlot(k)))
 	}
 	return refs
 }
@@ -646,7 +820,8 @@ func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (Aw
 	}
 	people := map[string]bool{}
 	for _, nm := range k.Names {
-		if (nm.Type == "person" || nm.Type == "인물" || nm.Type == "") && strings.TrimSpace(nm.Name) != "" && !people[nm.ID] {
+		// people by the one rule generation and reading use (M-62)
+		if (memory.PersonType(nm.Type) || strings.TrimSpace(nm.Type) == "") && strings.TrimSpace(nm.Name) != "" && !people[nm.ID] {
 			people[nm.ID] = true
 			out.KnownPeople = append(out.KnownPeople, AwarenessPerson{ID: nm.ID, Name: nm.Name})
 		}
@@ -857,6 +1032,14 @@ func awarenessOnMemory(m *memory.Memory, id string, ops []AwarenessOp) {
 func (d *DB) EditMemoryAwareness(chat, id string, body *string, imp *float64, patch MemoryPatch, ops []AwarenessOp, scope []memory.ScopedTurn) (bool, error) {
 	if len(ops) == 0 {
 		return d.EditMemoryPatch(chat, id, body, imp, patch)
+	}
+	// M01 and M1 are one record, and so are their targets (M-54)
+	id = canonicalRecordID(id)
+	ops = slices.Clone(ops)
+	for i := range ops {
+		if ops[i].Target != "" {
+			ops[i].Target = canonicalRecordID(ops[i].Target)
+		}
 	}
 	if _, err := d.MemoryEditLocator(chat, id); err != nil {
 		return false, err

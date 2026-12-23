@@ -154,7 +154,7 @@ func TestDeliverCompletionKeepsFactAwareness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if has(d.IDs, it.Memories[1].ID) || !has(d.IDs, it.Memories[0].ID) || d.SecretChars != 0 {
+	if has(d.IDs, it.Memories[1].ID) || has(d.IDs, it.Memories[0].ID) || d.SecretChars != 0 {
 		t.Fatalf("secret completion leaked into main lane: %+v", d)
 	}
 }

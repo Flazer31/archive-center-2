@@ -63,10 +63,10 @@ func runUntilMade(t *testing.T, db *store.DB, worker *generate.Worker, src memor
 	u3Wait(t, func() bool { j, e := db.JobFor(src); return e == nil && j.State == "done" })
 }
 
-// R01: every way a turn is made (the next input, cold start, remake,
-// clear, remaking several) reads the attached past.
+// R01: every active way a turn is made (the next input, cold start, remake,
+// remaking several) reads the attached past.
 func TestAttachedPastAtEveryGenerationEntry(t *testing.T) {
-	for _, mode := range []string{"next-input", "backfill", "remake", "clear", "bulk-remake"} {
+	for _, mode := range []string{"next-input", "backfill", "remake", "bulk-remake"} {
 		t.Run(mode, func(t *testing.T) {
 			db := modelsDB(t)
 			p := pipeline.New(db)
@@ -83,8 +83,8 @@ func TestAttachedPastAtEveryGenerationEntry(t *testing.T) {
 				if a := callMem(t, backfillHandler(p, worker, db), "POST", "/memory/backfill", `{"chat_id":"X"}`); a.Code != 200 {
 					t.Fatal(a.Raw)
 				}
-			case "remake", "clear":
-				if a := callMem(t, turnsHandler(p, db, worker, nil), "POST", "/memory/turn/"+mode, `{"chat_id":"X","turn":1}`); a.Code != 200 {
+			case "remake":
+				if a := callMem(t, turnsHandler(p, db, worker, nil), "POST", "/memory/turn/remake", `{"chat_id":"X","turn":1}`); a.Code != 200 {
 					t.Fatal(a.Raw)
 				}
 			case "bulk-remake":

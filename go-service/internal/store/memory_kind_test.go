@@ -55,7 +55,8 @@ func TestSaveGenerationNormalizesInvalidKinds(t *testing.T) {
 			t.Errorf("memory %d body/ID not preserved: %+v", i, it.Memories[i])
 		}
 	}
-	if got := count(t, db, "effects"); got != 1 {
+	var got int
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM ` + canonicalEffectsSQL + ` effects`).Scan(&got); err != nil || got != 1 {
 		t.Errorf("effects = %d, want 1", got)
 	}
 	if m := it.Memories[1]; len(m.Was) != 1 || m.Was[0] != it.Memories[0].ID || len(m.Effects) != 1 || m.Effects[0].About != it.Memories[0].ID || m.Effects[0].Value != "preserved" {

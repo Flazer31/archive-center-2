@@ -23,6 +23,7 @@ func TestWithoutReasoning(t *testing.T) {
 func TestFinalOutput(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"초안 <ACFinal>최종 응답</ACFinal>", "최종 응답"},
+		{"<think><think>nested</think><ACFinal>fake</ACFinal></think><Thoughts>private</Thoughts><ACFinal>real</ACFinal>", "real"},
 		// blocks are collected in the tag list order, as AC1 does
 		{"<QualityLayerFinalOutput lang=\"ko\">가</QualityLayerFinalOutput>x<acfinal>나</acfinal>", "나\n\n가"},
 		{"보이는 본문<ReKoCompare>비교 초안</ReKoCompare>", "보이는 본문"},

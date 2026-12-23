@@ -18,27 +18,30 @@ import (
 )
 
 type cacheGuard struct {
-	Verdict        string   `json:"verdict"`
-	Reasons        []string `json:"reasons"`
-	PrefixMatchPct *float64 `json:"prefix_match_pct"`
-	FirstDiffIndex *int     `json:"first_diff_index"`
-	TotalMessages  int      `json:"total_messages"`
-	LastCacheIndex int      `json:"last_cache_index"`
-	InsertionIndex int      `json:"insertion_index"`
-	ElapsedSeconds *float64 `json:"elapsed_seconds"`
-	TTLGuardBypass bool     `json:"ttl_guard_bypass"`
-	DiffActor      string   `json:"diff_actor,omitempty"`
-	TTLWindow      string   `json:"ttl_window,omitempty"`
-	GuardWindow    string   `json:"guard_window,omitempty"`
+	Verdict        string                     `json:"verdict"`
+	Reasons        []string                   `json:"reasons"`
+	PrefixMatchPct *float64                   `json:"prefix_match_pct"`
+	FirstDiffIndex *int                       `json:"first_diff_index"`
+	TotalMessages  int                        `json:"total_messages"`
+	LastCacheIndex int                        `json:"last_cache_index"`
+	InsertionIndex int                        `json:"insertion_index"`
+	ElapsedSeconds *float64                   `json:"elapsed_seconds"`
+	TTLGuardBypass bool                       `json:"ttl_guard_bypass"`
+	DiffActor      string                     `json:"diff_actor,omitempty"`
+	TTLWindow      string                     `json:"ttl_window,omitempty"`
+	GuardWindow    string                     `json:"guard_window,omitempty"`
+	MeasuredUsage  *memory.MeasuredCacheUsage `json:"measured_usage,omitempty"`
+	UsageStatus    string                     `json:"usage_status,omitempty"`
 }
 
 type cacheObservation struct {
-	prefix      *store.RequestPrefix
-	elapsed     *float64
-	total       int
-	ttlWindow   string
-	guardWindow string
-	ttlChanged  bool
+	prefix        *store.RequestPrefix
+	elapsed       *float64
+	total         int
+	ttlWindow     string
+	guardWindow   string
+	ttlChanged    bool
+	settingsEpoch uint64
 }
 
 // The last explicit provider TTL takes precedence over the configured window.
@@ -222,6 +225,13 @@ func replayRequestKey(input string, payload []store.TextPrint, placement replayP
 	}
 	if len(placement.Messages) == 0 {
 		placement.Messages = nil
+	} else if m := placement.Messages[0]; m.Host != "" || m.Provider != "" || m.CacheMonitor || m.CacheUsage != nil {
+		// Diagnostics are observations, not placement inputs or replay identity.
+		placement.Messages = slices.Clone(placement.Messages)
+		for i := range placement.Messages {
+			m := &placement.Messages[i]
+			m.Host, m.Provider, m.CacheMonitor, m.CacheUsage = "", "", false, nil
+		}
 	}
 	// Placement messages come from JSON. Encoding sorts cache flag object keys.
 	b, err := json.Marshal(struct {
@@ -234,6 +244,15 @@ func replayRequestKey(input string, payload []store.TextPrint, placement replayP
 	}
 	sum := sha256.Sum256(b)
 	return string(sum[:])
+}
+
+type rewriteSpan struct {
+	MessageIndex int             `json:"message_index"`
+	StartUTF16   int             `json:"start_utf16"`
+	EndUTF16     int             `json:"end_utf16"`
+	Before       store.TextPrint `json:"before"`
+	After        store.TextPrint `json:"after"`
+	Tag          string          `json:"tag"`
 }
 
 // rememberRewrite keeps only the fingerprints needed to recover the original
@@ -260,12 +279,16 @@ func rememberRewrite(rw *inputRewrite, messages []memory.PayloadMessage, payload
 				}
 				after.Text = rw.To
 			}
-			return rewritePrints(tag, p, after)
+			pair := rewritePrints(tag, p, after)
+			rw.Span = &rewriteSpan{i, 0, length, pair.before, pair.after, tag}
+			return pair
 		}
 		if at := strings.LastIndex(p.Text, rw.From); at >= 0 {
 			text := p.Text[:at] + rw.To + p.Text[at+len(rw.From):]
 			n, h := ingest.Fingerprint(text)
 			pair = rewritePrints(tag, p, store.TextPrint{Role: p.Role, Len: n, H: h, Text: text})
+			start, _ := ingest.Fingerprint(p.Text[:at])
+			rw.Span = &rewriteSpan{i, start, start + length, pair.before, pair.after, tag}
 		}
 	}
 	return pair
@@ -317,6 +340,17 @@ func cachePayload(payload []store.TextPrint, handedBack []string, prior []store.
 func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []store.TextPrint, placement memory.CachePlacement, o cacheObservation, near, bypass bool) (g cacheGuard) {
 	g = cacheGuard{Verdict: "unknown", Reasons: []string{}, TotalMessages: o.total, LastCacheIndex: placement.LastCacheIndex, InsertionIndex: a.Placement.Index, ElapsedSeconds: o.elapsed, TTLGuardBypass: bypass, TTLWindow: o.ttlWindow, GuardWindow: o.guardWindow}
 	defer func() { g.attribute(o, placement.MergeRisk) }()
+	// The monitor is opt-in. Missing provider reports are distinct from zero hits.
+	if len(messages) > 0 && messages[0].CacheMonitor {
+		g.UsageStatus = "unreported"
+		if usage := messages[0].CacheUsage; usage != nil && usage.CachedInputTokens != nil {
+			g.MeasuredUsage = usage
+			g.UsageStatus = "unattributed"
+			if usage.DeliveryID > 0 && usage.DeliveryID == a.DeliveryID {
+				g.UsageStatus = "attributed"
+			}
+		}
+	}
 	if g.LastCacheIndex >= 0 {
 		g.Verdict = "safe"
 	}
@@ -346,12 +380,16 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 	if bypass {
 		g.Reasons = append(g.Reasons, "ttl_guard_bypass")
 	}
-	if g.LastCacheIndex < 0 {
-		return g
-	}
 	at := a.Placement.Index
 	insert := a.Block != "" || (a.Transport != nil && a.Transport.Mode == "provider_manager_pdf" && a.Transport.Status == "delegated") || (a.Guide != nil && a.Guide.AfterMemory != "")
 	tail := a.Guide != nil && a.Guide.BeforeReply != ""
+	if insert && memory.SystemHoistRisk(messages, at) ||
+		tail && memory.SystemHoistRisk(messages, len(messages)) {
+		g.add("risk", "pocketrisu_system_hoisted")
+	}
+	if g.LastCacheIndex < 0 {
+		return g
+	}
 	if insert {
 		if placement.AnchorBeforeCache && (a.Placement.Requested == "auto" || a.Placement.Requested == "after_anchor_marker") {
 			g.Reasons = append(g.Reasons, "anchor_before_cache_point")
@@ -385,7 +423,7 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 func (g *cacheGuard) attribute(o cacheObservation, mergeRisk bool) {
 	ac2 := slices.ContainsFunc(g.Reasons, func(reason string) bool {
 		switch reason {
-		case "explicit_before_cache_point", "leading_system_cache_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point":
+		case "explicit_before_cache_point", "leading_system_cache_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point", "pocketrisu_system_hoisted":
 			return true
 		case "prev_user_merge_risk":
 			return mergeRisk

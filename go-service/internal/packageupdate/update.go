@@ -12,10 +12,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -45,12 +43,14 @@ type Pending struct {
 	TargetVersion   string   `json:"target_version"`
 	AssetPath       string   `json:"asset_path"`
 	RequiredFiles   []string `json:"required_files,omitempty"`
+	Approved        bool     `json:"approved,omitempty"`
 }
 
 type JournalEntry struct {
-	Path       string `json:"path"`
-	Existed    bool   `json:"existed"`
-	BackupPath string `json:"backup_path,omitempty"`
+	Path       string       `json:"path"`
+	Existed    bool         `json:"existed"`
+	BackupPath string       `json:"backup_path,omitempty"`
+	Mode       *fs.FileMode `json:"mode,omitempty"`
 }
 
 type State struct {
@@ -62,16 +62,22 @@ type State struct {
 	BackupDir       string         `json:"backup_dir,omitempty"`
 	Journal         []JournalEntry `json:"journal,omitempty"`
 	UpdatedAt       string         `json:"updated_at"`
+	DB              DBCheckpoint   `json:"db,omitempty"`
+	OldPointer      string         `json:"old_pointer,omitempty"`
+	NewPointer      string         `json:"new_pointer,omitempty"`
+	Adoption        bool           `json:"adoption,omitempty"`
 }
 
 type Result struct {
-	ContractVersion string `json:"contract_version"`
-	Action          string `json:"action"`
-	Status          string `json:"status"`
-	CurrentVersion  string `json:"current_version,omitempty"`
-	TargetVersion   string `json:"target_version,omitempty"`
-	HealthRequired  bool   `json:"health_required"`
-	Message         string `json:"message,omitempty"`
+	ContractVersion string       `json:"contract_version"`
+	Action          string       `json:"action"`
+	Status          string       `json:"status"`
+	CurrentVersion  string       `json:"current_version,omitempty"`
+	TargetVersion   string       `json:"target_version,omitempty"`
+	HealthRequired  bool         `json:"health_required"`
+	DataDir         string       `json:"data_dir,omitempty"`
+	Message         string       `json:"message,omitempty"`
+	DB              DBCheckpoint `json:"-"`
 }
 
 type UpdateError struct {
@@ -248,6 +254,12 @@ func LockLauncherShared(root string) (func(), error) {
 	return lockInstallationFile(root, "launcher.lock", true)
 }
 
+// LockUpdateApproval serializes pending publication across backend processes.
+// Backends hold shared launcher/backend locks while serving update requests.
+func LockUpdateApproval(root string) (func(), error) {
+	return lockInstallationFile(root, "approval.lock", false)
+}
+
 // LockBackendShared pins the installed binaries for the backend's lifetime.
 func LockBackendShared(root string) (func(), error) {
 	return lockInstallationFile(root, "backend.lock", true)
@@ -337,14 +349,26 @@ func NeedsMutation(root string) (bool, error) {
 		return false, err
 	}
 	if _, err := os.Lstat(paths.pending); !errors.Is(err, os.ErrNotExist) {
-		return err == nil, err
+		if err != nil {
+			return false, err
+		}
+		state, exists, stateErr := readState(paths.state)
+		if stateErr == nil && exists && adoptionRecoveryRequired(state) {
+			pending, pendingExists, pendingErr := readPending(paths.pending)
+			if pendingErr != nil || !validAdoptionRepair(pending, pendingExists, state) {
+				return false, ErrAdoptionRolledBack
+			}
+		}
+		return true, nil
 	}
 	state, exists, err := readState(paths.state)
-	if err != nil || !exists {
+	if err != nil {
 		return false, err
 	}
-	return state.Status == "applying" || state.Status == "applied_pending_health" ||
-		hasBackupJournal(state), nil
+	if exists && (rollbackRequired(state.Status) || state.Status == "applied_pending_health" || state.Status == "committed_cleanup_pending" || hasBackupJournal(state)) {
+		return true, nil
+	}
+	return needsVersionAdoption(filepath.Dir(paths.updates))
 }
 
 func hasBackupJournal(state State) bool { return state.BackupDir != "" || len(state.Journal) != 0 }
@@ -374,7 +398,7 @@ func PrepareRunner(root string) (string, error) {
 			return "", err
 		}
 	}
-	if exists && (state.Status == "applying" || state.Status == "applied_pending_health") && state.RunnerPath != "" {
+	if exists && (rollbackRequired(state.Status) || state.Status == "applied_pending_health") && state.RunnerPath != "" {
 		runner := filepath.Join(root, filepath.FromSlash(state.RunnerPath))
 		if _, err := resolveRunnerIdentity(root, runner); err != nil {
 			return "", err
@@ -486,7 +510,7 @@ func sameDirectory(path, other string) bool {
 // WritePackageManifest records only the build's explicitly selected program
 // files. The same managed-path rules used by apply exclude data and runtimes.
 func WritePackageManifest(root, packageVersion string, relativePaths []string) error {
-	root, _, err := resolveRoot(root)
+	root, err := filepath.Abs(root)
 	if err != nil {
 		return err
 	}
@@ -520,6 +544,15 @@ func WritePackageManifest(root, packageVersion string, relativePaths []string) e
 }
 
 func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
+	return applyTransaction(root, runnerPath, "", nil, hook)
+}
+
+// ApplyPendingWithDB runs the updater with Wave 1 database lifecycle hooks.
+func ApplyPendingWithDB(root, runnerPath, dataDir string, db DBHooks) (Result, error) {
+	return applyTransaction(root, runnerPath, dataDir, db, nil)
+}
+
+func applyTransaction(root, runnerPath, dataDir string, db DBHooks, hook applyHook, faults ...func(string)) (result Result, resultErr error) {
 	root, paths, err := resolveRoot(root)
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
@@ -538,6 +571,9 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 	if err != nil {
 		return Result{}, updateErr("state_invalid", err)
 	}
+	if stateExists && rollbackRequired(state.Status) && state.Status != "applying" {
+		return rollbackWithDB(root, paths, state, true, db, faults...)
+	}
 	if stateExists && state.Status == "applying" {
 		if _, err := rollback(root, paths, state, false); err != nil {
 			return Result{}, updateErr("interrupted_recovery_failed", err)
@@ -549,6 +585,12 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 		}
 	}
 	if stateExists && state.Status == "applied_pending_health" {
+		if state.DB.MigrationStarted && db == nil {
+			return Result{}, fmt.Errorf("database recovery requires migration hooks")
+		}
+		if state.Adoption && sameVersion(state.CurrentVersion, state.TargetVersion) {
+			return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: state.Status, CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, HealthRequired: true, DataDir: state.DB.DataDir}, nil
+		}
 		pending, exists, err := readPending(paths.pending)
 		if err != nil || !exists {
 			if err == nil {
@@ -564,18 +606,42 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 			}
 			return Result{}, updateErr("pending_health_state_invalid", err)
 		}
-		return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: "applied_pending_health", CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, HealthRequired: true, Message: "update already applied; health commit required"}, nil
+		return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: "applied_pending_health", CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, HealthRequired: true, DataDir: state.DB.DataDir, Message: "update already applied; health commit required"}, nil
 	}
 	pending, exists, err := readPending(paths.pending)
 	if err != nil {
 		return Result{}, updateErr("pending_invalid", err)
 	}
-	if stateExists && state.Status == "committed" {
+	recoverAdoption := stateExists && adoptionRecoveryRequired(state)
+	if recoverAdoption {
+		if !validAdoptionRepair(pending, exists, state) {
+			return Result{}, ErrAdoptionRolledBack
+		}
+		defer func() {
+			if resultErr != nil {
+				// A failed repair must never launch the original package
+				// against the restored legacy database.
+				resultErr = errors.Join(resultErr, ErrAdoptionRolledBack)
+			}
+		}()
+	}
+	if stateExists && (state.Status == "committed" || state.Status == "committed_cleanup_pending") {
+		// Preserve a surviving pre-2.0 file journal until adoption owns
+		// the database migration and the first real health decision.
+		if len(legacyAdoptionJournal(state, paths)) > 0 && (!exists || sameVersion(pending.TargetVersion, state.TargetVersion)) {
+			needed, err := needsVersionAdoption(root)
+			if err != nil {
+				return Result{}, err
+			}
+			if needed {
+				return noPending, nil
+			}
+		}
 		if exists {
 			if err := validatePending(pending); err != nil {
 				return Result{}, updateErr("pending_invalid", err)
 			}
-			if strings.EqualFold(strings.TrimSpace(pending.TargetVersion), strings.TrimSpace(state.TargetVersion)) {
+			if sameVersion(pending.TargetVersion, state.TargetVersion) {
 				if _, err := Commit(root); err != nil {
 					return Result{}, err
 				}
@@ -583,6 +649,11 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 			}
 			if !sameVersion(pending.CurrentVersion, state.CurrentVersion) {
 				return Result{}, updateErr("pending_invalid", fmt.Errorf("pending current version does not match committed state"))
+			}
+			if hasBackupJournal(state) || state.Status == "committed_cleanup_pending" {
+				if _, err := Commit(root); err != nil {
+					return Result{}, err
+				}
 			}
 		} else {
 			if _, err := Commit(root); err != nil {
@@ -603,10 +674,16 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 	}
 	asset, err := resolveAsset(root, paths.updates, pending.AssetPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !recoverAdoption {
+			return preApplyFailed(paths, pending, "asset_path_invalid", err)
+		}
 		return Result{}, updateErr("asset_path_invalid", err)
 	}
 	extracted, err := extractVerifiedArchive(asset, paths.extracted)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !recoverAdoption {
+			return preApplyFailed(paths, pending, "archive_rejected", err)
+		}
 		return Result{}, updateErr("archive_rejected", err)
 	}
 	defer os.RemoveAll(extracted)
@@ -634,14 +711,42 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 		files = append(files, installFile{Rel: rel, Remove: true})
 	}
 
+	oldPointer, err := readPointer(root)
+	if err != nil {
+		return Result{}, err
+	}
+	legacyDB := state.DB
+	if recoverAdoption && db == nil {
+		return Result{}, fmt.Errorf("database recovery requires migration hooks")
+	}
 	state = State{
 		ContractVersion: StateContract,
-		Status:          "applying",
+		Adoption:        recoverAdoption,
+		Status:          "prepared",
+		OldPointer:      oldPointer,
+		NewPointer:      filepath.ToSlash(filepath.Join("versions", safeSegment(pending.TargetVersion))),
 		CurrentVersion:  pending.CurrentVersion,
 		TargetVersion:   pending.TargetVersion,
 		RunnerPath:      boundRunnerPath,
 		BackupDir:       filepath.ToSlash(filepath.Join("backups", safeSegment(pending.TargetVersion)+"-"+time.Now().UTC().Format("20060102T150405.000000000Z"))),
 		UpdatedAt:       now(),
+	}
+	if dataDir != "" {
+		dataDir, err = filepath.Abs(dataDir)
+		if err != nil {
+			return Result{}, err
+		}
+		if resolved, resolveErr := canonicalPath(dataDir); resolveErr == nil {
+			dataDir = resolved
+		}
+	}
+	state.DB = DBCheckpoint{DataDir: dataDir, OldVersion: pending.CurrentVersion, NewVersion: pending.TargetVersion, BackupID: filepath.Base(state.BackupDir)}
+	if recoverAdoption {
+		// The installed manifest is already 2.x, but the restored database
+		// still needs the legacy migration. Carry the previous failure until
+		// a replacement package passes its health check.
+		state.DB.OldVersion = legacyDB.OldVersion
+		state.DB.MigrationFailed = legacyDB.MigrationFailed
 	}
 	backupAbs := filepath.Join(paths.updates, filepath.FromSlash(state.BackupDir))
 	if err := os.MkdirAll(backupAbs, 0o700); err != nil {
@@ -657,6 +762,8 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 				return Result{}, updateErr("target_not_regular", fmt.Errorf("%s", file.Rel))
 			}
 			entry.Existed = true
+			mode := info.Mode().Perm()
+			entry.Mode = &mode
 			entry.BackupPath = filepath.ToSlash(filepath.Join(state.BackupDir, file.Rel))
 			if err := copyFile(target, filepath.Join(paths.updates, filepath.FromSlash(entry.BackupPath)), info.Mode().Perm()); err != nil {
 				os.RemoveAll(backupAbs)
@@ -668,52 +775,114 @@ func applyPending(root, runnerPath string, hook applyHook) (Result, error) {
 		}
 		state.Journal = append(state.Journal, entry)
 	}
-	if err := writeJSONAtomic(paths.state, state); err != nil {
-		os.RemoveAll(backupAbs)
+	if err := syncTreeDirs(backupAbs); err != nil {
+		return Result{}, updateErr("backup_failed", err)
+	}
+	if err := checkpoint(paths, &state, "prepared", faults...); err != nil {
 		return Result{}, updateErr("journal_write_failed", err)
+	}
+
+	fail := func(cause error) (Result, error) {
+		_, restoreErr := rollbackWithDB(root, paths, state, true, db, faults...)
+		return Result{}, updateErr("apply_failed", errors.Join(cause, restoreErr))
+	}
+	hitFault(faults, "before:version_stage")
+	if err := stageVersion(root, state.NewPointer, files); err != nil {
+		return fail(err)
+	}
+	hitFault(faults, "after:version_stage")
+	if db != nil {
+		generation, backup, err := db.Backup(dbHookCheckpoint(root, paths, state))
+		if err != nil {
+			return fail(err)
+		}
+		state.DB.Generation, state.DB.HasBackup = generation, backup
+		if err := syncTreeDirs(backupAbs); err != nil {
+			return fail(err)
+		}
+	}
+	if err := checkpoint(paths, &state, "db_backup_ready", faults...); err != nil {
+		return fail(err)
+	}
+	if db != nil {
+		state.DB.MigrationStarted = true
+	}
+	if err := checkpoint(paths, &state, "migrating", faults...); err != nil {
+		return fail(err)
+	}
+	if db != nil {
+		if err := db.Migrate(dbHookCheckpoint(root, paths, state)); err != nil {
+			state.DB.MigrationFailed = state.DB.HasBackup && state.DB.MigrationStarted
+			return fail(err)
+		}
+	}
+	if err := checkpoint(paths, &state, "db_migrated", faults...); err != nil {
+		return fail(err)
+	}
+	if err := checkpoint(paths, &state, "switching", faults...); err != nil {
+		return fail(err)
 	}
 
 	for i, file := range files {
 		if hook != nil {
 			if err := hook(file.Rel, i); err != nil {
-				_, rollbackErr := rollback(root, paths, state, true)
+				_, rollbackErr := rollbackWithDB(root, paths, state, true, db, faults...)
 				if rollbackErr != nil {
 					return Result{}, updateErr("apply_and_rollback_failed", fmt.Errorf("apply: %v; rollback: %w", err, rollbackErr))
 				}
 				return Result{}, updateErr("apply_failed", err)
 			}
 		}
+		hitFault(faults, "before:replace:"+file.Rel)
 		var applyErr error
 		target := filepath.Join(root, filepath.FromSlash(file.Rel))
 		if file.Remove {
-			applyErr = os.Remove(target)
-			if errors.Is(applyErr, os.ErrNotExist) {
-				applyErr = nil
-			}
+			applyErr = removeManagedFile(target)
 		} else {
 			applyErr = replaceFile(file.Src, target, file.Mode, file.Integrity)
 		}
 		if applyErr != nil {
-			_, rollbackErr := rollback(root, paths, state, true)
+			_, rollbackErr := rollbackWithDB(root, paths, state, true, db, faults...)
 			if rollbackErr != nil {
 				return Result{}, updateErr("apply_and_rollback_failed", fmt.Errorf("apply: %v; rollback: %w", applyErr, rollbackErr))
 			}
 			return Result{}, updateErr("apply_failed", fmt.Errorf("%s: %w", file.Rel, applyErr))
 		}
+		hitFault(faults, "after:replace:"+file.Rel)
 	}
-	state.Status = "applied_pending_health"
-	state.UpdatedAt = now()
-	if err := writeJSONAtomic(paths.state, state); err != nil {
-		_, rollbackErr := rollback(root, paths, state, true)
+	hitFault(faults, "before:pointer")
+	if err := setPointer(root, state.NewPointer); err != nil {
+		return fail(err)
+	}
+	hitFault(faults, "after:pointer")
+	if err := checkpoint(paths, &state, "applied_pending_health", faults...); err != nil {
+		_, rollbackErr := rollbackWithDB(root, paths, state, true, db, faults...)
 		if rollbackErr != nil {
 			return Result{}, updateErr("apply_and_rollback_failed", fmt.Errorf("state: %v; rollback: %w", err, rollbackErr))
 		}
 		return Result{}, updateErr("state_write_failed", err)
 	}
-	return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: state.Status, CurrentVersion: pending.CurrentVersion, TargetVersion: pending.TargetVersion, HealthRequired: true, Message: "update applied; health commit required"}, nil
+	return Result{ContractVersion: ResultContract, Action: "apply-pending", Status: state.Status, CurrentVersion: pending.CurrentVersion, TargetVersion: pending.TargetVersion, HealthRequired: true, DataDir: state.DB.DataDir, Message: "update applied; health commit required"}, nil
 }
 
-func Commit(root string) (Result, error) {
+func preApplyFailed(paths rootPaths, pending Pending, code string, cause error) (Result, error) {
+	state := State{ContractVersion: StateContract, Status: "pre_apply_failed", CurrentVersion: pending.CurrentVersion, TargetVersion: pending.TargetVersion, UpdatedAt: now()}
+	if err := writeJSONAtomic(paths.state, state); err != nil {
+		return Result{}, updateErr(code, errors.Join(cause, err))
+	}
+	if err := removeManagedFile(paths.pending); err != nil {
+		return Result{}, updateErr(code, errors.Join(cause, err))
+	}
+	var prior *UpdateError
+	if errors.As(cause, &prior) {
+		return Result{}, cause
+	}
+	return Result{}, updateErr(code, cause)
+}
+
+func Commit(root string) (Result, error) { return commit(root) }
+
+func commit(root string, faults ...func(string)) (Result, error) {
 	root, paths, err := resolveRoot(root)
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
@@ -722,16 +891,15 @@ func Commit(root string) (Result, error) {
 	if err != nil {
 		return Result{}, updateErr("state_invalid", err)
 	}
-	if !exists || (state.Status != "applied_pending_health" && state.Status != "committed") {
+	if !exists || (state.Status != "applied_pending_health" && state.Status != "committed" && state.Status != "committed_cleanup_pending") {
 		return Result{}, updateErr("commit_not_ready", fmt.Errorf("state is not applied_pending_health"))
 	}
 	if state.Status == "applied_pending_health" {
-		state.Status = "committed"
 		state.CurrentVersion = state.TargetVersion
-		state.UpdatedAt = now()
+		state.DB.MigrationFailed = false
 		// Commit durability must precede cleanup. If the process stops after this
 		// write, a repeated commit only finishes cleanup and never reapplies.
-		if err := writeJSONAtomic(paths.state, state); err != nil {
+		if err := checkpoint(paths, &state, "committed_cleanup_pending", faults...); err != nil {
 			return Result{}, updateErr("state_write_failed", err)
 		}
 	}
@@ -746,8 +914,14 @@ func Commit(root string) (Result, error) {
 		if err := os.Remove(paths.pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Result{}, updateErr("commit_cleanup_failed", err)
 		}
+		if err := syncDir(paths.updates); err != nil {
+			return Result{}, updateErr("commit_cleanup_failed", err)
+		}
 	}
 	if err := clearBackupJournal(paths, &state, "commit_cleanup_failed"); err != nil {
+		return Result{}, err
+	}
+	if err := checkpoint(paths, &state, "committed", faults...); err != nil {
 		return Result{}, err
 	}
 	pruneRunners(root, state.RunnerPath)
@@ -755,8 +929,49 @@ func Commit(root string) (Result, error) {
 }
 
 func clearBackupJournal(paths rootPaths, state *State, cleanupErrorCode string) error {
+	backupRoot := filepath.Join(paths.updates, "backups")
+	dirs := map[string]bool{}
 	if state.BackupDir != "" {
-		if err := os.RemoveAll(filepath.Join(paths.updates, filepath.FromSlash(state.BackupDir))); err != nil {
+		dirs[filepath.Join(paths.updates, filepath.FromSlash(state.BackupDir))] = true
+	}
+	for _, entry := range state.Journal {
+		if !entry.Existed {
+			continue
+		}
+		backup := filepath.Join(paths.updates, filepath.FromSlash(entry.BackupPath))
+		dir := backup
+		for range strings.Split(filepath.ToSlash(entry.Path), "/") {
+			dir = filepath.Dir(dir)
+		}
+		if filepath.Join(dir, filepath.FromSlash(entry.Path)) != backup {
+			return updateErr(cleanupErrorCode, fmt.Errorf("invalid journal backup path"))
+		}
+		dirs[dir] = true
+	}
+	for dir := range dirs {
+		rel, err := filepath.Rel(backupRoot, dir)
+		if err != nil || rel == "." || !inside(dir, backupRoot) {
+			return updateErr(cleanupErrorCode, fmt.Errorf("backup directory escapes backups"))
+		}
+	}
+	if len(dirs) > 0 {
+		info, err := os.Lstat(backupRoot)
+		if err == nil {
+			if !info.IsDir() {
+				return updateErr(cleanupErrorCode, fmt.Errorf("backup root is not a directory"))
+			}
+			root, err := os.OpenRoot(backupRoot)
+			if err != nil {
+				return updateErr(cleanupErrorCode, err)
+			}
+			defer root.Close()
+			for dir := range dirs {
+				rel, _ := filepath.Rel(backupRoot, dir)
+				if err := root.RemoveAll(rel); err != nil {
+					return updateErr(cleanupErrorCode, err)
+				}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return updateErr(cleanupErrorCode, err)
 		}
 	}
@@ -798,7 +1013,9 @@ func removeConsumedZIP(root, updates, asset string) error {
 	return err
 }
 
-func Rollback(root string) (Result, error) {
+func Rollback(root string) (Result, error) { return RollbackWithDB(root, nil) }
+
+func RollbackWithDB(root string, db DBHooks) (Result, error) {
 	root, paths, err := resolveRoot(root)
 	if err != nil {
 		return Result{}, updateErr("invalid_root", err)
@@ -817,10 +1034,10 @@ func Rollback(root string) (Result, error) {
 	if err != nil {
 		return Result{}, updateErr("state_invalid", err)
 	}
-	if !exists || (state.Status != "applying" && state.Status != "applied_pending_health") {
+	if !exists || (!rollbackRequired(state.Status) && state.Status != "applied_pending_health") {
 		return nothing, nil
 	}
-	return rollback(root, paths, state, true)
+	return rollbackWithDB(root, paths, state, true, db)
 }
 
 func Status(root string) (Result, error) {
@@ -835,7 +1052,18 @@ func Status(root string) (Result, error) {
 	if !exists {
 		return Result{ContractVersion: ResultContract, Action: "status", Status: "no_state", Message: "no update state"}, nil
 	}
-	return Result{ContractVersion: ResultContract, Action: "status", Status: state.Status, CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, HealthRequired: state.Status == "applied_pending_health"}, nil
+	if state.Status == "committed" {
+		pending, pendingExists, _ := readPending(paths.pending)
+		if hasBackupJournal(state) || (pendingExists && sameVersion(pending.TargetVersion, state.TargetVersion)) {
+			state.Status = "committed_cleanup_pending"
+		}
+	}
+	result := Result{ContractVersion: ResultContract, Action: "status", Status: state.Status, CurrentVersion: state.CurrentVersion, TargetVersion: state.TargetVersion, HealthRequired: state.Status == "applied_pending_health", DataDir: state.DB.DataDir}
+	result.DB = state.DB
+	if adoptionRecoveryRequired(state) {
+		result.Message = ErrAdoptionRolledBack.Error()
+	}
+	return result, nil
 }
 
 type rootPaths struct{ updates, pending, state, extracted string }
@@ -844,7 +1072,7 @@ func resolveRoot(root string) (string, rootPaths, error) {
 	if strings.TrimSpace(root) == "" {
 		return "", rootPaths{}, fmt.Errorf("root is required")
 	}
-	abs, err := filepath.Abs(root)
+	abs, err := ResolveInstallRoot(root)
 	if err != nil {
 		return "", rootPaths{}, err
 	}
@@ -912,7 +1140,10 @@ func readState(path string) (State, bool, error) {
 
 func validateState(s State, updatesRoot string) error {
 	allowed := map[string]bool{"applying": true, "applied_pending_health": true, "committed": true, "rolled_back": true}
-	if !allowed[s.Status] {
+	if (s.OldPointer != "" && !validPointer(s.OldPointer)) || (s.NewPointer != "" && !validPointer(s.NewPointer)) {
+		return fmt.Errorf("invalid journal version pointer")
+	}
+	if !allowed[s.Status] && !rollbackRequired(s.Status) && s.Status != "pre_apply_failed" && s.Status != "committed_cleanup_pending" {
 		return fmt.Errorf("unsupported state status %q", s.Status)
 	}
 	if s.RunnerPath != "" {
@@ -1019,79 +1250,82 @@ func extractVerifiedArchive(asset, extractedRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := ExtractSafeZIP(asset, dir, false); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+// ExtractSafeZIP extracts into an existing caller-owned staging directory.
+// stripTop omits the leading release directory (MariaDB layout).
+// On error the caller discards its staging directory.
+func ExtractSafeZIP(asset, dest string, stripTop bool) error {
 	zr, err := zip.OpenReader(asset)
 	if err != nil {
-		os.RemoveAll(dir)
-		return "", err
+		return err
 	}
 	defer zr.Close()
 	if len(zr.File) > archiveLimits.Files {
-		os.RemoveAll(dir)
-		return "", fmt.Errorf("zip contains too many entries")
+		return fmt.Errorf("zip contains too many entries")
 	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	seen := map[string]bool{}
 	var total int64
 	for _, zf := range zr.File {
 		rel, err := validateZipName(zf.Name)
 		if err != nil {
-			os.RemoveAll(dir)
-			return "", err
+			return err
+		}
+		if !zf.FileInfo().IsDir() && !zf.Mode().IsRegular() {
+			return fmt.Errorf("non-regular zip entry %q", rel)
+		}
+		if zf.UncompressedSize64 > uint64(archiveLimits.Bytes) || total > archiveLimits.Bytes-int64(zf.UncompressedSize64) {
+			return fmt.Errorf("zip extracted size exceeds limit")
+		}
+		if stripTop {
+			_, rel, _ = strings.Cut(rel, "/")
+			if rel == "" {
+				continue
+			}
 		}
 		key := strings.ToLower(rel)
 		if seen[key] {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("duplicate zip path %q", rel)
+			return fmt.Errorf("duplicate zip path %q", rel)
 		}
 		seen[key] = true
-		mode := zf.Mode()
-		if !zf.FileInfo().IsDir() && !mode.IsRegular() {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("non-regular zip entry %q", rel)
-		}
-		if zf.UncompressedSize64 > uint64(archiveLimits.Bytes) || total > archiveLimits.Bytes-int64(zf.UncompressedSize64) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("zip extracted size exceeds limit")
-		}
-		total += int64(zf.UncompressedSize64)
-	}
-	for _, zf := range zr.File {
-		rel, _ := validateZipName(zf.Name)
-		target := filepath.Join(dir, filepath.FromSlash(rel))
-		if !inside(target, dir) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("zip path escaped extraction root")
-		}
 		if zf.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				os.RemoveAll(dir)
-				return "", err
+			if err := root.MkdirAll(rel, 0o755); err != nil {
+				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			os.RemoveAll(dir)
-			return "", err
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+			return err
 		}
 		r, err := zf.Open()
 		if err != nil {
-			os.RemoveAll(dir)
-			return "", err
+			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, zf.Mode().Perm())
+		out, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, zf.Mode().Perm())
 		if err != nil {
 			r.Close()
-			os.RemoveAll(dir)
-			return "", err
+			return err
 		}
-		n, copyErr := io.Copy(out, io.LimitReader(r, int64(zf.UncompressedSize64)+1))
-		closeErr := out.Close()
-		r.Close()
-		if copyErr != nil || closeErr != nil || n != int64(zf.UncompressedSize64) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("extract %q failed or size changed", rel)
+		n, copyErr := io.Copy(out, io.LimitReader(r, int64(zf.UncompressedSize64)))
+		var extra [1]byte
+		extraN, extraErr := io.ReadFull(r, extra[:])
+		closeErr := errors.Join(out.Close(), r.Close())
+		if copyErr != nil || closeErr != nil || extraN != 0 || extraErr != io.EOF || n != int64(zf.UncompressedSize64) || n > archiveLimits.Bytes-total {
+			return fmt.Errorf("extract %q failed or size changed: %v", rel, errors.Join(copyErr, closeErr))
 		}
+		total += n
 	}
-	return dir, nil
+	return nil
 }
 
 func validateZipName(name string) (string, error) {
@@ -1350,93 +1584,9 @@ func validatePackageReleaseReadiness(packageRoot, targetVersion string, managed 
 	return nil
 }
 
-func sameVersion(left, right string) bool {
-	normalize := func(value string) string {
-		return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "v")
-	}
-	return normalize(left) != "" && normalize(left) == normalize(right)
-}
+func sameVersion(left, right string) bool { return SameVersion(left, right) }
 
-func comparePackageVersions(left, right string) int {
-	lv, lp := parsePackageVersion(left)
-	rv, rp := parsePackageVersion(right)
-	for i := range lv {
-		if lv[i] > rv[i] {
-			return 1
-		}
-		if lv[i] < rv[i] {
-			return -1
-		}
-	}
-	if lp == rp {
-		return 0
-	}
-	if lp == "" {
-		return 1
-	}
-	if rp == "" {
-		return -1
-	}
-	return ComparePrerelease(lp, rp)
-}
-
-var numberedPrerelease = regexp.MustCompile(`([A-Za-z]+)([0-9]+)`)
-
-// ComparePrerelease orders prerelease identifiers for the release check and installer.
-func ComparePrerelease(a, b string) int {
-	if a == b {
-		return 0
-	}
-	left, right := prereleaseParts(a), prereleaseParts(b)
-	for i := 0; i < len(left) || i < len(right); i++ {
-		if i >= len(left) {
-			return -1
-		}
-		if i >= len(right) {
-			return 1
-		}
-		ln, lnum := strconv.Atoi(left[i])
-		rn, rnum := strconv.Atoi(right[i])
-		switch {
-		case lnum == nil && rnum == nil && ln != rn:
-			if ln < rn {
-				return -1
-			}
-			return 1
-		case lnum == nil && rnum != nil:
-			return -1
-		case lnum != nil && rnum == nil:
-			return 1
-		case left[i] != right[i]:
-			return strings.Compare(left[i], right[i])
-		}
-	}
-	return 0
-}
-
-func prereleaseParts(value string) []string {
-	value = numberedPrerelease.ReplaceAllString(value, `$1.$2`)
-	return strings.FieldsFunc(value, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
-}
-
-func parsePackageVersion(value string) ([3]int, string) {
-	clean := strings.TrimSpace(value)
-	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "v"), "V")
-	if plus := strings.Index(clean, "+"); plus >= 0 {
-		clean = clean[:plus]
-	}
-	pre := ""
-	if dash := strings.Index(clean, "-"); dash >= 0 {
-		pre = strings.ToLower(strings.TrimSpace(clean[dash+1:]))
-		clean = clean[:dash]
-	}
-	parts := strings.Split(clean, ".")
-	var parsed [3]int
-	for i := 0; i < len(parts) && i < len(parsed); i++ {
-		parsed[i], _ = strconv.Atoi(strings.TrimSpace(parts[i]))
-	}
-	return parsed, pre
-}
+func comparePackageVersions(left, right string) int { return CompareVersions(left, right) }
 
 func managedInstallMode(rel string, archived fs.FileMode, goos string) fs.FileMode {
 	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
@@ -1467,7 +1617,7 @@ func validateManagedPath(rel string) error {
 		}
 	}
 	first := strings.ToLower(parts[0])
-	protected := map[string]bool{".runtime": true, ".updates": true, "data": true, "cache": true, "caches": true, "database": true, "databases": true, "db": true, "vector": true, "vectors": true, "chromadb": true, "mariadb": true, "secrets": true}
+	protected := map[string]bool{".runtime": true, ".updates": true, "versions": true, "current": true, "data": true, "cache": true, "caches": true, "database": true, "databases": true, "db": true, "vector": true, "vectors": true, "chromadb": true, "mariadb": true, "secrets": true}
 	if protected[first] || (first == "bin" && len(parts) > 1 && strings.EqualFold(parts[1], "runtime")) {
 		return fmt.Errorf("protected path")
 	}
@@ -1489,48 +1639,103 @@ func canonicalRelativePath(v string) string {
 }
 
 func rollback(root string, paths rootPaths, state State, clearPending bool) (Result, error) {
-	for i := len(state.Journal) - 1; i >= 0; i-- {
-		e := state.Journal[i]
-		if err := validateManagedPath(e.Path); err != nil {
+	return rollbackWithDB(root, paths, state, clearPending, nil)
+}
+
+func rollbackWithDB(root string, paths rootPaths, state State, clearPending bool, db DBHooks, faults ...func(string)) (Result, error) {
+	if state.Status != "rolling_back" && state.Status != "db_restored" && state.Status != "pointer_restored" {
+		if err := checkpoint(paths, &state, "rolling_back", faults...); err != nil {
 			return Result{}, err
 		}
-		target := filepath.Join(root, filepath.FromSlash(e.Path))
-		if e.Existed {
-			backup := filepath.Join(paths.updates, filepath.FromSlash(e.BackupPath))
-			info, err := os.Lstat(backup)
-			if err != nil {
+	}
+	if state.Status == "rolling_back" {
+		if state.DB.MigrationStarted {
+			if db == nil {
+				return Result{}, fmt.Errorf("database recovery requires migration hooks")
+			}
+			hitFault(faults, "before:db_restore")
+			if err := db.Restore(dbHookCheckpoint(root, paths, state)); err != nil {
 				return Result{}, err
 			}
-			if err := replaceFile(backup, target, info.Mode().Perm(), nil); err != nil {
+			hitFault(faults, "after:db_restore")
+		}
+		if err := checkpoint(paths, &state, "db_restored", faults...); err != nil {
+			return Result{}, err
+		}
+	}
+	if state.Status == "db_restored" {
+		for i := len(state.Journal) - 1; i >= 0; i-- {
+			e := state.Journal[i]
+			hitFault(faults, "before:restore:"+e.Path)
+			if err := validateManagedPath(e.Path); err != nil {
 				return Result{}, err
 			}
-		} else {
-			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			target := filepath.Join(root, filepath.FromSlash(e.Path))
+			if e.Existed {
+				backup := filepath.Join(paths.updates, filepath.FromSlash(e.BackupPath))
+				info, err := os.Lstat(backup)
+				if err != nil {
+					return Result{}, err
+				}
+				mode := info.Mode().Perm()
+				if e.Mode != nil {
+					mode = *e.Mode
+				}
+				if err := replaceFile(backup, target, mode, nil); err != nil {
+					return Result{}, err
+				}
+			} else {
+				if err := removeManagedFile(target); err != nil {
+					return Result{}, err
+				}
+			}
+			hitFault(faults, "after:restore:"+e.Path)
+		}
+		if state.NewPointer != "" {
+			hitFault(faults, "before:pointer_restore")
+			if err := setPointer(root, state.OldPointer); err != nil {
 				return Result{}, err
 			}
+			hitFault(faults, "after:pointer_restore")
+		}
+		if err := checkpoint(paths, &state, "pointer_restored", faults...); err != nil {
+			return Result{}, err
 		}
 	}
 	if clearPending {
 		if err := os.Remove(paths.pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Result{}, err
 		}
+		if err := syncDir(paths.updates); err != nil {
+			return Result{}, err
+		}
 	}
-	state.Status = "rolled_back"
 	state.TargetVersion = ""
-	state.UpdatedAt = now()
-	if err := writeJSONAtomic(paths.state, state); err != nil {
+	if state.Adoption && len(state.Journal) > 0 {
+		manifest, err := readPackageManifest(filepath.Join(root, ManifestName))
+		if err != nil {
+			return Result{}, err
+		}
+		state.CurrentVersion = manifest.PackageVersion
+	}
+	if err := checkpoint(paths, &state, "rolled_back", faults...); err != nil {
 		return Result{}, err
 	}
-	if state.BackupDir != "" {
-		_ = os.RemoveAll(filepath.Join(paths.updates, filepath.FromSlash(state.BackupDir)))
-	}
-	state.BackupDir = ""
-	state.Journal = nil
-	state.UpdatedAt = now()
-	if err := writeJSONAtomic(paths.state, state); err != nil {
+	if err := clearBackupJournal(paths, &state, "rollback_cleanup_failed"); err != nil {
 		return Result{}, err
 	}
 	return Result{ContractVersion: ResultContract, Action: "rollback", Status: "rolled_back", CurrentVersion: state.CurrentVersion, Message: "update rolled back"}, nil
+}
+
+func removeManagedFile(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func replaceFile(src, target string, mode fs.FileMode, integrity *manifestFile) error {
@@ -1555,7 +1760,10 @@ func replaceFile(src, target string, mode fs.FileMode, integrity *manifestFile) 
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	if err := os.Chmod(target, mode.Perm()); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(target))
 }
 
 func copyFile(src, dst string, mode fs.FileMode) error {
@@ -1572,7 +1780,7 @@ func copyFile(src, dst string, mode fs.FileMode) error {
 		return err
 	}
 	_, copyErr := io.Copy(out, in)
-	syncErr := out.Sync()
+	syncErr := errors.Join(out.Chmod(mode.Perm()), out.Sync())
 	closeErr := out.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
 		os.Remove(dst)
@@ -1588,32 +1796,49 @@ func copyFile(src, dst string, mode fs.FileMode) error {
 }
 
 func writeJSONAtomic(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	tmp := path + ".tmp"
-	_ = os.Remove(tmp)
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := WriteAtomic(path, append(data, '\n')); err != nil {
 		return err
 	}
-	previous := path + ".previous"
-	_ = os.Remove(previous)
-	if err := osfile.Rename(path, previous); err != nil && !errors.Is(err, os.ErrNotExist) {
-		os.Remove(tmp)
+	if err := os.Remove(path + ".previous"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := osfile.Rename(tmp, path); err != nil {
-		_ = osfile.Rename(previous, path)
-		os.Remove(tmp)
+	return syncDir(filepath.Dir(path))
+}
+
+// WriteAtomic writes a synced same-directory temporary file and atomically replaces path.
+func WriteAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	_ = os.Remove(previous)
-	return nil
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".update-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	if err := osfile.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func inside(path, root string) bool {
@@ -1637,7 +1862,7 @@ func safeSegment(v string) string {
 			b.WriteByte('_')
 		}
 	}
-	if b.Len() == 0 {
+	if b.Len() == 0 || b.String() == "." || b.String() == ".." {
 		return "update"
 	}
 	return b.String()

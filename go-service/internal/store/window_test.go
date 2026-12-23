@@ -10,6 +10,30 @@ import (
 	"archivecenter2/goservice/internal/memory"
 )
 
+func TestWave2B2RequestWindowOccurrenceRolePosition(t *testing.T) {
+	turn := func(input, reply string) memory.ScopedTurn {
+		return memory.ScopedTurn{Source: memory.Source{
+			Members: []memory.SourceMember{{Data: input}}, Responses: []memory.SourceResponse{{Data: reply}},
+		}}
+	}
+	history := []memory.ScopedTurn{turn("계속", "A"), turn("계속", "B")}
+	if got, _ := requestWindow(history, []TextPrint{{Role: "user", Text: "계속"}, {Role: "assistant", Text: "A"}, {Role: "user", Text: "새 입력"}}, "새 입력"); got != 0 {
+		t.Fatalf("older occurrence anchored to latest: %d", got)
+	}
+	if got, _ := requestWindow(history, []TextPrint{{Role: "user", Text: "계속"}, {Role: "assistant", Text: "A"}, {Role: "user", Text: "계속"}, {Role: "assistant", Text: "B"}, {Role: "user", Text: "<u>계속</u>"}}, "계속"); got != 2 {
+		t.Fatalf("wrapped current input cut history: %d", got)
+	}
+	excerpt := strings.Repeat("The witness recalls an unfamiliar face and a silver key. ", 3)
+	reply := "A night at the gate. " + excerpt + " The witness then left."
+	if got, _ := requestWindow([]memory.ScopedTurn{turn("old input", reply)}, []TextPrint{{Role: "system", Text: excerpt}, {Role: "user", Text: "current"}}, "current"); got != 0 {
+		t.Fatalf("system quote anchored to assistant: %d", got)
+	}
+	longSystemQuote := strings.Repeat("Instruction text. ", 80) + reply
+	if got, _ := requestWindow([]memory.ScopedTurn{turn("old input", reply)}, []TextPrint{{Role: "system", Text: longSystemQuote}, {Role: "user", Text: "current"}}, "current"); got != 0 {
+		t.Fatalf("system preset containing a full reply anchored to assistant: %d", got)
+	}
+}
+
 func TestPhase6WindowHardening(t *testing.T) {
 	turn := func(reply string) memory.ScopedTurn {
 		return memory.ScopedTurn{Source: memory.Source{Members: []memory.SourceMember{{Data: "absent input"}}, Responses: []memory.SourceResponse{{Data: reply}}}}

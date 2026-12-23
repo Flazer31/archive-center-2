@@ -12,13 +12,19 @@ const humanGestation = 266
 // none for a pregnancy counted from its confirmation, a day on another axis
 // or before the start, or a term not human.
 func GestWeek(pg Pregnancy, now Day) (int, bool) {
+	days, ok := GestDays(pg, now)
+	return days / 7, ok
+}
+
+// GestDays gives the same modeled gestational age used by GestWeek.
+func GestDays(pg Pregnancy, now Day) (int, bool) {
 	if !pg.startModeled || !pg.start.Same(now) || now.N < pg.start.N {
 		return 0, false
 	}
 	if pg.gestDays != 0 && pg.gestDays != humanGestation {
 		return 0, false
 	}
-	return (now.N - pg.start.N + 14) / 7, true
+	return now.N - pg.start.N + 14, true
 }
 
 // Trimester names the trimester of a gestational week.

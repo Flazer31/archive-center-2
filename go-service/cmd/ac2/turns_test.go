@@ -27,6 +27,8 @@ func TestTurnsHandlerRejectsUnregisteredMethodAndPath(t *testing.T) {
 		{http.MethodPost, "/chats/turns/remake"},
 		{http.MethodPost, "/memory/turn/unknown"},
 		{http.MethodGet, "/memory/turn/clear"},
+		{http.MethodPost, "/memory/turn/clear"},
+		{http.MethodPost, "/memory/turn/remake-failed"},
 		{http.MethodGet, "/memory/turn/remake"},
 		{http.MethodDelete, "/chats/turns"},
 	} {
@@ -35,6 +37,94 @@ func TestTurnsHandlerRejectsUnregisteredMethodAndPath(t *testing.T) {
 		if w.Code != http.StatusMethodNotAllowed || !strings.Contains(w.Body.String(), "method_not_allowed") {
 			t.Errorf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
 		}
+	}
+}
+
+func TestTurnIDSurvivesDeletedDisplayPosition(t *testing.T) {
+	db, pipe, sources := u3Fixture(t)
+	old := make([]store.Job, len(sources))
+	for i, src := range sources {
+		old[i] = u3Save(t, db, src, `{"memories":[{"id":"m1","kind":"fact","body":"remembered"}]}`)
+	}
+	var rows []string
+	for _, i := range []int{0, 2, 3} {
+		rows = append(rows, memRow(len(rows), "user", fmt.Sprintf("u%d", i+1), "", sources[i].Members[0].Data),
+			memRow(len(rows)+1, "char", fmt.Sprintf("a%d", i+1), fmt.Sprintf("g%d", i+1), sources[i].Responses[0].Data))
+	}
+	if _, err := pipe.Process([]observe.Record{memEvent(2, "load", "U3", rows...)}); err != nil {
+		t.Fatal(err)
+	}
+	h := turnsHandler(pipe, db, nil, nil)
+	a := callMem(t, h, "GET", "/chats/turns?chat_id=U3", "")
+	var list struct{ Turns []chatTurn }
+	if err := json.Unmarshal([]byte(a.Raw), &list); err != nil || len(list.Turns) != 3 {
+		t.Fatalf("turn list: %s %v", a.Raw, err)
+	}
+	for i, j := range []int{0, 2, 3} {
+		if list.Turns[i].DisplayTurn != i+1 || list.Turns[i].TurnID != sources[j].Turn {
+			t.Fatalf("turn %d: %+v", i, list.Turns[i])
+		}
+	}
+	// An ID obtained before the gap wins over an obsolete display ordinal.
+	id := sources[2].Turn
+	if bad := callMem(t, h, "POST", "/memory/turn/remake", `{"chat_id":"U3","turn":3,"turn_id":0}`); bad.Code != 400 {
+		t.Fatalf("invalid ID fell back to display: %s", bad.Raw)
+	}
+	detail := callMem(t, worldlineHandler(pipe, db), "GET", fmt.Sprintf("/worldline/turn?chat_id=U3&turn=3&turn_id=%d", id), "")
+	if detail.Code != 200 || detail.V["turn_id"] != float64(id) || detail.V["display_turn"] != float64(2) {
+		t.Fatalf("worldline: %s", detail.Raw)
+	}
+	if a = callMem(t, h, "POST", "/memory/turn/remake", fmt.Sprintf(`{"chat_id":"U3","turn":3,"turn_id":%d}`, id)); a.Code != 200 {
+		t.Fatal(a.Raw)
+	}
+	j, err := db.JobFor(sources[2])
+	if err != nil || j.ID == old[2].ID || j.State != "requested" {
+		t.Fatalf("requested ID: %+v %v", j, err)
+	}
+	if other, err := db.JobFor(sources[3]); err != nil || other.ID != old[3].ID {
+		t.Fatalf("shifted target: %+v %v", other, err)
+	}
+	if err := db.FailJob(j, "fake", "r", "[]", "failed", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := remakeFailedTurns(pipe, db, nil, "U3", false); err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("failed batch: %v %v", ids, err)
+	}
+	if other, err := db.JobFor(sources[3]); err != nil || other.ID != old[3].ID {
+		t.Fatalf("batch shifted target: %+v %v", other, err)
+	}
+	// Auto remake after deleting the last memory uses the same local ID.
+	items, err := db.ItemIDs(old[3].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"chat_id": "U3", "ids": []string{items["memories/0"]}})
+	if a = callMem(t, memoriesHandler(pipe, db, nil, nil), "POST", "/memory/delete", string(body)); a.Code != 200 {
+		t.Fatal(a.Raw)
+	}
+	if ids, ok := a.V["remade_turn_ids"].([]any); !ok || len(ids) != 1 || ids[0] != float64(sources[3].Turn) {
+		t.Fatalf("auto remake: %s", a.Raw)
+	}
+	if displays, ok := a.V["remade"].([]any); !ok || len(displays) != 1 || displays[0] != float64(3) {
+		t.Fatalf("legacy display: %s", a.Raw)
+	}
+	// A front cut preserves the original rows in the memory screen, as
+	// lifecycle.TestFrontCutKeepsRows requires. The middle deletion remains
+	// a gap, and the surviving ID still resolves its own text.
+	rows = rows[2:]
+	if _, err := pipe.Process([]observe.Record{memEvent(3, "load", "U3", rows...)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.WithSession("chat:U3", func(s *lifecycle.Session) {
+		if first := s.ActiveTurns()[0]; first.ID != sources[0].Turn || !first.Members[0].Cut {
+			t.Fatalf("front cut fixture %+v", first)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail = callMem(t, worldlineHandler(pipe, db), "GET", fmt.Sprintf("/worldline/turn?chat_id=U3&turn_id=%d", id), "")
+	if detail.Code != 200 || detail.V["turn_id"] != float64(id) || detail.V["display_turn"] != float64(2) {
+		t.Fatalf("front cut: %s", detail.Raw)
 	}
 }
 
@@ -151,7 +241,15 @@ func TestU3TurnsAndRemake(t *testing.T) {
 	if len(page) != 1 || page[0] != all[1] {
 		t.Fatalf("page %+v", page)
 	}
-	if a := callMem(t, h, "POST", "/memory/turn/clear", `{"chat_id":"U3","turn":1}`); a.Code != 200 {
+	ids, err := db.ItemIDs(old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteBody, err := json.Marshal(map[string]any{"chat_id": "U3", "ids": []string{ids["memories/0"], ids["memories/1"]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := callMem(t, memoriesHandler(pipe, db, worker, nil), "POST", "/memory/delete", string(deleteBody)); a.Code != 200 {
 		t.Fatal(a.Raw)
 	}
 	listedAll := listed(t, callMem(t, memoriesHandler(pipe, db, nil, nil), "GET", "/memory/list?chat_id=U3", ""))
@@ -201,7 +299,10 @@ func TestU3TurnsAndRemake(t *testing.T) {
 			t.Fatal("retired job still current")
 		}
 	}
-	if a := callMem(t, h, "POST", "/memory/turn/clear", `{"chat_id":"U3","turn":99}`); a.Code != 404 {
+	if a := callMem(t, h, "POST", "/memory/turn/remake", `{"chat_id":"U3","turn":99}`); a.Code != http.StatusNotFound {
+		t.Fatal(a.Raw)
+	}
+	if a := callMem(t, h, "POST", "/memory/turn/clear", `{"chat_id":"U3","turn":99}`); a.Code != http.StatusMethodNotAllowed {
 		t.Fatal(a.Raw)
 	}
 }
@@ -305,7 +406,7 @@ func TestU3InheritedManagementRemainsReadOnly(t *testing.T) {
 	parentIDs, _ := db.ItemIDs(parent.ID)
 	ownIDs, _ := db.ItemIDs(own.ID)
 	h := turnsHandler(pipe, db, nil, nil)
-	for _, path := range []string{"/memory/turn/clear", "/memory/turn/remake"} {
+	for _, path := range []string{"/memory/turn/remake"} {
 		a := callMem(t, h, "POST", path, `{"chat_id":"child","turn":1}`)
 		if a.Code != 403 || a.V["code"] != "inherited_read_only" {
 			t.Fatalf("%s: %s", path, a.Raw)

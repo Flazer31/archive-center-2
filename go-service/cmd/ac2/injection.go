@@ -36,17 +36,21 @@ func (s *status) injectionHandler() http.HandlerFunc {
 				return
 			}
 			if len(index) == 1 {
-				page, err := s.db.DeliveryTraceRows("chat:"+chat, index[0].ID, 0, 1)
+				page, err := s.db.DeliveryTraceSummary("chat:"+chat, index[0].ID)
 				if err != nil {
 					storeFailed(w, http.StatusInternalServerError, err)
 					return
 				}
 				if page != nil {
 					t := page.Summary
-					in = &injection{DeliveryID: page.ID, At: page.At, Chat: chat, Items: len(t.IDs), Chars: t.Chars, CharsMax: t.CharsMax, SecretChars: t.SecretChars, SecretMax: t.SecretMax, BlockChars: page.BlockCharCount(), BodyChars: t.BodyChars,
+					in = &injection{DeliveryID: page.ID, At: page.At, Chat: chat, Items: len(t.IDs), Chars: t.Chars, CharsMax: t.CharsMax, SecretChars: t.SecretChars, SecretMax: t.SecretMax, BlockChars: page.BlockCharCount(), BodyChars: t.BodyChars, BodyFactChars: t.BodyFactChars, TendencyChars: t.TendencyChars,
 						Ranked: t.Ranked, RecentQueryUsed: t.RecentQueryUsed, Warning: t.Warning, WindowFrom: t.WindowFrom, EmptyReason: t.EmptyReason, TotalMS: t.TotalMS, Stages: t.Stages, Prefix: t.Prefix, Block: page.Block, Memories: t.Memories}
 					if in.Memories == nil {
 						in.Memories = []store.InjectedMemory{}
+					}
+					in.BodyLines = t.BodyLines
+					if len(in.BodyLines) == 0 && t.BodyChars > 0 && page.Block != "" {
+						in.BodyLines = store.ExtractInjectedBodyLinesFromBlock(page.Block, t.BodyChars)
 					}
 					if p := t.Preprocess; p != nil {
 						v := *p
@@ -81,15 +85,16 @@ func (s *status) injectionHandler() http.HandlerFunc {
 		}
 		json.NewEncoder(w).Encode(struct {
 			*injection
-			DeliveryID int64                  `json:"delivery_id,omitempty"`
-			None       bool                   `json:"none"`
-			Block      string                 `json:"block"`
-			Memories   []store.InjectedMemory `json:"memories"`
-			ReadError  string                 `json:"read_error,omitempty"`
-			Generation *injectionGeneration   `json:"generation"`
+			DeliveryID int64                    `json:"delivery_id,omitempty"`
+			None       bool                     `json:"none"`
+			Block      string                   `json:"block"`
+			Memories   []store.InjectedMemory   `json:"memories"`
+			BodyLines  []store.InjectedBodyLine `json:"body_lines,omitempty"`
+			ReadError  string                   `json:"read_error,omitempty"`
+			Generation *injectionGeneration     `json:"generation"`
 			// the guide and the input before and after (management detail)
 			Narrative *store.NarrativeRecord `json:"narrative,omitempty"`
-		}{in, in.DeliveryID, false, in.Block, in.Memories, in.ReadError, gen, in.NarrativeDetail})
+		}{in, in.DeliveryID, false, in.Block, in.Memories, in.BodyLines, in.ReadError, gen, in.NarrativeDetail})
 	}
 }
 

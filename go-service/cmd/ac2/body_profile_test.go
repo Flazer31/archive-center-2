@@ -354,7 +354,7 @@ func TestBodyProfileDeliveredWhenNamed(t *testing.T) {
 	}
 	order := func(scene string) []string {
 		t.Helper()
-		lines, err := bodyLines(db, "chat:Y", scopeOf(p, "Y"), 3, scene)
+		lines, _, err := bodyLines(db, "chat:Y", scopeOf(p, "Y"), 3, scene)
 		if err != nil {
 			t.Fatal(err)
 		}

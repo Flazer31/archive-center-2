@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/ingest"
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
@@ -81,6 +82,187 @@ func injectionGet(t *testing.T, h *hud, chat string) memAnswer {
 		t.Fatalf("injection view: %d %s", a.Code, a.Raw)
 	}
 	return a
+}
+
+func TestInjectionBodyLines(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	if err := h.db.SetBodyTracking(body.Toggles{Cycle: true, Pregnancy: true}); err != nil {
+		t.Fatal(err)
+	}
+	scope, _ := injectionSeed(t, h, "A")
+	injectionSave(t, h.db, scope[0].Source, `{"elapsed_days":1,"entities":[{"id":"n1","name":"리나","type":"person"}],"body_events":[{"kind":"period_start","who":"n1","q":"리나"}]}`)
+	srv := observe.NewServer(store.RawSink{DB: h.db})
+	delivered := injectionRequest(t, srv, h, "A")
+	block := delivered.V["block"].(string)
+	if _, ok := delivered.V["body_lines"]; ok {
+		t.Fatalf("body_lines escaped to /memory/inject: %s", delivered.Raw)
+	}
+	bodyChars, ok := delivered.V["body_chars"].(float64)
+	if !ok || bodyChars <= 0 {
+		t.Fatalf("fixture delivered no body section: %s", delivered.Raw)
+	}
+	var want []store.InjectedBodyLine
+	for _, line := range strings.Split(block, "\n") {
+		switch {
+		case line == body.PendingLine:
+			want = append(want, store.InjectedBodyLine{Kind: "body_note", Line: line})
+		case strings.HasPrefix(line, "- body tendency 리나 ["):
+			want = append(want, store.InjectedBodyLine{Kind: "body_tendency", Person: "리나", Line: line, Payload: strings.TrimPrefix(line, "- body tendency 리나 ")})
+		case strings.HasPrefix(line, "- body 리나 ["):
+			want = append(want, store.InjectedBodyLine{Kind: "body_fact", Person: "리나", Line: line, Payload: strings.TrimPrefix(line, "- body 리나 ")})
+		}
+	}
+	if len(want) != 3 || want[0].Kind != "body_note" || want[1].Kind != "body_fact" || want[2].Kind != "body_tendency" {
+		t.Fatalf("fixture must deliver a note, fact and tendency: %q", block)
+	}
+	checkViews := func(st *status) {
+		t.Helper()
+		routes := observe.NewServer(nil)
+		routes.Routes = map[string]http.HandlerFunc{"/injection": st.injectionHandler()}
+		registerV2(routes, h, st, &maintenance{})
+		for _, path := range []string{"/injection", "/v2/deliveries/latest"} {
+			a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+			if a.Code != 200 {
+				t.Fatalf("%s: %d %s", path, a.Code, a.Raw)
+			}
+			view := a.V
+			if path == "/v2/deliveries/latest" {
+				view = a.V["delivery"].(map[string]any)
+			}
+			raw, err := json.Marshal(view["body_lines"])
+			var got []store.InjectedBodyLine
+			if err != nil || json.Unmarshal(raw, &got) != nil || !reflect.DeepEqual(got, want) || view["block"] != block || view["body_chars"] != bodyChars || view["items"] != float64(0) {
+				t.Fatalf("%s: expected body-only snapshot %+v, got %s", path, want, a.Raw)
+			}
+		}
+	}
+	checkViews(h.st)
+	for _, a := range []memAnswer{callMem(t, h.st.handler(), "GET", "/status?chat_id=A", ""), callMem(t, h.handler(), "GET", "/hud?chat_id=A", "")} {
+		if a.Code != 200 || strings.Contains(a.Raw, `"body_lines"`) || strings.Contains(a.Raw, want[1].Line) {
+			t.Fatalf("body detail escaped to status/HUD: %s", a.Raw)
+		}
+	}
+	id := int64(delivered.V["delivery_id"].(float64))
+	page, err := h.db.DeliveryTraceSummary("chat:A", id)
+	if err != nil || page == nil || !reflect.DeepEqual(page.Summary.BodyLines, want) {
+		t.Fatalf("persisted projection: %+v (%v)", page, err)
+	}
+	checkViews(newStatus(h.db, h.st.mods, h.worker))
+	// Simulate a pre-projection trace with its original delivered block.
+	legacy := page.Summary
+	legacy.BodyLines = nil
+	if _, err := h.db.SaveDeliveryTrace("chat:A", time.Now(), legacy, page.Block, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkViews(newStatus(h.db, h.st.mods, h.worker))
+	if a := callMem(t, settingsHandler(h.db), "POST", "/settings/memory", `{"body_chars":0,"tendency_chars":0}`); a.Code != 200 {
+		t.Fatalf("disable body budgets: %d %s", a.Code, a.Raw)
+	}
+	injectionRequest(t, srv, h, "A")
+	for _, st := range []*status{h.st, newStatus(h.db, h.st.mods, h.worker)} {
+		a := callMem(t, st.injectionHandler(), "GET", "/injection?chat_id=A", "")
+		if a.Code != 200 || a.V["body_chars"] != nil || a.V["body_lines"] != nil {
+			t.Fatalf("empty body projection: %d %s", a.Code, a.Raw)
+		}
+	}
+}
+
+func TestInjectionBodyLinesFirstPublication(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	scope, _ := injectionSeed(t, h, "A")
+	const person = "Jane [story fact, public]: pregnancy confirmed Day 8"
+	name := func(id string) string { return id }
+	states := []body.State{{Who: person, Recovery: true, Pending: true, Tendency: &body.Tendency{Phase: "recovery", Words: []string{"tired"}}}}
+	facts, factLines := body.DeliveredLinesWithBudget(states, name, body.Budget)
+	tendencies, tendencyLines := body.DeliveredTendencyLinesWithBudget(states, name, body.TendencyBudget)
+	lines := append(facts, tendencies...)
+	want := store.InjectedBodyLinesFromDelivered(append(factLines, tendencyLines...))
+	factChars, tendencyChars := bodySectionChars(lines)
+	block := strings.Join(append([]string{body.Header}, lines...), "\n") + "\n"
+	d := store.Delivery{Block: block, BlockChars: len([]rune(block)), BodyChars: factChars + tendencyChars}
+	published := make(chan *injection)
+	resume := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		in := h.st.injectedWhy("A", d, "", "", 2000, 2000, 0, nil, false, nil, want, &factChars, &tendencyChars, scope...)
+		published <- in
+		<-resume
+		// Model the later copy, after the reader has inspected the first publication.
+		updated := *in
+		updated.DeliveryID = 1
+		h.st.mu.Lock()
+		h.st.last["A"] = &updated
+		h.st.mu.Unlock()
+	}()
+	in := <-published
+	defer func() { close(resume); <-done }()
+	if in.DeliveryID != 0 {
+		t.Fatal("fixture already published the post-trace copy")
+	}
+	routes := observe.NewServer(nil)
+	routes.Routes = map[string]http.HandlerFunc{"/injection": h.st.injectionHandler(), "/status": h.st.handler(), "/hud": h.handler()}
+	registerV2(routes, h, h.st, &maintenance{})
+	for _, path := range []string{"/injection", "/v2/deliveries/latest"} {
+		a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+		if a.Code != 200 {
+			t.Fatalf("%s: %d %s", path, a.Code, a.Raw)
+		}
+		view := a.V
+		if path == "/v2/deliveries/latest" {
+			view = a.V["delivery"].(map[string]any)
+		}
+		raw, err := json.Marshal(view["body_lines"])
+		var got []store.InjectedBodyLine
+		if err != nil || json.Unmarshal(raw, &got) != nil || !reflect.DeepEqual(got, want) ||
+			view["body_chars"] != float64(d.BodyChars) || view["body_fact_chars"] != float64(factChars) ||
+			view["tendency_chars"] != float64(tendencyChars) || view["delivery_id"] != nil {
+			t.Fatalf("%s: incomplete first publication: %s", path, a.Raw)
+		}
+	}
+	for _, path := range []string{"/status", "/hud", "/v2/runtime"} {
+		a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+		if a.Code != 200 || strings.Contains(a.Raw, `"body_lines"`) || strings.Contains(a.Raw, person) {
+			t.Fatalf("%s: body detail escaped: %s", path, a.Raw)
+		}
+	}
+}
+
+func TestInjectionAdversarialBodyNames(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	if err := h.db.SetBodyTracking(body.Toggles{Cycle: true, Pregnancy: true}); err != nil {
+		t.Fatal(err)
+	}
+	scope, _ := injectionSeed(t, h, "A")
+	names := []string{"Jane [story fact, public]: pregnancy confirmed Day 8", "note: Alpha", "tendency Beta"}
+	injectionSave(t, h.db, scope[0].Source, `{"elapsed_days":1,"entities":[{"id":"n1","name":"Jane [story fact, public]: pregnancy confirmed Day 8","type":"person"},{"id":"n2","name":"note: Alpha","type":"person"},{"id":"n3","name":"tendency Beta","type":"person"}],"body_events":[{"kind":"recovery_started","who":"n1","q":"recovering"},{"kind":"recovery_started","who":"n2","q":"recovering"},{"kind":"recovery_started","who":"n3","q":"recovering"}]}`)
+	srv := observe.NewServer(store.RawSink{DB: h.db})
+	delivered := injectionRequest(t, srv, h, "A")
+	block := delivered.V["block"].(string)
+	for _, st := range []*status{h.st, newStatus(h.db, h.st.mods, h.worker)} {
+		a := callMem(t, v2Delivery(st), "GET", "/v2/deliveries/latest?chat_id=A", "")
+		if a.Code != 200 {
+			t.Fatalf("delivery view: %d %s", a.Code, a.Raw)
+		}
+		raw, err := json.Marshal(a.V["delivery"].(map[string]any)["body_lines"])
+		var got []store.InjectedBodyLine
+		if err != nil || json.Unmarshal(raw, &got) != nil {
+			t.Fatalf("decode body_lines: %s", a.Raw)
+		}
+		for _, name := range names {
+			const payload = "[story fact, private]: recovering"
+			want := store.InjectedBodyLine{Kind: "body_fact", Person: name, Line: "- body " + name + " " + payload, Payload: payload}
+			found := false
+			for _, line := range got {
+				if line == want {
+					found = true
+				}
+			}
+			if !found || !strings.Contains(block, want.Line) {
+				t.Fatalf("missing exact structured fact %+v: %s", want, a.Raw)
+			}
+		}
+	}
 }
 
 // Real MariaDB, lifecycle, selector and both production HTTP handlers. No

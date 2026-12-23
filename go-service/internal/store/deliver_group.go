@@ -35,7 +35,7 @@ func writeAwareness(b *strings.Builder, a memory.KnownAwareness, names map[strin
 		fmt.Fprintf(b, " at T%d", a.Turn)
 	}
 	b.WriteString(": " + nameOf(names, a.Who))
-	if a.Via != "" || (dated && a.From != "") {
+	if a.Via != "" || a.From != "" {
 		var origin []string
 		if a.Via != "" {
 			origin = append(origin, a.Via)
@@ -61,18 +61,14 @@ func nameOf(names map[string]string, id string) string {
 }
 
 func qualifiedAwareness(a memory.KnownAwareness) bool {
-	return a.Via != "" || a.From != "" || a.Extent != "" || a.Part != ""
+	return a.Knows.Partial() || a.Via != "" || a.From != "" || a.Extent != "" || a.Part != ""
 }
 
-// awarenessGroup is the compact text of a line's awareness, people of one
+// awarenessGroupSep is the compact text of a line's awareness, people of one
 // kind together ("unaware: A, B | hide from: C"), and whether it can stand
 // apart from the line (no via, from, extent or part: those belong to one
 // record's knowing).
-func awarenessGroup(aware []memory.KnownAwareness, names map[string]string) (string, bool) {
-	return awarenessGroupSep(aware, names, " | ")
-}
-
-// awarenessGroupSep is awarenessGroup with its kinds joined by sep: "; "
+// Its kinds are joined by sep: "; "
 // binds the kinds of one secret subject together (1.11 F2), " | " keeps an
 // ordinary line's awareness as before.
 func awarenessGroupSep(aware []memory.KnownAwareness, names map[string]string, sep string) (string, bool) {
@@ -180,13 +176,6 @@ func (label boundaryLabel) groupHeader(present map[string]bool) string {
 
 func plainBoundary(aware []memory.KnownAwareness, names map[string]string) boundaryLabel {
 	return boundaryOf(aware, names, " | ")
-}
-
-// The caller supplies one target's stored rows before display deduplication.
-// Date only states for which this person's earlier ignorance and later
-// knowledge are both recorded. Keep the instruction to hide it independent.
-func knowledgeBoundary(aware []memory.KnownAwareness, names map[string]string, whoKey func(string) string) boundaryLabel {
-	return knowledgeBoundarySep(aware, names, whoKey, " | ")
 }
 
 // knowledgeBoundarySep is knowledgeBoundary with the target's own clauses

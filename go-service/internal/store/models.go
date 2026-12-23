@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -34,10 +35,11 @@ type ModelSettings struct {
 	Key            string
 	CriticPresetID string
 
-	EmbedProvider string // "" = not set (Voyage, with the -embed-model default)
-	EmbedModel    string // "" = not set (the provider's default model)
-	EmbedURL      string // "" = the provider's default address
-	EmbedKey      string
+	EmbedProvider   string // "" = not set (Voyage, with the -embed-model default)
+	EmbedModel      string // "" = not set (the provider's default model)
+	EmbedURL        string // "" = the provider's default address
+	EmbedKey        string
+	EmbedDeployment string
 }
 
 // DefaultRetries is the retry count before the user changes it (10-23).
@@ -51,7 +53,7 @@ const DefaultRetries = 3
 // earlier is kept.
 const DefaultKnownChars = 50000
 
-var modelSettingNames = []string{"request_concurrency", "critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "critic_preset_id", "embed_provider", "embed_model", "embed_url", "embed_key"}
+var modelSettingNames = []string{"request_concurrency", "critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "critic_preset_id", "embed_provider", "embed_model", "embed_url", "embed_key", "embed_deployment"}
 
 // ModelSettings reads the saved connections; keys are opened with box.
 func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
@@ -116,6 +118,8 @@ func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
 			m.EmbedModel = value
 		case "embed_url":
 			m.EmbedURL = value
+		case "embed_deployment":
+			m.EmbedDeployment = value
 		}
 	}
 	return m, rows.Err()
@@ -174,12 +178,16 @@ func (d *DB) SetModelSettingsWithVault(box *secret.Box, m ModelSettings, vault [
 		"critic_provider":     m.Provider, "critic_model": strings.TrimSpace(m.Model), "critic_url": strings.TrimSpace(m.URL),
 		"critic_reasoning": m.Reasoning, "critic_retries": strconv.Itoa(m.Retries), "critic_known_chars": strconv.Itoa(m.KnownChars), "critic_key": ck,
 		"embed_provider": m.EmbedProvider, "embed_model": m.EmbedModel, "embed_url": strings.TrimSpace(m.EmbedURL), "embed_key": ek,
+		"embed_deployment": strings.TrimSpace(m.EmbedDeployment),
 	}
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := captureLegacyEmbedProvenanceIfPresent(context.Background(), tx); err != nil {
+		return err
+	}
 	if !m.CriticSet {
 		delete(values, "critic_provider")
 		if _, err := tx.Exec(`DELETE FROM settings WHERE name='critic_provider'`); err != nil {
@@ -262,9 +270,16 @@ func (d *DB) DecisionOptions(id, model string) (provider.Options, string, error)
 const presetPrefix = "model.preset."
 const vaultPrefix = "model.vault."
 
+const (
+	PresetKindChat      = "chat"
+	PresetKindDecision  = "decision"
+	PresetKindEmbedding = "embedding"
+)
+
 // ModelPreset is the encrypted record; HTTP handlers return a key-free view.
 type ModelPreset struct {
 	ID, Name, Provider, Model, URL, Origin, Reasoning, Key string
+	Kind                                                   string
 	Options                                                provider.Options
 }
 

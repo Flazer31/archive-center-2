@@ -275,7 +275,7 @@ func TestMariaDownloadErrorsKeepCleanupAndKoreanMessage(t *testing.T) {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("synthetic corrupt archive")), ContentLength: -1}, nil
 			})
 			root := t.TempDir()
-			_, err := prepareWindowsMariaDB(context.Background(), filepath.Join(root, "runtime", "mariadb"), mariaWindowsURL, mariaWindowsSHA)
+			_, err := prepareWindowsMariaDB(context.Background(), filepath.Join(root, "runtime", "mariadb"), mariaWindowsURL, mariaWindowsSHA, true)
 			if err == nil {
 				t.Fatal("download failure accepted")
 			}
@@ -364,7 +364,7 @@ func TestManagedBusyPortStopsBeforeDatabasePreparation(t *testing.T) {
 		downloads++
 		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unused"))}, nil
 	})
-	err = runManaged(data, port, "all", "", "", "", "", false)
+	err = runManaged(data, port, "all", "", "", "", "", false, nil)
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(port)+" 포트") || !strings.Contains(err.Error(), "다른 시작 창을 닫고 다시 실행해 주세요") {
 		t.Fatalf("occupied backend port did not produce an actionable message: %v", err)
 	}

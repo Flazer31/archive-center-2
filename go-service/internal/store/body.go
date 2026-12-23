@@ -29,8 +29,9 @@ var bodyTables = []string{
 		job_id BIGINT NOT NULL,             -- 0: recorded by the user
 		pos INT NOT NULL,
 		kind VARCHAR(32) NOT NULL,
-		who VARCHAR(500) NOT NULL,          -- N<id>
+		who LONGTEXT NOT NULL,          -- N<id>
 		detail LONGTEXT NOT NULL,           -- the whole event with persistent ids
+		episode_id VARCHAR(64) NOT NULL DEFAULT '',
 		day_text VARCHAR(500) NOT NULL DEFAULT '', -- a user record's story day
 		result LONGTEXT NULL,               -- the pregnancy model's result, once computed
 		KEY by_job (job_id),
@@ -302,14 +303,24 @@ func saveBodyEvents(tx *sql.Tx, j Job, events []memory.BodyEvent, r *resolver) (
 		a := r.awareness(memory.Awareness{Knows: e.Knows, Unaware: e.Unaware, HideFrom: e.HideFrom})
 		e.Knows, e.Unaware, e.HideFrom = a.Knows, a.Unaware, a.HideFrom
 		b, _ := json.Marshal(e)
-		if _, err := tx.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, i, e.Kind, e.Who, string(b)); err != nil {
+		res, err := tx.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, i, e.Kind, e.Who, string(b))
+		if err != nil {
 			return notes, err
+		}
+		if e.Kind == "pregnancy_confirmed" {
+			id, err := res.LastInsertId()
+			if err != nil {
+				return notes, err
+			}
+			if _, err := tx.Exec(`UPDATE body_events SET episode_id=CONCAT('E-',id) WHERE id=?`, id); err != nil {
+				return notes, err
+			}
 		}
 	}
 	return notes, nil
 }
 
-func init() { schema = append(schema, bodyTables...) }
+func init() { schemaV20 = append(schemaV20, bodyTables...) }
 
 // bodyPerson is a person's stored settings: the model's settings and the
 // model's own cycle start once chosen.
@@ -464,10 +475,14 @@ func (d *DB) scopePersonIDs(jobs []int64, merged map[string]string) ([]string, m
 		return ids, set, nil
 	}
 	in, args := inJobs(jobs)
-	err := d.each(`SELECT id FROM names WHERE job_id IN `+in+` AND LOWER(TRIM(type))='person' ORDER BY id`, args, func(r *sql.Rows) error {
+	err := d.each(`SELECT id,type FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(r *sql.Rows) error {
 		var id int64
-		if err := r.Scan(&id); err != nil {
+		var kind string
+		if err := r.Scan(&id, &kind); err != nil {
 			return err
+		}
+		if !memory.PersonType(kind) {
+			return nil
 		}
 		who := "N" + strconv.FormatInt(id, 10)
 		if k, ok := merged[who]; ok {
@@ -586,6 +601,50 @@ func (d *DB) SetBodyPerson(chatKey string, p body.Person) error {
 	b, _ := json.Marshal(v)
 	_, err := d.sql.Exec(`INSERT INTO body_settings (session_key, who, spec) VALUES (?,?,?) ON DUPLICATE KEY UPDATE spec=VALUES(spec)`, chatKey, p.Who, string(b))
 	return err
+}
+
+// SetBodyAutomatic keeps only the automatic fields of a person's settings
+// (M-92): the model start chosen now (ref, when known) and the intensity
+// drawn (drawn, when none is kept yet). The row is read and written in one
+// transaction as it is now, so the cycle settings, traits and an intensity
+// a manual edit saved while the settings screen was open are never
+// overwritten by what this read began with. base (its Who the name that
+// owns the settings) is written whole only when no row is kept.
+func (d *DB) SetBodyAutomatic(chatKey string, base body.Person, ref body.Day, drawn *body.Intensity) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	v := bodyPerson{Spec: base.Spec, Ref: base.Ref, Intensity: base.Intensity}
+	if !base.Traits.IsZero() {
+		t := base.Traits
+		v.Traits = &t
+	}
+	var raw string
+	err = tx.QueryRow(`SELECT spec FROM body_settings WHERE session_key=? AND who=? FOR UPDATE`, chatKey, base.Who).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return err
+	default:
+		kept := bodyPerson{Spec: body.DefaultSpec()}
+		if err := json.Unmarshal([]byte(raw), &kept); err != nil {
+			return err
+		}
+		v = kept
+	}
+	if ref.Known() {
+		v.Ref = ref
+	}
+	if drawn != nil && (v.Intensity == nil || v.Intensity.Recovery == 0) {
+		v.Intensity = drawn
+	}
+	b, _ := json.Marshal(v)
+	if _, err := tx.Exec(`INSERT INTO body_settings (session_key, who, spec) VALUES (?,?,?) ON DUPLICATE KEY UPDATE spec=VALUES(spec)`, chatKey, base.Who, string(b)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // manualTracking are the names a chat keeps settings with tracking on under
@@ -742,7 +801,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			return nil, err
 		}
 		for _, j := range jobs {
-			if day := body.DayOf(dates[j]); day.Known() {
+			if day := turnSceneDay(dates[j]); day.Known() { // the one scene clock (M-41)
 				now = day
 			}
 		}
@@ -850,7 +909,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	if len(jobs) > 0 {
 		in, args := inJobs(jobs)
 		if err := read(`SELECT id, session_key, job_id, detail, day_text, result FROM body_events WHERE job_id IN `+in+` ORDER BY job_id, pos`, args,
-			func(job int64, _ string) body.Day { return body.DayOf(dates[job]) }); err != nil {
+			func(job int64, _ string) body.Day { return turnSceneDay(dates[job]) }); err != nil {
 			return nil, err
 		}
 	}
@@ -1194,12 +1253,15 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		st.Owner, st.Species, st.Joined = owner, profile[who].species, joinedOf(merged, who)
 		st.Read = &reading
 		if ref.Known() || drawn {
+			// only the automatic fields are written, on the row as it is
+			// now: a manual edit saved meanwhile is kept (M-92)
 			kept := p
 			kept.Who = owner
-			if ref.Known() {
-				kept.Ref = ref
+			var intensity *body.Intensity
+			if drawn {
+				intensity = p.Intensity
 			}
-			if err := d.SetBodyPerson(chatKey, kept); err != nil {
+			if err := d.SetBodyAutomatic(chatKey, kept, ref, intensity); err != nil {
 				return nil, err
 			}
 		}
@@ -1223,8 +1285,13 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		// "period now" and cramps of casual women the story never showed);
 		// the screen reads her whole. Tracking on is the screen's own
 		// setting only: the model start and intensity kept above are not.
+		// only a fact the story has reached now lifts it (M-90): a flashback,
+		// a plan or a hypothesis, or a fact dated after now, does not
+		reached := slices.ContainsFunc(byWho[who], func(r body.Record) bool {
+			return strings.TrimSpace(r.Scope) == "" && (!r.Day.Same(now) || r.Day.N <= now.N)
+		})
 		st.FirstEncounter = !includeExcluded && !added[who] && p.Traits.Tracking != "on" &&
-			len(byWho[who]) == 0 && len(obs[who]) == 0 && len(loads[who]) == 0
+			!reached && len(obs[who]) == 0 && len(loads[who]) == 0
 		out = append(out, st)
 	}
 	return out, nil
@@ -1646,8 +1713,27 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, canon func
 	}
 	// the memory is hers: about is her (or one part of a joint about), or
 	// the body names her on a name boundary
+	//
+	// M-15: an observer's memory of another person's pregnancy ("미나는
+	// 소라의 임신을 안다", about 미나) is not the observer's, even when the
+	// job confirms her too: the pregnancy the text attributes to another
+	// name is that one's (the awareness reader's rule,
+	// pregnancyAttributedElsewhere), so who knows of it never becomes her
+	// own pregnancy's knowledge.
 	hers := func(about, text, who string) bool {
-		return aboutMatches(about, who, canon) || (named[who] != "" && mentionsBodyName(text, named[who], allNames))
+		if !aboutMatches(about, who, canon) && (named[who] == "" || !mentionsBodyName(text, named[who], allNames)) {
+			return false
+		}
+		if named[who] == "" {
+			return true
+		}
+		names := map[string][]string{who: {named[who]}}
+		for _, n := range allNames {
+			if n != named[who] && utf8.RuneCountInString(n) >= 2 {
+				names["name:"+n] = []string{n}
+			}
+		}
+		return !pregnancyAttributedElsewhere(text, who, "", names)
 	}
 	type key struct {
 		job int64  // the confirming job
@@ -1763,8 +1849,8 @@ func aboutMatches(about, who string, canon func(string) string) bool {
 	if canon(strings.TrimSpace(about)) == who {
 		return true
 	}
-	for _, part := range strings.FieldsFunc(about, func(r rune) bool { return r == '+' || r == ',' }) {
-		if part = strings.TrimSpace(part); part != "" && canon(part) == who {
+	for _, part := range memory.AboutMembers(about) { // the one split (M-09)
+		if part != "" && canon(part) == who {
 			return true
 		}
 	}
@@ -1971,11 +2057,25 @@ func (d *DB) RecordBodyFact(chatKey, who, kind, day string) (int64, error) {
 		return 0, ErrBodyFact
 	}
 	b, _ := json.Marshal(memory.BodyEvent{Kind: kind, Who: who, Visibility: "private"})
-	res, err := d.sql.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail, day_text) VALUES (?,0,0,?,?,?,?)`, chatKey, kind, who, string(b), body.DayOf(day).Text())
+	tx, err := d.sql.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO body_events (session_key, job_id, pos, kind, who, detail, day_text) VALUES (?,0,0,?,?,?,?)`, chatKey, kind, who, string(b), body.DayOf(day).Text())
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if kind == "pregnancy_confirmed" {
+		if _, err := tx.Exec(`UPDATE body_events SET episode_id=CONCAT('E-',id) WHERE id=?`, id); err != nil {
+			return 0, err
+		}
+	}
+	return id, tx.Commit()
 }
 
 // bodyFactChats are the chats whose people a chat sees: itself, the chats its

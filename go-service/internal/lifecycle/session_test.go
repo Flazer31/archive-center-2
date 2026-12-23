@@ -1137,3 +1137,44 @@ func TestMultiUserRowTurnOffOnlyWhenAllDisabled(t *testing.T) {
 		t.Fatalf("single disabled user row with an enabled reply must stay on (row off): %+v", tr)
 	}
 }
+
+func TestW2C1OccurrenceAfterCut(t *testing.T) {
+	s := NewSession("chat-1")
+	repeated := Row{Role: "user", Data: "repeat"}
+	middle := []Row{u("middle", "middle"), c("middle-a", "gm", "middle reply")}
+	s.Apply(snap(SourceOutputEvent, append([]Row{repeated, c("old-a", "g1", "old reply")}, middle...)...))
+	old := s.ActiveTurns()[0]
+	key := old.Members[0].Key
+	s.Apply(snap(SourceBeforeRequest, middle...))
+	s.Apply(snap(SourceOutputEvent, append(append([]Row{}, middle...), repeated, c("new-a", "g2", "new reply"))...))
+	turns := mustTurns(t, s, 3)
+	if turns[0] != old || !old.Members[0].Cut || old.Members[0].Key != key || turns[2].Members[0].Key == key {
+		t.Fatalf("occurrence ownership changed: %+v %+v", old.Members, turns[2].Members)
+	}
+}
+
+func TestW2C1PartialCutKeepsMemberWhenFragmentArrives(t *testing.T) {
+	s := NewSession("chat-1")
+	s.Apply(snap(SourceOutputEvent, u("u1", "input"), c("a1", "g1", "first")))
+	first := s.ActiveTurns()[0]
+	s.Apply(snap(SourceOutputEvent, c("a1", "g1", "first")))
+	s.Apply(snap(SourceOutputEvent, c("a1", "g1", "first"), c("a2", "g2", "continued")))
+	if !first.Members[0].Cut || first.Members[0].State != Active || len(first.Responses) != 2 {
+		t.Fatalf("partial cut lost: %+v", first)
+	}
+}
+
+func TestW2C1UnresolvedFingerprintDoesNotConfirmOldBody(t *testing.T) {
+	s := NewSession("chat-1")
+	s.Apply(snap(SourceOutputEvent, u("u1", "ask"), c("a1", "g1", "A")))
+	first := s.ActiveTurns()[0]
+	unknown := Row{ChatID: "a1", Role: "char", GenerationID: "g1", Unreadable: true, Data: "fingerprint-B"}
+	s.Apply(snap(SourceBeforeRequest, u("u1", "ask"), unknown, u("u2", "next")))
+	if rev := first.Responses[0].Revisions[0]; rev.Data == "A" || rev.Confirmed {
+		t.Fatalf("unresolved old body: %+v", rev)
+	}
+	s.Apply(snap(SourceBeforeRequest, u("u1", "ask"), c("a1", "g1", "B"), u("u2", "next")))
+	if rev := first.Responses[0].Revisions[0]; rev.Data != "B" || !rev.Confirmed || s.ActiveTurns()[0] != first {
+		t.Fatalf("body did not catch up: %+v", rev)
+	}
+}

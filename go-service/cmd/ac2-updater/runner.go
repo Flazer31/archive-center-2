@@ -29,11 +29,12 @@ import (
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/serve"
+	"archivecenter2/goservice/internal/store"
 	"archivecenter2/goservice/internal/updateapi"
 )
 
 func supervise(root string, args []string, book *startupLog) error {
-	root, err := filepath.Abs(root)
+	root, err := packageupdate.ResolveInstallRoot(root)
 	if err != nil {
 		return err
 	}
@@ -88,6 +89,17 @@ func runBackend(ctx context.Context, root, data, runner string, args []string, b
 		if err != nil {
 			return err
 		}
+		state, stateErr := packageupdate.Status(root)
+		if stateErr != nil {
+			return stateErr
+		}
+		if state.HealthRequired && state.DataDir != "" {
+			data = state.DataDir
+			if len(args) >= 2 && args[0] == "-data" {
+				args = args[2:]
+			}
+			args = append([]string{"-data", data}, args...)
+		}
 		cmd, done, err = launchWithPendingUpdate(ctx, root, data, runner, args, book)
 		if err != nil || cmd == nil {
 			return err
@@ -115,18 +127,45 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 	log.Print("[시작] 보류된 업데이트 확인")
 	// Apply owns backend.lock only while changing files. The supervisor
 	// keeps launcher.lock through the child's startup and health decision.
-	applied, applyErr := packageupdate.ApplyPendingFromRunner(root, runner)
+	hooks := managedDBHooks{root: root, args: args}
+	applied, applyErr := packageupdate.ApplyPendingWithDB(root, runner, data, hooks)
+	if errors.Is(applyErr, packageupdate.ErrAdoptionRolledBack) {
+		return nil, nil, applyErr
+	}
 	if errors.Is(applyErr, packageupdate.ErrBackendBusy) {
 		return nil, nil, applyErr
 	}
 	if applyErr != nil {
 		// ApplyPending already restores journaled files after an apply failure.
 		log.Printf("업데이트 적용 실패: %v", applyErr)
-		if _, err := packageupdate.Rollback(root); err != nil {
+		if _, err := packageupdate.RollbackWithDB(root, hooks); err != nil {
 			return nil, nil, err
 		}
 	}
-	cmd, done, startErr := startManaged(root, args, book)
+	if !applied.HealthRequired {
+		adopted, err := packageupdate.AdoptVersionLayoutWithDB(root, data, hooks)
+		if err != nil {
+			return nil, nil, err
+		}
+		if adopted.HealthRequired {
+			applied = adopted
+		}
+	}
+	progress := newReadinessProgress()
+	var owner string
+	var startErr error
+	if applied.HealthRequired {
+		var state packageupdate.Result
+		state, startErr = packageupdate.Status(root)
+		if startErr == nil && state.DB.Generation == "fresh" && state.DB.BackupID != "" {
+			owner = state.DB.BackupID
+		}
+	}
+	var cmd *exec.Cmd
+	var done chan error
+	if startErr == nil {
+		cmd, done, startErr = startManagedWithOwner(root, args, book, owner, progress)
+	}
 	if !applied.HealthRequired {
 		return cmd, done, startErr
 	}
@@ -134,14 +173,14 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 	// The update still owns the journal until the new backend is verified
 	// and the package is committed or restored.
 	if startErr == nil {
-		startErr = waitReady(ctx, data, args, applied.TargetVersion, done)
+		startErr = waitReady(ctx, data, args, applied.TargetVersion, done, progress)
 	}
 	if startErr == nil {
 		_, startErr = packageupdate.Commit(root)
 		if startErr != nil {
 			// A cleanup failure can follow a durable commit.
 			state, stateErr := packageupdate.Status(root)
-			if stateErr == nil && state.Status == "committed" {
+			if stateErr == nil && (state.Status == "committed" || state.Status == "committed_cleanup_pending") {
 				log.Printf("업데이트 확정 후 정리 보류: %v", startErr)
 				startErr = nil
 			}
@@ -155,18 +194,26 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 		stopManaged(root, data, cmd, done, book)
 	}
 	// Rollback re-acquires backend.lock after the failed child has exited.
-	if _, err := packageupdate.Rollback(root); err != nil {
+	rolledBack, err := packageupdate.RollbackWithDB(root, hooks)
+	if err != nil {
 		return nil, nil, fmt.Errorf("update failed (%v); rollback: %w", startErr, err)
 	}
-	log.Printf("새 버전 시작 실패 (%v). 이전 프로그램 복원: %s", startErr, applied.CurrentVersion)
 	if ctx.Err() != nil {
 		return nil, nil, nil
 	}
-	cmd, done, err := startManaged(root, args, book)
+	if needed, err := packageupdate.NeedsMutation(root); err != nil {
+		return nil, nil, fmt.Errorf("update failed (%v): %w", startErr, err)
+	} else if needed {
+		// A rolled-back root-compatible package needs adoption on the next launch.
+		// Starting it directly would bypass the migration journal.
+		return nil, nil, startErr
+	}
+	log.Printf("새 버전 시작 실패 (%v). 이전 프로그램 복원: %s", startErr, rolledBack.CurrentVersion)
+	cmd, done, err = startManaged(root, args, book)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := waitReady(ctx, data, args, applied.CurrentVersion, done); err != nil {
+	if err := waitReady(ctx, data, args, rolledBack.CurrentVersion, done); err != nil {
 		stopManaged(root, data, cmd, done, book)
 		return nil, nil, fmt.Errorf("restored backend readiness: %w", err)
 	}
@@ -174,17 +221,31 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 	return cmd, done, nil
 }
 
-func startManaged(root string, args []string, book *startupLog) (*exec.Cmd, chan error, error) {
+func startManaged(root string, args []string, book *startupLog, progress ...*readinessProgress) (*exec.Cmd, chan error, error) {
+	return startManagedWithOwner(root, args, book, "", progress...)
+}
+
+func startManagedWithOwner(root string, args []string, book *startupLog, owner string, progress ...*readinessProgress) (*exec.Cmd, chan error, error) {
 	log.Print("[시작] 백엔드 실행")
 	name := "ac2"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	cmd := exec.Command(filepath.Join(root, "bin", name), append(args, "-update-managed")...)
+	active, err := packageupdate.ActiveVersionRoot(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.Command(filepath.Join(active, "bin", name), append(args, "-update-managed")...)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), store.FreshDBOwnerEnv+"="+owner)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if book != nil {
 		cmd.Stdout, cmd.Stderr = book.out, book.err
+	}
+	if len(progress) != 0 {
+		cmd.Stdout = progress[0].observe(cmd.Stdout)
+		cmd.Stderr = progress[0].observe(cmd.Stderr)
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
@@ -275,9 +336,15 @@ func readinessTimeout(args []string) time.Duration {
 	return time.Minute
 }
 
-func waitReady(ctx context.Context, data string, args []string, expected string, done chan error) error {
-	ctx, cancel := context.WithTimeout(ctx, readinessTimeout(args))
-	defer cancel()
+func waitReady(ctx context.Context, data string, args []string, expected string, done chan error, progress ...*readinessProgress) error {
+	return waitReadyWithStall(ctx, data, args, expected, done, readinessTimeout(args), progress...)
+}
+
+func waitReadyWithStall(ctx context.Context, data string, args []string, expected string, done chan error, stall time.Duration, progress ...*readinessProgress) error {
+	lastProgress := time.Now()
+	var observed uint64
+	var lastErr error
+
 	client := &http.Client{
 		Timeout:       2 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -316,10 +383,29 @@ func waitReady(ctx context.Context, data string, args []string, expected string,
 		}}
 	}
 	for {
-		// the last probe's reason goes into the log with the failure
-		lastErr := probeReady(ctx, client, data, args, expected)
+		if len(progress) != 0 {
+			if next := progress[0].sequence(); next != observed {
+				observed = next
+				lastProgress = time.Now()
+			}
+		}
+		remaining := stall - time.Since(lastProgress)
+		if remaining <= 0 {
+			return fmt.Errorf("backend readiness timeout: stalled (last probe: %v)", lastErr)
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, remaining)
+		lastErr = probeReady(probeCtx, client, data, args, expected)
+		cancel()
 		if lastErr == nil {
-			return nil
+			select {
+			case err := <-done:
+				done <- err
+				return fmt.Errorf("managed process exited before readiness: %v", err)
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+				return nil
+			}
 		}
 		select {
 		case err := <-done:
@@ -327,7 +413,7 @@ func waitReady(ctx context.Context, data string, args []string, expected string,
 			return fmt.Errorf("managed process exited before readiness (last probe: %v)", lastErr)
 		case <-ctx.Done():
 			return fmt.Errorf("backend readiness timeout or launcher stopped (last probe: %v)", lastErr)
-		case <-time.After(time.Second):
+		case <-time.After(min(time.Second, remaining)):
 		}
 	}
 }
@@ -378,7 +464,7 @@ func probeReady(ctx context.Context, client *http.Client, data string, args []st
 		if route == "/ready" && value.Status != "ready" {
 			return errors.New("backend not ready")
 		}
-		if route == "/version" && value.Version != expected {
+		if route == "/version" && !packageupdate.SameVersion(value.Version, expected) {
 			return errors.New("backend version differs from update target")
 		}
 	}

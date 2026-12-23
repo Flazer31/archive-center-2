@@ -82,7 +82,7 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			docs, err := embed.Documents(m.db, v.VectorModel(), jobs)
+			docs, err := embed.Documents(m.db, v.SpaceKey(), jobs)
 			if err != nil {
 				return err
 			}
@@ -90,7 +90,7 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 			for _, hash := range docs {
 				hashes = append(hashes, hash)
 			}
-			have, err := m.db.HaveEmbeddings(v.VectorModel(), hashes)
+			have, err := m.db.HaveEmbeddings(v.SpaceKey(), hashes)
 			if err != nil {
 				return err
 			}
@@ -108,11 +108,11 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
 				// Commit document links before queueing so existing status counts
 				// include records which have never had an indexing attempt.
-				if err := m.db.SetDocHashes(docs); err != nil {
+				if _, err := embed.LinkDocuments(m.db, v.SpaceKey(), jobs); err != nil {
 					return err
 				}
 				if req.Mode == "all" {
-					if err := m.db.ForgetVectors(v.VectorModel(), hashes); err != nil {
+					if err := m.db.ForgetVectors(v.SpaceKey(), hashes); err != nil {
 						return err
 					}
 				}

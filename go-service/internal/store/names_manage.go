@@ -17,6 +17,7 @@ var ErrNameNotFound = errors.New("name_not_found")
 var ErrEmptyName = errors.New("empty_name")
 
 type ListedName struct {
+	PersonUID string   `json:"person_uid,omitempty"`
 	ID        string   `json:"id"`
 	Name      string   `json:"name"`
 	Type      string   `json:"type"`
@@ -55,16 +56,7 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 			alias[r.Name] = r.SameAs
 		}
 	}
-	canonical := func(id string) string {
-		for i := 0; i < len(alias); i++ {
-			next, ok := alias[id]
-			if !ok {
-				break
-			}
-			id = next
-		}
-		return id
-	}
+	canonical := func(id string) string { return canonicalAlias(alias, id) }
 	uses := map[string]map[string]bool{}
 	memoryIDs := map[string]bool{}
 	addUse := func(id, item string) {
@@ -104,7 +96,7 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 		if canonical(n.ID) != n.ID {
 			continue
 		}
-		v := ListedName{ID: n.ID, Name: n.Name, Type: n.Type, Memories: len(uses[n.ID]), Aliases: []string{}, AliasIDs: []string{}, Inherited: !owned[n.ID]}
+		v := ListedName{ID: n.ID, PersonUID: n.PersonUID, Name: n.Name, Type: n.Type, Memories: len(uses[n.ID]), Aliases: []string{}, AliasIDs: []string{}, Inherited: !owned[n.ID]}
 		for _, a := range k.Names {
 			if a.ID != n.ID && canonical(a.ID) == n.ID {
 				v.Aliases = append(v.Aliases, a.Name)
@@ -123,7 +115,7 @@ func ownName(tx *sql.Tx, chat, id string) (StoredName, error) {
 		return n, ErrNameNotFound
 	}
 	var session string
-	err = tx.QueryRow(`SELECT session_key,job_id,name,type,q FROM names WHERE id=? FOR UPDATE`, num).Scan(&session, &n.Job, &n.Name, &n.Type, &n.Q)
+	err = tx.QueryRow(`SELECT session_key,job_id,name,type,q,person_uid FROM names WHERE id=? FOR UPDATE`, num).Scan(&session, &n.Job, &n.Name, &n.Type, &n.Q, &n.PersonUID)
 	if err == sql.ErrNoRows || (err == nil && session != chat) {
 		return n, ErrNameNotFound
 	}
@@ -153,7 +145,7 @@ func (d *DB) EditName(chat, id, name string) ([]string, error) {
 	if _, err = tx.Exec(`UPDATE names SET name=? WHERE id=?`, name, strings.TrimPrefix(id, "N")); err != nil {
 		return nil, err
 	}
-	res, err := tx.Exec(`INSERT INTO names (session_key,job_id,name,type,q) VALUES (?,?,?,?,?)`, chat, n.Job, n.Name, n.Type, n.Q)
+	res, err := tx.Exec(`INSERT INTO names (session_key,job_id,name,type,q,person_uid) VALUES (?,?,?,?,?,?)`, chat, n.Job, n.Name, fitRunes(n.Type, 500), n.Q, n.PersonUID)
 	if err != nil {
 		return nil, err
 	}
@@ -306,24 +298,47 @@ func resolveUserAliases(tx *sql.Tx, r *resolver, out memory.Output) error {
 			return err
 		}
 	}
-	for from, to := range aliases {
-		for i := 0; i < len(aliases); i++ {
-			next, ok := aliases[to]
-			if !ok {
-				break
-			}
-			to = next
-		}
-		r.ids[from] = to
+	for from := range aliases {
+		r.ids[from] = canonicalAlias(aliases, from)
 	}
 	return nil
+}
+
+// Pick a stable representative if a damaged alias chain contains a cycle.
+func canonicalAlias(aliases map[string]string, id string) string {
+	seen := map[string]int{}
+	var chain []string
+	for {
+		if i, ok := seen[id]; ok {
+			canonical := id
+			for _, member := range chain[i:] {
+				if member < canonical {
+					canonical = member
+				}
+			}
+			return canonical
+		}
+		seen[id] = len(chain)
+		chain = append(chain, id)
+		next, ok := aliases[id]
+		if !ok {
+			return id
+		}
+
+		id = next
+	}
 }
 
 // A user-managed alias is name metadata, not a story event. A branch can
 // already refer to a merged id even when the kept name's creation job is
 // outside its read scope. Hydrate only the connected user-managed names
 // and aliases, never that job's memories or model identity assertions.
-func (d *DB) hydrateUserAliases(k *memory.Known) error {
+func (d *DB) hydrateUserAliases(k *memory.Known, jobs []int64) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	in, jobArgs := inJobs(jobs)
+	allowedIn := "(SELECT session_key FROM gen_jobs WHERE job_id IN " + in + ")"
 	refs := []string{}
 	names, relations := map[string]bool{}, map[string]bool{}
 	for _, n := range k.Names {
@@ -334,7 +349,7 @@ func (d *DB) hydrateUserAliases(k *memory.Known) error {
 		relations[r.ID] = true
 	}
 	for _, m := range k.Memories {
-		refs = append(refs, memory.NameRefs(m.Memory)...)
+		memoryReferenceSlots(&m.Memory, func(_ string, p *string) { refs = append(refs, *p) })
 	}
 	for _, a := range k.Awareness {
 		refs = append(refs, a.Who, a.From)
@@ -353,7 +368,8 @@ func (d *DB) hydrateUserAliases(k *memory.Known) error {
 			part := args[start:min(start+250, len(args))]
 			in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
 			both := append(append([]any{}, part...), part...)
-			err := d.each(`SELECT id,name_ref,same_as FROM name_relations WHERE how='user_alias' AND (name_ref IN `+in+` OR same_as IN `+in+`) ORDER BY id`, both, func(rows *sql.Rows) error {
+			both = append(append(both, jobArgs...), jobArgs...)
+			err := d.each(`SELECT r.id,r.name_ref,r.same_as FROM name_relations r JOIN names a ON r.name_ref=CONCAT('N',a.id) JOIN names b ON r.same_as=CONCAT('N',b.id) WHERE r.how='user_alias' AND (r.name_ref IN `+in+` OR r.same_as IN `+in+`) AND a.session_key IN `+allowedIn+` AND b.session_key IN `+allowedIn+` ORDER BY r.id`, both, func(rows *sql.Rows) error {
 				var n int64
 				var from, to string
 				if err := rows.Scan(&n, &from, &to); err != nil {
@@ -400,14 +416,92 @@ func (d *DB) hydrateUserAliases(k *memory.Known) error {
 	return nil
 }
 
+// DocumentNames uses the memory's own chat scope, including inherited and
+// attached history, even when an embedding batch includes unrelated chats.
+func (d *DB) DocumentNames(job int64, refs []string) (map[string]string, error) {
+	var chat string
+	if err := d.sql.QueryRow(`SELECT session_key FROM gen_jobs WHERE job_id=?`, job).Scan(&chat); err != nil {
+		return nil, err
+	}
+	return scopedDocumentNamesOn(d.sql, chat, refs)
+}
+
+// Resolve labels under the same current branch and attached-past scope used
+// by document indexing and reference previews/replay. The common case only
+// looks up locally owned names; the inherited scope is needed for foreign IDs.
+func scopedDocumentNamesOn(q querier, chat string, refs []string) (map[string]string, error) {
+	names := map[string]string{}
+	aliases := map[string][]string{}
+	var ids []int64
+	for _, ref := range refs {
+		id := canonicalRecordID(memory.PersistentCase(ref))
+		if num, ok := detailID(id, 'N'); ok {
+			if _, seen := aliases[id]; !seen {
+				ids = append(ids, num)
+			}
+			aliases[id] = append(aliases[id], ref)
+			names[ref] = ""
+		}
+	}
+	type label struct {
+		id, name, session string
+	}
+	var labels []label
+	foreign := false
+	for _, part := range chunkIDs(ids, 250) {
+		in, args := inJobs(part)
+		if err := eachOn(q, "SELECT id,name,session_key FROM names WHERE id IN "+in, args, func(rows *sql.Rows) error {
+			var id int64
+			var v label
+			if err := rows.Scan(&id, &v.name, &v.session); err != nil {
+				return err
+			}
+			v.id = fmt.Sprintf("N%d", id)
+			foreign = foreign || v.session != chat
+			labels = append(labels, v)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	allowed := map[string]bool{chat: true}
+	if foreign {
+		query := chatReadCTE() + "SELECT parent_session FROM local_sources WHERE parent_source IS NOT NULL" +
+			" UNION SELECT source_chat FROM session_past WHERE session_key=?" +
+			" UNION SELECT own_chat FROM session_past WHERE session_key=? AND own_chat IS NOT NULL"
+		if err := eachOn(q, query, []any{chat, chat, chat, chat}, func(rows *sql.Rows) error {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				return err
+			}
+			allowed[s] = true
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, v := range labels {
+		if allowed[v.session] {
+			for _, ref := range aliases[v.id] {
+				names[ref] = v.name
+			}
+		}
+	}
+	return names, nil
+}
+
 // rewriteName reuses generation's typed resolver, never a prose replace.
 // Both the lossless detail and its query mirrors/index entries change in
 // the same transaction. Vectors are detached until the worker reindexes.
 func rewriteName(tx *sql.Tx, from, to string, oldLabel ...string) ([]string, error) {
-	var after int64
 	sessions := map[string]bool{}
-	for {
-		rows, err := tx.Query(`SELECT id,session_key,job_id,detail FROM memories WHERE id>? AND `+mergeMemoryRefs+` ORDER BY id LIMIT 100 FOR UPDATE`, after, from)
+	r := resolver{ids: map[string]string{from: to}}
+	candidates, err := memoryReplayCandidates(tx, &r)
+	if err != nil {
+		return nil, err
+	}
+	for _, batch := range chunkIDs(candidates, replayLockBatch) {
+		rows, err := tx.Query("SELECT id,session_key,job_id,detail FROM memories WHERE id IN ("+placeholders(len(batch))+") ORDER BY id LIMIT 100 FOR UPDATE", idArgs(batch)...)
 		if err != nil {
 			return nil, err
 		}
@@ -430,15 +524,17 @@ func rewriteName(tx *sql.Tx, from, to string, oldLabel ...string) ([]string, err
 			return nil, err
 		}
 		if len(page) == 0 {
-			break
+			continue
 		}
 		for _, v := range page {
-			after = v.id
 			var m memory.Memory
 			if err := json.Unmarshal([]byte(v.raw), &m); err != nil {
 				return nil, err
 			}
-			names, err := memoryNamesOn(tx, m)
+			if !memoryHoldsAlias(&m, &r) {
+				continue
+			}
+			names, err := memoryNamesOn(tx, v.session, m)
 			if err != nil {
 				return nil, err
 			}
@@ -446,11 +542,10 @@ func rewriteName(tx *sql.Tx, from, to string, oldLabel ...string) ([]string, err
 			for k, v := range names {
 				beforeNames[k] = v
 			}
-			if len(oldLabel) > 0 {
+			if len(oldLabel) > 0 && names[from] != "" {
 				beforeNames[from] = oldLabel[0]
 			}
 			before := memory.DocText(memory.KnownMemory{Memory: m}, beforeNames)
-			r := resolver{ids: map[string]string{from: to}}
 			m = r.memory(m)
 			if err := writeMemoryMirrors(tx, v.session, v.job, v.id, m); err != nil {
 				return nil, err

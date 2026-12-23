@@ -2,9 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -67,16 +67,13 @@ func migration15Fixture16(t *testing.T, vectorColumn bool) {
 		t.Fatal(e)
 	}
 	// Return the fixture to the legacy schema, keeping real 1.5 tables/data.
+	legacyV20Fixture(t, db)
 	for _, q := range []string{`DROP TABLE ac2_schema`, `DROP TABLE memory_user_marks`, `DROP TABLE memory_revisions`, `ALTER TABLE gen_jobs DROP COLUMN parent_job`, `ALTER TABLE memories DROP COLUMN origin_job`, `ALTER TABLE scenes DROP COLUMN detail, DROP COLUMN origin_job`} {
 		if _, e := db.sql.Exec(q); e != nil {
 			t.Fatal(e)
 		}
 	}
-	var name string
-	if e := db.sql.QueryRow(`SELECT DATABASE()`).Scan(&name); e != nil {
-		t.Fatal(e)
-	}
-	dsn := os.Getenv("AC2_TEST_MARIADB_DSN") + name + "?parseTime=true"
+	dsn := dbDSNForTest(t)
 	// Interrupt the backup after earlier tables have been copied. The whole
 	// data backup and its marker must roll back, then a normal open resumes.
 	for _, q := range []string{
@@ -87,7 +84,7 @@ func migration15Fixture16(t *testing.T, vectorColumn bool) {
 			t.Fatal(e)
 		}
 	}
-	if opened, e := Open(dsn); e == nil {
+	if opened, e := legacy16ThenV20(dsn); e == nil {
 		opened.Close()
 		t.Fatal("interruption did not fail migration")
 	}
@@ -102,7 +99,7 @@ func migration15Fixture16(t *testing.T, vectorColumn bool) {
 		t.Fatal(e)
 	}
 	for i := 0; i < 3; i++ {
-		migrated, e := Open(dsn)
+		migrated, e := legacy16ThenV20(dsn)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -154,7 +151,7 @@ func migration15Fixture16(t *testing.T, vectorColumn bool) {
 
 // legacyRaw15 is a 1.5 database: real tables and data (a vector, and rows
 // raw observations of about 2 KB each) returned to the 1.5 schema, the raw
-// observation indexes 1.6 adds dropped. It returns the database's DSN base.
+// observation indexes 1.6 adds dropped. It returns the database's complete DSN.
 func legacyRaw15(t *testing.T, rows int) (*DB, string) {
 	t.Helper()
 	db := testDB(t)
@@ -166,17 +163,14 @@ func legacyRaw15(t *testing.T, rows int) (*DB, string) {
 		FROM seq_1_to_` + fmt.Sprint(rows)); e != nil {
 		t.Fatal(e)
 	}
+	legacyV20Fixture(t, db)
 	for _, q := range []string{`DROP TABLE ac2_schema`, `DROP TABLE memory_user_marks`, `DROP TABLE memory_revisions`, `ALTER TABLE gen_jobs DROP COLUMN parent_job`, `ALTER TABLE memories DROP COLUMN origin_job`, `ALTER TABLE scenes DROP COLUMN detail, DROP COLUMN origin_job`,
 		`ALTER TABLE raw_observations DROP INDEX by_chat_received, DROP INDEX by_chat2_received, DROP INDEX by_bare_hook`} {
 		if _, e := db.sql.Exec(q); e != nil {
 			t.Fatal(e)
 		}
 	}
-	var name string
-	if e := db.sql.QueryRow(`SELECT DATABASE()`).Scan(&name); e != nil {
-		t.Fatal(e)
-	}
-	return db, os.Getenv("AC2_TEST_MARIADB_DSN") + name
+	return db, dbDSNForTest(t)
 }
 
 func rawChecksum(t *testing.T, db *DB) string {
@@ -203,13 +197,13 @@ func tableExists(t *testing.T, db *DB, name string) bool {
 // Open returns.
 func TestMigration15LeavesRawObservationsUncopied16(t *testing.T) {
 	const rows = 3000
-	db, base := legacyRaw15(t, rows)
+	db, dsn := legacyRaw15(t, rows)
 	before := rawChecksum(t, db)
 	if !strings.HasPrefix(before, fmt.Sprint(rows)+":") {
 		t.Fatal("fixture rows", before)
 	}
 	start := time.Now()
-	migrated, e := Open(base + "?parseTime=true")
+	migrated, e := legacy16ThenV20(dsn)
 	elapsed := time.Since(start)
 	if e != nil {
 		t.Fatal(e)
@@ -242,7 +236,7 @@ func TestMigration15LeavesRawObservationsUncopied16(t *testing.T) {
 // among them. The next Open fills the backup, leaves the raw copy empty and
 // raw_observations unchanged, and completes the migration.
 func TestMigration15RecoversAfterKilled161Backup16(t *testing.T) {
-	db, base := legacyRaw15(t, 100)
+	db, dsn := legacyRaw15(t, 100)
 	before := rawChecksum(t, db)
 	for _, q := range []string{
 		`CREATE TABLE ac2_schema (version INT PRIMARY KEY, backup_done BOOL NOT NULL DEFAULT FALSE, complete BOOL NOT NULL DEFAULT FALSE)`,
@@ -254,7 +248,7 @@ func TestMigration15RecoversAfterKilled161Backup16(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	migrated, e := Open(base + "?parseTime=true")
+	migrated, e := legacy16ThenV20(dsn)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -277,7 +271,7 @@ func TestMigration15RecoversAfterKilled161Backup16(t *testing.T) {
 // The migration runs without the DSN's read and write timeouts: here the
 // schema lock is held longer than they allow, and Open still migrates.
 func TestMigration15IgnoresShortDSNTimeouts16(t *testing.T) {
-	db, base := legacyRaw15(t, 10)
+	db, dsn := legacyRaw15(t, 10)
 	holder, e := db.sql.Conn(context.Background())
 	if e != nil {
 		t.Fatal(e)
@@ -292,8 +286,13 @@ func TestMigration15IgnoresShortDSNTimeouts16(t *testing.T) {
 		time.Sleep(hold)
 		holder.ExecContext(context.Background(), `DO RELEASE_LOCK(CONCAT(DATABASE(),':ac2-schema'))`)
 	}()
+	cfg, e := mysql.ParseDSN(dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg.ReadTimeout, cfg.WriteTimeout = time.Second, time.Second
 	start := time.Now()
-	migrated, e := Open(base + "?parseTime=true&readTimeout=1s&writeTimeout=1s")
+	migrated, e := legacy16ThenV20(cfg.FormatDSN())
 	if e != nil {
 		t.Fatal("migration failed under short DSN timeouts:", e)
 	}
@@ -305,4 +304,36 @@ func TestMigration15IgnoresShortDSNTimeouts16(t *testing.T) {
 	if e := db.sql.QueryRow(`SELECT complete FROM ac2_schema WHERE version=16`).Scan(&complete); e != nil || !complete {
 		t.Fatal("migration not complete", e)
 	}
+}
+
+// These historical 1.5 fixtures exercise the actual 1.6 backup and marks
+// owners first. The v20 entry point consumes the resulting 1.6 database;
+// opening v20 must never create or fill an ac16bak table itself.
+func legacy16ThenV20(dsn string) (*DB, error) {
+	cfg, err := connConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ReadTimeout, cfg.WriteTimeout = 0, 0
+	raw, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	version, _, _, err := schemaVersion(context.Background(), raw)
+	if err != nil {
+		return nil, err
+	}
+	if version != SchemaVersionV20 {
+		unlock, err := prepare16(raw)
+		if err != nil {
+			return nil, err
+		}
+		err = finish16(raw)
+		unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return Open(dsn)
 }

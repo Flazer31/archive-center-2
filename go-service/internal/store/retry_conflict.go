@@ -11,14 +11,17 @@ import (
 // flight together made the unmerge fail with 1020).
 const conflictRetries = 3
 
+var errMemoryJobChanged = errors.New("memory job changed before lock")
+
 // againOnConflict runs a whole transaction again on MariaDB's "record has
-// changed since last read" (1020) and deadlock (1213) errors. The transaction
-// rolled back, so running it again from the start reads the newer rows.
+// changed since last read" (1020), deadlock (1213), or a stale memory job hint.
+// The transaction rolled back, so running it again reads the newer rows.
 func againOnConflict[T any](run func() (T, error)) (T, error) {
 	for i := 0; ; i++ {
 		v, err := run()
 		var my *mysql.MySQLError
-		if err == nil || i >= conflictRetries || !errors.As(err, &my) || (my.Number != 1020 && my.Number != 1213) {
+		retry := errors.Is(err, errMemoryJobChanged) || (errors.As(err, &my) && (my.Number == 1020 || my.Number == 1213))
+		if i >= conflictRetries || !retry {
 			return v, err
 		}
 	}

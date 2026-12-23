@@ -4,91 +4,30 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	"archivecenter2/goservice/internal/memory"
 )
 
-// Reference paths address typed scalar slots, never prose. Effect positions are
-// their immutable k; list positions are rebased whenever that list is edited.
 func memoryReferenceSlots(m *memory.Memory, visit func(string, *string)) {
-	for _, v := range []struct {
-		path string
-		p    *string
-	}{
-		{"ref", &m.Ref}, {"at", &m.At}, {"scene", &m.Scene}, {"about", &m.About}, {"owner", &m.Owner},
-	} {
-		if v.path == "about" {
-			aboutSlots(v.path, v.p, visit)
-			continue
-		}
-		visit(v.path, v.p)
-	}
-	list := func(path string, xs []string) {
-		for i := range xs {
-			visit(fmt.Sprintf("%s.%d", path, i), &xs[i])
-		}
-	}
-	list("to", m.To)
-	list("was", m.Was)
-	list("seen_by", m.SeenBy)
-	if r := m.Roles; r != nil {
-		list("roles.actor", r.Actor)
-		list("roles.target", r.Target)
-		list("roles.object", r.Object)
-		list("roles.place", r.Place)
-		list("roles.speaker", r.Speaker)
-		list("roles.listener", r.Listener)
-	}
-	for i := range m.Effects {
-		e := &m.Effects[i]
-		prefix := fmt.Sprintf("effects.%d", i+1)
-		aboutSlots(prefix+".about", &e.About, visit)
-		list(prefix+".was", e.Was)
-	}
-	if b := m.Basis; b != nil {
-		// several sources ("n1,n2") are one slot each; one keeps its path
-		if parts := strings.Split(b.From, ","); len(parts) > 1 {
-			for i, p := range parts {
-				t := strings.TrimSpace(p)
-				if t == "" {
-					continue
-				}
-				v := t
-				visit(fmt.Sprintf("basis.from.%d", i), &v)
-				parts[i] = strings.Replace(p, t, v, 1)
-			}
-			b.From = strings.Join(parts, ",")
-		} else {
-			visit("basis.from", &b.From)
-		}
-		visit("basis.ref", &b.Ref)
-	}
-	list("unaware", m.Unaware)
-	list("hide_from", m.HideFrom)
-	list("allow_to", m.AllowTo)
-	for i := range m.Knows {
-		k := &m.Knows[i]
-		prefix := fmt.Sprintf("knows.%d", i)
-		visit(prefix+".who", &k.Who)
-		visit(prefix+".from", &k.From)
-		visit(prefix+".ref", &k.Ref)
-	}
+	memory.ReferenceSlots(m, visit)
 }
 
-// aboutSlots visits an about: a single one keeps its path ("about"); several
-// subjects ("N10,N11", "N10+N11") are one slot each ("about.0", "about.1"),
-// so each merge rewrites and each unmerge restores only its own part.
-func aboutSlots(path string, p *string, visit func(string, *string)) {
-	if !memory.CompositeAbout(*p) {
-		visit(path, p)
-		return
+// mapStoredReference also handles retired coordinates, which have a distinct
+// namespace but still refer to a persistent record.
+func mapStoredReference(r *resolver, ref string) string {
+	if inner, ok := strings.CutPrefix(ref, retiredBasisPrefix); ok {
+		return retiredBasisPrefix + r.ref(canonicalRecordID(inner))
 	}
-	*p = memory.MapAboutParts(*p, func(i int, part string) string {
-		visit(fmt.Sprintf("%s.%d", path, i), &part)
-		return part
-	})
+	if id := canonicalRecordID(ref); id != ref {
+		if _, mapped := r.ids[id]; mapped {
+			ref = id
+		}
+	}
+	return r.ref(ref)
 }
 
 type refOrigin struct{ origin, after string }
@@ -238,7 +177,8 @@ func journaledRows(tx *sql.Tx, table string, set map[int64]bool) error {
 func memoryHoldsAlias(m *memory.Memory, r *resolver) bool {
 	found := false
 	memoryReferenceSlots(m, func(_ string, p *string) {
-		if _, ok := r.ids[*p]; ok {
+		ref := strings.TrimPrefix(*p, retiredBasisPrefix)
+		if _, ok := r.ids[canonicalRecordID(ref)]; ok {
 			found = true
 		}
 	})
@@ -353,25 +293,18 @@ func userNameResolver(tx *sql.Tx) (*resolver, error) {
 		return nil, err
 	}
 	r := &resolver{ids: map[string]string{}}
-	for a, b := range aliases {
-		for i := 0; i < len(aliases); i++ {
-			next, ok := aliases[b]
-			if !ok {
-				break
-			}
-			b = next
-		}
-		r.ids[a] = b
+	for a := range aliases {
+		r.ids[a] = canonicalAlias(aliases, a)
 	}
 	return r, nil
 }
 
 func referenceValue(tx *sql.Tx, r *resolver, origins map[string]refOrigin, opFor func(string) int64, session string, job int64, table string, row int64, path, current string, reset bool) (string, error) {
 	origin := current
-	if old, ok := origins[path]; ok && !reset {
+	if old, ok := origins[path]; ok && !reset && old.after == current {
 		origin = old.origin
 	}
-	after := r.ref(origin)
+	after := mapStoredReference(r, origin)
 	if after != current || reset {
 		if err := recordNameRef(tx, opFor(origin), session, job, table, row, path, origin, current, after); err != nil {
 			return "", err
@@ -380,26 +313,79 @@ func referenceValue(tx *sql.Tx, r *resolver, origins map[string]refOrigin, opFor
 	return after, nil
 }
 
-func memoryNamesOn(tx *sql.Tx, ms ...memory.Memory) (map[string]string, error) {
-	out := map[string]string{}
-	seen := map[string]bool{}
-	for _, m := range ms {
-		for _, ref := range memory.NameRefs(m) {
-			if strings.HasPrefix(ref, "N") {
-				seen[ref] = true
+// rebaseReferenceLists preserves a surviving list member's complete journal
+// when an edit compacts or reorders the list. Removed members lose their
+// slots; new members receive fresh origins through the ordinary patch path.
+func rebaseReferenceLists(tx *sql.Tx, row int64, before, after *memory.Memory, patch MemoryPatch, origins map[string]refOrigin) (map[string]bool, error) {
+	type slot struct{ path, value string }
+	group := func(path string) string {
+		if i := strings.LastIndexByte(path, '.'); i >= 0 {
+			if _, err := strconv.Atoi(path[i+1:]); err == nil {
+				return path[:i]
+			}
+		}
+		return path
+	}
+	collect := func(m *memory.Memory) map[string][]slot {
+		out := map[string][]slot{}
+		memoryReferenceSlots(m, func(path string, p *string) {
+			if patchSuppliesRef(patch, path) {
+				g := group(path)
+				out[g] = append(out[g], slot{path, *p})
+			}
+		})
+		return out
+	}
+	old, next := collect(before), collect(after)
+	preserved := map[string]bool{}
+	for g, prior := range old {
+		later := next[g]
+		// Scalar replacements use the ordinary reset rule. An about can
+		// change between its single and compound forms.
+		if len(prior) == 1 && prior[0].path == g && len(later) == 1 && later[0].path == g {
+			continue
+		}
+		moves := map[string]string{}
+		used := map[string]bool{}
+		for _, s := range later {
+			for _, p := range prior {
+				if p.value == s.value && !used[p.path] {
+					moves[p.path], used[p.path], preserved[s.path] = s.path, true, true
+					break
+				}
+			}
+		}
+		for _, p := range prior {
+			if _, ok := origins[p.path]; !ok {
+				continue
+			}
+			if _, keep := moves[p.path]; keep {
+				if _, err := tx.Exec(`UPDATE name_ref_changes SET path=CONCAT('rebase:',path) WHERE row_table='memories' AND row_id=? AND path=?`, row, p.path); err != nil {
+					return nil, err
+				}
+			} else if _, err := tx.Exec(`DELETE FROM name_ref_changes WHERE row_table='memories' AND row_id=? AND path=?`, row, p.path); err != nil {
+				return nil, err
+			}
+			delete(origins, p.path)
+		}
+		for from, to := range moves {
+			if _, err := tx.Exec(`UPDATE name_ref_changes SET path=? WHERE row_table='memories' AND row_id=? AND path=?`, to, row, "rebase:"+from); err != nil {
+				return nil, err
 			}
 		}
 	}
-	for ref := range seen {
-		var name string
-		err := tx.QueryRow(`SELECT name FROM names WHERE id=?`, strings.TrimPrefix(ref, "N")).Scan(&name)
-		if err == nil {
-			out[ref] = name
-		} else if err != sql.ErrNoRows {
-			return nil, err
-		}
+	return preserved, nil
+}
+
+func memoryNamesOn(q querier, session string, ms ...memory.Memory) (map[string]string, error) {
+	var refs []string
+	for _, m := range ms {
+		memoryReferenceSlots(&m, func(_ string, ref *string) { refs = append(refs, *ref) })
 	}
-	return out, nil
+	return scopedDocumentNamesOn(q, session, refs)
+}
+func referenceNameTypeEqual(a, b string) bool {
+	return normalizeTypeKey(a) == normalizeTypeKey(b) || (memory.PersonType(a) && memory.PersonType(b))
 }
 
 // writeMemoryMirrors is shared by generation-compatible edits and name replay.
@@ -409,21 +395,23 @@ func writeMemoryMirrors(tx *sql.Tx, session string, job, id int64, m memory.Memo
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE memories SET body=?,imp=?,about=?,slot=?,mode=?,status=?,owner=?,aspect=?,scene=?,detail=? WHERE id=?`, m.Body, m.Imp, m.About, m.Slot, m.Mode, m.Status, m.Owner, m.Aspect, m.Scene, string(b), id); err != nil {
+	if _, err = tx.Exec(`UPDATE memories SET body=?,about=?,mode=?,status=?,owner=?,scene=?,detail=? WHERE id=?`, m.Body, m.About, fitRunes(m.Mode, 500), fitRunes(m.Status, 500), fitRunes(m.Owner, 500), fitRunes(m.Scene, 500), string(b), id); err != nil {
 		return err
 	}
-	for _, table := range []string{"effects", "memory_was"} {
+	for _, table := range []string{"memory_was"} {
 		if _, err = tx.Exec(`DELETE FROM `+table+` WHERE memory_id=?`, id); err != nil {
 			return err
 		}
 	}
-	for i, w := range m.Was {
-		if _, err = tx.Exec(`INSERT INTO memory_was (memory_id,ord,target) VALUES (?,?,?)`, id, i, w); err != nil {
-			return err
-		}
+	active, err := activeMemoryJob(tx, job)
+	if err != nil {
+		return err
 	}
-	for i, e := range m.Effects {
-		if _, err = tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
+	for i, w := range m.Was {
+		if !active {
+			break
+		}
+		if _, err = tx.Exec(`INSERT INTO memory_was (memory_id,ord,target) VALUES (?,?,?)`, id, i, w); err != nil {
 			return err
 		}
 	}
@@ -507,7 +495,9 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			}
 			// JSON round trip gives independently owned nested lists/pointers.
 			var m memory.Memory
-			json.Unmarshal([]byte(v.raw), &m)
+			if err = json.Unmarshal([]byte(v.raw), &m); err != nil {
+				return err
+			}
 			origins := pageOrigins[v.id]
 			var refErr error
 			memoryReferenceSlots(&m, func(path string, p *string) {
@@ -519,12 +509,10 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			if refErr != nil {
 				return refErr
 			}
-			b, _ := json.Marshal(before)
-			a, _ := json.Marshal(m)
-			if string(b) == string(a) {
+			if reflect.DeepEqual(before, m) {
 				continue
 			}
-			names, err := memoryNamesOn(tx, before, m)
+			names, err := memoryNamesOn(tx, v.session, before, m)
 			if err != nil {
 				return err
 			}
@@ -730,9 +718,92 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			}
 		}
 	}
+	if err := replayBodyReferences(tx, job, opFor, r); err != nil {
+		return nil, err
+	}
 	out := []string{}
 	for s := range changed {
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// Body event references participate in the same merge journal. A global
+// replay first finds candidates without locks, then locks only their PKs.
+func replayBodyReferences(tx *sql.Tx, job int64, opFor func(string) int64, r *resolver) error {
+	set := map[int64]bool{}
+	if job == 0 {
+		if err := journaledRows(tx, "body_events", set); err != nil {
+			return err
+		}
+	}
+	var after int64
+	for {
+		where := "id>?"
+		args := []any{after}
+		if job != 0 {
+			where += " AND job_id=?"
+			args = append(args, job)
+		}
+		rows, err := chatRows(tx, "body_events", where+" ORDER BY id LIMIT 100", args...)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			after = rowInt(row["id"])
+			var e memory.BodyEvent
+			if err := json.Unmarshal([]byte(rowString(row["detail"])), &e); err != nil {
+				return err
+			}
+			memory.BodyReferenceSlots(&e, func(_ string, p *string) {
+				if _, ok := r.ids[*p]; ok {
+					set[after] = true
+				}
+			})
+		}
+		if len(rows) < 100 {
+			break
+		}
+	}
+	for _, batch := range chunkIDs(sortedIDs(set), replayLockBatch) {
+		rows, err := chatRows(tx, "body_events", "id IN ("+placeholders(len(batch))+") ORDER BY id LIMIT 100 FOR UPDATE", idArgs(batch)...)
+		if err != nil {
+			return err
+		}
+		origins, err := referenceOriginsPage(tx, "body_events", batch)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			id := rowInt(row["id"])
+			var e memory.BodyEvent
+			if err := json.Unmarshal([]byte(rowString(row["detail"])), &e); err != nil {
+				return err
+			}
+			changed := false
+			var refErr error
+			memory.BodyReferenceSlots(&e, func(path string, p *string) {
+				if refErr != nil {
+					return
+				}
+				var next string
+				next, refErr = referenceValue(tx, r, origins[id], opFor, rowString(row["session_key"]), rowInt(row["job_id"]), "body_events", id, path, *p, false)
+				changed = changed || next != *p
+				*p = next
+			})
+			if refErr != nil {
+				return refErr
+			}
+			if changed {
+				b, err := json.Marshal(e)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE body_events SET who=?, detail=? WHERE id=?`, e.Who, string(b), id); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

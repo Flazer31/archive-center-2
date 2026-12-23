@@ -1,11 +1,7 @@
 package main
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -67,34 +63,25 @@ func TestRemakeFailedTurns(t *testing.T) {
 	db.FailJob(j3off, "m", "p", "[]", "provider down", time.Now())
 	m := &pastRecorder{}
 	worker := generate.NewWorker(db, m, "recording", time.Second)
-	h := remakeFailedHandler(p, db, worker, nil)
-	call := func(body string) []int {
+	call := func(dry bool) []int {
 		t.Helper()
-		r := httptest.NewRecorder()
-		h(r, httptest.NewRequest(http.MethodPost, "/memory/turn/remake-failed", strings.NewReader(body)))
-		if r.Code != 200 {
-			t.Fatalf("%d %s", r.Code, r.Body.String())
+		turns, err := remakeFailedTurns(p, db, worker, "X", dry)
+		if err != nil {
+			t.Fatal(err)
 		}
-		var out struct{ Turns []int }
-		json.Unmarshal(r.Body.Bytes(), &out)
-		return out.Turns
+		return turns
 	}
-	if got := call(`{"chat_id":"X","dry_run":true}`); !reflect.DeepEqual(got, []int{2}) {
+	if got := call(true); !reflect.DeepEqual(got, []int{2}) {
 		t.Fatalf("preview %v", got)
 	}
 	if st, _ := db.SourceJobState(own[1].Source); st != "failed" {
 		t.Fatalf("preview changed the job: %s", st)
 	}
-	if got := call(`{"chat_id":"X"}`); !reflect.DeepEqual(got, []int{2}) {
+	if got := call(false); !reflect.DeepEqual(got, []int{2}) {
 		t.Fatalf("remade %v", got)
 	}
 	runUntilMade(t, db, worker, own[1].Source)
-	if got := call(`{"chat_id":"X","dry_run":true}`); len(got) != 0 {
+	if got := call(true); len(got) != 0 {
 		t.Fatalf("still failed %v", got)
-	}
-	r := httptest.NewRecorder()
-	h(r, httptest.NewRequest(http.MethodPost, "/memory/turn/remake-failed", strings.NewReader(`{}`)))
-	if r.Code != 400 {
-		t.Fatalf("no chat: %d", r.Code)
 	}
 }

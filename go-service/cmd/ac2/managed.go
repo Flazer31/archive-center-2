@@ -3,7 +3,6 @@ package main
 // The package start file uses this launcher. It owns a separate MariaDB
 // instance and invokes the same backend, with no credentials in argv.
 import (
-	"archive/zip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -31,6 +31,7 @@ import (
 	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/osfile"
+	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/secret"
 	"archivecenter2/goservice/internal/serve"
 	"archivecenter2/goservice/internal/store"
@@ -146,7 +147,72 @@ func managedMariaDBArgs(port int, data, pool, initSQL, base, socket string) []st
 	return args
 }
 
-func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI string, updateAware bool) (result error) {
+// managedPipeDrain bounds how long Wait keeps reading a helper's output pipes
+// after the helper itself exited (a descendant may still hold them open).
+const managedPipeDrain = 5 * time.Second
+
+// managedStopGrace is how long a managed process gets after a graceful stop
+// signal before it is killed.
+const managedStopGrace = 15 * time.Second
+
+// managedModelFlags are the backend's model flags. The launcher forwards each
+// one given explicitly on its command line, empty values included, to the
+// backend it starts; unset ones keep the backend's own defaults.
+var managedModelFlags = []string{"gen-model", "gen-ollama", "gen-think", "gen-retries", "embed-model"}
+
+func explicitModelArgs(fs *flag.FlagSet) []string {
+	wanted := map[string]bool{}
+	for _, name := range managedModelFlags {
+		wanted[name] = true
+	}
+	var out []string
+	fs.Visit(func(f *flag.Flag) {
+		if wanted[f.Name] {
+			// name=value keeps an explicit empty value and a value starting with "-"
+			out = append(out, "-"+f.Name+"="+f.Value.String())
+		}
+	})
+	return out
+}
+
+func managedChildArgs(data string, c installConfig, listen, cert, key, updateRepo, updateAPI string, updateAware bool, modelArgs []string) []string {
+	childArgs := []string{"-data", data, "-port", strconv.Itoa(c.BackendPort), "-listen", listen}
+	childArgs = append(childArgs, "-update-repo", updateRepo, "-update-api", updateAPI)
+	if updateAware {
+		childArgs = append(childArgs, "-update-managed")
+	}
+	if cert != "" {
+		childArgs = append(childArgs, "-tls-cert", cert, "-tls-key", key)
+	}
+	return append(childArgs, modelArgs...)
+}
+
+// mariaDBNeedsInit reports whether dbData still has to be bootstrapped (the
+// same test initializeMariaDB applies); only then is mariadb-install-db needed.
+func mariaDBNeedsInit(dbData string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dbData, "mysql"))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
+}
+
+// posixMariaDBTools finds the system server and, only for a fresh data
+// directory, the bootstrap tool.
+func posixMariaDBTools(lookPath func(string) (string, error), needInit bool) (daemon, initTool string, err error) {
+	if daemon, err = lookPath("mariadbd"); err != nil {
+		return "", "", err
+	}
+	if needInit {
+		if initTool, err = lookPath("mariadb-install-db"); err != nil {
+			return "", "", fmt.Errorf("새 DB 데이터 폴더를 만들려면 mariadb-install-db가 필요합니다: %w", err)
+		}
+	}
+	return daemon, initTool, nil
+}
+
+func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI string, updateAware bool, modelArgs []string, migrationOnly ...bool) (result error) {
+	onlyMigration := len(migrationOnly) != 0 && migrationOnly[0]
 	stage := "백엔드 포트 확인"
 	log.Printf("[시작] 백엔드 포트 %d 확인", port)
 	defer func() {
@@ -154,8 +220,10 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 			log.Printf("오류: %s에서 멈췄습니다.", stage)
 		}
 	}()
-	if err := (serve.Config{Listen: listen, Port: port}).CheckAvailable(); err != nil {
-		return err
+	if !onlyMigration {
+		if err := (serve.Config{Listen: listen, Port: port}).CheckAvailable(); err != nil {
+			return err
+		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -194,15 +262,20 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	}
 	var daemon, initTool, base string
 	stage = "MariaDB 준비"
+	dbData := filepath.Join(data, "mariadb")
+	needInit, err := mariaDBNeedsInit(dbData)
+	if err != nil {
+		return err
+	}
 	if runtime.GOOS == "windows" {
-		base, err = windowsMariaDB(ctx)
-		daemon, initTool = filepath.Join(base, "bin", "mariadbd.exe"), filepath.Join(base, "bin", "mariadb-install-db.exe")
+		base, err = windowsMariaDB(ctx, needInit)
+		daemon = filepath.Join(base, "bin", "mariadbd.exe")
+		if needInit {
+			initTool = filepath.Join(base, "bin", "mariadb-install-db.exe")
+		}
 	} else {
 		log.Print("[1/5] 시스템에 설치된 MariaDB 실행 파일을 확인합니다.")
-		daemon, err = exec.LookPath("mariadbd")
-		if err == nil {
-			initTool, err = exec.LookPath("mariadb-install-db")
-		}
+		daemon, initTool, err = posixMariaDBTools(exec.LookPath, needInit)
 		if err == nil {
 			// the backend needs MariaDB store.MinimumMariaDB or newer; an older system server
 			// is told here, before it is started
@@ -218,7 +291,6 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	}
 	log.Print("[4/5] DB 초기화·계정·스키마 준비를 시작합니다.")
 	stage = "DB 초기화·계정·스키마 준비"
-	dbData := filepath.Join(data, "mariadb")
 	if err = initializeMariaDB(ctx, dbData, initTool, c); err != nil {
 		return err
 	}
@@ -271,8 +343,7 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	go func() { dbDone <- dbCmd.Wait() }()
 	admin, err := sql.Open("mysql", c.connection("root", c.RootPassword, ""))
 	if err != nil {
-		dbCmd.Process.Kill()
-		<-dbDone
+		stopManagedProcess(dbCmd, dbDone, managedStopGrace)
 		return err
 	}
 	defer admin.Close()
@@ -287,20 +358,26 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		}()
 		select {
 		case <-dbDone:
+			reapManagedGroup(dbCmd, managedStopGrace)
 		default:
 			if verified {
-				shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				shutdown, cancel := context.WithTimeout(context.Background(), managedStopGrace)
 				defer cancel()
 				if requestManagedDBShutdown(shutdown, admin, dbPIDPath, dbCmd.Process.Pid) == nil {
 					select {
 					case <-dbDone:
+						reapManagedGroup(dbCmd, managedStopGrace)
 						return
 					case <-shutdown.Done():
 					}
 				}
 			}
-			dbCmd.Process.Kill()
-			<-dbDone
+			if exited, _ := stopManagedProcess(dbCmd, dbDone, managedStopGrace); !exited {
+				if onlyMigration && result == nil {
+					result = errors.New("migration database did not shut down")
+				}
+				log.Printf("MariaDB 프로세스(PID %d)가 종료되지 않았습니다. 작업 관리자에서 확인해 주세요.", dbCmd.Process.Pid)
+			}
 		}
 	}()
 	ready, cancelReady := context.WithTimeout(ctx, 3*time.Minute)
@@ -331,42 +408,56 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	if err = secret.WriteFile(filepath.Join(data, "mariadb.dsn"), []byte(c.connection("ac2", c.AppPassword, "ac2"))); err != nil {
 		return err
 	}
-	childArgs := []string{"-data", data, "-port", strconv.Itoa(c.BackendPort), "-listen", listen}
-	childArgs = append(childArgs, "-update-repo", updateRepo, "-update-api", updateAPI)
-	if updateAware {
-		childArgs = append(childArgs, "-update-managed")
+	if onlyMigration {
+		db, err := store.Open(c.connection("ac2", c.AppPassword, "ac2"))
+		if err != nil {
+			return err
+		}
+		if err := db.Close(); err != nil {
+			return err
+		}
+		if err := store.WriteManagedV20Ready(data); err != nil {
+			log.Print("Could not write managed schema v20 completion marker")
+		}
+		return nil
 	}
-	if cert != "" {
-		childArgs = append(childArgs, "-tls-cert", cert, "-tls-key", key)
-	}
-	child := exec.Command(exe, childArgs...)
+	child := exec.Command(exe, managedChildArgs(data, c, listen, cert, key, updateRepo, updateAPI, updateAware, modelArgs)...)
 	stage = "백엔드 연결 준비"
 	log.Print("[시작] 백엔드 연결 준비")
 	child.Stdout, child.Stderr, child.Stdin = os.Stdout, os.Stderr, os.Stdin
+	child.WaitDelay = managedPipeDrain
 	if err = child.Start(); err != nil {
 		return err
 	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
 	pidPath := filepath.Join(data, "backend.pid")
 	if err = secret.WriteFile(pidPath, []byte(strconv.Itoa(child.Process.Pid))); err != nil {
-		child.Process.Kill()
-		child.Wait()
+		killManagedChild(child, done)
 		return err
 	}
 	defer os.Remove(pidPath)
-	done := make(chan error, 1)
-	go func() { done <- child.Wait() }()
 	select {
 	case e := <-done:
 		return e
 	case <-ctx.Done():
-		child.Process.Kill()
-		<-done
+		killManagedChild(child, done)
 		return nil
 	case e := <-dbDone:
 		dbDone <- e
-		child.Process.Kill()
-		<-done
+		killManagedChild(child, done)
 		return errors.New("MariaDB가 종료되었습니다. 시작 파일로 다시 실행해 주세요")
+	}
+}
+
+// killManagedChild ends the backend immediately (as before) and waits for its
+// reaped exit for a finite time only.
+func killManagedChild(child *exec.Cmd, done chan error) {
+	_ = child.Process.Kill()
+	select {
+	case <-done:
+	case <-time.After(managedStopGrace + managedPipeDrain):
+		log.Printf("백엔드 프로세스(PID %d)의 종료를 확인하지 못했습니다.", child.Process.Pid)
 	}
 }
 
@@ -429,11 +520,21 @@ func sameManagedPIDFile(expected, reported string) bool {
 // ("mariadbd  Ver 10.11.13-MariaDB-0ubuntu0.24.04.1 for ..." gives
 // "10.11.13"); "" when it cannot be read (then the backend still checks).
 func systemMariaDBVersion(ctx context.Context, daemon string) string {
-	out, err := exec.CommandContext(ctx, daemon, "--no-defaults", "--version").Output() // as it is started
-	if err != nil {
+	cmd := exec.CommandContext(ctx, daemon, "--no-defaults", "--version") // as it is started
+	hideChild(cmd)
+	cmd.Cancel = func() error { return killManagedTree(cmd) }
+	out, err := cmd.Output()
+	reapManagedGroup(cmd, managedStopGrace)
+	if err != nil && !helperExitedCleanly(cmd, err) {
 		return ""
 	}
 	return mariaDBVersionIn(string(out))
+}
+
+// helperExitedCleanly: the helper itself exited with success and only the
+// bounded pipe drain gave up on a descendant that kept the pipe open.
+func helperExitedCleanly(cmd *exec.Cmd, err error) bool {
+	return errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()
 }
 
 var mariaDBVersionRe = regexp.MustCompile(`(?:^|\s)Ver\s+(\d+\.\d+\.\d+)`) // the server version, not a path
@@ -484,6 +585,9 @@ func createManagedPIDFile(dbData string) (string, error) {
 
 func initializeMariaDB(ctx context.Context, dbData, initTool string, c installConfig) error {
 	if _, err := os.Stat(filepath.Join(dbData, "mysql")); errors.Is(err, os.ErrNotExist) {
+		if initTool == "" {
+			return errors.New("새 MariaDB 데이터 폴더를 만들 초기화 도구(mariadb-install-db)를 찾지 못했습니다")
+		}
 		log.Print("[4/5] MariaDB 전용 데이터 폴더를 초기화합니다.")
 		// Only a successful bootstrap is published as the final data directory.
 		// An interrupted bootstrap leaves this owned sibling for the next run.
@@ -502,12 +606,21 @@ func initializeMariaDB(ctx context.Context, dbData, initTool string, c installCo
 		}
 		cmd := exec.CommandContext(ctx, initTool, args...)
 		hideChild(cmd)
-		if out, e := cmd.CombinedOutput(); e != nil {
+		cmd.Cancel = func() error { return killManagedTree(cmd) }
+		out, e := cmd.CombinedOutput()
+		// a bootstrap server left behind in the tool's group would hold staging
+		reapManagedGroup(cmd, managedStopGrace)
+		if e != nil && !helperExitedCleanly(cmd, e) {
 			message := string(out)
 			if strings.TrimSpace(message) == "" {
 				message = e.Error()
 			}
 			return fmt.Errorf("MariaDB 초기화 실패: %s", scrubInstallLog(message, c))
+		}
+		if owner := strings.TrimSpace(os.Getenv(store.FreshDBOwnerEnv)); owner != "" {
+			if err := store.WriteManagedFreshOwner(staging, owner); err != nil {
+				return err
+			}
 		}
 		// Earlier versions created the final folder before bootstrapping, so an
 		// early failure there left it empty; Windows cannot rename onto it.
@@ -557,7 +670,7 @@ func (p *downloadProgress) print() {
 	p.last = time.Now()
 }
 
-func windowsMariaDB(ctx context.Context) (string, error) {
+func windowsMariaDB(ctx context.Context, needInit bool) (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		profile, homeErr := os.UserHomeDir()
@@ -568,16 +681,34 @@ func windowsMariaDB(ctx context.Context) (string, error) {
 	}
 	version := strings.TrimSuffix(strings.TrimPrefix(path.Base(mariaWindowsURL), "mariadb-"), "-winx64.zip")
 	dest := filepath.Join(cache, "ArchiveCenter2", "runtime", "mariadb", version)
-	return prepareWindowsMariaDB(ctx, dest, mariaWindowsURL, mariaWindowsSHA)
+	return prepareWindowsMariaDB(ctx, dest, mariaWindowsURL, mariaWindowsSHA, needInit)
 }
 
-func prepareWindowsMariaDB(ctx context.Context, dest, downloadURL, digest string) (string, error) {
+// windowsMariaReady: the server is always needed; the bootstrap tool only
+// when a new DB data directory is initialized.
+func windowsMariaReady(dir string, needInit bool) bool {
+	names := []string{"mariadbd.exe"}
+	if needInit {
+		names = append(names, "mariadb-install-db.exe")
+	}
+	for _, name := range names {
+		if info, err := os.Stat(filepath.Join(dir, "bin", name)); err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareWindowsMariaDB(ctx context.Context, dest, downloadURL, digest string, needInit bool) (string, error) {
 	runtimeDir := filepath.Dir(dest)
-	if _, err := os.Stat(filepath.Join(dest, "bin", "mariadbd.exe")); err == nil {
+	if windowsMariaReady(dest, needInit) {
 		log.Printf("[1/5] 공용 위치의 MariaDB를 사용합니다(%s)", dest)
 		log.Print("[2/5] MariaDB 해시 확인: 이미 준비됨.")
 		log.Print("[3/5] MariaDB 압축 풀기: 이미 준비됨.")
 		return dest, nil
+	}
+	if _, err := os.Lstat(dest); err == nil {
+		log.Printf("[1/5] 공용 위치의 MariaDB(%s)에 새 DB 초기화 도구가 없어 공식 배포본을 다시 받습니다", dest)
 	}
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
 		return "", err
@@ -629,61 +760,57 @@ func prepareWindowsMariaDB(ctx context.Context, dest, downloadURL, digest string
 	if err = extractMariaZip(archive.Name(), stage); err != nil {
 		return "", err
 	}
-	if err = osfile.Rename(stage, dest); err != nil {
-		if _, existingErr := os.Stat(filepath.Join(dest, "bin", "mariadbd.exe")); existingErr == nil {
+	if !windowsMariaReady(stage, needInit) {
+		return "", errors.New("내려받은 MariaDB에 필요한 실행 파일(mariadbd/mariadb-install-db)이 없습니다. 시작 파일로 다시 실행해 주세요")
+	}
+	aside := ""
+	if _, existingErr := os.Lstat(dest); existingErr == nil {
+		if windowsMariaReady(dest, needInit) {
+			// another start finished the shared install meanwhile
 			log.Printf("[3/5] 공용 위치의 MariaDB를 사용합니다(%s)", dest)
 			return dest, nil
 		}
+		// An incomplete shared runtime (no bootstrap tool) is set aside, never
+		// merged into; a server still running from it keeps it in place.
+		if aside, err = os.MkdirTemp(runtimeDir, "mariadb-incomplete-"); err != nil {
+			return "", err
+		}
+		os.Remove(aside)
+		if err = osfile.Rename(dest, aside); err != nil {
+			return "", fmt.Errorf("공용 MariaDB 폴더 %s에 새 DB 초기화 도구가 없고 교체할 수도 없습니다. 다른 AC2 시작 창을 모두 닫은 뒤 다시 실행해 주세요: %w", dest, err)
+		}
+	}
+	if err = osfile.Rename(stage, dest); err != nil {
+		if windowsMariaReady(dest, needInit) {
+			log.Printf("[3/5] 공용 위치의 MariaDB를 사용합니다(%s)", dest)
+			err = nil
+		} else if aside != "" {
+			// the earlier runtime goes back for installs that only need the server
+			if _, e := os.Lstat(dest); errors.Is(e, os.ErrNotExist) && osfile.Rename(aside, dest) == nil {
+				aside = ""
+			}
+		}
+	}
+	if aside != "" {
+		os.RemoveAll(aside) // aside is an owned directory under runtimeDir
+	}
+	if err != nil {
 		return "", err
 	}
 	log.Print("[3/5] MariaDB 압축 풀기 완료.")
 	return dest, nil
 }
 
+// extractMariaZip unpacks the official archive (one top-level release
+// directory, stripped) with the shared safe-ZIP policy of package updates:
+// entry count and total size limits, exact written bytes, no path outside
+// dest, regular files only. On error the caller discards dest.
 func extractMariaZip(name, dest string) error {
-	z, err := zip.OpenReader(name)
-	if err != nil {
+	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return err
 	}
-	defer z.Close()
-	for _, f := range z.File {
-		// Official archives have one top-level release directory.
-		_, relative, ok := strings.Cut(strings.ReplaceAll(f.Name, "\\", "/"), "/")
-		if !ok || relative == "" {
-			continue
-		}
-		path := filepath.Join(dest, filepath.FromSlash(relative))
-		r, err := filepath.Rel(dest, path)
-		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
-			return errors.New("MariaDB ZIP 경로가 설치 폴더 밖입니다")
-		}
-		if f.FileInfo().IsDir() {
-			if err = os.MkdirAll(path, 0o700); err != nil {
-				return err
-			}
-			continue
-		}
-		if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
-		in, err := f.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			in.Close()
-			return err
-		}
-		_, err = io.Copy(out, in)
-		e := out.Close()
-		in.Close()
-		if err != nil {
-			return err
-		}
-		if e != nil {
-			return e
-		}
+	if err := packageupdate.ExtractSafeZIP(name, dest, true); err != nil {
+		return fmt.Errorf("MariaDB ZIP을 안전하게 풀지 못했습니다: %w", err)
 	}
 	return nil
 }

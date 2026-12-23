@@ -25,8 +25,8 @@ type Embedder interface {
 // Store is the part of store.DB indexing uses.
 type Store interface {
 	KnownOf(jobs []int64) (memory.Known, error)
-	NamesByID(ids []string) (map[string]string, error)
-	SetDocHashes(hashes map[string]string) error
+	DocumentNames(job int64, ids []string) (map[string]string, error)
+	SetSpaceDocHashes(model string, hashes map[string]string, expected map[string]int64) error
 	JobSources(jobs []int64) (map[int64]memory.Source, error)
 	HaveEmbeddings(model string, hashes []string) (map[string]bool, error)
 	SaveEmbeddings(model string, hashes []string, vectors [][]float32) error
@@ -59,7 +59,7 @@ func Index(ctx context.Context, st Store, e Embedder, model string, jobs []int64
 	}
 	docHashes, hashes, text := prepareFlat(k, names)
 	r.Memories = len(hashes)
-	if err := st.SetDocHashes(docHashes); err != nil {
+	if err := st.SetSpaceDocHashes(model, docHashes, documentRevisions(k)); err != nil {
 		return r, err
 	}
 	have, err := st.HaveEmbeddings(model, hashes)
@@ -102,13 +102,13 @@ func Index(ctx context.Context, st Store, e Embedder, model string, jobs []int64
 // as one group in one request (as AC1 does). A memory's vector depends on
 // the whole group, so its key is the group's content and its own text: a
 // changed memory of the turn gives every memory of it a new key.
-func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memory.Known, names map[string]string, jobs []int64, r Report) (Report, error) {
+func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memory.Known, names map[int64]map[string]string, jobs []int64, r Report) (Report, error) {
 	order, groups, docHashes, hashes, err := prepareGroups(st, k, names, jobs)
 	if err != nil {
 		return r, err
 	}
 	r.Memories = len(hashes)
-	if err := st.SetDocHashes(docHashes); err != nil {
+	if err := st.SetSpaceDocHashes(model, docHashes, documentRevisions(k)); err != nil {
 		return r, err
 	}
 	have, err := st.HaveEmbeddings(model, hashes)
@@ -153,41 +153,64 @@ func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memo
 // Documents uses the indexer's exact document keys without writes or provider
 // calls, for maintenance target counts and invalidating the selected vectors.
 func Documents(st Store, model string, jobs []int64) (map[string]string, error) {
+	return documents(st, model, jobs, false)
+}
+
+func LinkDocuments(st Store, model string, jobs []int64) (map[string]string, error) {
+	return documents(st, model, jobs, true)
+}
+
+func documents(st Store, model string, jobs []int64, link bool) (map[string]string, error) {
 	k, names, err := prepareKnown(st, jobs)
 	if err != nil {
 		return nil, err
 	}
+	var docs map[string]string
 	if provider.Contextual(model) {
-		_, _, docs, _, err := prepareGroups(st, k, names, jobs)
-		return docs, err
+		_, _, docs, _, err = prepareGroups(st, k, names, jobs)
+	} else {
+		docs, _, _ = prepareFlat(k, names)
 	}
-	docs, _, _ := prepareFlat(k, names)
-	return docs, nil
+	if err == nil && link {
+		err = st.SetSpaceDocHashes(model, docs, documentRevisions(k))
+	}
+	return docs, err
 }
 
-func prepareKnown(st Store, jobs []int64) (memory.Known, map[string]string, error) {
+func documentRevisions(k memory.Known) map[string]int64 {
+	out := make(map[string]int64, len(k.Memories))
+	for _, m := range k.Memories {
+		out[m.ID] = m.DocRevision
+	}
+	return out
+}
+
+func prepareKnown(st Store, jobs []int64) (memory.Known, map[int64]map[string]string, error) {
 	k, err := st.KnownOf(jobs)
 	if err != nil {
 		return memory.Known{}, nil, err
 	}
 	// the names the memories use, whatever turn wrote them, so a memory
 	// gives the same text however many jobs are indexed together
-	var refs []string
+	refs := map[int64][]string{}
 	for _, m := range k.Memories {
-		refs = append(refs, memory.NameRefs(m.Memory)...)
+		refs[m.Job] = append(refs[m.Job], memory.NameRefs(m.Memory)...)
 	}
-	names, err := st.NamesByID(refs)
-	if err != nil {
-		return memory.Known{}, nil, err
+	names := map[int64]map[string]string{}
+	for job, ids := range refs {
+		names[job], err = st.DocumentNames(job, ids)
+		if err != nil {
+			return memory.Known{}, nil, err
+		}
 	}
 	return k, names, nil
 }
-func prepareFlat(k memory.Known, names map[string]string) (map[string]string, []string, map[string]string) {
+func prepareFlat(k memory.Known, names map[int64]map[string]string) (map[string]string, []string, map[string]string) {
 	var hashes []string
 	text := map[string]string{}
 	docHashes := map[string]string{}
 	for _, m := range k.Memories {
-		t := memory.DocText(m, names)
+		t := memory.DocText(m, names[m.Job])
 		if strings.TrimSpace(t) == "" {
 			continue // nothing to embed (a record with no content of its own)
 		}
@@ -206,7 +229,7 @@ type documentGroup struct {
 	keys    []string // each memory's key
 }
 
-func prepareGroups(st Store, k memory.Known, names map[string]string, jobs []int64) ([]int64, map[int64]*documentGroup, map[string]string, []string, error) {
+func prepareGroups(st Store, k memory.Known, names map[int64]map[string]string, jobs []int64) ([]int64, map[int64]*documentGroup, map[string]string, []string, error) {
 	sources, err := st.JobSources(jobs)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -214,7 +237,7 @@ func prepareGroups(st Store, k memory.Known, names map[string]string, jobs []int
 	var order []int64
 	groups := map[int64]*documentGroup{}
 	for _, m := range k.Memories {
-		t := memory.DocText(m, names)
+		t := memory.DocText(m, names[m.Job])
 		if strings.TrimSpace(t) == "" {
 			continue // nothing to embed (a record with no content of its own)
 		}

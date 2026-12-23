@@ -18,8 +18,8 @@ func rawIndexCount(t *testing.T, db *DB) int {
 // them (Open does not build them before the backend is ready); the
 // background step builds all three and is a no-op when repeated.
 func TestRawObservationIndexesBuiltAfterOpen(t *testing.T) {
-	db, base := legacyRaw15(t, 200)
-	opened, e := Open(base + "?parseTime=true")
+	db, dsn := legacyRaw15(t, 200)
+	opened, e := legacy16ThenV20(dsn)
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -231,6 +231,7 @@ func TestU5PluginPlacementThroughBackend(t *testing.T) {
 	srv.After = pipe
 	mux := http.NewServeMux()
 	mux.HandleFunc("/settings/memory", settingsHandler(db))
+	mux.HandleFunc("/v2/settings/memory", settingsHandler(db))
 	mux.HandleFunc("/memory/inject", injectHandler(srv, pipe, db, func() *provider.Embedder { return nil }, nil))
 	httpServer := httptest.NewServer(mux)
 	defer httpServer.Close()

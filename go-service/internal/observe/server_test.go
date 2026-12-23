@@ -296,3 +296,20 @@ func (d *dedupSink) Write(r []Record) ([]Record, error) {
 	return out, nil
 }
 func (d *dedupSink) Ready() error { return nil }
+
+func TestW2C1ConfiguredDatabaseCannotAckFileOnly(t *testing.T) {
+	sink, err := NewFileSink(t.TempDir(), "observations.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(sink)
+	batch := Batch{Contract: ContractVersion, Events: []json.RawMessage{json.RawMessage(`{"hook":"load"}`)}}
+	s.DatabaseConfigured = true
+	if _, _, _, err := s.Apply(batch); err == nil {
+		t.Fatal("configured DB unavailable was acknowledged")
+	}
+	s.DatabaseConfigured = false
+	if _, _, _, err := s.Apply(batch); err != nil {
+		t.Fatal(err)
+	}
+}

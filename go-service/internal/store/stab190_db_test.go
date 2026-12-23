@@ -74,7 +74,7 @@ func TestStab190CompositeAboutSaveMariaDB(t *testing.T) {
 	}
 	ev, _ := stab190Detail(t, db, mems[2])
 	var effect string
-	if err := db.sql.QueryRow(`SELECT about FROM effects WHERE memory_id=?`, strings.TrimPrefix(mems[2], "M")).Scan(&effect); err != nil {
+	if err := db.sql.QueryRow(`SELECT about FROM `+canonicalEffectsSQL+` effects WHERE memory_id=?`, strings.TrimPrefix(mems[2], "M")).Scan(&effect); err != nil {
 		t.Fatal(err)
 	}
 	if ev.Effects[0].About != a+","+b || effect != a+","+b {

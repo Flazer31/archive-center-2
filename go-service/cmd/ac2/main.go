@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -91,6 +92,7 @@ func runBackend() int {
 	updateRepo := flag.String("update-repo", updateRepoDefault(os.Getenv("AC2_UPDATE_GITHUB_REPO")), "update repository owner/name; off = do not look for updates")
 	updateAPI := flag.String("update-api", os.Getenv("AC2_UPDATE_API_BASE"), "GitHub Releases API base URL")
 	updateAware := flag.Bool("update-managed", false, "internal: update-aware package launcher")
+	migrationOnly := flag.Bool("migration-only", false, "internal: migrate the backed-up managed database")
 	flag.Parse()
 	if *updateRepo == "off" {
 		*updateRepo = ""
@@ -100,10 +102,25 @@ func runBackend() int {
 		log.Print(err)
 		return 1
 	}
-	packageRoot := filepath.Dir(filepath.Dir(executable))
-	unlockBackend, err := lockInstalledBackend(packageRoot, executable, *updateAware)
+	packageRoot := installRootOf(executable)
+	var unlockBackend func()
+	var migrationData string
+	if *migrationOnly {
+		state, stateErr := packageupdate.Status(packageRoot)
+		if stateErr != nil || state.Status != "migrating" {
+			log.Print("database migration requires the updater journal")
+			return 1
+		}
+		migrationData = state.DataDir
+	} else {
+		unlockBackend, err = lockInstalledBackend(packageRoot, executable, *updateAware)
+	}
 	if err != nil {
 		log.Printf("백엔드 설치 잠금: %v", err)
+		return 1
+	}
+	if *migrationOnly && (!*managed || filepath.Clean(*dataDir) != filepath.Clean(migrationData)) {
+		log.Print("database migration data directory does not match the updater journal")
 		return 1
 	}
 	if unlockBackend != nil {
@@ -125,7 +142,7 @@ func runBackend() int {
 	tlsroots.ConfigureTermuxCertFile()
 	outbounddns.ConfigureOutboundDNSServers(os.Getenv("AC2_DNS_SERVERS"))
 	if *managed {
-		if err := runManaged(*dataDir, *port, *listen, *tlsCert, *tlsKey, *updateRepo, *updateAPI, *updateAware); err != nil {
+		if err := runManaged(*dataDir, *port, *listen, *tlsCert, *tlsKey, *updateRepo, *updateAPI, *updateAware, explicitModelArgs(flag.CommandLine), *migrationOnly); err != nil {
 			var exited *exec.ExitError
 			if errors.As(err, &exited) {
 				return exited.ExitCode()
@@ -140,7 +157,8 @@ func runBackend() int {
 		log.Print(err)
 		return 1
 	}
-	if *dsn == "" {
+	managedDSN := *dsn == ""
+	if managedDSN {
 		b, err := os.ReadFile(filepath.Join(*dataDir, "mariadb.dsn"))
 		if err == nil {
 			*dsn = strings.TrimSpace(string(b))
@@ -151,11 +169,19 @@ func runBackend() int {
 
 	var server *observe.Server
 	var db *store.DB
+	var legacyHealth bool
 	var reportModelSecrets func() []string
 	if *dsn != "" {
 		var err error
 		log.Print("[시작] DB 연결·스키마 준비")
-		db, err = store.Open(*dsn)
+		opts := store.OpenOptions{}
+		if _, statErr := os.Stat(filepath.Join(packageRoot, ".updates")); !errors.Is(statErr, os.ErrNotExist) {
+			pending, handoffErr := packageupdate.LegacyHandoffPending(packageRoot)
+			opts.LegacyHandoffPending = pending
+			opts.BlockLegacyMigration = handoffErr != nil || *updateAware
+		}
+		db, err = store.OpenWithOptions(*dsn, opts)
+		legacyHealth = opts.LegacyHandoffPending && errors.Is(err, store.ErrLegacyMigrationPending)
 		if err != nil {
 			log.Print(databaseOpenErrorLine(*dsn, err))
 			for _, line := range databaseOpenHelp(err) {
@@ -166,6 +192,11 @@ func runBackend() int {
 	var startUpkeep func()
 	if db != nil {
 		defer db.Close()
+		if managedDSN {
+			if err := store.WriteManagedV20Ready(*dataDir); err != nil {
+				log.Print("Could not write managed schema v20 completion marker")
+			}
+		}
 		log.Print("[4/5] DB 초기화·계정·스키마 준비 완료.")
 		// a dropped reply's raw observations are cleared and old ones deleted
 		// in the background, a few at a time, until the backend stops (#1);
@@ -211,7 +242,7 @@ func runBackend() int {
 			if v == nil {
 				return nil // no vectors without a key; filled once one is set
 			}
-			_, err := embed.Index(ctx, db, v, v.VectorModel(), jobs, 64)
+			_, err := embed.Index(ctx, db, v, v.SpaceKey(), jobs, 64)
 			return err
 		}
 		st := newStatus(db, mods, worker)
@@ -242,6 +273,7 @@ func runBackend() int {
 			"/models/presets/delete":     mods.presetsHandler("delete"),
 			"/models/presets/apply":      mods.presetsHandler("apply"),
 			"/host-relay/poll":           hostRelayAuth(server, relay.pollHandler),
+			"/host-relay/roles":          hostRelayAuth(server, mods.relayRoles),
 			"/host-relay/complete":       hostRelayAuth(server, relay.completeHandler),
 			"/settings/decision":         decision,
 			"/settings/decision/test":    decision,
@@ -273,9 +305,7 @@ func runBackend() int {
 			"/body/record":               bodyHandler(pipe, db),
 			"/body/record/delete":        bodyHandler(pipe, db),
 			"/chats/turns":               turnsHandler(pipe, db, worker, st),
-			"/memory/turn/clear":         turnsHandler(pipe, db, worker, st),
 			"/memory/turn/remake":        turnsHandler(pipe, db, worker, st),
-			"/memory/turn/remake-failed": remakeFailedHandler(pipe, db, worker, st),
 			"/names":                     namesHandler(pipe, db, worker),
 			"/names/edit":                namesHandler(pipe, db, worker),
 			"/names/merge":               namesHandler(pipe, db, worker),
@@ -284,6 +314,10 @@ func runBackend() int {
 			"/names/dedup/preview":       namesDedupHandler(pipe, db, worker),
 			"/names/dedup":               namesDedupHandler(pipe, db, worker),
 		}
+		for _, path := range []string{"/settings/models", "/models/presets/apply", "/settings/decision", "/settings/preprocess", "/settings/narrative", "/settings/prompt", "/settings/publisher-prompt"} {
+			server.Routes[path] = st.requests.settingsMutation(server.Routes[path])
+		}
+		registerV2(server, hud, st, maint)
 		pipe.Changed = func(s *lifecycle.Session) { worker.Notify(s.Key, memory.WithPast(s)) }
 		pipe.Label = func(key, charName, chatName string) {
 			if err := db.SetChatLabel(key, charName, chatName); err != nil {
@@ -309,6 +343,9 @@ func runBackend() int {
 		// These are existing database-backed routes. Report the missing
 		// dependency instead of letting a settings screen encounter a 404.
 		server.Routes = map[string]http.HandlerFunc{"/": observe.DatabaseUnavailable}
+		server.Routes["/v2/"] = func(w http.ResponseWriter, r *http.Request) {
+			v2Error(w, http.StatusServiceUnavailable, "database_not_ready", observe.DatabaseHelp)
+		}
 		log.Printf("observation log %s", sink.Path())
 	}
 	server.DataDirectory = *dataDir
@@ -321,6 +358,9 @@ func runBackend() int {
 		return values
 	}
 	server.DatabaseReady = func() error {
+		if legacyHealth {
+			return store.ProbeLegacyDatabase(*dsn)
+		}
 		if db == nil {
 			return errors.New("database not connected")
 		}
@@ -345,6 +385,7 @@ func runBackend() int {
 	for route, handler := range updateapi.New(updates).Routes() {
 		server.Routes[route] = handler
 	}
+	registerV2System(server, packageRoot, db)
 	last4, _ := tok.Info()
 	if made {
 		// shown in plain text this once only, when the token is made
@@ -360,10 +401,22 @@ func runBackend() int {
 	if err != nil {
 		log.Printf("접속 주소 목록을 읽지 못했습니다: %v", err)
 	}
+	if !tok.Checked() {
+		log.Print("WARNING: token authentication disabled (token.txt.off); CORS allows any origin")
+	}
 	server.Connection = connection
 	addrs, err := cfg.Addrs()
 	if err != nil {
 		log.Fatalf("listen: %v", err)
+	}
+	if *tlsCert == "" {
+		for _, addr := range addrs {
+			host, _, _ := net.SplitHostPort(addr)
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				log.Print("WARNING: plain HTTP listener exposes credentials and chat data to non-loopback peers")
+				break
+			}
+		}
 	}
 	servers, _, errs, err := serve.Start(cfg, server.Public())
 	if err != nil {
@@ -405,6 +458,20 @@ func runBackend() int {
 		log.Print(err)
 		return 1
 	}
+}
+
+// installRootOf is the common install root of an installed executable, the
+// same for root/bin/ac2 and root/versions/<ver>/bin/ac2, so update locks and
+// update routes never split between the two layouts. An executable outside
+// a bin folder (a development build) keeps the earlier parent-of-parent root.
+func installRootOf(executable string) string {
+	// ResolveInstallRoot recognizes the package's own lower-case "bin"
+	if filepath.Base(filepath.Dir(executable)) == "bin" {
+		if root, err := packageupdate.ResolveInstallRoot(executable); err == nil {
+			return root
+		}
+	}
+	return filepath.Dir(filepath.Dir(executable))
 }
 
 func lockInstalledBackend(root, executable string, updateAware bool) (func(), error) {

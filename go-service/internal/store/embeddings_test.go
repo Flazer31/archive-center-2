@@ -1,11 +1,404 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+
+	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/provider"
 )
+
+func TestEmbeddingSpacesIsolateDeploymentsAndDimensions(t *testing.T) {
+	connect := func(url, deployment string) string {
+		t.Helper()
+		e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "custom", Model: "same", URL: url, DeploymentID: deployment})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.SpaceKey()
+	}
+	a := connect("https://one.example/v1", "")
+	b := connect("https://two.example/v1", "")
+	if a == b {
+		t.Fatal("distinct origins share a space")
+	}
+	if connect("https://one.example/v1", "deployment") != connect("https://mirror.example/v1", "deployment") {
+		t.Fatal("explicit mirror changed space")
+	}
+	db := testDB(t)
+	h := TextHash("same document")
+	j, err := db.JobFor(memory.Source{Session: "chat:space", Turn: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveGeneration(j, Generation{Output: parse(t, `{"memories":[{"id":"m1","kind":"fact","body":"same document"}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := db.KnownOf([]int64{j.ID})
+	if err != nil || len(k.Memories) != 1 {
+		t.Fatalf("fixture %v %v", k, err)
+	}
+	m := k.Memories[0]
+	hashes := map[string]string{m.ID: h}
+	revisions := map[string]int64{m.ID: m.DocRevision}
+	if err := db.SetSpaceDocHashes(a, hashes, revisions); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEmbeddings(a, []string{h}, [][]float32{{1, 0, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if have, err := db.HaveEmbeddings(b, []string{h}); err != nil || have[h] {
+		t.Fatalf("deployment reused: %v %v", have, err)
+	}
+	if err := db.SaveEmbeddings(b, []string{h}, [][]float32{{0, 1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.VectorsWaiting(b); err != nil || n != 1 {
+		t.Fatalf("unlinked space waiting: %d %v", n, err)
+	}
+	if got, err := db.similarities(b, []float32{1, 0, 0}, []string{m.ID}); err != nil || len(got) != 0 {
+		t.Fatalf("unlinked space scored: %v %v", got, err)
+	}
+	if err := db.SetSpaceDocHashes(b, hashes, revisions); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.VectorsWaiting(b); err != nil || n != 0 {
+		t.Fatalf("linked space waiting: %d %v", n, err)
+	}
+	for _, tc := range []struct {
+		space string
+		score float64
+	}{{a, 1}, {b, 0}} {
+		got, err := db.similarities(tc.space, []float32{1, 0, 0}, []string{m.ID})
+		if err != nil || len(got) != 1 || got[m.ID] != tc.score {
+			t.Fatalf("space similarity: %v %v", got, err)
+		}
+	}
+	for _, tc := range []struct {
+		key  string
+		want []float32
+	}{{a, []float32{1, 0, 0}}, {b, []float32{0, 1, 0}}} {
+		if got, ok, err := db.Embedding(tc.key, h); err != nil || !ok || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("space %s: %v %t %v", tc.key, got, ok, err)
+		}
+	}
+	if err := db.SaveEmbeddings(a, []string{h}, [][]float32{{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if key, dim, err := db.EmbeddingSpace(a); err != nil || key != "" || dim != 0 {
+		t.Fatalf("ambiguous dimension: %q %d %v", key, dim, err)
+	}
+	if count(t, db, "embedding_models") != 3 || count(t, db, "embedding_vectors_3") != 2 || count(t, db, "embedding_vectors_2") != 1 {
+		t.Fatal("space/dimension storage collision")
+	}
+}
+
+func TestEmbeddingLegacyBackfill(t *testing.T) {
+	db := testDB(t)
+	h := TextHash("legacy document")
+	if err := db.SaveEmbeddings("legacy-model", []string{h}, [][]float32{{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	legacyV20Fixture(t, db)
+	migrated, err := Open(dbDSNForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	if got, ok, err := migrated.Embedding("legacy-model", h); err != nil || !ok || !reflect.DeepEqual(got, []float32{1, 0}) {
+		t.Fatalf("legacy vector: %v %t %v", got, ok, err)
+	}
+	var storedKey string
+	if err := migrated.sql.QueryRow(`SELECT space_key FROM embedding_models WHERE model='legacy-model'`).Scan(&storedKey); err != nil || storedKey != embeddingSpaceKey("legacy-model", 2) || !strings.HasPrefix(storedKey, "legacy:") {
+		t.Fatalf("legacy namespace %q %v", storedKey, err)
+	}
+	e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "custom", Model: "legacy-model", URL: "https://new.example/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if have, err := migrated.HaveEmbeddings(e.SpaceKey(), []string{h}); err != nil || have[h] {
+		t.Fatalf("unproven legacy deployment inherited: %v %v", have, err)
+	}
+}
+
+func TestAdoptCanonicalLegacySpace(t *testing.T) {
+	db, session, ids := deliverChat(t)
+	e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "voyageai", Model: "voyage-context-4", Key: "synthetic"})
+	if err != nil || !e.CanonicalLegacyEligible() {
+		t.Fatalf("canonical Voyage fixture: %v", err)
+	}
+	var hashes, memoryIDs []string
+	var vectors [][]float32
+	for name, id := range ids {
+		hash := TextHash("doc " + name)
+		v, ok, err := db.Embedding("m", hash)
+		if err != nil || !ok {
+			t.Fatalf("fixture vector %s: %t %v", name, ok, err)
+		}
+		hashes = append(hashes, hash)
+		memoryIDs = append(memoryIDs, id)
+		vectors = append(vectors, v)
+	}
+	if err := db.SaveEmbeddings(e.VectorModel(), hashes, vectors); err != nil {
+		t.Fatal(err)
+	}
+	v20Exec(t, db, `INSERT INTO settings(name,value) VALUES ('embed_provider','voyageai'),('embed_url','https://api.voyageai.com/v1/contextualizedembeddings'),('embed_model','voyage-context-4')`)
+	legacyV20Fixture(t, db)
+	migrated, err := Open(dbDSNForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	if count(t, migrated, "memory_embedding_links") != 0 {
+		t.Fatal("migration unexpectedly populated canonical links")
+	}
+	space := e.SpaceKey()
+	req := DeliveryRequest{Input: "리나에게 묻는다", Payload: printsOf(turnSource(session, 3)), Model: space, Query: []float32{1, 0, 0}, RecentQuery: []float32{1, 0, 0}, Chars: 2000}
+	before, err := migrated.Deliver(memory.ScopeOf(session), req)
+	if err != nil || before.Ranked != "recency" || before.RecentQueryError == nil {
+		t.Fatalf("before adoption: ranked=%s recent_error=%v err=%v", before.Ranked, before.RecentQueryError, err)
+	}
+	if adopted, err := migrated.AdoptCanonicalLegacySpace(e, false); err != nil || !adopted {
+		t.Fatalf("adoption: %t %v", adopted, err)
+	}
+	have, err := migrated.HaveEmbeddings(space, hashes)
+	if err != nil || len(have) != len(hashes) {
+		t.Fatalf("adopted vectors: %v %v", have, err)
+	}
+	for i, h := range hashes {
+		if got, ok, err := migrated.Embedding(space, h); err != nil || !ok || !reflect.DeepEqual(got, vectors[i]) {
+			t.Fatalf("vector changed: %v %t %v", got, ok, err)
+		}
+	}
+	if n, err := migrated.VectorsWaiting(space); err != nil || n != 0 {
+		t.Fatalf("waiting after adoption: %d %v", n, err)
+	}
+	var links int
+	if err := migrated.sql.QueryRow(`SELECT COUNT(*) FROM memory_embedding_links l JOIN memories m ON m.id=l.memory_id AND m.doc_hash=l.doc_hash AND m.doc_revision=l.doc_revision WHERE l.space_key=?`, space).Scan(&links); err != nil || links != len(ids) || count(t, migrated, "memory_embedding_links") != len(ids) {
+		t.Fatalf("current document links: %d %v", links, err)
+	}
+	if have, err := migrated.HaveEmbeddings(e.VectorModel(), hashes); err != nil || len(have) != 0 {
+		t.Fatalf("legacy vectors remaining: %v %v", have, err)
+	}
+	if count(t, migrated, "embedding_models") != 2 || count(t, migrated, "embedding_vectors_3") != 2*len(ids) {
+		t.Fatal("adoption did not move vectors or altered another model")
+	}
+	scores, err := migrated.similarities(space, req.Query, memoryIDs)
+	if err != nil || len(scores) != len(ids) || scores[ids["long"]] != 1 || scores[ids["short"]] != 0 {
+		t.Fatalf("cosine similarities: %v %v", scores, err)
+	}
+	after, err := migrated.Deliver(memory.ScopeOf(session), req)
+	if err != nil || after.Ranked != "similarity+recency" || !after.RecentQueryUsed || after.RecentQueryError != nil || len(after.IDs) != 1 || after.IDs[0] != ids["long"] {
+		t.Fatalf("after adoption: ranked=%s ids=%v recent_used=%t recent_error=%v err=%v", after.Ranked, after.IDs, after.RecentQueryUsed, after.RecentQueryError, err)
+	}
+	if adopted, err := migrated.AdoptCanonicalLegacySpace(e, false); err != nil || adopted {
+		t.Fatalf("repeated adoption: %t %v", adopted, err)
+	}
+}
+
+func TestLegacyEmbeddingProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name, sourceProvider, sourceURL, sourceModel, deployment string
+		currentProvider, currentModel                            string
+		provenanceOverride                                       string
+		missing, saved, adopt                                    bool
+		sourceKey, saveBeforeRestart                             bool
+	}{
+		{name: "proxy switch", sourceProvider: "openai", sourceURL: "https://proxy.example/v1", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small", saved: true},
+		{name: "proxy restart", sourceProvider: "openai", sourceURL: "https://proxy.example/v1", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small"},
+		{name: "official default", sourceProvider: "voyageai", sourceModel: "voyage-context-4", currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
+		{name: "empty captured record", currentProvider: "voyageai", currentModel: "voyage-context-4", provenanceOverride: `{"has_settings":true}`},
+		{name: "contradictory scrubbed record", currentProvider: "voyageai", currentModel: "voyage-context-4", provenanceOverride: `{"has_settings":false,"provider":"openai","url":"https://proxy.example/v1","deployment_id":"proxy"}`},
+		{name: "OpenAI default model", sourceProvider: "openai", currentProvider: "openai", currentModel: "text-embedding-3-small", adopt: true},
+		{name: "OpenAI non-default model", sourceProvider: "openai", currentProvider: "openai", currentModel: "text-embedding-3-large"},
+		{name: "official Gemini", sourceProvider: "gemini", sourceModel: "gemini-embedding-001", currentProvider: "gemini", currentModel: "gemini-embedding-001", adopt: true},
+		{name: "1.11 default Voyage key only", sourceKey: true, currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
+		{name: "1.11 default Voyage model only", sourceModel: "voyage-context-4", currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
+		{name: "1.11 default Voyage proxy", sourceURL: "https://proxy.example/v1", currentProvider: "voyageai", currentModel: "voyage-context-4"},
+		{name: "deployment", sourceProvider: "voyageai", sourceModel: "voyage-context-4", deployment: "other-deployment", currentProvider: "voyageai", currentModel: "voyage-context-4"},
+		{name: "other provider", sourceProvider: "custom", sourceURL: "https://api.openai.com/v1", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small"},
+		{name: "other model", sourceProvider: "voyageai", sourceModel: "voyage-4-large", currentProvider: "voyageai", currentModel: "voyage-context-4"},
+		{name: "scrubbed startup", currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
+		{name: "scrubbed OpenAI startup", currentProvider: "openai", currentModel: "text-embedding-3-small"},
+		{name: "scrubbed interactive", currentProvider: "voyageai", currentModel: "voyage-context-4", saved: true},
+		{name: "test1 official startup", sourceProvider: "openai", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small", missing: true},
+		{name: "test1 proxy startup", sourceProvider: "openai", sourceURL: "https://proxy.example/v1", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small", missing: true},
+		{name: "test1 proxy save and restart", sourceProvider: "openai", sourceURL: "https://proxy.example/v1", sourceModel: "text-embedding-3-small", currentProvider: "openai", currentModel: "text-embedding-3-small", missing: true, saveBeforeRestart: true},
+		{name: "test1 no settings startup", currentProvider: "voyageai", currentModel: "voyage-context-4", missing: true},
+		{name: "test1 interactive", sourceProvider: "voyageai", sourceModel: "voyage-context-4", currentProvider: "voyageai", currentModel: "voyage-context-4", missing: true, saved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _, ids := deliverChat(t)
+			info, _ := provider.FindEmbed(tc.currentProvider)
+			e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: tc.currentProvider, Model: tc.currentModel, URL: info.DefaultURL, Key: "synthetic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var hashes []string
+			var vectors [][]float32
+			for name := range ids {
+				hashes = append(hashes, TextHash("doc "+name))
+				vectors = append(vectors, []float32{1, 2, 3})
+			}
+			if err := db.SaveEmbeddings(e.VectorModel(), hashes, vectors); err != nil {
+				t.Fatal(err)
+			}
+			v20Exec(t, db, `DELETE FROM settings`)
+			if tc.sourceKey {
+				v20Exec(t, db, `INSERT INTO settings(name,value) VALUES ('embed_key','synthetic')`)
+			}
+			if tc.sourceProvider != "" || tc.sourceURL != "" || tc.sourceModel != "" || tc.deployment != "" {
+				if _, err := db.sql.Exec(`INSERT INTO settings(name,value) VALUES ('embed_provider',?),('embed_url',?),('embed_model',?),('embed_deployment',?)`, tc.sourceProvider, tc.sourceURL, tc.sourceModel, tc.deployment); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacyV20Fixture(t, db)
+			migrated, err := Open(dbDSNForTest(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer migrated.Close()
+			var raw string
+			if err := migrated.sql.QueryRow(`SELECT value FROM settings WHERE name=?`, legacyEmbedProvenanceSetting).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var p legacyEmbedProvenance
+			hasSettings := tc.sourceKey || tc.sourceProvider != "" || tc.sourceURL != "" || tc.sourceModel != "" || tc.deployment != ""
+			if err := json.Unmarshal([]byte(raw), &p); err != nil || p.HasSettings == nil || *p.HasSettings != hasSettings || p.Provider != tc.sourceProvider || p.URL != tc.sourceURL || p.Model != tc.sourceModel || p.DeploymentID != tc.deployment || p.HasKey != tc.sourceKey {
+				t.Fatalf("captured provenance: %+v %v", p, err)
+			}
+			if tc.provenanceOverride != "" {
+				if _, err := migrated.sql.Exec(`UPDATE settings SET value=? WHERE name=?`, tc.provenanceOverride, legacyEmbedProvenanceSetting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.missing {
+				v20Exec(t, migrated, `DELETE FROM settings WHERE name='legacy_embed_provenance'`)
+			}
+			if tc.saveBeforeRestart || (!tc.missing && (tc.saved || tc.name == "proxy restart")) {
+				// 2.0 saves the new endpoint before apply; the captured source stays intact.
+				if err := migrated.SetModelSettings(nil, ModelSettings{EmbedProvider: tc.currentProvider, EmbedURL: info.DefaultURL, EmbedModel: tc.currentModel}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.saveBeforeRestart {
+					if adopted, err := migrated.AdoptCanonicalLegacySpace(e, true); err != nil || adopted {
+						t.Fatalf("adopted after save=%t: %v", adopted, err)
+					}
+				}
+				reopened, err := Open(dbDSNForTest(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				var after string
+				if err := reopened.sql.QueryRow(`SELECT value FROM settings WHERE name=?`, legacyEmbedProvenanceSetting).Scan(&after); err != nil || after != raw {
+					t.Fatalf("provenance changed: %s %v", after, err)
+				}
+				migrated = reopened
+			}
+			if adopted, err := migrated.AdoptCanonicalLegacySpace(e, tc.saved); err != nil || adopted != tc.adopt {
+				t.Fatalf("adopted=%t want=%t: %v", adopted, tc.adopt, err)
+			}
+			wantCanonical, wantLegacy := 0, len(hashes)
+			if tc.adopt {
+				wantCanonical, wantLegacy = len(hashes), 0
+			}
+			canonical, err := migrated.HaveEmbeddings(e.SpaceKey(), hashes)
+			if err != nil || len(canonical) != wantCanonical {
+				t.Fatalf("canonical vectors: %v %v", canonical, err)
+			}
+			legacy, err := migrated.HaveEmbeddings(e.VectorModel(), hashes)
+			if err != nil || len(legacy) != wantLegacy {
+				t.Fatalf("legacy vectors: %v %v", legacy, err)
+			}
+			wantLinks := 0
+			if tc.adopt {
+				wantLinks = len(ids)
+				if n, err := migrated.VectorsWaiting(e.SpaceKey()); err != nil || n != 0 {
+					t.Fatalf("waiting after adoption: %d %v", n, err)
+				}
+			}
+			if links := count(t, migrated, "memory_embedding_links"); links != wantLinks {
+				t.Fatalf("links=%d want=%d", links, wantLinks)
+			}
+		})
+	}
+}
+
+func TestLegacyAdoptionRefusal(t *testing.T) {
+	e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "openai", Model: "text-embedding-3-small", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, unset := true, false
+	for _, tc := range []struct {
+		name                         string
+		p                            legacyEmbedProvenance
+		captured, saved, wantRefusal bool
+	}{
+		{"incomplete JSON", legacyEmbedProvenance{}, true, false, true},
+		{"captured official", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", Model: e.VectorModel()}, true, true, false},
+		{"captured proxy", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", URL: "https://proxy.example/v1"}, true, false, true},
+		{"captured deployment", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", DeploymentID: "deployment"}, true, false, true},
+		{"captured provider mismatch", legacyEmbedProvenance{HasSettings: &set, Provider: "gemini"}, true, false, true},
+		{"captured model mismatch", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", Model: "text-embedding-3-large"}, true, false, true},
+		{"scrubbed OpenAI startup", legacyEmbedProvenance{HasSettings: &unset}, true, false, true},
+		{"scrubbed interactive", legacyEmbedProvenance{HasSettings: &unset}, true, true, true},
+		{"test1 official startup", legacyEmbedProvenance{HasSettings: &set, Provider: "openai"}, false, false, true},
+		{"captured default model", legacyEmbedProvenance{HasSettings: &set, Provider: "openai"}, true, false, false},
+		{"test1 proxy startup", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", URL: "https://proxy.example/v1"}, false, false, true},
+		{"test1 interactive", legacyEmbedProvenance{HasSettings: &set, Provider: "openai"}, false, true, true},
+		{"test1 no settings startup", legacyEmbedProvenance{HasSettings: &unset}, false, false, true},
+		{"test1 frozen proxy after save", legacyEmbedProvenance{HasSettings: &set, Provider: "openai", URL: "https://proxy.example/v1"}, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if reason := legacyAdoptionRefusal(tc.p, tc.captured, tc.saved, e); (reason != "") != tc.wantRefusal {
+				t.Fatalf("refusal=%q, want refusal=%t", reason, tc.wantRefusal)
+			}
+		})
+	}
+	voyage, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "voyageai", Model: "voyage-context-4", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                  string
+		p                     legacyEmbedProvenance
+		captured, wantRefusal bool
+	}{
+		{"default Voyage key only", legacyEmbedProvenance{HasSettings: &set, HasKey: true}, true, false},
+		{"empty captured record", legacyEmbedProvenance{HasSettings: &set}, true, true},
+		{"contradictory scrubbed record", legacyEmbedProvenance{HasSettings: &unset, Provider: "openai", URL: "https://proxy.example/v1", DeploymentID: "proxy"}, true, true},
+		{"contradictory key", legacyEmbedProvenance{HasSettings: &unset, HasKey: true}, true, true},
+		{"default Voyage model only", legacyEmbedProvenance{HasSettings: &set, Model: "voyage-context-4"}, true, false},
+		{"default Voyage proxy", legacyEmbedProvenance{HasSettings: &set, URL: "https://proxy.example/v1"}, true, true},
+		{"scrubbed Voyage startup", legacyEmbedProvenance{HasSettings: &unset}, true, false},
+		{"test1 scrubbed Voyage startup", legacyEmbedProvenance{HasSettings: &unset}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if reason := legacyAdoptionRefusal(tc.p, tc.captured, false, voyage); (reason != "") != tc.wantRefusal {
+				t.Fatalf("refusal=%q, want refusal=%t", reason, tc.wantRefusal)
+			}
+		})
+	}
+	large, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "openai", Model: "text-embedding-3-large", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := legacyAdoptionRefusal(legacyEmbedProvenance{HasSettings: &set, Provider: "openai"}, true, false, large); reason == "" {
+		t.Fatal("adopted a non-default OpenAI model without captured model")
+	}
+	gemini, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "gemini", Model: "gemini-embedding-001", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := legacyAdoptionRefusal(legacyEmbedProvenance{HasSettings: &set, Provider: "gemini", Model: "gemini-embedding-001"}, true, false, gemini); reason != "" {
+		t.Fatalf("refused official Gemini: %s", reason)
+	}
+}
 
 func TestMariaDBMinimumVersion(t *testing.T) {
 	for _, version := range []string{"10.5.27-MariaDB", "10.6.8-MariaDB", "10.6.17-MariaDB", "10.6", "10.11.7-MariaDB", "11.3.2-MariaDB", "11.4.1-MariaDB", "11.5.1-MariaDB", "10.4.34-MariaDB", "9.8.1", "", "unknown"} {

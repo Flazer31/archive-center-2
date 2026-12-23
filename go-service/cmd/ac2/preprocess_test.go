@@ -19,6 +19,22 @@ import (
 	"archivecenter2/goservice/internal/store"
 )
 
+func TestWave2B2JevSameLaneCompetition(t *testing.T) {
+	added := []string{"G2", "S2", "G3"}
+	only := map[string]bool{"G2": true, "S2": true, "G3": true}
+	d := store.Delivery{Trace: []store.TraceRow{
+		{ID: "G2", Size: 100, Result: "over_ceiling"},
+		{ID: "S2", Size: 80, Secret: true, Result: "taken"},
+		{ID: "G3", Size: 40, Result: "taken"},
+	}}
+	if !removeLowerPriorityAdditions(d, added, only, map[string]bool{"S2": true}) || !only["S2"] || only["G3"] {
+		t.Fatalf("cross-lane competition: %v", only)
+	}
+	if removeLowerPriorityAdditions(d, added, only, map[string]bool{"S2": true}) || !only["S2"] {
+		t.Fatalf("secret addition used to free general room: %v", only)
+	}
+}
+
 // Exercise the real injection handler and SQL trace. Only the model HTTP
 // boundary is replaced; packet membership comes from production Deliver.
 func TestPreprocessJevPartialFailure(t *testing.T) {

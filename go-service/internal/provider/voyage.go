@@ -32,7 +32,7 @@ type Embedding struct {
 // Contextual reports whether the model is embedded through the contextualized
 // endpoint (Voyage's voyage-context-* models).
 func Contextual(model string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "voyage-context-")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "voyage-context-") || strings.HasPrefix(model, "space:context:")
 }
 
 // GroupEmbedding is one request's vectors: per group, per chunk, in input

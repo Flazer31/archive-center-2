@@ -6,7 +6,9 @@ import (
 	"encoding/base32"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -34,13 +36,15 @@ const (
 // and keeps it in a file the user copies it from; it is never written to the
 // log. Rotating replaces it at once for every device.
 type Token struct {
-	path      string
-	mu        sync.RWMutex
-	value     string
-	created   time.Time
-	off       bool // the check is turned off (a file next to the token says so)
-	claimOpen bool // only the process that first made token.txt opens assignment
-	claim     tokenAssignment
+	path          string
+	mu            sync.RWMutex
+	value         string
+	created       time.Time
+	off           bool // the check is turned off (a file next to the token says so)
+	claimOpen     bool // only the process that first made token.txt opens assignment
+	claim         tokenAssignment
+	failureWindow time.Time
+	failures      [256]uint8
 }
 
 type tokenAssignment struct {
@@ -188,7 +192,31 @@ func (t *Token) authenticate(value, address string, now func() time.Time) (bool,
 	if valid && t.claimOpen {
 		return true, t.closeClaimLocked(address, now())
 	}
-	return valid || t.off, nil
+	if valid || t.off {
+		return true, nil
+	}
+	if value == "" {
+		return false, nil
+	}
+	current := now()
+	if current.Sub(t.failureWindow) >= time.Minute || t.failureWindow.IsZero() {
+		t.failureWindow, t.failures = current, [256]uint8{}
+	}
+	host, _, _ := net.SplitHostPort(address)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(host))
+	bucket := h.Sum32() % uint32(len(t.failures))
+	if !t.off && t.failures[bucket] >= 20 {
+		return false, errTokenRateLimited
+	}
+	if t.failures == [256]uint8{} {
+		log.Print("AC2 access token authentication failed")
+	}
+	t.failures[bucket]++
+	return false, nil
 }
 
 func (t *Token) closeClaimLocked(address string, now time.Time) error {
@@ -225,6 +253,11 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		got := r.Header.Get(TokenHeader)
 		if s.Token != nil {
 			valid, err := s.Token.authenticate(got, r.RemoteAddr, s.now)
+			if errors.Is(err, errTokenRateLimited) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, http.StatusTooManyRequests, "token_rate_limited", "too many authentication failures")
+				return
+			}
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, CodeStoreWriteFailed, err.Error())
 				return
@@ -241,6 +274,8 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		writeError(w, http.StatusUnauthorized, CodeTokenInvalid, "access token does not match")
 	})
 }
+
+var errTokenRateLimited = errors.New("token_rate_limited")
 
 var claimCGNAT = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -285,6 +320,12 @@ func (s *Server) tokenClaim(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "no-cors token claim is forbidden")
 		return
 	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	address, parseErr := netip.ParseAddr(host)
+	if err != nil || parseErr != nil || !address.Unmap().IsLoopback() {
+		writeError(w, http.StatusForbidden, "forbidden", "token claim requires a loopback peer")
+		return
+	}
 	t := s.Token
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -314,7 +355,10 @@ func (s *Server) tokenInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	last4, created := s.Token.Info()
-	writeJSON(w, http.StatusOK, map[string]any{"last4": last4, "created_at": created.UTC().Format(time.RFC3339), "checked": s.Token.Checked()})
+	s.Token.mu.Lock()
+	closed := !s.Token.claimOpen
+	s.Token.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"last4": last4, "created_at": created.UTC().Format(time.RFC3339), "checked": s.Token.Checked(), "claim_closed": closed})
 }
 
 // tokenCheck answers POST /settings/token/check {"checked": bool}. Turning
@@ -335,6 +379,9 @@ func (s *Server) tokenCheck(w http.ResponseWriter, r *http.Request) {
 	if err := s.Token.SetChecked(*req.Checked); err != nil {
 		writeError(w, http.StatusInternalServerError, CodeStoreWriteFailed, err.Error())
 		return
+	}
+	if !*req.Checked {
+		log.Print("WARNING: token authentication disabled; CORS allows any origin")
 	}
 	out := map[string]any{"status": "ok", "checked": *req.Checked}
 	if *req.Checked {

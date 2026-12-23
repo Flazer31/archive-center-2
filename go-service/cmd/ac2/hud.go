@@ -34,7 +34,6 @@ type hudTurn struct {
 	Stages       []hudStage `json:"stages"`
 	CurrentStage hudStage   `json:"current_stage"`
 	Injection    *injection `json:"injection"`
-	IDs          []string   `json:"ids"`
 	Retry        bool       `json:"retry"`
 	Off          bool       `json:"off"`
 	NextAt       *time.Time `json:"next_at"`
@@ -73,7 +72,6 @@ type hudClock struct {
 	state, vector, reason                    string
 	genErr                                   string // a failure the worker heard that the store may not hold
 	injection                                *injection
-	ids                                      []string
 	retry                                    bool
 }
 
@@ -183,11 +181,12 @@ func (h *hud) observed(s *lifecycle.Session, events []lifecycle.Event, started t
 
 func (v *hudClock) held() bool { return v.retry || v.state == "running" }
 
-func (h *hud) injected(chat string, in *injection, ids []string) {
+func (h *hud) injected(chat string, in *injection) {
 	// HUD keeps scalar diagnostics only; the status tracker owns the one
 	// detailed snapshot per chat, so old turns cannot retain full blocks.
 	summary := *in
 	summary.Block, summary.Memories, summary.ReadError = "", nil, ""
+	summary.BodyLines = nil
 	// The call is outside the status lock; pipeline -> HUD is the only
 	// lock order, also used by observation and view.
 	_ = h.pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) {
@@ -204,7 +203,6 @@ func (h *hud) injected(chat string, in *injection, ids []string) {
 			c.turns[recent[0].ID] = v
 		}
 		v.injection = &summary
-		v.ids = append([]string{}, ids...)
 	})
 }
 
@@ -408,7 +406,7 @@ func (h *hud) view(chat string) (map[string]any, error) {
 			} else if job.State == "done" && job.Made == 0 && v.vector == "" {
 				vec.State = "skipped" // the turn made no memory: nothing to index
 			} else if job.State == "done" && v.vector == "" {
-				ready, total, e := h.db.HUDVectors(src, q.VectorModel())
+				ready, total, e := h.db.HUDVectors(src, q.SpaceKey())
 				if e != nil {
 					readErr = e
 					return
@@ -445,7 +443,7 @@ func (h *hud) view(chat string) (map[string]any, error) {
 			}
 			// the store counts a call as it starts
 			attempt := job.Attempts
-			out = append(out, hudTurn{Turn: t.ID, DisplayTurn: activePos[t.ID], Stages: stages, CurrentStage: current, Injection: v.injection, IDs: v.ids, Retry: retry, Off: t.Off, NextAt: nextAt,
+			out = append(out, hudTurn{Turn: t.ID, DisplayTurn: activePos[t.ID], Stages: stages, CurrentStage: current, Injection: v.injection, Retry: retry, Off: t.Off, NextAt: nextAt,
 				Attempt: attempt, Attempts: 1 + h.worker.RetryLimit(), Retried: v.retry || (gen.State == "running" && job.Attempts > 1)})
 		}
 		shown := map[int]bool{}

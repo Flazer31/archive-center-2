@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
@@ -44,6 +45,13 @@ func TestSameRequestReusesTheAnswer(t *testing.T) {
 	reply("첫 응답")
 	check("new turn", 1, "첫 응답 기록")
 	first := job()
+	firstRequest, _, _ := jobRecord(t, first.ID)
+	if firstRequest != m.prompts[0] {
+		t.Fatal("stored request differs from the original model prompt")
+	}
+	if p, o := jobUsage(t, first.ID); p.Valid || o.Valid {
+		t.Fatalf("omitted usage: %v %v", p, o)
+	}
 
 	// the same reply row rewritten with markup only: a new done job, no call
 	reply(`<span class="am-illustration">첫 응답</span><img src="scene.png">`)
@@ -51,6 +59,12 @@ func TestSameRequestReusesTheAnswer(t *testing.T) {
 		t.Fatalf("a markup rewrite is a new revision and a new done job, as before: %+v (first %d)", j, first.ID)
 	}
 	check("markup-only rewrite", 1, "첫 응답 기록")
+	if request, _, _ := jobRecord(t, job().ID); request != firstRequest {
+		t.Fatal("same-request reuse changed the stored prompt bytes")
+	}
+	if p, o := jobUsage(t, job().ID); p != (sql.NullInt64{Valid: true}) || o != (sql.NullInt64{Valid: true}) {
+		t.Fatalf("reuse usage: %v %v", p, o)
+	}
 
 	// a remake the user asks for is made by the model
 	if err := db.RemakeGeneration(memory.Own(s)[0].Source); err != nil {

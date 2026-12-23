@@ -5,7 +5,6 @@ import (
 	"math/bits"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -15,29 +14,12 @@ import (
 )
 
 // IsFullKnowledge reports whether a knows row can resolve a knowledge boundary.
+// A guessed or rumored knower, a partial extent, or a named part without an
+// explicit whole extent is partial awareness: it is kept as written and never
+// promoted to full knowledge (M-01; memory.Knows.Partial is the one rule).
 func IsFullKnowledge(a memory.KnownAwareness) bool {
-	if a.Kind != "knows" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(a.Via)) {
-	case "추측", "추정", "짐작", "의심", "guess", "guessed", "speculation", "suspect", "suspected", "inferred", "rumor", "rumour", "소문":
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(a.Extent)) {
-	case "부분", "일부", "부분적", "partial", "partially", "incomplete", "fragment", "vague":
-		return false
-	}
-	return true
+	return a.Kind == "knows" && !a.Knows.Partial()
 }
-
-type EpistemicStatus string
-
-const (
-	Known           EpistemicStatus = "Known"
-	PartialOrGuess  EpistemicStatus = "PartialOrGuess"
-	HiddenOrUnaware EpistemicStatus = "HiddenOrUnaware"
-	PublicDefault   EpistemicStatus = "PublicDefault"
-)
 
 // AwarenessPlacement describes the text shown with the record. Zero represents
 // a standalone line with its available basis.
@@ -46,16 +28,6 @@ type AwarenessPlacement struct {
 	AlongsideParent bool   // parent is shown separately on the same delivery
 	Pinned          bool
 	OmitBasis       bool // its source text is muted or unavailable
-}
-
-// RecordAwareness describes one person's knowledge and the line's delivery
-// classification. Unresolved contains the effective boundaries for all people.
-// Secret includes historical annotations; SecretLane says which budget pays.
-type RecordAwareness struct {
-	Status     EpistemicStatus
-	Unresolved []memory.KnownAwareness
-	Secret     bool
-	SecretLane bool
 }
 
 // AwarenessBook indexes one active, alias-hydrated Known snapshot. The caller
@@ -160,7 +132,7 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 		}
 		refs := []string{m.ID}
 		for i := range m.Effects {
-			ref := m.ID + "." + strconv.Itoa(i+1)
+			ref := m.EffectRef(i)
 			refs = append(refs, ref)
 			b.carried[ref] = []string{m.ID, ref}
 		}
@@ -273,7 +245,7 @@ func (b *AwarenessBook) indexJobSecrets(k memory.Known) {
 	turns, public := pregnancyKnowledgeTurns(k, b.aware, b.whoKey)
 	for _, body := range k.BodyBoundaries {
 		subject := b.whoKey(body.Who)
-		target := pregnancyAwarenessTarget(subject)
+		target := pregnancyAwarenessTarget(subject, body.EpisodeID)
 		var rows []memory.KnownAwareness
 		for _, a := range body.Awareness {
 			if isAwarenessBoundary(a) && public[target] <= a.Turn && turns[knowledgeCoordinate{target, b.whoKey(a.Who)}] <= a.Turn {
@@ -361,8 +333,11 @@ func (e *awarenessEval) obligationSecrets(m *memory.KnownMemory, words []string)
 			continue
 		}
 		for _, a := range sec.rows {
-			// The person the secret is about is not hidden from it.
-			if !slices.Contains(sec.subjects, b.whoKey(a.Who)) {
+			// The person the secret is about is not hidden from it, unless the
+			// story says she does not know it herself (M-12: an unaware
+			// pregnancy a doctor keeps): the knower is read apart from the
+			// subject, and her own unaware stays.
+			if !slices.Contains(sec.subjects, b.whoKey(a.Who)) || a.Kind == "unaware" {
 				out = append(out, a)
 			}
 		}
@@ -420,8 +395,29 @@ func awarenessWhoKey(names, publicIDs map[string]string) func(string) string {
 	}
 }
 
+// awarenessAboutParts are the subjects a joint about names, read by
+// memory.SplitAbout as every reader reads them (M-09): "N1+N2" names both
+// as "N1,N2" does, so a secret about two people never reads as about no
+// one. nil unless about is composite and every part is a known name (a
+// single about is read by the caller).
+func awarenessAboutParts(about string, names map[string]string) []string {
+	if !memory.CompositeAbout(about) {
+		return nil
+	}
+	parts := memory.AboutMembers(about)
+	if len(parts) == 0 {
+		return nil
+	}
+	for _, part := range parts {
+		if strings.TrimSpace(names[part]) == "" {
+			return nil
+		}
+	}
+	return parts
+}
+
 func (b *AwarenessBook) aboutKeys(about string) []string {
-	if parts := compositeAbout(about, b.names); len(parts) > 0 {
+	if parts := awarenessAboutParts(about, b.names); len(parts) > 0 {
 		keys := parts[:0]
 		for _, part := range parts {
 			if key := b.whoKey(part); key != "" && !slices.Contains(keys, key) {
@@ -458,38 +454,6 @@ func fullKnowledgeTurns(rows []memory.KnownAwareness, whoKey func(string) string
 func resolvesBoundary(turns map[knowledgeCoordinate]int, target, who string, hidden memory.KnownAwareness) bool {
 	turn, ok := turns[knowledgeCoordinate{target, who}]
 	return ok && turn >= hidden.Turn
-}
-
-// PersonKnowsRecord reads the supplied placement using Deliver's awareness rules.
-func (b *AwarenessBook) PersonKnowsRecord(person, record string, placement AwarenessPlacement) RecordAwareness {
-	line := b.resolveRecordAwareness(record, placement)
-	result := RecordAwareness{Status: PublicDefault, Secret: line.shownSecret, SecretLane: line.secretLane}
-	who := b.whoKey(person)
-	turns := fullKnowledgeTurns(line.rows, b.whoKey)
-	for _, a := range line.rows {
-		key := b.whoKey(a.Who)
-		if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, key, a) {
-			result.Unresolved = append(result.Unresolved, a)
-			if key == who {
-				result.Status = HiddenOrUnaware
-			}
-		}
-	}
-	if result.Status != HiddenOrUnaware {
-		for _, ref := range b.refs(record) {
-			for _, a := range b.aware[ref] {
-				if a.Kind != "knows" || b.whoKey(a.Who) != who {
-					continue
-				}
-				if IsFullKnowledge(a) {
-					result.Status = Known
-				} else if result.Status == PublicDefault {
-					result.Status = PartialOrGuess
-				}
-			}
-		}
-	}
-	return result
 }
 
 func (b *AwarenessBook) refs(id string) []string {
@@ -1641,8 +1605,18 @@ type basisAwareness struct {
 
 func (e *awarenessEval) basisProtection(m *memory.KnownMemory, quote bool) basisAwareness {
 	b := e.b
-	about, _ := e.basisSource(strings.TrimSpace(m.About), m.Turn)
-	rows := b.appendUnresolved(nil, about)
+	var rows []memory.KnownAwareness
+	if about := strings.TrimSpace(m.About); memory.CompositeAbout(about) {
+		// a joint about of records ("M1+M2") carries each record's
+		// protection, read by the same split as a joint subject (M-09)
+		for _, part := range memory.AboutMembers(about) {
+			source, _ := e.basisSource(part, m.Turn)
+			rows = b.appendUnresolved(rows, source)
+		}
+	} else {
+		source, _ := e.basisSource(about, m.Turn)
+		rows = b.appendUnresolved(nil, source)
+	}
 	if bs := m.Basis; bs != nil {
 		for _, ref := range memory.SourceParts(bs.From) {
 			source, _ := e.basisSource(ref, m.Turn)
@@ -1819,6 +1793,131 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 	return result
 }
 
+// RecordProtection is one record's protection as delivery classifies it,
+// for every reader of a line (M-14, M-78): the general cost, the secret
+// budget, the retained block and a grouped quote read it from here, never
+// apart.
+type RecordProtection struct {
+	// Unresolved is every unresolved boundary the line carries, each once
+	// in the order read: its own, an inherited one and a basis's alike
+	// (a direct boundary A on a view and a boundary B on the fact its basis
+	// names are both here), whatever the placement. OmitBasis never drops
+	// one: it controls only whether the quotation is shown (M-14).
+	Unresolved []memory.KnownAwareness
+	// SecretLane: the secret budget pays for the line.
+	SecretLane bool
+	// Inherited: the line is protected only by a boundary it inherits from
+	// its event or the records below it; the general budget pays, and the
+	// line still goes out with its protection (Retained), never bare (M-78).
+	Inherited bool
+	// Retained: the line is shown with protection labels (SecretLane or
+	// Inherited).
+	Retained bool
+}
+
+// Protected reports whether the line carries any unresolved boundary.
+func (p RecordProtection) Protected() bool { return len(p.Unresolved) > 0 }
+
+// Hidden lists the people (whoKey) an unresolved boundary keeps the line
+// from, each once, in order.
+func (b *AwarenessBook) Hidden(p RecordProtection) []string {
+	var out []string
+	for _, a := range p.Unresolved {
+		if who := b.whoKey(a.Who); who != "" && !slices.Contains(out, who) {
+			out = append(out, who)
+		}
+	}
+	return out
+}
+
+// PersonKey returns the evaluator's public identity for a person reference.
+// A concealed identity relation does not unite the two names.
+func (b *AwarenessBook) PersonKey(who string) string { return b.whoKey(who) }
+
+// RecordAwarenessRows is the evaluated audience including inherited knowledge.
+// The returned slice is a copy owned by the management projection.
+func (b *AwarenessBook) RecordAwarenessRows(id string) []memory.KnownAwareness {
+	return slices.Clone(b.resolveRecordAwareness(id, AwarenessPlacement{}).rows)
+}
+
+// PersonAwareness projects the evaluated audience for the graph. Public
+// references can imply participation only when no protection is unresolved.
+// An unaware boundary records absence; hide_from records concealment.
+func (b *AwarenessBook) PersonAwareness(id string, people, references []string, p RecordProtection, rows []memory.KnownAwareness) map[string]string {
+	status := make(map[string]string, len(people))
+	targetFull := map[knowledgeCoordinate]bool{}
+	targetPartial := map[knowledgeCoordinate]bool{}
+	refs := b.refs(id)
+	for _, who := range people {
+		status[who] = "absent"
+		if !p.Protected() && slices.Contains(references, who) {
+			status[who] = "full"
+		}
+	}
+	for _, a := range rows {
+		who := b.whoKey(a.Who)
+		if _, ok := status[who]; !ok || a.Kind != "knows" || !slices.Contains(refs, a.Target) {
+			continue
+		}
+		key := knowledgeCoordinate{a.Target, who}
+		if IsFullKnowledge(a) {
+			status[who] = "full"
+			targetFull[key] = true
+		} else {
+			targetPartial[key] = true
+		}
+	}
+	for key := range targetFull {
+		if p.Protected() && !targetFull[knowledgeCoordinate{id, key.who}] {
+			status[key.who] = "partial"
+		}
+	}
+	for key := range targetPartial {
+		if !targetFull[key] {
+			status[key.who] = "partial"
+		}
+	}
+	for _, a := range p.Unresolved {
+		who := b.whoKey(a.Who)
+		if _, ok := status[who]; ok {
+			if a.Kind == "hide_from" {
+				status[who] = "concealed"
+			} else if status[who] != "concealed" {
+				status[who] = "absent"
+			}
+		}
+	}
+	return status
+}
+
+// RecordProtection reads record id's protection with placement p on the
+// same rules as delivery (resolveRecordAwareness). With OmitBasis the
+// boundaries the full placement reads are kept too, so muting a source
+// never erases protection (M-14).
+func (b *AwarenessBook) RecordProtection(id string, p AwarenessPlacement) RecordProtection {
+	line := b.resolveRecordAwareness(id, p)
+	rows := line.rows
+	if p.OmitBasis {
+		full := p
+		full.OmitBasis = false
+		rows = slices.Concat(rows, b.resolveRecordAwareness(id, full).rows)
+	}
+	out := RecordProtection{SecretLane: line.secretLane, Retained: line.shownSecret}
+	turns := fullKnowledgeTurns(rows, b.whoKey)
+	seen := map[memory.KnownAwareness]bool{}
+	for _, a := range rows {
+		if isAwarenessBoundary(a) && !seen[a] && !resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
+			seen[a] = true
+			out.Unresolved = append(out.Unresolved, a)
+		}
+	}
+	if len(out.Unresolved) > 0 {
+		out.Retained = true
+	}
+	out.Inherited = out.Retained && !out.SecretLane
+	return out
+}
+
 type objectProtector func(*memory.KnownMemory, int64, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool)
 
 // objectOriginProtector is the object protector that also names, when
@@ -1829,25 +1928,6 @@ type objectOriginProtector func(m *memory.KnownMemory, sourceJob int64, own []me
 
 func (b *AwarenessBook) protectObject(m *memory.KnownMemory, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
 	return b.protectObjectForJob(m, m.Job, rows, secret)
-}
-
-// secretObjectProtection carries unresolved audience boundaries between facts
-// about a known non-person entity and records from the same job that mention it.
-// An owner's view may also inherit a boundary from a fact or a body event.
-func secretObjectProtection(k memory.Known, aware map[string][]memory.KnownAwareness) func(*memory.KnownMemory, []memory.KnownAwareness, bool) ([]memory.KnownAwareness, bool) {
-	names := awarenessNames(k)
-	publicIDs := awarenessPublicIDs(k, aware, names)
-	protect := secretObjectProtectionWithKey(k, aware, awarenessWhoKey(names, publicIDs), publicIDs)
-	return func(m *memory.KnownMemory, rows []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
-		return protect(m, m.Job, rows, secret)
-	}
-}
-
-func secretObjectProtectionWithKey(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectProtector {
-	protect := secretObjectProtectionWithOrigins(k, aware, whoKey, publicIDs)
-	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool) ([]memory.KnownAwareness, bool) {
-		return protect(m, sourceJob, own, secret, nil)
-	}
 }
 
 // secretObjectProtectionWithOrigins is the object protector with the origin
@@ -1868,7 +1948,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		} else {
 			idsByName[name] = e.ID
 		}
-		if e.Type == "" || e.Type == "person" || e.Type == "인물" {
+		if strings.TrimSpace(e.Type) == "" || memory.PersonType(e.Type) {
 			people[e.ID] = true
 			if name != "" && whoKey(name) == whoKey(e.ID) {
 				id := whoKey(e.ID)
@@ -1905,6 +1985,10 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		target          string
 		row             memory.KnownAwareness
 		priorDisclosure int
+		episodeAfter    int
+
+		// the episode's start and end turns (end 0: under way), M-10
+		episodeStart, episodeEnd int
 	}
 	var pregnancies []pregnancyBoundary
 	memoryJobs := make(map[string]int64, len(k.Memories))
@@ -1921,7 +2005,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 			}
 		}
 		if len(rows) > 0 {
-			objectIDs := compositeAbout(sec.About, knownNames)
+			objectIDs := awarenessAboutParts(sec.About, knownNames)
 			var subjectIDs []string
 			if len(objectIDs) == 0 {
 				subjectID := resolveID(sec.About)
@@ -1945,12 +2029,12 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		turns, public := pregnancyKnowledgeTurns(k, aware, whoKey)
 		for _, body := range k.BodyBoundaries {
 			subject := whoKey(body.Who)
-			target := pregnancyAwarenessTarget(subject)
+			target := pregnancyAwarenessTarget(subject, body.EpisodeID)
 			var rows []memory.KnownAwareness
 			for _, a := range body.Awareness {
 				disclosure := max(public[target], turns[knowledgeCoordinate{target, whoKey(a.Who)}])
 				if subject != "" && isAwarenessBoundary(a) && disclosure <= a.Turn {
-					pregnancies = append(pregnancies, pregnancyBoundary{body.Job, subject, target, a, disclosure})
+					pregnancies = append(pregnancies, pregnancyBoundary{body.Job, subject, target, a, disclosure, body.EpisodeAfter, body.EpisodeStart, body.EpisodeEnd})
 					rows = append(rows, a)
 				}
 			}
@@ -1964,7 +2048,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		if len(boundaries) == 0 && len(pregnancies) == 0 {
 			return own, secret
 		}
-		compositeIDs := compositeAbout(m.About, knownNames)
+		compositeIDs := awarenessAboutParts(m.About, knownNames)
 		aboutIDs := compositeIDs
 		if len(aboutIDs) == 0 {
 			if id := resolveID(m.About); id != "" {
@@ -1985,12 +2069,26 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		if pregnancyTopic(m.Body) {
 			for _, b := range pregnancies {
 				a := b.row
-				if m.Job != b.job && (m.Turn > a.Turn || a.Turn-m.Turn > 5 ||
+				if b.episodeAfter > 0 && m.Turn <= b.episodeAfter {
+					continue
+				}
+				// M-10: a later record of the same episode ("8주째", a turn
+				// after the secret confirmation) stays inside the episode's
+				// boundary until it is disclosed; an undisclosed boundary is
+				// the only one listed here (disclosure <= a.Turn), and a
+				// record after the episode ended is another time's
+				laterInEpisode := m.Turn > a.Turn && b.episodeStart <= m.Turn &&
+					(b.episodeEnd == 0 || m.Turn <= b.episodeEnd)
+				if m.Job != b.job && !laterInEpisode && (m.Turn > a.Turn || a.Turn-m.Turn > 5 ||
 					(b.priorDisclosure > 0 && b.priorDisclosure >= m.Turn)) {
 					continue
 				}
 				viewer := whoKey(a.Who)
-				otherPerson := slices.ContainsFunc(aboutIDs, func(id string) bool {
+				// M-13: a joint about naming the subject with another person
+				// ("미나,소라") is still about the subject; whose pregnancy
+				// each clause is decides (attributedElsewhere), so the second
+				// party's boundary is never dropped for the first's
+				otherPerson := !targets(b.subject) && slices.ContainsFunc(aboutIDs, func(id string) bool {
 					return people[id] && whoKey(id) != b.subject
 				})
 				attributedElsewhere := pregnancyAttributedElsewhere(m.Body, b.subject, viewer, personNames)
@@ -1999,7 +2097,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 				case "fact":
 					subjectMatch = targets(b.subject) && !otherPerson && !attributedElsewhere
 				case "view":
-					otherThirdPerson := slices.ContainsFunc(aboutIDs, func(id string) bool {
+					otherThirdPerson := !targets(b.subject) && slices.ContainsFunc(aboutIDs, func(id string) bool {
 						return people[id] && whoKey(id) != b.subject && whoKey(id) != viewer
 					})
 					subjectMatch = !otherThirdPerson && !attributedElsewhere && (targets(b.subject) ||
@@ -2019,7 +2117,10 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 					slices.ContainsFunc(m.SeenBy, isViewer) {
 					continue
 				}
-				if r := m.Roles; r != nil && (slices.ContainsFunc(r.Actor, isViewer) ||
+				// M-12: the subject taking part in the scene does not tell her
+				// a pregnancy the story says she does not know herself
+				selfUnaware := viewer == b.subject && a.Kind == "unaware"
+				if r := m.Roles; r != nil && !selfUnaware && (slices.ContainsFunc(r.Actor, isViewer) ||
 					slices.ContainsFunc(r.Target, isViewer) || slices.ContainsFunc(r.Speaker, isViewer) ||
 					slices.ContainsFunc(r.Listener, isViewer)) {
 					continue
@@ -2073,7 +2174,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 				}
 				if b.id == "" && b.pregnancy {
 					subject := b.subjectIDs[0]
-					if pregnancyTopic(m.Body) && (slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] && whoKey(id) != subject && whoKey(id) != viewer }) || pregnancyAttributedElsewhere(m.Body, subject, viewer, personNames)) {
+					if pregnancyTopic(m.Body) && (!targets(subject) && slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] && whoKey(id) != subject && whoKey(id) != viewer }) || pregnancyAttributedElsewhere(m.Body, subject, viewer, personNames)) {
 						continue
 					}
 					key := appliedBoundary{b.origin, viewer, a.Kind}
@@ -2151,7 +2252,13 @@ func pregnancyAttributedElsewhere(body, subject, viewer string, names map[string
 	return !pregnancyTopic(residual.String())
 }
 
-func pregnancyAwarenessTarget(subject string) string { return "body:pregnancy:" + subject }
+func pregnancyAwarenessTarget(subject string, episode ...string) string {
+	target := "body:pregnancy:" + subject
+	if len(episode) > 0 && episode[0] != "" {
+		target += ":" + episode[0]
+	}
+	return target
+}
 
 var concealmentCue = regexp.MustCompile(`(?i)비밀|숨기|숨겼|말하지|밝히지|알리지|드러내지|입을\s*다물|누설|발설|\b(?:never|don['’]?t|do\s+not|not|mustn['’]?t|must\s+not|can['’]?t|cannot|shouldn['’]?t|should\s+not|without)\s+(?:ever\s+)?(?:reveal|disclose|divulge|mention|tell|speak\s+of|say\s+anything)\b|\b(?:secret|hide|hiding|conceal|keep\s+(?:it\s+|this\s+)?(?:secret|quiet|mum)|keep\b[^\n]*\bfrom|stay\s+silent|breathe\s+a\s+word)\b`)
 
@@ -2167,13 +2274,13 @@ func pregnancyTopic(body string) bool {
 // The active snapshot supplies disclosure from confirmations and from
 // facts that carry a pregnancy audience boundary for the same person.
 func pregnancyKnowledgeTurns(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string) (map[knowledgeCoordinate]int, map[string]int) {
-	subjects := make(map[string]string)
+	subjects := make(map[string][]memory.KnownBodyBoundary)
 	public := make(map[string]int)
 	var rows []memory.KnownAwareness
 	for _, b := range k.BodyBoundaries {
 		subject := whoKey(b.Who)
-		target := pregnancyAwarenessTarget(subject)
-		subjects[subject] = target
+		target := pregnancyAwarenessTarget(subject, b.EpisodeID)
+		subjects[subject] = append(subjects[subject], b)
 		for _, a := range b.Awareness {
 			if a.Kind == "public" {
 				public[target] = max(public[target], a.Turn)
@@ -2184,7 +2291,15 @@ func pregnancyKnowledgeTurns(k memory.Known, aware map[string][]memory.KnownAwar
 		}
 	}
 	for _, m := range k.Memories {
-		target := subjects[whoKey(m.About)]
+		subject := whoKey(m.About)
+		var target string
+		var start int
+		for _, b := range subjects[subject] {
+			if target == "" || (b.EpisodeStart <= m.Turn && b.EpisodeStart >= start) {
+				target = pregnancyAwarenessTarget(subject, b.EpisodeID)
+				start = b.EpisodeStart
+			}
+		}
 		if m.Kind != "fact" || target == "" || !slices.ContainsFunc(aware[m.ID], isAwarenessBoundary) || !pregnancyTopic(m.Body) {
 			continue
 		}
@@ -2194,18 +2309,6 @@ func pregnancyKnowledgeTurns(k memory.Known, aware map[string][]memory.KnownAwar
 		}
 	}
 	return fullKnowledgeTurns(rows, whoKey), public
-}
-
-func inheritWasProtection(id string, own []memory.KnownAwareness, isSecret bool, byID map[string]*memory.KnownMemory, aware map[string][]memory.KnownAwareness) ([]memory.KnownAwareness, bool) {
-	var k memory.Known
-	for _, m := range byID {
-		k.Memories = append(k.Memories, *m)
-	}
-	for _, rows := range aware {
-		k.Awareness = append(k.Awareness, rows...)
-	}
-	was := NewAwarenessBook(k).newEval(awarenessPath{id: true}).protectWas(id, own)
-	return append(own, was...), isSecret || len(was) > 0
 }
 
 // AwarenessProvenance is one boundary a record carries from another record

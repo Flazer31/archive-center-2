@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,6 +62,382 @@ func TestPresetCredentialOriginBinding(t *testing.T) {
 }
 
 func uPtr[T any](v T) *T { return &v }
+
+func TestTypedPresetProviderMatrix(t *testing.T) {
+	chatTargets := []string{"critic", "narrative", "preprocess"}
+	for _, entry := range []struct {
+		id    string
+		kinds []string
+	}{
+		{"gemini", []string{"chat", "decision", "embedding"}},
+		{"openrouter", []string{"chat", "decision"}},
+		{"ollama", []string{"chat", "decision", "embedding"}},
+		{"openai", []string{"chat", "embedding"}},
+		{"risuai_host", []string{"chat", "decision"}},
+		{"ollama_cloud", []string{"decision"}},
+		{"typesafe", []string{"decision"}},
+		{"subq", []string{"decision"}},
+		{"voyageai", []string{"embedding"}},
+	} {
+		for _, kind := range []string{"chat", "decision", "embedding"} {
+			t.Run(entry.id+"/"+kind, func(t *testing.T) {
+				options := provider.Options{AllowPlugins: true, Temperature: uPtr(0.5), ExtraBodyJSON: "{}"}
+				req := presetInput{
+					ID: "p", Name: "model", Kind: " " + kind + " ", Provider: entry.id,
+					Model: "fixture", Key: uPtr("fixture-key"), Options: options, Reasoning: "low",
+				}
+				if entry.id == provider.HostProviderID {
+					req.Model = ""
+				}
+				p, err := req.record(store.ModelPreset{})
+				if !slices.Contains(entry.kinds, kind) {
+					if err != provider.ErrUnknownProvider {
+						t.Fatalf("unsupported provider: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantTargets := []string{kind}
+				if kind == "chat" {
+					wantTargets = chatTargets
+				}
+				view := publicPreset(p)
+				if p.Kind != kind || view.Kind != kind || !slices.Equal(view.SupportedTargets, wantTargets) {
+					t.Fatalf("incorrect preset kind/targets: %+v", view)
+				}
+				if entry.id == provider.HostProviderID {
+					if p.Model != "otherAx" || p.URL != "" || p.Key != "" || p.Origin != "" {
+						t.Fatalf("host default or credential: %+v", view)
+					}
+				} else if p.Key != "fixture-key" || p.URL != "" || p.Origin == "" {
+					t.Fatalf("default endpoint or key: %+v", view)
+				}
+				if kind != "chat" {
+					wantOptions := provider.Options{}
+					if entry.id == provider.HostProviderID {
+						wantOptions.AllowPlugins = true
+					}
+					if p.Reasoning != "" || !reflect.DeepEqual(p.Options, wantOptions) {
+						t.Fatalf("unexpected decision/embedding options: %+v", view)
+					}
+				} else if !reflect.DeepEqual(p.Options, options) {
+					t.Fatal("chat options lost")
+				}
+			})
+		}
+	}
+}
+
+func TestTypedPresetValidationAndDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		kind, id, model, url, code string
+	}{
+		{"unknown", "gemini", "fixture", "", "invalid_preset_kind"},
+		{"embedding", "risuai_host", "", "", "unknown_provider"},
+		{"embedding", "custom", "", "https://fixture.invalid", "model_required"},
+		{"embedding", "custom", "fixture", "", "url_required"},
+		{"chat", "gemini", "", "", "model_required"},
+		{"chat", "ollama", "fixture", "ftp://fixture.invalid", "invalid_url"},
+		{"decision", "typesafe", "", "https://user@fixture.invalid", "invalid_url"},
+		{"embedding", "openai", "", "https:///missing-host", "invalid_url"},
+	} {
+		t.Run(tc.kind+"/"+tc.id+"/"+tc.code, func(t *testing.T) {
+			req := presetInput{Name: "fixture", Kind: tc.kind, Provider: tc.id, Model: tc.model, URL: tc.url}
+			if _, err := req.record(store.ModelPreset{}); err == nil || err.Error() != tc.code {
+				t.Fatalf("expected %s, got %v", tc.code, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		kind, id, target, address string
+	}{
+		{"decision", "ollama", "decision", "http://127.0.0.1:11434"},
+		{"decision", "openrouter", "decision", "https://openrouter.ai/api/alpha"},
+		{"embedding", "ollama", "embedding", "http://127.0.0.1:11434"},
+		{"embedding", "voyageai", "embedding", "https://api.voyageai.com/v1"},
+		{"", "voyageai", "embedding", "https://api.voyageai.com/v1"},
+	} {
+		req := presetInput{Name: "fixture", Kind: tc.kind, Provider: tc.id}
+		p, err := req.record(store.ModelPreset{})
+		if err != nil || p.Model != "" || p.URL != "" || p.Origin != endpointOrigin(tc.address, "") ||
+			presetConfigForRole(p, tc.target).URL != tc.address || !slices.Equal(presetTargets(p), []string{tc.target}) {
+			t.Fatalf("wrong default for %+v: %+v, %v", tc, publicPreset(p), err)
+		}
+	}
+}
+
+func TestTypedPresetKeyIsolation(t *testing.T) {
+	for _, from := range []string{"chat", "decision", "embedding", ""} {
+		for _, to := range []string{"chat", "decision", "embedding", ""} {
+			t.Run(from+"/"+to, func(t *testing.T) {
+				req := presetInput{ID: "p", Name: "fixture", Kind: from, Provider: "gemini", Model: "fixture", Key: uPtr("fixture-key")}
+				old, err := req.record(store.ModelPreset{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Kind, req.Key = to, nil
+				next, err := req.record(old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantKind := to
+				if to == "" {
+					wantKind = from
+				}
+				if next.Kind != wantKind {
+					t.Fatalf("stored kind = %q, want %q", next.Kind, wantKind)
+				}
+				wantKey := ""
+				if from == wantKind || (from == "" && wantKind == "chat") {
+					wantKey = old.Key
+				}
+				if old.Origin != next.Origin || next.Key != wantKey {
+					t.Fatal("credential carryover violated kind/origin binding")
+				}
+				if wantKind == "chat" && !slices.Equal(publicPreset(next).SupportedTargets, []string{"critic", "narrative", "preprocess"}) {
+					t.Fatal("typed chat targets changed")
+				}
+				req.Key = uPtr("fixture-new-key")
+				next, err = req.record(old)
+				if err != nil || next.Key != "fixture-new-key" {
+					t.Fatal("explicit replacement key was lost", err)
+				}
+			})
+		}
+	}
+	t.Run("omitted kind HTTP update", func(t *testing.T) {
+		db := modelsDB(t)
+		box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &models{db: db, box: box}
+		create := callMem(t, m.presetsHandler(""), "POST", "/models/presets", `{"id":"gem","name":"gem","kind":"chat","provider":"gemini","model":"fixture","key":"fixture-key"}`)
+		if create.Code != 200 || create.V["has_key"] != true {
+			t.Fatalf("create: %d %s", create.Code, create.Raw)
+		}
+		update := callMem(t, m.presetsHandler(""), "POST", "/models/presets", `{"id":"gem","name":"renamed","provider":"gemini","model":"fixture"}`)
+		if update.Code != 200 || update.V["kind"] != "chat" || update.V["has_key"] != true ||
+			!reflect.DeepEqual(update.V["supported_targets"], []any{"critic", "narrative", "preprocess"}) {
+			t.Fatalf("update: %d %s", update.Code, update.Raw)
+		}
+		p, err := db.ModelPreset(box, "gem")
+		if err != nil || p.Kind != "chat" || p.Key != "fixture-key" {
+			t.Fatal("typed preset kind or key was lost", err)
+		}
+		apply := callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", `{"id":"gem","target":"decision"}`)
+		if apply.Code != 400 || apply.V["code"] != "unsupported_target_provider" {
+			t.Fatalf("decision apply: %d %s", apply.Code, apply.Raw)
+		}
+		apply = callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", `{"id":"gem","target":"critic"}`)
+		if apply.Code != 200 || apply.V["applied"] != true {
+			t.Fatalf("critic apply: %d %s", apply.Code, apply.Raw)
+		}
+		s, err := db.ModelSettings(box)
+		if err != nil || s.Key != "fixture-key" {
+			t.Fatal("chat key was not applied", err)
+		}
+	})
+}
+
+func TestPresetLegacyEmptyModelDecisionKind(t *testing.T) {
+	req := presetInput{ID: "legacy", Name: "legacy", Provider: "openrouter", Key: uPtr("fixture-key")}
+	old, err := req.record(store.ModelPreset{})
+	if err != nil || old.Kind != "" || old.Model != "" {
+		t.Fatal("legacy preset creation failed", err)
+	}
+	view := publicPreset(old)
+	if view.Kind != "decision" || !view.HasKey || !slices.Equal(view.SupportedTargets, []string{"decision"}) {
+		t.Fatalf("legacy preset inferred incorrectly: %+v", view)
+	}
+	chatReq := req
+	chatReq.Model, chatReq.Key = "fixture-chat", nil
+	chat, err := chatReq.record(old)
+	if err != nil || chat.Kind != "" || presetKind(chat) != "chat" || chat.Key != "" || chat.Origin != old.Origin {
+		t.Fatal("legacy decision key crossed into legacy chat", err)
+	}
+	req.Name, req.Kind, req.Key = "renamed", view.Kind, nil
+	next, err := req.record(old)
+	if err != nil || next.Kind != "decision" || next.Model != "" || next.Key != "fixture-key" || next.Origin != old.Origin {
+		t.Fatal("legacy decision upgrade failed", err)
+	}
+	if !slices.Equal(presetTargets(next), []string{"decision"}) {
+		t.Fatal("upgraded preset targets incorrect")
+	}
+}
+
+func TestPresetLegacyEmptyModelCloudOllamaKind(t *testing.T) {
+	req := presetInput{ID: "legacy", Name: "legacy", Provider: "ollama", URL: "https://ollama.com"}
+	p, err := req.record(store.ModelPreset{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := publicPreset(p)
+	if view.Kind != "chat" || !slices.Equal(view.SupportedTargets, []string{"critic", "narrative", "preprocess"}) {
+		t.Fatalf("legacy cloud Ollama preset inferred incorrectly: %+v", view)
+	}
+}
+
+func TestPresetEmbeddingDeploymentEffectiveModel(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const defaultModel = "text-embedding-3-small"
+	const deployment = "fixture-deployment"
+	for _, tc := range []struct {
+		name, provider, model, url, initialURL, wantDeployment string
+	}{
+		{"implicit default", "openai", "", "", "", deployment},
+		{"explicit default", "openai", defaultModel, "", "", deployment},
+		{"equivalent default URL", "openai", defaultModel, "", "https://api.openai.com/v1", deployment},
+		{"provider change", "gemini", defaultModel, "", "", ""},
+		{"model change", "openai", "text-embedding-3-large", "", "", ""},
+		{"URL change", "openai", "", "https://fixture.invalid/v1", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &models{db: db, box: box}
+			initial := store.ModelSettings{EmbedProvider: "openai", EmbedModel: defaultModel, EmbedURL: tc.initialURL, EmbedDeployment: deployment}
+			if err := db.SetModelSettingsWithVault(box, initial, activeVault(initial)); err != nil {
+				t.Fatal(err)
+			}
+			m.apply(initial, false)
+			p, err := (presetInput{ID: "embedding", Name: "fixture", Kind: "embedding", Provider: tc.provider, Model: tc.model, URL: tc.url}).record(store.ModelPreset{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.applyPreset("embedding", p, presetConfigForRole(p, "embedding")); err != nil {
+				t.Fatal(err)
+			}
+			s, err := db.ModelSettings(box)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.EmbedDeployment != tc.wantDeployment || m.saved.EmbedDeployment != tc.wantDeployment {
+				t.Fatalf("deployment: stored=%q active=%q want=%q", s.EmbedDeployment, m.saved.EmbedDeployment, tc.wantDeployment)
+			}
+		})
+	}
+}
+
+func TestTypedPresetHTTPApply(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	initial := store.ModelSettings{
+		CriticSet: true, Provider: "gemini", Model: "critic", Key: "fixture-critic-key",
+		Retries: 3, KnownChars: store.DefaultKnownChars,
+		EmbedProvider: "ollama", EmbedModel: "old-embed", EmbedURL: "http://127.0.0.1:12345",
+		EmbedDeployment: "old-deployment",
+	}
+	if err := db.SetModelSettingsWithVault(box, initial, activeVault(initial)); err != nil {
+		t.Fatal(err)
+	}
+	m.apply(initial, false)
+	create := func(body string, code int, errorCode string) memAnswer {
+		t.Helper()
+		got := callMem(t, m.presetsHandler(""), "POST", "/models/presets", body)
+		if got.Code != code || (errorCode != "" && got.V["code"] != errorCode) {
+			t.Fatalf("create: %d %s", got.Code, got.Raw)
+		}
+		return got
+	}
+	apply := func(id, target string, code int, errorCode string) {
+		t.Helper()
+		got := callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", fmt.Sprintf(`{"id":%q,"target":%q}`, id, target))
+		if got.Code != code || (errorCode != "" && got.V["code"] != errorCode) || (code == 200 && got.V["applied"] != true) {
+			t.Fatalf("apply %s to %s: %d %s", id, target, got.Code, got.Raw)
+		}
+	}
+	create(`{"name":"fixture","kind":"invalid","provider":"gemini"}`, 400, "invalid_preset_kind")
+	create(`{"name":"fixture","kind":"embedding","provider":"risuai_host"}`, 400, "unknown_provider")
+	create(`{"name":"fixture","kind":"embedding","provider":"custom","url":"https://fixture.invalid"}`, 400, "model_required")
+	create(`{"name":"fixture","kind":"embedding","provider":"custom","model":"fixture"}`, 400, "url_required")
+	for _, kind := range []string{"chat", "decision", "embedding"} {
+		got := create(fmt.Sprintf(`{"id":%q,"name":%q,"kind":%q,"provider":"ollama","model":"fixture","key":"fixture-secret"}`, kind, kind, kind), 200, "")
+		if got.V["kind"] != kind || got.V["has_key"] != true || strings.Contains(got.Raw, "fixture-secret") {
+			t.Fatalf("public preset: %s", got.Raw)
+		}
+		for _, target := range []string{"critic", "preprocess", "narrative", "decision", "embedding"} {
+			if target == kind || (kind == "chat" && slices.Contains([]string{"critic", "preprocess", "narrative"}, target)) {
+				continue
+			}
+			apply(kind, target, 400, "unsupported_target_provider")
+		}
+		apply(kind, "invalid", 400, "invalid_target")
+	}
+	legacy := create(`{"id":"legacy","name":"legacy","provider":"ollama","model":"fixture","key":"fixture-secret"}`, 200, "")
+	if legacy.V["kind"] != "chat" || !reflect.DeepEqual(legacy.V["supported_targets"], []any{"critic", "narrative", "preprocess"}) {
+		t.Fatalf("legacy cloud Ollama targets: %s", legacy.Raw)
+	}
+	apply("legacy", "decision", 400, "unsupported_target_provider")
+	apply("decision", "decision", 200, "")
+	dec, err := db.DecisionSettings(box)
+	if err != nil || dec.Provider != "ollama" || dec.URL != "http://127.0.0.1:11434" {
+		t.Fatal("typed decision endpoint was not saved", err)
+	}
+
+	got := create(`{"id":"gem","name":"gem","kind":"chat","provider":"gemini","model":"fixture","key":"fixture-old"}`, 200, "")
+	if got.V["has_key"] != true {
+		t.Fatal("initial key missing")
+	}
+	got = create(`{"id":"gem","name":"gem","kind":"embedding","provider":"gemini","model":"fixture"}`, 200, "")
+	if got.V["has_key"] != false {
+		t.Fatal("chat key crossed into embedding")
+	}
+
+	const embeddingKey = "fixture-embedding-key"
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+embeddingKey {
+			t.Error("wrong embedding authorization")
+		}
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1,2,3]}]}`)
+	}))
+	defer endpoint.Close()
+	create(fmt.Sprintf(`{"id":"embed","name":"embed","kind":"embedding","provider":"openai","model":"fixture-embed","url":%q,"key":%q}`, endpoint.URL, embeddingKey), 200, "")
+	apply("embed", "embedding", 200, "")
+	s, err := db.ModelSettings(box)
+	if err != nil || s.EmbedProvider != "openai" || s.EmbedModel != "fixture-embed" || s.EmbedURL != endpoint.URL || s.EmbedKey != embeddingKey || s.EmbedDeployment != "" {
+		t.Fatal("embedding settings were not saved", err)
+	}
+	oldCritic, _ := m.critic(initial)
+	newCritic, _ := m.critic(s)
+	if !reflect.DeepEqual(oldCritic, newCritic) {
+		t.Fatal("embedding apply changed critic")
+	}
+	for _, tc := range []struct{ id, origin, want string }{
+		{"gemini", chatOrigin("gemini", ""), initial.Key},
+		{"openai", endpointOrigin(endpoint.URL, ""), ""},
+	} {
+		key, err := db.VaultKey(box, tc.id, tc.origin)
+		if err != nil || key != tc.want {
+			t.Fatal("ordinary vault changed incorrectly", err)
+		}
+	}
+	query := m.query()
+	if query == nil || query.Provider() != "openai" || query.Model() != "fixture-embed" {
+		t.Fatal("live embedding connection was not updated")
+	}
+	if _, err := query.Embed(context.Background(), []string{"fixture"}, "query"); err != nil {
+		t.Fatal("live embedding request:", err)
+	}
+	s.EmbedDeployment = "same-deployment"
+	if err := db.SetModelSettingsWithVault(box, s, activeVault(s)); err != nil {
+		t.Fatal(err)
+	}
+	m.apply(s, false)
+	apply("embed", "embedding", 200, "")
+	s, err = db.ModelSettings(box)
+	if err != nil || s.EmbedDeployment != "same-deployment" {
+		t.Fatal("identical embedding preset discarded deployment", err)
+	}
+}
 
 func TestPresetVaultAndRoleEndpoints(t *testing.T) {
 	db := modelsDB(t)
@@ -220,5 +598,26 @@ func TestPresetVaultAndRoleEndpoints(t *testing.T) {
 	missing := callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", `{"id":"p","target":"critic"}`)
 	if missing.Code != 404 {
 		t.Fatalf("apply deleted: %d %s", missing.Code, missing.Raw)
+	}
+}
+
+func TestW2C1PresetRoleDefaultsAndUnicodeName(t *testing.T) {
+	req := presetInput{ID: "p", Name: strings.Repeat("한", 256), Provider: "openrouter", Model: "google/gemini-decision-1"}
+	p, err := req.record(store.ModelPreset{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.URL != "" || presetConfigForRole(p, "critic").URL != "https://openrouter.ai/api/v1" || presetConfigForRole(p, "decision").URL != "https://openrouter.ai/api/alpha" {
+		t.Fatalf("role URLs %+v", p)
+	}
+	req.Name += "한"
+	if _, err = req.record(store.ModelPreset{}); err == nil {
+		t.Fatal("257 runes accepted")
+	}
+	req.Name = "explicit"
+	req.URL = "https://openrouter.ai/custom"
+	p, err = req.record(store.ModelPreset{})
+	if err != nil || presetConfigForRole(p, "critic").URL != req.URL || presetConfigForRole(p, "decision").URL != req.URL {
+		t.Fatalf("explicit URL lost: %v", err)
 	}
 }

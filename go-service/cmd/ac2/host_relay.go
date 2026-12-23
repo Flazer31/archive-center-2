@@ -165,6 +165,32 @@ func hostRelayAuth(server *observe.Server, next http.HandlerFunc) http.HandlerFu
 	}
 }
 
+// Null means settings could not be read; the host keeps its last known role.
+func relayRoleActive(providerID string, own bool) bool {
+	return own && providerID == provider.HostProviderID
+}
+
+func (m *models) relayRoles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		settingsError(w, 405, "method_not_allowed")
+		return
+	}
+	m.mu.RLock()
+	cfg, _ := m.critic(m.saved)
+	m.mu.RUnlock()
+	roles := map[string]any{"critic": relayRoleActive(cfg.Provider, true), "preprocess": nil, "decision": nil, "narrative": nil}
+	if p, err := m.db.PreprocessSettings(m.box); err == nil {
+		roles["preprocess"] = relayRoleActive(p.AI.Provider, p.AIOwn)
+	}
+	if d, err := m.db.DecisionSettings(m.box); err == nil {
+		roles["decision"] = relayRoleActive(d.Provider, true)
+	}
+	if n, err := m.db.NarrativeSettings(m.box); err == nil {
+		roles["narrative"] = relayRoleActive(n.AI.Provider, n.AIOwn)
+	}
+	writePresetJSON(w, map[string]any{"roles": roles})
+}
+
 func (b *relayBroker) pollHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		BootID string `json:"boot_id"`

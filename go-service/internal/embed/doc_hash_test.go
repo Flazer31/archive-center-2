@@ -95,3 +95,74 @@ func TestIndexDocHashesSurviveProviderFailure(t *testing.T) {
 		t.Fatalf("provider failure changed canonical memory: %v", err)
 	}
 }
+
+// Mutate through the real memory editor after the production indexer has
+// obtained its old snapshot, but before it can publish the document link.
+type editAfterReadStore struct {
+	*store.DB
+	t        *testing.T
+	id       string
+	edited   bool
+	embedder *provider.Embedder
+}
+
+func (s *editAfterReadStore) KnownOf(jobs []int64) (memory.Known, error) {
+	k, err := s.DB.KnownOf(jobs)
+	if err == nil && !s.edited {
+		s.edited = true
+		body := "new edited document"
+		if err := s.EditMemory("chat:E", s.id, &body, nil); err != nil {
+			s.t.Fatal(err)
+		}
+		// Complete the newer index before the old snapshot is returned.
+		if _, err := Index(context.Background(), s.DB, s.embedder, s.embedder.SpaceKey(), jobs, 8); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	return k, err
+}
+
+func TestIndexEditInterleavingCannotRelinkOldDocument(t *testing.T) {
+	db := testDB(t)
+	job := saveTurn(t, db, `{"memories":[{"id":"m1","kind":"fact","body":"old document"}]}`)
+	k, err := db.KnownOf([]int64{job})
+	if err != nil || len(k.Memories) != 1 {
+		t.Fatalf("fixture: %+v %v", k, err)
+	}
+	m := k.Memories[0]
+	oldHash := store.TextHash(memory.DocText(m, nil))
+	fake := &fakeVoyage{}
+	server := fake.server(t)
+	defer server.Close()
+	e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "voyageai", Model: "flat", URL: server.URL + "/v1", Key: "test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &editAfterReadStore{DB: db, t: t, id: m.ID, embedder: e}
+	if _, err := Index(context.Background(), st, e, e.SpaceKey(), []int64{job}, 8); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_embed_"+regexp.MustCompile(`\W`).ReplaceAllString(t.Name(), "_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var hash string
+	current, err := db.KnownOf([]int64{job})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := store.TextHash(memory.DocText(current.Memories[0], nil))
+	if err := raw.QueryRow(`SELECT doc_hash FROM memories WHERE CONCAT('M',id)=?`, m.ID).Scan(&hash); err != nil || hash == oldHash || hash != want {
+		t.Fatalf("stale link: %q want %q %v", hash, want, err)
+	}
+	if err := raw.QueryRow(`SELECT doc_hash FROM memory_embedding_links WHERE memory_id=SUBSTRING(?,2) AND space_key=?`, m.ID, e.SpaceKey()).Scan(&hash); err != nil || hash != want || hash == oldHash {
+		t.Fatalf("fresh link: %q want %q %v", hash, want, err)
+	}
+	if vec, ok, err := db.Embedding(e.SpaceKey(), want); err != nil || !ok || len(vec) != 2 || vec[0] != float32(len([]rune(memory.DocText(current.Memories[0], nil)))) {
+		t.Fatalf("new vector changed: %v %t %v", vec, ok, err)
+	}
+	if fake.requests == nil || len(fake.requests) != 2 {
+		t.Fatalf("expected both old and new provider completions, got %d", len(fake.requests))
+	}
+}

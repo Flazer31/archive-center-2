@@ -39,7 +39,7 @@ func TestWindowsMariaDBSharedReuse(t *testing.T) {
 	})
 	for range []string{"first package", "second package"} {
 		root := t.TempDir()
-		got, err := windowsMariaDB(context.Background())
+		got, err := windowsMariaDB(context.Background(), false)
 		if err != nil || got != dest {
 			t.Fatalf("shared engine not reused: got=%q err=%v", got, err)
 		}
@@ -110,7 +110,7 @@ func TestWindowsMariaDBSharedInstallAndRenameRace(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(archive.Bytes())), ContentLength: int64(archive.Len())}, nil
 			})
-			got, err := prepareWindowsMariaDB(context.Background(), dest, mariaWindowsURL, hex.EncodeToString(digest[:]))
+			got, err := prepareWindowsMariaDB(context.Background(), dest, mariaWindowsURL, hex.EncodeToString(digest[:]), false)
 			if err != nil || got != dest {
 				t.Fatalf("shared installation failed: got=%q err=%v", got, err)
 			}
@@ -129,7 +129,7 @@ func TestWindowsMariaDBSharedInstallAndRenameRace(t *testing.T) {
 				t.Fatal("shared install left staging files", err)
 			}
 			// The production wrapper must reuse this install in the next package.
-			if got, err := windowsMariaDB(context.Background()); err != nil || got != dest {
+			if got, err := windowsMariaDB(context.Background(), false); err != nil || got != dest {
 				t.Fatal("wrapper uses a different runtime", got, err)
 			}
 			if downloads != 1 {
@@ -156,7 +156,7 @@ func TestWindowsMariaDBUserProfileFallback(t *testing.T) {
 	if err := os.WriteFile(engine, []byte("synthetic fallback engine"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := windowsMariaDB(context.Background()); err != nil || got != dest {
+	if got, err := windowsMariaDB(context.Background(), false); err != nil || got != dest {
 		t.Fatal("USERPROFILE fallback failed", got, err)
 	}
 }

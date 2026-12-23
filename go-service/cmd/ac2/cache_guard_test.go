@@ -21,6 +21,48 @@ import (
 	"archivecenter2/goservice/internal/store"
 )
 
+func TestWave2B2PocketRisuHoistDiagnostic(t *testing.T) {
+	for _, provider := range []string{"Claude", "Gemini"} {
+		messages := []memory.PayloadMessage{{Role: "system", Host: "PocketRisu", Provider: provider, CachePoint: true}, {Role: "user"}, {Role: "assistant"}}
+		p, check := memory.ResolveCachePlacement(messages, "end", "")
+		a := injectAnswer{Delivery: store.Delivery{Block: "memory"}, Placement: p, DeliveryID: 42}
+		g := a.assessCache(messages, nil, check, cacheObservation{}, false, false)
+		if p.Index != len(messages) || g.Verdict != "risk" || !slices.Contains(g.Reasons, "pocketrisu_system_hoisted") || g.UsageStatus != "" {
+			t.Fatalf("%s: placement=%+v diagnostic=%+v", provider, p, g)
+		}
+		messages[0].CacheMonitor = true
+		g = a.assessCache(messages, nil, check, cacheObservation{}, false, false)
+		if g.UsageStatus != "unreported" {
+			t.Fatal(g)
+		}
+		zero := 0
+		messages[0].CacheUsage = &memory.MeasuredCacheUsage{CachedInputTokens: &zero, DeliveryID: 41}
+		g = a.assessCache(messages, nil, check, cacheObservation{}, false, false)
+		if g.UsageStatus != "unattributed" {
+			t.Fatal(g)
+		}
+		messages[0].CacheUsage.DeliveryID = 42
+		g = a.assessCache(messages, nil, check, cacheObservation{}, false, false)
+		if g.UsageStatus != "attributed" || g.MeasuredUsage == nil || *g.MeasuredUsage.CachedInputTokens != 0 {
+			t.Fatal(g)
+		}
+		clean := slices.Clone(messages)
+		clean[0].Host, clean[0].Provider, clean[0].CacheMonitor, clean[0].CacheUsage = "", "", false, nil
+		observedKey := replayRequestKey("input", nil, replayPlacement{Messages: messages}, nil, rewriteFingerprint{})
+		cleanKey := replayRequestKey("input", nil, replayPlacement{Messages: clean}, nil, rewriteFingerprint{})
+		if observedKey != cleanKey {
+			t.Fatal("diagnostic metadata changed request replay identity")
+		}
+		messages[0].CachePoint = nil
+		p, check = memory.ResolveCachePlacement(messages, "end", "")
+		a.Placement = p
+		g = a.assessCache(messages, nil, check, cacheObservation{}, false, false)
+		if g.Verdict != "risk" || !slices.Contains(g.Reasons, "pocketrisu_system_hoisted") {
+			t.Fatalf("implicit-prefix cache hoist was missed: %+v", g)
+		}
+	}
+}
+
 func cachePrint(role, text string) store.TextPrint {
 	n, h := ingest.Fingerprint(text)
 	return store.TextPrint{Role: role, H: h, Len: n, Text: text}
@@ -444,5 +486,120 @@ func TestCacheGuardRevisionInvalidatesReplay(t *testing.T) {
 	}
 	if got := again(); got.Code != 200 || got.V["delivery_id"] == oldID {
 		t.Fatalf("stale replay after edit: %d %s", got.Code, got.Raw)
+	}
+}
+
+func TestW2C1RewriteSpanAndPolicyChange(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "RewritePolicy")
+	fake := newNarrFake(t)
+	fake.input = `{"input":"ask PUBLIC_M1"}`
+	narrSet(t, h, fake, store.GuideOff, store.InputClarify, store.DefaultGuideChars)
+	inject := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st)
+	// The current input is sent explicitly by the host. The leading identical
+	// phrase is outside the replacement span.
+	base := []store.TextPrint{cachePrint("user", "ask / ask")}
+	base[0].Text = "ask / ask"
+	request := func(payload, restored []store.TextPrint, back []string) injectAnswer {
+		raw, _ := json.Marshal(map[string]any{"chat_id": "RewritePolicy", "current_input": "ask", "payload": payload, "restored_payload": restored, "handed_back": back, "placement_messages": []memory.PayloadMessage{{Role: "user"}}})
+		ans := callMem(t, inject, "POST", "/memory/inject", string(raw))
+		var a injectAnswer
+		if ans.Code != 200 || json.Unmarshal([]byte(ans.Raw), &a) != nil {
+			t.Fatalf("inject %d", ans.Code)
+		}
+		return a
+	}
+	first := request(base, nil, nil)
+	if first.Input == nil || first.Input.Span == nil || first.Input.Span.StartUTF16 != 6 || first.Input.Span.EndUTF16 != 9 {
+		t.Fatalf("span %+v", first.Input)
+	}
+	fake.take()
+	held := []store.TextPrint{cachePrint("user", "ask / ask PUBLIC_M1")}
+	held[0].Text = "ask / ask PUBLIC_M1"
+	tags := first.prints()[0]
+	// The narrative setting changes the policy revision. A disabled rewrite
+	// must tell the host to restore the owned span even without a new rewrite.
+	narrSet(t, h, fake, store.GuideOff, store.InputOff, store.DefaultGuideChars)
+	second := request(held, base, tags)
+	if second.DeliveryID == first.DeliveryID || second.Input != nil || !slices.Contains(second.RestoreInputRewrites, first.Input.Span.Tag) {
+		t.Fatalf("changed policy did not restore old rewrite: %+v", second)
+	}
+}
+
+func TestW2C1LatestDeliverySurvivesLateCompletion(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Epoch")
+	reached, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	var calls atomic.Int32
+	handler := injectHandler(srv, h.pipe, h.db, func() *provider.Embedder {
+		if calls.Add(1) == 1 {
+			close(reached)
+			<-release
+		}
+		return nil
+	}, h.st)
+	ask := func(input string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"chat_id": "Epoch", "current_input": input})
+		r := httptest.NewRequest(http.MethodPost, "/memory/inject", strings.NewReader(string(body)))
+		w := httptest.NewRecorder()
+		handler(w, r)
+		return w
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- ask("A") }()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("older request did not reach query")
+	}
+	b := ask("B")
+	if b.Code != 200 {
+		t.Fatalf("newer code %d", b.Code)
+	}
+	var newer injectAnswer
+	if err := json.Unmarshal(b.Body.Bytes(), &newer); err != nil || newer.DeliveryID == 0 {
+		t.Fatalf("newer trace %v", err)
+	}
+	close(release)
+	select {
+	case a := <-done:
+		if a.Code != 200 {
+			t.Fatalf("older code %d", a.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("older request did not complete")
+	}
+	h.st.mu.Lock()
+	last := h.st.last["Epoch"]
+	h.st.mu.Unlock()
+	if last == nil || last.DeliveryID != newer.DeliveryID {
+		t.Fatalf("HUD overwritten: %+v", last)
+	}
+	var input string
+	if err := dbSQL(t, h.db).QueryRow("SELECT JSON_UNQUOTE(JSON_EXTRACT(summary,'$.input')) FROM delivery_traces WHERE session_key=? ORDER BY id DESC LIMIT 1", "chat:Epoch").Scan(&input); err != nil || input != "B" {
+		t.Fatalf("latest trace input %q, err %v", input, err)
+	}
+}
+
+func TestW2C1SettingsMutationEpoch(t *testing.T) {
+	h := &requestHistory{}
+	handler := h.settingsMutation(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	_, before := h.begin("chat", nil, nil, time.Now())
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/settings/models", nil))
+	_, read := h.begin("chat", nil, nil, time.Now())
+	if read.settingsEpoch != before.settingsEpoch {
+		t.Fatal("read invalidated settings")
+	}
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/settings/models", strings.NewReader(`{"key":"opaque-fixture"}`)))
+	_, changed := h.begin("chat", nil, nil, time.Now())
+	if changed.settingsEpoch <= read.settingsEpoch {
+		t.Fatal("opaque setting change did not invalidate replay")
 	}
 }

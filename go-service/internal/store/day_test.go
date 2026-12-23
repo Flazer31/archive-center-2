@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"fmt"
 	"math/big"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -281,14 +280,11 @@ func TestDayLegacySchemaUpgrade(t *testing.T) {
 	src := memory.Source{Session: "chat:upgrade", Turn: 1}
 	j := daySave(t, db, src, "0", "legacy row")
 	// Model the actual old schema, not just an old response parsed today.
+	legacyV20Fixture(t, db)
 	if _, err := db.sql.Exec(`ALTER TABLE gen_jobs DROP COLUMN elapsed_days`); err != nil {
 		t.Fatal(err)
 	}
-	var name string
-	if err := db.sql.QueryRow(`SELECT DATABASE()`).Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	upgraded, err := Open(os.Getenv("AC2_TEST_MARIADB_DSN") + name + "?parseTime=true")
+	upgraded, err := Open(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}

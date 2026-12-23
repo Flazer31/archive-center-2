@@ -1,12 +1,90 @@
 package store
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
 )
+
+func TestWave2B2AliasDeliveryMatrix(t *testing.T) {
+	for _, protected := range []bool{false, true} {
+		for _, records := range []bool{false, true} {
+			t.Run(fmt.Sprintf("protected_%t_records_%t", protected, records), func(t *testing.T) {
+				db := testDB(t)
+				input := "The Masked Knight arrives"
+				s := chatOf(t, [][2]string{{"old", "answer"}}, input)
+				name := `{"id":"n1","name":"Edward","type":"person"}`
+				if protected {
+					name = `{"id":"n1","name":"Edward","type":"person","hide_from":["n3"]}`
+				}
+				raw := `{"entities":[` + name + `,{"id":"n2","name":"Masked Knight","type":"person","same_as":"n1","how":"alias"},{"id":"n3","name":"Observer","type":"person"}]`
+				if records {
+					raw += `,"memories":[{"id":"m1","kind":"fact","about":"n1","mode":"state","slot":"status","body":"Edward guards the gate"},{"id":"m2","kind":"view","owner":"n2","about":"n1","aspect":"belief","body":"The gate is safe","basis":{"ref":"m1"}},{"id":"m3","kind":"view","owner":"n2","about":"n2","aspect":"belief","body":"The gate has a watch","basis":{"via":"report","from":"n1"}}]`
+				}
+				a24Save(t, db, turnSource(s, 0), raw+"}")
+				for _, secret := range []int{0, 4000} {
+					d := bundleDelivery(t, db, memory.ScopeOf(s), DeliveryRequest{Input: input, Chars: 4000, Secret: secret})
+					if !records && len(d.IDs) != 0 {
+						t.Fatalf("zero candidate fixture: %v", d.IDs)
+					}
+					if protected && strings.Contains(d.PDFBlock, "Edward") || protected && secret == 0 && strings.Contains(d.Block, "Edward") {
+						t.Fatalf("protected name leaked with secret=%d: %+v", secret, d)
+					}
+					if protected && secret > 0 && (!strings.Contains(d.RetainedBlock, "Masked Knight = Edward") || !strings.Contains(d.RetainedBlock, "hide from: Observer")) {
+						t.Fatalf("protected alias missing: %+v", d)
+					}
+					if !protected && !strings.Contains(d.PDFBlock, "Masked Knight = Edward") {
+						t.Fatalf("public alias missing: %+v", d)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWave2B2GeneralRoundContract(t *testing.T) {
+	if !slices.Equal(generalRound, []int{laneFact, laneFact, laneOpen, laneEvent, laneView, laneRule}) || relevanceBand != 0.025 {
+		t.Fatalf("lane round=%v band=%v", generalRound, relevanceBand)
+	}
+}
+
+func TestWave2B2AliasProtectionEndpoints(t *testing.T) {
+	for _, target := range []string{"", "N1", "N2", "R1"} {
+		for _, count := range []int{0, 1} {
+			k := memory.Known{
+				Names:     []memory.KnownName{{ID: "N1", Name: "Edward"}, {ID: "N2", Name: "Masked knight"}, {ID: "N3", Name: "Observer"}},
+				Relations: []memory.KnownRelation{{ID: "R1", Name: "N2", SameAs: "N1", How: "alias", Turn: 1}},
+			}
+			if target != "" {
+				k.Awareness = []memory.KnownAwareness{{Target: target, Kind: "hide_from", Knows: memory.Knows{Who: "N3"}}}
+			}
+			if count > 0 {
+				k.Memories = []memory.KnownMemory{{ID: "M1", Memory: memory.Memory{Kind: "event", Body: "The bell rang"}}}
+			}
+			a := newSceneAnchors(k, nil, nil, 0, 0, "Masked knight arrives", nil, nil)
+			general, retained := aliasLines(k, a, NewAwarenessBook(k))
+			if target == "" && (len(general) != 1 || len(retained) != 0) ||
+				target != "" && (len(general) != 0 || len(retained) != 1 || !strings.Contains(retained[0], "hide from: Observer")) {
+				t.Fatalf("target=%q count=%d general=%q retained=%q", target, count, general, retained)
+			}
+		}
+	}
+}
+
+func TestWave2B2KoreanCalendarLexicon(t *testing.T) {
+	k := memory.Known{Memories: []memory.KnownMemory{{ID: "M1", Date: "2024/05/01"}, {ID: "M2", Date: "2025/05/01"}}}
+	l := newLexicon(k, "2024년 5월", "")
+	if !l.words["2024"] || !l.words["2024-05"] || !l.dates {
+		t.Fatalf("calendar query words: %v", l.words)
+	}
+	if l.scoreWords(l.wordsOf(&k.Memories[0])) <= l.scoreWords(l.wordsOf(&k.Memories[1])) {
+		t.Fatal("specific year/month failed to distinguish different years")
+	}
+}
 
 // Through production Deliver (1.2 general lane, deliver_general.go). The
 // stored records are invented; no input vector, so each kind keeps the
@@ -103,9 +181,8 @@ func TestDeliverGeneralCountsLineSent(t *testing.T) {
 }
 
 // An independent fact recorded at a secret event keeps the event's
-// protection on its own line (Sol review 1: it was shown in the general
-// lane without it). It is not a secret itself: it is counted in the general
-// lane, so it comes with or without secret room, always shown protected.
+// protection on its own line (review 1: it was shown in the general
+// lane without it). Its inherited boundary places it in the retained budget.
 func TestDeliverIndependentFactKeepsEventProtection(t *testing.T) {
 	db := testDB(t)
 	input := "리나의 출신을 떠올렸다"
@@ -124,7 +201,10 @@ func TestDeliverIndependentFactKeepsEventProtection(t *testing.T) {
 				t.Fatalf("secret room %d: fact %s shown without its event's protection: %q", secretRoom, id, d.Lines[i])
 			}
 		}
-		if !d.SecretIDs[fact] {
+		if secretRoom == 0 && has(d.IDs, fact) {
+			t.Fatalf("protected fact escaped its retained ceiling: %v", d.IDs)
+		}
+		if secretRoom > 0 && !d.SecretIDs[fact] {
 			t.Fatalf("secret room %d: protected fact %s not delivered: %v", secretRoom, fact, d.IDs)
 		}
 		if d.SecretChars > secretRoom {
@@ -135,7 +215,7 @@ func TestDeliverIndependentFactKeepsEventProtection(t *testing.T) {
 
 // With nothing for Select to find (the input names no one and recalls no
 // words), the people of the shown turn's records still anchor the general
-// lane (Sol review 6: Deliver returned before building it).
+// lane (review 6: Deliver returned before building it).
 func TestDeliverRosterWithoutSelect(t *testing.T) {
 	db := testDB(t)
 	input := "그래서?"
@@ -153,7 +233,7 @@ func TestDeliverRosterWithoutSelect(t *testing.T) {
 }
 
 // Two partial knowings of different parts by the same person stay two
-// (Sol review 2: the duplicate key left out the part).
+// (review 2: the duplicate key left out the part).
 func TestDistinctAwarenessKeepsParts(t *testing.T) {
 	a := func(part string) memory.KnownAwareness {
 		return memory.KnownAwareness{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N1", Via: "전언", Extent: "부분", Part: part}}
@@ -164,10 +244,8 @@ func TestDistinctAwarenessKeepsParts(t *testing.T) {
 	}
 }
 
-// A view shown with protection it only inherits is counted in the general
-// lane together with the chars its basis reference adds to the source line
-// (Sol review 2): at a ceiling one char short of both, the line falls back
-// to quoting, which does not fit either, and the lane stays under it.
+// A protected view uses the retained budget; its mark on a public source
+// consumes only the actual source addition in the general lane.
 func TestDeliverInheritedBasisCountsSourceChars(t *testing.T) {
 	db := testDB(t)
 	input := "리나가 약방을 떠올렸다"
@@ -190,10 +268,10 @@ func TestDeliverInheritedBasisCountsSourceChars(t *testing.T) {
 		t.Fatalf("fixture: the view should be shown protected: %v %v", wide.IDs, wide.SecretIDs)
 	}
 	added := len([]rune(`[text B1=""]`))
-	if wide.Chars != size[fact]+size[view]+added {
-		t.Fatalf("fixture: the view should refer to the fact's line: chars %d, sizes %d+%d+%d", wide.Chars, size[fact], size[view], added)
+	if wide.Chars != size[fact]+added || wide.SecretChars < size[view] {
+		t.Fatalf("fixture: source marker/general charge %d, source %d+%d; retained %d", wide.Chars, size[fact], added, wide.SecretChars)
 	}
-	req.Chars = size[fact] + size[view] + added - 1
+	req.Chars = size[fact] + added - 1
 	d, err := db.Deliver(memory.ScopeOf(s), req)
 	if err != nil {
 		t.Fatal(err)

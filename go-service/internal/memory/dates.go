@@ -498,3 +498,124 @@ func dateWithoutLabels(v string) string {
 }
 
 var dateFieldPrefix = regexp.MustCompile(`(?i)^(?:body|date|story_date|time|when)\s*[:=]\s*`)
+
+// C-DATE: the one date reader delivery, body and awareness share. A text's
+// whole dates (numeric or Korean, in the order the text writes them) and
+// its dates without a year ("4/24", "4월 24일") are read by the same rules;
+// a score, a ratio or a counter ("[점수 8/10]", "8/10점", "rating: 8/10") is
+// never a month and day (M-40), and a day that does not exist is no date
+// (M-65).
+
+var (
+	anyStoryDate = regexp.MustCompile(`(?:^|\D)(?:` + numericDate + `|` + koreanDate + `)`)
+	yearlessDate = regexp.MustCompile(`(\d+)/(\d+)|(\d+)\s*월\s*(\d+)\s*일`)
+	// a score word just before "n/m", or a unit just after it
+	scoreBefore = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:수위|강도|비율|확률|점수|등급|평점|별점|만족도|rate|rating|score|level|intensity|ratio|progress|part|page|chapter|step|round|진행|진행도|파트|회차|단계|챕터|페이지)\s*(?:는|은|이|가|을|를|is|of|at|:|=)?\s*$`)
+	scoreAfter  = regexp.MustCompile(`(?i)^\s*(?:점|정도|%|만점|out of|/|\d|회|화|번째|페이지|쪽|단계)`)
+	clockAfter  = regexp.MustCompile(`^\s*(?:[01]?\d|2[0-3]):[0-5]\d(?:$|[^\p{L}\p{N}])`)
+)
+
+// StoryDates are the whole dates of a text, numeric and Korean mixed, in the
+// order the text writes them, each as year/mm/dd (HH:MM kept); a day that
+// does not exist is left out (M-65).
+func StoryDates(text string) []string {
+	var out []string
+	for _, m := range anyStoryDate.FindAllStringSubmatch(text, -1) {
+		g := m[1:6]
+		if m[1] == "" {
+			g = m[6:11]
+		}
+		if d, ok := normal(append([]string{""}, g...)); ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// ScoreLike reports whether "n/m" with this text before and after it is a
+// score, a ratio or a counter, not a month and day (M-40): a score word
+// just before it, or a score unit just after it (a clock time after it is
+// a date's time, not a unit).
+func ScoreLike(before, after string) bool {
+	if scoreBefore.MatchString(strings.TrimSpace(before)) {
+		return true
+	}
+	return !clockAfter.MatchString(after) && scoreAfter.MatchString(after)
+}
+
+// MonthDay is a date a text writes without its year, at [Start, End).
+type MonthDay struct {
+	Month, Day int
+	Start, End int
+	Korean     bool // "4월 24일"; false for "4/24"
+}
+
+// MonthDays are the dates without a year in a text, numeric and Korean
+// mixed, in the order the text writes them (M-65): a whole date's month and
+// day are not read again, "4/24" that is part of a longer number ("1/2/3",
+// "10.4/24", "4/24-25") or a score (ScoreLike) is no date, and a month and
+// day that no year has (2/30, 13/1) is none. 2/29 is kept: a leap year has
+// it.
+func MonthDays(text string) []MonthDay {
+	blank := anyStoryDate.ReplaceAllStringFunc(text, func(s string) string { return strings.Repeat(" ", len(s)) })
+	var out []MonthDay
+	for _, at := range yearlessDate.FindAllStringSubmatchIndex(blank, -1) {
+		korean := at[2] < 0
+		mo, d := 2, 4
+		if korean {
+			mo, d = 6, 8
+		}
+		ms, ds := blank[at[mo]:at[mo+1]], blank[at[d]:at[d+1]]
+		if len(ms) > 2 || len(ds) > 2 {
+			continue
+		}
+		if !korean {
+			if at[0] > 0 && strings.ContainsRune("/.-:", rune(blank[at[0]-1])) ||
+				at[1] < len(blank) && strings.ContainsRune("/.-:", rune(blank[at[1]])) {
+				continue
+			}
+			if ScoreLike(blank[:at[0]], blank[at[1]:]) {
+				continue
+			}
+		}
+		month, _ := strconv.Atoi(ms)
+		day, _ := strconv.Atoi(ds)
+		if t := time.Date(2000, time.Month(month), day, 0, 0, 0, 0, time.UTC); int(t.Month()) != month || t.Day() != day {
+			continue
+		}
+		out = append(out, MonthDay{Month: month, Day: day, Start: at[0], End: at[1], Korean: korean})
+	}
+	return out
+}
+
+// SceneClock is the one calendar day a turn's date variables name ("name =
+// value; ..." as DateText writes them, or one value): false when they name
+// none, or different days (M-41: "3/1" and "4/1" variables give no day, the
+// same for delivery, the body and pregnancy awareness, which all read the
+// scene's day through it or by its rule).
+func SceneClock(text string) (time.Time, bool) {
+	var day time.Time
+	found := false
+	for _, part := range strings.Split(text, "; ") {
+		_, value, ok := strings.Cut(part, " = ")
+		if !ok {
+			value = part
+		}
+		m := wholeNumericDate.FindStringSubmatch(CleanDate(value))
+		if m == nil {
+			continue
+		}
+		y, _ := strconv.Atoi(m[1])
+		mo, _ := strconv.Atoi(m[2])
+		d, _ := strconv.Atoi(m[3])
+		t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
+		if t.Year() != y || int(t.Month()) != mo || t.Day() != d {
+			continue
+		}
+		if found && !t.Equal(day) {
+			return time.Time{}, false
+		}
+		day, found = t, true
+	}
+	return day, found
+}

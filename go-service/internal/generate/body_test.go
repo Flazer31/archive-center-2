@@ -161,31 +161,23 @@ func TestBodyReminderPromptAndEstimate(t *testing.T) {
 		if language == "" {
 			t.Fatal("fixture has no language reminder")
 		}
-		turnText := memory.TurnText(src)
-		offBare := memory.PromptWithText(src, "", instructions, turnText) + "\n" + language + "\n"
-		// 2567eff counts the full bare turn once and repeats instructions
-		// and the language reminder for each additional part.
-		offChars := len([]rune(offBare)) + (parts-1)*(len([]rune(instructions))+len([]rune(language))+2)
-		offTokens := estimateTokens(offBare) + (parts-1)*(estimateTokens(instructions)+estimateTokens(language)+1)
-		off := preview(body.Toggles{})
-		if off.EstimatedInputChars != offChars || off.EstimatedInputTokens != offTokens {
-			t.Fatalf("disabled estimate = %d chars, %d tokens; baseline = %d chars, %d tokens",
-				off.EstimatedInputChars, off.EstimatedInputTokens, offChars, offTokens)
-		}
-
-		onInstructions := instructions + "\n" + memory.BodyRules
-		joined := language + "\n" + memory.BodyReminder
-		onBare := memory.PromptWithText(src, "", onInstructions, turnText) + "\n" + joined + "\n"
-		firstChars := len([]rune(onBare)) - len([]rune(offBare))
-		firstTokens := estimateTokens(onBare) - estimateTokens(offBare)
-		remChars := len([]rune(joined)) - len([]rune(language))
-		remTokens := estimateTokens(joined) - estimateTokens(language)
-		repeatChars := len([]rune(onInstructions)) - len([]rune(instructions)) + remChars
-		repeatTokens := estimateTokens(onInstructions) - estimateTokens(instructions) + remTokens
-		wantChars, wantTokens := firstChars+(parts-1)*repeatChars, firstTokens+(parts-1)*repeatTokens
-		on := preview(body.Toggles{Cycle: true})
-		if chars, tokens := on.EstimatedInputChars-off.EstimatedInputChars, on.EstimatedInputTokens-off.EstimatedInputTokens; chars != wantChars || tokens != wantTokens {
-			t.Errorf("enabled delta over %d parts = %d chars, %d tokens; want %d chars, %d tokens", parts, chars, tokens, wantChars, wantTokens)
+		for _, on := range []body.Toggles{{}, {Cycle: true}} {
+			plan := preview(on)
+			instr, reminder := instructions, language
+			if on.Any() {
+				instr += "\n" + memory.BodyRules
+				reminder = memory.JoinReminders(reminder, memory.BodyReminder)
+			}
+			chars, tokens := 0, 0
+			replyParts := memory.ReplyParts(src)
+			for i := range replyParts {
+				prompt := memory.PromptWithReminder(src, "", instr, memory.PartText(src, replyParts, i, memory.Output{}), reminder)
+				chars += len([]rune(prompt))
+				tokens += estimateTokens(prompt)
+			}
+			if plan.EstimatedInputChars != chars || plan.EstimatedInputTokens != tokens {
+				t.Fatalf("multipart estimate=%d/%d want=%d/%d", plan.EstimatedInputChars, plan.EstimatedInputTokens, chars, tokens)
+			}
 		}
 	})
 }

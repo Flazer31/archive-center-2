@@ -62,7 +62,7 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
-	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "1.11.0" {
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "2.0.0" {
 		t.Fatalf("status build metadata: %v", v)
 	}
 	if obs := v["observation"].(map[string]any); db.MaxAllowedPacket() <= 0 || obs["db_max_allowed_packet"] != float64(db.MaxAllowedPacket()) {
@@ -133,7 +133,16 @@ func TestStatusView(t *testing.T) {
 	if n := getStatus(t, st)["embedding"].(map[string]any)["waiting_vectors"].(float64); n != 1 {
 		t.Fatalf("waiting before a vector %v", n)
 	}
-	if err := db.SaveEmbeddings("voyage-4-large", []string{hash}, [][]float32{{1, 0, 0}}); err != nil {
+	space := m.query().SpaceKey()
+	var docID string
+	var revision int64
+	if err := raw.QueryRow(`SELECT CONCAT('M',id),doc_revision FROM memories WHERE doc_hash=?`, hash).Scan(&docID, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSpaceDocHashes(space, map[string]string{docID: hash}, map[string]int64{docID: revision}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEmbeddings(space, []string{hash}, [][]float32{{1, 0, 0}}); err != nil {
 		t.Fatal(err)
 	}
 	if n := getStatus(t, st)["embedding"].(map[string]any)["waiting_vectors"].(float64); n != 0 {

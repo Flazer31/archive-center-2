@@ -75,7 +75,7 @@ func t12Delivered(t *testing.T, p *pipeline.Pipeline, db *store.DB, chat string)
 	if !body.TendencyTurn(turn) {
 		t.Fatalf("fixture: a turn with the tendencies (%d)", turn)
 	}
-	lines, err := bodyLines(db, "chat:"+chat, memory.ScopeOf(s), turn, "")
+	lines, _, err := bodyLines(db, "chat:"+chat, memory.ScopeOf(s), turn, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func TestS6ExcludedWirePendingReply(t *testing.T) {
 	if _, ok := delivered[mina]; ok {
 		t.Fatal("미나 delivered")
 	}
-	if lines, err := bodyLines(db, "chat:S6P", scope, tendencyTurnOf(s), ""); err != nil || !slices.Contains(lines, body.PendingLine) {
+	if lines, _, err := bodyLines(db, "chat:S6P", scope, tendencyTurnOf(s), ""); err != nil || !slices.Contains(lines, body.PendingLine) {
 		t.Fatalf("delivery lines keep the note: %q %v", lines, err)
 	}
 }

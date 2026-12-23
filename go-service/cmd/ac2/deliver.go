@@ -29,19 +29,33 @@ import (
 // A chat keeps its previous main request's fingerprints (1.1 A2) and
 // its last completed answer for provider retries (1.4 I081).
 type chatRequestHistory struct {
-	payload   []store.TextPrint
-	started   time.Time
-	ttlWindow string
-	answer    sentAnswer
+	payload       []store.TextPrint
+	started       time.Time
+	latestStarted time.Time
+	ttlWindow     string
+	answer        sentAnswer
+	monitorID     int64
+	monitor       *cacheGuard
+	rewrites      []issuedRewrite
+}
+
+// The adapter remembers four applied improvements per chat. Keep their
+// fingerprints and issuing revisions independently of the latest answer.
+const rewritesKept = 4
+
+type issuedRewrite struct {
+	tag, at, bodyRevision string
+	fingerprint           rewriteFingerprint
 }
 
 type requestHistory struct {
-	mu        sync.Mutex
-	chats     map[string]*chatRequestHistory
-	order     []string // least recently used first
-	clockFile string
-	saveMu    sync.Mutex
-	lastSaved []byte
+	mu            sync.Mutex
+	chats         map[string]*chatRequestHistory
+	order         []string // least recently used first
+	clockFile     string
+	saveMu        sync.Mutex
+	lastSaved     []byte
+	settingsEpoch uint64
 }
 
 func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBack []string, now time.Time, window ...string) (*chatRequestHistory, cacheObservation) {
@@ -54,8 +68,11 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 		}
 		h.chats[chat] = entry
 	}
+	if now.After(entry.latestStarted) {
+		entry.latestStarted = now
+	}
 	cur := cachePayload(payload, handedBack, entry.payload, entry.answer.rewrite)
-	observation := cacheObservation{total: len(cur)}
+	observation := cacheObservation{total: len(cur), settingsEpoch: h.settingsEpoch}
 	if len(window) > 0 {
 		observation.ttlWindow = window[0]
 	}
@@ -87,6 +104,24 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 		}
 	}
 	return entry, observation
+}
+
+// Changing active AI settings invalidates replay even when the change is
+// an opaque credential or custom header that is excluded from fingerprints.
+// Advancing before and after the save also invalidates overlapping requests.
+func (h *requestHistory) settingsMutation(next http.HandlerFunc) http.HandlerFunc {
+	advance := func() {
+		h.mu.Lock()
+		h.settingsEpoch++
+		h.mu.Unlock()
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			advance()
+			defer advance()
+		}
+		next(w, r)
+	}
 }
 
 // injectHandler answers the memory a request gets: POST {"chat_id",
@@ -124,13 +159,16 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			mark = now
 		}
 		var req struct {
-			ChatID            string                  `json:"chat_id"`
-			Input             string                  `json:"input"`
-			Payload           []store.TextPrint       `json:"payload"`
-			Observation       *observe.Batch          `json:"observation"`
-			PlacementMessages []memory.PayloadMessage `json:"placement_messages"`
-			Type              string                  `json:"type"`        // the host's request type
-			HandedBack        []string                `json:"handed_back"` // fingerprints of this plugin's messages the request came back with
+			ChatID             string                  `json:"chat_id"`
+			Input              string                  `json:"input"`
+			Payload            []store.TextPrint       `json:"payload"`
+			RestoredPayload    []store.TextPrint       `json:"restored_payload"`
+			Observation        *observe.Batch          `json:"observation"`
+			CurrentObservation *observe.Batch          `json:"current_observation"`
+			CurrentInput       *string                 `json:"current_input"`
+			PlacementMessages  []memory.PayloadMessage `json:"placement_messages"`
+			Type               json.RawMessage         `json:"type"`        // the host's request type
+			HandedBack         []string                `json:"handed_back"` // fingerprints of this plugin's messages the request came back with
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChatID == "" {
 			http.Error(w, "chat_id required", http.StatusBadRequest)
@@ -141,6 +179,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// as the request leaves it
 		applyWarning := ""
 		resend := false
+		observationAck, currentAck := false, false
 		if b := req.Observation; b != nil && len(b.Events) > 0 {
 			var err error
 			if b.Contract != observe.ContractVersion {
@@ -148,15 +187,33 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			} else if _, resend, _, err = server.Apply(*b); err != nil {
 				applyWarning = "observation_not_applied"
 				log.Printf("memory delivery: apply observation: %v", err)
+			} else {
+				observationAck = true
+			}
+		}
+		// The current event has its own batch so the outbox size cap cannot
+		// hide the request's latest host snapshot behind offline observations.
+		if b := req.CurrentObservation; b != nil && len(b.Events) > 0 {
+			if b.Contract != observe.ContractVersion {
+				applyWarning = "observation_contract"
+			} else {
+				_, currentResend, _, err := server.Apply(*b)
+				resend = resend || currentResend
+				if err != nil {
+					applyWarning = "observation_not_applied"
+				} else {
+					currentAck = true
+				}
 			}
 		}
 		// as AC1: only the main model's request gets memory; auxiliary
 		// requests (otherAx, submodel, translate, ...) go on unchanged and
 		// leave the chat's last injection as it was
-		if req.Type != "" && req.Type != "model" {
+		if !ingest.MainRequestType(req.Type) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{
 				"skipped": "request_type", "observation": applyWarning, "resend_text": resend,
+				"observation_ack": observationAck, "current_observation_ack": currentAck,
 				"cache_guard": cacheGuard{Verdict: "unknown", Reasons: []string{"request_type"}, TotalMessages: len(req.Payload), LastCacheIndex: -1, InsertionIndex: -1},
 			})
 			return
@@ -201,6 +258,9 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		if t := currentInput(scope); t != "" {
 			input = t
 		}
+		if req.CurrentInput != nil {
+			input = *req.CurrentInput
+		}
 		chars, secret, err := db.MemoryBudgets()
 		if err != nil {
 			log.Printf("memory delivery: chat %s failed at budgets: %s", req.ChatID, diagnostics.ErrorSummary(err.Error()))
@@ -229,25 +289,24 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// gate: not reusing only means choosing as before.
 		handedBack := len(req.HandedBack) > 0
 		var prior sentAnswer
+		var issued []issuedRewrite
 		if handedBack {
 			history.mu.Lock()
 			prior = entry.answer
+			issued = slices.Clone(entry.rewrites)
 			history.mu.Unlock()
 		}
-		// a request holding this turn's input as this plugin improved it
-		// gets no other improvement over it
-		_, inputPrint := ingest.Fingerprint(input)
 		var heldRewrite []string
-		for _, h := range req.HandedBack {
-			if strings.HasPrefix(h, rewritePrint) && strings.HasSuffix(h, ":"+inputPrint) {
-				heldRewrite = append(heldRewrite, h)
+		for _, tag := range req.HandedBack {
+			if strings.HasPrefix(tag, rewritePrint) {
+				heldRewrite = append(heldRewrite, tag)
 			}
 		}
 		heldIndex := prior.rewrite.heldIndex(req.Payload, req.HandedBack)
-		if len(heldRewrite) == 0 && heldIndex >= 0 {
-			heldRewrite = append(heldRewrite, prior.rewrite.tag)
+		planPayload := req.Payload
+		if req.RestoredPayload != nil {
+			planPayload = req.RestoredPayload
 		}
-		holdsRewrite := len(heldRewrite) > 0
 		at := ""
 		revision, revisionErr := db.ScopeRevisionMark(within, scope)
 		var bodyRevision string
@@ -256,7 +315,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			bodyRevision, bodyRevisionErr = db.BodySettingsRevisionMark(within, chatKey, scope)
 		}
 		if trackingErr == nil && revisionErr == nil && bodyRevisionErr == nil && ttlErr == nil && transportErr == nil && !resend && applyWarning == "" {
-			at = fmt.Sprintf("%d\x00%d\x00%t\x00%t\x00%s\x00%x\x00", chars, secret, toggles.Cycle, toggles.Pregnancy, revision, storyDates)
+			at = fmt.Sprintf("%d\x00%d\x00%t\x00%t\x00%s\x00%x\x00%d\x00", chars, secret, toggles.Cycle, toggles.Pregnancy, revision, storyDates, cacheSeen.settingsEpoch)
 			if locator != nil {
 				at += fmt.Sprintf("%d\x00%s", locator.TurnID, locator.SourceKey)
 			}
@@ -269,11 +328,23 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 					heldIndex >= 0 && prior.requestKey == replayRequestKey(input, req.Payload, placementKey, back, rewriteFingerprint{})) {
 				log.Printf("memory delivery: chat %s: the host sent the same request again; the previous answer goes again", req.ChatID)
 				w.Header().Set("Content-Type", "application/json")
-				w.Write(prior.again(placement, marker, req.PlacementMessages, check, cacheSeen, nearExpiry))
+				replayed := prior.again(placement, marker, req.PlacementMessages, check, cacheSeen, nearExpiry, observationAck, currentAck)
+				var projected struct {
+					ID    int64       `json:"delivery_id"`
+					Guard *cacheGuard `json:"cache_guard"`
+				}
+				if json.Unmarshal(replayed, &projected) == nil {
+					history.mu.Lock()
+					if !started.Before(entry.latestStarted) {
+						entry.monitorID, entry.monitor = projected.ID, projected.Guard
+					}
+					history.mu.Unlock()
+				}
+				w.Write(replayed)
 				return
 			}
 		}
-		dr := store.DeliveryRequest{Input: input, Payload: req.Payload, Chars: chars, Secret: secret}
+		dr := store.DeliveryRequest{Input: input, Payload: planPayload, Chars: chars, Secret: secret}
 		warning := ""
 		var queryErr error
 		embedMS := int64(0)
@@ -299,7 +370,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		case asked.err != nil:
 			log.Printf("memory delivery: query vector: %v", asked.err)
 		case asked.called:
-			dr.Query, dr.Model = asked.vector, q.VectorModel()
+			dr.Query, dr.Model = asked.vector, q.SpaceKey()
 			dr.RecentQuery = asked.recent
 			if asked.recentErr != nil {
 				log.Printf("memory delivery: recent turn vector: %v", asked.recentErr)
@@ -314,11 +385,13 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			waitLatestReply(within, db, st.worker, "chat:"+req.ChatID, scope, bodyWaitMax)
 		}
 		scene := input + "\n" + previousTurnText(scope)
-		if lines, err := bodyLines(db, chatKey, scope, turn, scene); err != nil {
+		var bodyInjected []store.InjectedBodyLine
+		if lines, delivered, err := bodyLines(db, chatKey, scope, turn, scene); err != nil {
 			log.Printf("memory delivery: body state: %v", err)
 			at = ""
 		} else {
 			dr.Body = lines
+			bodyInjected = delivered
 			if at != "" && toggles.Any() {
 				// BodyStates can persist a first read's intensity and reference.
 				// Accept that revision if those settings reproduce the same lines.
@@ -326,7 +399,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				if err != nil {
 					at = ""
 				} else if after != bodyRevision {
-					repeated, readErr := bodyLines(db, chatKey, scope, turn, scene)
+					repeated, _, readErr := bodyLines(db, chatKey, scope, turn, scene)
 					confirmed, markErr := db.BodySettingsRevisionMark(within, chatKey, scope)
 					if readErr != nil || markErr != nil || confirmed != after || !slices.Equal(lines, repeated) {
 						at = ""
@@ -337,6 +410,36 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			}
 		}
 		step("body")
+		// A changed placement or intervening answer can require a fresh
+		// delivery while an earlier improvement is still valid. Validate each
+		// held tag against its own issuing revision, including body settings.
+		_, inputHash := ingest.Fingerprint(input)
+		var keptRewriteTags []string
+		var keptFingerprint rewriteFingerprint
+		if at != "" {
+			for _, tag := range heldRewrite {
+				if !strings.HasSuffix(tag, ":"+inputHash) {
+					continue
+				}
+				for _, old := range issued {
+					if old.tag == tag && old.at == at && old.bodyRevision == bodyRevision {
+						keptRewriteTags = append(keptRewriteTags, tag)
+						keptFingerprint = old.fingerprint
+						break
+					}
+				}
+			}
+		}
+		keepRewrite := len(keptRewriteTags) > 0
+		// Older callers can hand back an improvement without supplying its
+		// original payload. With no answer kept, request restoration but do
+		// not attempt to apply another improvement over that unknown span.
+		unknownSpan := prior.requestKey == "" && req.RestoredPayload == nil &&
+			slices.ContainsFunc(heldRewrite, func(tag string) bool { return strings.HasSuffix(tag, ":"+inputHash) })
+		if keepRewrite {
+			heldRewrite = slices.DeleteFunc(heldRewrite, func(tag string) bool { return slices.Contains(keptRewriteTags, tag) })
+			heldIndex = keptFingerprint.heldIndex(req.Payload, req.HandedBack)
+		}
 		d, err := db.Deliver(scope, dr)
 		if err != nil {
 			log.Printf("memory delivery: chat %s failed at select: %s", req.ChatID, diagnostics.ErrorSummary(err.Error()))
@@ -368,7 +471,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			n, problem := st.mods.narrativeFor()
 			switch {
 			case n != nil:
-				if holdsRewrite {
+				if keepRewrite || unknownSpan {
 					own := *n
 					own.s.Input = store.InputOff
 					n = &own
@@ -398,19 +501,29 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		// no record delivered is a normal outcome with a reason (1.6, REQ-v2
 		// 7.4), told apart from a failure (which answers 500 above)
 		empty := emptyReason(db, scope, d)
+		bodyFacts, tendencies := bodySectionChars(dr.Body)
+		if d.BodyChars <= 0 {
+			bodyInjected = nil
+		}
+		sum := store.DeliverySummary{Locator: locator, Input: input, Window: d.Window, WindowFrom: d.WindowFrom, Ranked: d.Ranked, RecentQueryUsed: &d.RecentQueryUsed, Candidates: d.Candidates,
+			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, BlockChars: &d.BlockChars, BodyChars: d.BodyChars, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, EmptyReason: empty, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
+		if bodyFacts+tendencies == d.BodyChars {
+			sum.BodyFactChars, sum.TendencyChars = &bodyFacts, &tendencies
+		}
+		sum.BodyLines = bodyInjected
 		var in *injection
-		if st != nil {
+		history.mu.Lock()
+		latest := !started.Before(entry.latestStarted) && history.chats[req.ChatID] == entry
+		if st != nil && latest {
 			statusErr := queryErr
 			if ttlSkipped {
 				statusErr = nil
 			}
-			in = st.injectedWhy(req.ChatID, d, warning, empty, chars, secret, total, statusErr, dr.Query != nil, stages, scope...)
+			in = st.injectedWhy(req.ChatID, d, warning, empty, chars, secret, total, statusErr, dr.Query != nil, stages, sum.BodyLines, sum.BodyFactChars, sum.TendencyChars, scope...)
 		}
 		// the delivery is kept in the database too, with every candidate
 		// considered, so it can be checked after a restart (10-29); a failed
 		// write is logged and never fails the delivery
-		sum := store.DeliverySummary{Locator: locator, Input: input, Window: d.Window, WindowFrom: d.WindowFrom, Ranked: d.Ranked, RecentQueryUsed: &d.RecentQueryUsed, Candidates: d.Candidates,
-			Chars: d.Chars, CharsMax: chars, SecretChars: d.SecretChars, SecretMax: secret, BlockChars: &d.BlockChars, BodyChars: d.BodyChars, IDs: d.IDs, SecretIDs: []string{}, Warning: warning, EmptyReason: empty, QueryError: rawDetail(queryErr), TotalMS: total, Stages: stages, Preprocess: prep, Narrative: narr, Prefix: prefix}
 		for _, id := range d.IDs {
 			if d.SecretIDs[id] {
 				sum.SecretIDs = append(sum.SecretIDs, id)
@@ -425,7 +538,11 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		if queryErr != nil {
 			log.Printf("memory delivery: chat %s: query: %s", req.ChatID, diagnostics.ErrorSummary(queryErr.Error()))
 		}
-		deliveryID, traceErr := db.SaveDeliveryTrace("chat:"+req.ChatID, time.Now(), sum, d.Block, d.Trace)
+		var deliveryID int64
+		var traceErr error
+		if latest {
+			deliveryID, traceErr = db.SaveDeliveryTrace("chat:"+req.ChatID, started, sum, d.Block, d.Trace)
+		}
 		if traceErr != nil {
 			log.Printf("memory delivery: keep trace: %v", traceErr)
 		}
@@ -439,12 +556,14 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			}
 			st.mu.Unlock()
 		}
-		ans := injectAnswer{d, deliveryID, warning, empty, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite, cacheGuard{}}
+		history.mu.Unlock()
+		ans := injectAnswer{d, deliveryID, warning, empty, applyWarning, resend, embedMS, total, stages, placement, transport, marker, prep, guideOrNil(guide), rewrite, cacheGuard{}, observationAck, currentAck, heldRewrite}
 		ans.CacheGuard = ans.assessCache(req.PlacementMessages, req.Payload, check, cacheSeen, nearExpiry, nearExpiry)
 		if rewrite == nil && heldIndex >= 0 && len(req.Payload) == len(req.PlacementMessages) && heldIndex <= check.LastCacheIndex {
 			ans.CacheGuard.add("risk", "input_rewrite_before_cache_point")
 			ans.CacheGuard.attribute(cacheSeen, check.MergeRisk)
 		}
+		rewritePrints := rememberRewrite(rewrite, req.PlacementMessages, planPayload)
 		body, err := json.Marshal(ans)
 		if err != nil {
 			storeFailed(w, 500, err)
@@ -452,11 +571,9 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		}
 		body = append(body, '\n')
 		prints := ans.prints()
-		if rewrite == nil && holdsRewrite {
-			// made anew for a request holding an improved input: that
-			// input stays in the request, so its print is this answer's
+		if keepRewrite {
 			for i, p := range prints {
-				prints[i] = sortedCopy(append(p, heldRewrite...))
+				prints[i] = sortedCopy(append(p, keptRewriteTags...))
 			}
 		}
 		// A replay sends the kept delivery, without saving the prompt text
@@ -469,17 +586,27 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				at = ""
 			}
 		}
-		rewritePrints := rememberRewrite(rewrite, req.PlacementMessages, req.Payload)
-		if rewrite == nil && heldIndex >= 0 {
-			rewritePrints = prior.rewrite
+		if keepRewrite {
+			rewritePrints = keptFingerprint
 		}
-		requestKey := replayRequestKey(input, req.Payload, placementKey, nil, rewriteFingerprint{})
+		requestKey := replayRequestKey(input, planPayload, placementKey, nil, rewriteFingerprint{})
 		// If reset or eviction detached this entry, an in-flight answer
 		// finishes against the old entry, outside the new chat history.
 		history.mu.Lock()
-		if !started.Before(entry.started) {
+		if rewrite != nil && rewrite.To != "" {
+			_, to := ingest.Fingerprint(rewrite.To)
+			_, from := ingest.Fingerprint(rewrite.From)
+			tag := rewritePrint + to + ":" + from
+			entry.rewrites = slices.DeleteFunc(entry.rewrites, func(old issuedRewrite) bool { return old.tag == tag })
+			entry.rewrites = append(entry.rewrites, issuedRewrite{tag, at, bodyRevision, rewritePrints})
+			if len(entry.rewrites) > rewritesKept {
+				entry.rewrites = slices.Delete(entry.rewrites, 0, len(entry.rewrites)-rewritesKept)
+			}
+		}
+		if !started.Before(entry.latestStarted) {
 			entry.answer = sentAnswer{at: at, bodyRevision: bodyRevision, requestKey: requestKey, prints: prints, body: replay, rewrite: rewritePrints,
 				rewriteRisk: slices.Contains(ans.CacheGuard.Reasons, "input_rewrite_before_cache_point")}
+			entry.monitorID, entry.monitor = deliveryID, &ans.CacheGuard
 		}
 		history.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -513,21 +640,24 @@ func storyDatesRevision(scope []memory.ScopedTurn) [32]byte {
 // injectAnswer is the /memory/inject answer to a main-model request.
 type injectAnswer struct {
 	store.Delivery
-	DeliveryID  int64                   `json:"delivery_id,omitempty"`
-	Warning     string                  `json:"warning,omitempty"`
-	EmptyReason string                  `json:"empty_reason,omitempty"` // why no record went (emptyReason)
-	Observation string                  `json:"observation,omitempty"`
-	ResendText  bool                    `json:"resend_text,omitempty"` // as /observe: texts sent as fingerprints only are not known
-	EmbedMS     int64                   `json:"embed_ms"`
-	TotalMS     int64                   `json:"total_ms"`
-	Stages      []store.DeliveryStage   `json:"stages"`
-	Placement   memory.Placement        `json:"placement"`
-	Transport   *memoryTransport        `json:"transport,omitempty"`
-	Anchor      string                  `json:"anchor"` // the marker the plugin looks for in the next request
-	Preprocess  *store.PreprocessRecord `json:"preprocess,omitempty"`
-	Guide       *narrGuide              `json:"guide,omitempty"`
-	Input       *inputRewrite           `json:"input_rewrite,omitempty"`
-	CacheGuard  cacheGuard              `json:"cache_guard"`
+	DeliveryID            int64                   `json:"delivery_id,omitempty"`
+	Warning               string                  `json:"warning,omitempty"`
+	EmptyReason           string                  `json:"empty_reason,omitempty"` // why no record went (emptyReason)
+	Observation           string                  `json:"observation,omitempty"`
+	ResendText            bool                    `json:"resend_text,omitempty"` // as /observe: texts sent as fingerprints only are not known
+	EmbedMS               int64                   `json:"embed_ms"`
+	TotalMS               int64                   `json:"total_ms"`
+	Stages                []store.DeliveryStage   `json:"stages"`
+	Placement             memory.Placement        `json:"placement"`
+	Transport             *memoryTransport        `json:"transport,omitempty"`
+	Anchor                string                  `json:"anchor"` // the marker the plugin looks for in the next request
+	Preprocess            *store.PreprocessRecord `json:"preprocess,omitempty"`
+	Guide                 *narrGuide              `json:"guide,omitempty"`
+	Input                 *inputRewrite           `json:"input_rewrite,omitempty"`
+	CacheGuard            cacheGuard              `json:"cache_guard"`
+	ObservationAck        bool                    `json:"observation_ack"`
+	CurrentObservationAck bool                    `json:"current_observation_ack"`
+	RestoreInputRewrites  []string                `json:"restore_input_rewrites,omitempty"`
 }
 
 // prints are the fingerprints in the title lines of the messages this
@@ -606,7 +736,7 @@ type sentAnswer struct {
 // again is the kept answer for a resent request: placed in that request,
 // with the marker set now, and without an input improvement (the request
 // holds it already).
-func (a sentAnswer) again(p memory.Placement, marker string, messages []memory.PayloadMessage, check memory.CachePlacement, seen cacheObservation, near bool) []byte {
+func (a sentAnswer) again(p memory.Placement, marker string, messages []memory.PayloadMessage, check memory.CachePlacement, seen cacheObservation, near bool, acknowledgements ...bool) []byte {
 	var v map[string]json.RawMessage
 	if err := json.Unmarshal(a.body, &v); err != nil {
 		return a.body
@@ -614,6 +744,12 @@ func (a sentAnswer) again(p memory.Placement, marker string, messages []memory.P
 	v["placement"], _ = json.Marshal(p)
 	v["anchor"], _ = json.Marshal(marker)
 	delete(v, "input_rewrite")
+	v["reuse"] = json.RawMessage("true")
+	delete(v, "restore_input_rewrites")
+	if len(acknowledgements) == 2 {
+		v["observation_ack"], _ = json.Marshal(acknowledgements[0])
+		v["current_observation_ack"], _ = json.Marshal(acknowledgements[1])
+	}
 	var ans injectAnswer
 	json.Unmarshal(v["block"], &ans.Block)
 	json.Unmarshal(v["transport"], &ans.Transport)
@@ -793,7 +929,7 @@ func storeFailed(w http.ResponseWriter, status int, err error) {
 func settingsError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"status": "error", "code": code})
+	json.NewEncoder(w).Encode(map[string]string{"status": "error", "code": code, "detail": http.StatusText(status)})
 }
 
 // settingsHandler reads (GET) or sets (POST {"memory_chars","secret_chars"})
@@ -806,6 +942,8 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 			var req struct {
 				MemoryChars    *int    `json:"memory_chars"`
 				SecretChars    *int    `json:"secret_chars"`
+				BodyChars      *int    `json:"body_chars"`
+				TendencyChars  *int    `json:"tendency_chars"`
 				Placement      *string `json:"placement"`
 				Anchor         *string `json:"anchor"`
 				TransportMode  *string `json:"transport_mode"`
@@ -834,7 +972,7 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 				if req.SecretChars != nil {
 					secret = *req.SecretChars
 				}
-				err = db.SaveMemorySettings(chars, secret, mode, marker, req.TransportMode, req.CacheTTLGuard, req.CacheTTLWindow)
+				err = db.SaveMemorySettingsWithBody(chars, secret, req.BodyChars, req.TendencyChars, mode, marker, req.TransportMode, req.CacheTTLGuard, req.CacheTTLWindow)
 			}
 			if errors.Is(err, store.ErrCacheTTL) {
 				settingsError(w, http.StatusBadRequest, "invalid_cache_ttl")
@@ -858,6 +996,11 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		bodyChars, tendencyChars, err := db.BodyBudgets()
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
 		mode, marker, err := db.MemoryPlacement()
 		if err != nil {
 			storeFailed(w, 500, err)
@@ -873,7 +1016,7 @@ func settingsHandler(db *store.DB) http.HandlerFunc {
 			storeFailed(w, 500, err)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"cache_ttl_guard_seconds": ttl.Guard, "cache_ttl_window_seconds": ttl.Window, "transport_mode": transportMode, "transport_modes": []string{"text", "google_pdf", "llm_gateway_pdf", "provider_manager_pdf"}, "memory_chars": chars, "secret_chars": secret, "placement": mode, "anchor": marker, "placements": memory.PlacementModes})
+		json.NewEncoder(w).Encode(map[string]any{"cache_ttl_guard_seconds": ttl.Guard, "cache_ttl_window_seconds": ttl.Window, "transport_mode": transportMode, "transport_modes": store.MemoryTransportModes, "memory_chars": chars, "secret_chars": secret, "body_chars": bodyChars, "tendency_chars": tendencyChars, "placement": mode, "anchor": marker, "placements": memory.PlacementModes})
 	}
 }
 
@@ -922,10 +1065,14 @@ func waitLatestReply(ctx context.Context, db *store.DB, worker *generate.Worker,
 // their names) first — 1.1 tracks every woman, so the people of this scene
 // are not cut by people of other scenes; no one is left out for not being
 // named (absence is no ground to exclude) — with names for ids.
-func bodyLines(db *store.DB, chatKey string, scope []memory.ScopedTurn, turn int, scene string) ([]string, error) {
+func bodyLines(db *store.DB, chatKey string, scope []memory.ScopedTurn, turn int, scene string) ([]string, []store.InjectedBodyLine, error) {
+	bodyChars, tendencyChars, err := db.BodyBudgets()
+	if err != nil {
+		return nil, nil, err
+	}
 	all, err := db.BodyStates(chatKey, scope)
 	if err != nil || len(all) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	var refs []string
 	for _, st := range all {
@@ -933,7 +1080,7 @@ func bodyLines(db *store.DB, chatKey string, scope []memory.ScopedTurn, turn int
 	}
 	names, err := db.NamesByID(refs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var states, rest []body.State
 	for _, st := range all {
@@ -959,11 +1106,13 @@ func bodyLines(db *store.DB, chatKey string, scope []memory.ScopedTurn, turn int
 	// the tendencies follow the facts, under their own ceiling, with one
 	// turn in body.TendencyEvery of the chat's own turns (1.1); the body
 	// screen shows them always
-	lines := body.Lines(states, name)
+	lines, delivered := body.DeliveredLinesWithBudget(states, name, bodyChars)
 	if body.TendencyTurn(turn) {
-		lines = append(lines, body.TendencyLines(states, name)...)
+		tendencyLines, tendencyDelivered := body.DeliveredTendencyLinesWithBudget(states, name, tendencyChars)
+		lines = append(lines, tendencyLines...)
+		delivered = append(delivered, tendencyDelivered...)
 	}
-	return lines, nil
+	return lines, store.InjectedBodyLinesFromDelivered(delivered), nil
 }
 
 // tendencyTurnOf is the chat's own turn count, for how often the body tendencies

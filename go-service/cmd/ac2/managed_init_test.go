@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"archivecenter2/goservice/internal/store"
 )
 
 // This subprocess replaces only the external install-db executable. It records
@@ -123,8 +125,12 @@ func TestMariaDBInitRemovesInterruptedStaging(t *testing.T) {
 
 func TestMariaDBInitFreshAndAlreadyInitialized(t *testing.T) {
 	dir, tool, calls := initToolFixture(t)
+	t.Setenv(store.FreshDBOwnerEnv, "fresh-transaction")
 	if err := initializeMariaDB(context.Background(), dir, tool, installConfig{}); err != nil {
 		t.Fatal(err)
+	}
+	if owned, err := store.HasManagedFreshOwner(dir, "fresh-transaction"); err != nil || !owned {
+		t.Fatalf("fresh bootstrap ownership: %t %v", owned, err)
 	}
 	assertInitCalls(t, calls, 1)
 	before, err := os.ReadFile(filepath.Join(dir, "mysql", "db.opt"))
@@ -133,10 +139,14 @@ func TestMariaDBInitFreshAndAlreadyInitialized(t *testing.T) {
 	}
 	// Success must move the files, and a second call must not invoke the tool.
 	t.Setenv("AC2_DBINIT_FAIL", "1")
+	t.Setenv(store.FreshDBOwnerEnv, "other-transaction")
 	if err := initializeMariaDB(context.Background(), dir, tool, installConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	assertInitCalls(t, calls, 1)
+	if owned, err := store.HasManagedFreshOwner(dir, "fresh-transaction"); err != nil || !owned {
+		t.Fatalf("existing database ownership: %t %v", owned, err)
+	}
 	after, err := os.ReadFile(filepath.Join(dir, "mysql", "db.opt"))
 	if err != nil || string(after) != string(before) {
 		t.Fatal("existing initialized database changed", err)

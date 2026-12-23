@@ -78,6 +78,15 @@ type Result struct {
 	ChatName, CharName string
 }
 
+// MainRequestType mirrors the host's strict null/empty/model comparison.
+func MainRequestType(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return true
+	}
+	var requestType string
+	return json.Unmarshal(raw, &requestType) == nil && (requestType == "" || requestType == "model")
+}
+
 // FromEvent turns one stored observation event into lifecycle snapshots.
 // Main beforeRequest and load give the stored chat; output gives the listener's event
 // chat and the later re-read as two separate snapshots. Other hooks carry
@@ -104,9 +113,7 @@ func FromEventWithProgress(raw json.RawMessage, cache *TextCache) ([]Result, str
 	}
 	switch ev.Hook {
 	case "beforeRequest":
-		var requestType string
-		_ = json.Unmarshal(ev.Type, &requestType)
-		if requestType != "" && requestType != "model" {
+		if !MainRequestType(ev.Type) {
 			// The plugin can send these acknowledged texts as fingerprints
 			// in the next main request. A dropped body still needs full text.
 			if cache.learnEvent(ev) {
@@ -308,6 +315,10 @@ func buildSnapshot(c *eventChat, src lifecycle.Source, co eventCoords, cache *Te
 		switch {
 		case !known:
 			row.Unreadable = true
+			// An unresolved fingerprint explicitly describes a body we have not read.
+			if r.Role == "char" {
+				row.Data = r.Data.H
+			}
 			res.NeedText = res.NeedText || r.Data.H != ""
 			res.Notes = append(res.Notes, RowNote{Index: r.I, Status: OriginalUnavailable, Reason: "text_not_captured"})
 		case r.Role == "char":

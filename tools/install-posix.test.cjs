@@ -9,7 +9,7 @@ const path = require('node:path');
 const bash = process.env.AC2_TEST_BASH || (process.platform === 'win32'
   ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash');
 const root = fs.mkdtempSync(path.join(path.resolve(__dirname, '..'), '.install-test-'));
-const version = '1.0.0', folder = 'ac2-' + version;
+const defaultVersion = '1.0.0';
 function command(program, args, options) {
   const result = spawnSync(program, args, {encoding: 'utf8', timeout: 15000, ...options});
   if (result.error) throw result.error;
@@ -21,7 +21,27 @@ function command(program, args, options) {
 // opt.tools: 'no-unzip' / 'shasum' run with a PATH that holds only wrappers of the
 // needed tools (unzip missing with a recording apt-get; shasum instead of sha256sum);
 // opt.latest: 'compact' (one-line JSON) or 'bad' (no tag); opt.star: "hash *name" list
+// opt.version: the release version (default 1.0.0); opt.footprint (outcome 'exists'):
+// the AC2 install already there — 'same' (ac2-<version>, default), 'other' (ac2-1.10.0),
+// 'versions', 'updates' (.updates), 'current', 'broken-link' (ac2-1.11.0 -> missing)
+function snapshot(top) {
+  const out = {};
+  const walk = (rel) => {
+    const full = path.join(top, rel);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) out[rel] = 'link:' + fs.readlinkSync(full);
+    else if (st.isDirectory()) {
+      out[rel] = 'dir';
+      for (const n of fs.readdirSync(full)) walk(path.join(rel, n));
+    } else out[rel] = 'file:' + fs.readFileSync(full, 'utf8');
+  };
+  walk('.');
+  return out;
+}
+
+let skipped = 0;
 function fixture(platform, arch, prefix, outcome, os = 'Linux', how = 'file', opt = {}) {
+  const version = opt.version || defaultVersion, folder = 'ac2-' + version;
   const dir = fs.mkdtempSync(path.join(root, 'case-'));
   const file = (name, content) => fs.writeFileSync(path.join(dir, name), content, {mode: 0o700});
   const asset = `ac2-${version}-${platform}.zip`;
@@ -31,6 +51,10 @@ function fixture(platform, arch, prefix, outcome, os = 'Linux', how = 'file', op
   fs.mkdirSync(path.join(dir, 'fake'));
   fs.mkdirSync(path.join(dir, 'home/archive-center2/old'), {recursive: true});
   file('home/archive-center2/old/existing', 'preserved');
+  // user files beside the installs, not AC2's: never a reason to stop
+  fs.mkdirSync(path.join(dir, 'home/archive-center2/ac2-notes'));
+  file('home/archive-center2/ac2-notes/keep', 'preserved');
+  file('home/archive-center2/notes.txt', 'preserved');
   file('home/shareddata', 'preserved');
   file('fake/uname', `#!/bin/sh
 case "$1" in -s) echo '${os}' ;; -m) echo '${arch}' ;; *) exit 1 ;; esac
@@ -40,6 +64,7 @@ case "$1" in -s) echo '${os}' ;; -m) echo '${arch}' ;; *) exit 1 ;; esac
     : `{\n  "url": "https://api.github.com/x",\n  "tag_name": "v${version}",\n  "name": "release"\n}\n`);
   file('fake/curl', `#!/bin/sh
 set -eu
+printf '%s\\n' "$*" >> curl-calls
 [ "$1" = -fsSL ] && [ "$3" = -o ]
 case "$2" in
   https://api.github.com/repos/test-owner/test-repo/releases/latest)
@@ -61,9 +86,34 @@ printf '%s\\n' "$2" >> downloads
   // no-entry: the list names another package only
   const listed = outcome === 'no-entry' ? asset.replace(platform, 'linux-riscv64') : asset;
   file('fixture-sums', `${outcome === 'checksum' ? '0'.repeat(64) : hash} ${opt.star ? '*' : ' '}${listed}\r\n`);
+  let before = null;
   if (outcome === 'exists') {
-    fs.mkdirSync(path.join(dir, 'home/archive-center2', folder));
-    file(`home/archive-center2/${folder}/01_AC2_start.sh`, 'existing version');
+    const inst = path.join(dir, 'home/archive-center2');
+    const footprint = opt.footprint || 'same';
+    if (footprint === 'same' || footprint === 'other') {
+      const name = footprint === 'same' ? folder : 'ac2-1.10.0';
+      fs.mkdirSync(path.join(inst, name));
+      file(`home/archive-center2/${name}/01_AC2_start.sh`, 'existing version');
+    } else if (footprint === 'versions') {
+      fs.mkdirSync(path.join(inst, 'versions/1.11.0/bin'), {recursive: true});
+    } else if (footprint === 'updates') {
+      fs.mkdirSync(path.join(inst, '.updates'));
+      file('home/archive-center2/.updates/update-state.json', '{}');
+    } else if (footprint === 'current') {
+      file('home/archive-center2/current', 'versions/1.11.0\n');
+    } else if (footprint === 'broken-link') {
+      try {
+        // a junction needs no symlink privilege on Windows; both are links to bash
+        fs.symlinkSync(path.join(inst, 'missing-target'), path.join(inst, 'ac2-1.11.0'),
+          process.platform === 'win32' ? 'junction' : 'dir');
+      } catch (e) {
+        // Windows without symlink permission: this case alone cannot be built here
+        console.log(`SKIP broken-link (${e.code})`);
+        skipped++;
+        return;
+      }
+    } else throw new Error('footprint ' + footprint);
+    before = snapshot(path.join(dir, 'home'));
   }
   fs.copyFileSync(path.join(__dirname, '../install.sh'), path.join(dir, 'install.sh'));
   const run = {
@@ -131,13 +181,14 @@ printf '%s\\n' "$2" >> downloads
       assert.match(result.stderr, /01_AC2_start\.sh를 찾을 수 없습니다/);
       assert.equal(fs.existsSync(installed), false);
     } else if (outcome === 'exists') {
-      // found before anything else: nothing downloaded, no tool installed, nothing added to the folder
-      // nothing of the release is fetched (without --version: the version lookup alone)
-      if (how === 'latest') assert.deepEqual(read('downloads').trim().split('\n'), ['https://api.github.com/repos/test-owner/test-repo/releases/latest']);
-      else assert.equal(fs.existsSync(path.join(dir, 'downloads')), false);
-      assert.equal(fs.existsSync(path.join(dir, 'apt-calls')), false);
-      assert.equal(fs.readFileSync(path.join(installed, '01_AC2_start.sh'), 'utf8'), 'existing version');
-      assert.deepEqual(fs.readdirSync(installed), ['01_AC2_start.sh']);
+      // found before anything else, with or without --version: 0 network calls
+      // (not even the version lookup), no tool installed, nothing created or changed
+      assert.match(result.stderr, /이미 (설치된 AC2가 있습니다|설치되어 있습니다)/);
+      assert.match(result.stderr, /업데이트|덮어쓰지 않습니다/);
+      assert.equal(fs.existsSync(path.join(dir, 'curl-calls')), false, 'network call');
+      assert.equal(fs.existsSync(path.join(dir, 'downloads')), false);
+      assert.equal(fs.existsSync(path.join(dir, 'apt-calls')), false, 'package manager call');
+      assert.deepEqual(snapshot(path.join(dir, 'home')), before);
     } else {
       assert.match(result.stderr, new RegExp(os + '/' + arch));
       assert.equal(fs.existsSync(path.join(dir, 'downloads')), false);
@@ -148,8 +199,12 @@ printf '%s\\n' "$2" >> downloads
   assert.equal(read('home/shareddata'), 'preserved');
   assert.equal(read('home/archive-center2/old/existing'), 'preserved');
   assert.deepEqual(fs.readdirSync(path.join(dir, 'home')).sort(), ['archive-center2', 'shareddata']);
-  console.log(`PASS ${platform} ${outcome} ${os} ${how}`);
+  assert.equal(read('home/archive-center2/ac2-notes/keep'), 'preserved');
+  assert.equal(read('home/archive-center2/notes.txt'), 'preserved');
+  passed++;
+  console.log(`PASS ${platform} ${outcome} ${os} ${how}${opt.footprint ? ' ' + opt.footprint : ''}${opt.version ? ' v' + opt.version : ''}`);
 }
+let passed = 0;
 
 try {
   fixture('android-arm64', 'aarch64', '/data/data/com.termux/files/usr', 'success');
@@ -178,6 +233,21 @@ try {
   fixture('darwin-arm64', 'arm64', '', 'success', 'Darwin', 'file', {tools: 'shasum'});
   fixture('linux-amd64', 'x86_64', '', 'success', 'Linux', 'latest', {latest: 'compact', star: true});
   fixture('linux-amd64', 'x86_64', '', 'bad-latest', 'Linux', 'latest', {latest: 'bad'});
+  // M-22: any existing AC2 install stops a fresh install before tools, mktemp and network,
+  // for --version (also another version than the one there), latest, and "curl | sh"
+  for (const how of ['file', 'latest', 'pipe']) {
+    for (const footprint of ['same', 'other', 'versions', 'updates', 'current', 'broken-link']) {
+      fixture('linux-amd64', 'x86_64', '', 'exists', 'Linux', how, {footprint, version: '2.0.0'});
+    }
+  }
+  fixture('linux-amd64', 'x86_64', '', 'exists', 'Linux', 'file', {tools: 'no-unzip', footprint: 'other', version: '2.0.0'});
+  fixture('linux-amd64', 'x86_64', '', 'exists', 'Linux', 'latest', {tools: 'no-unzip', footprint: 'versions'});
+  fixture('linux-amd64', 'x86_64', '', 'exists', 'Linux', 'pipe', {tools: 'no-unzip', footprint: 'updates'});
+  fixture('android-arm64', 'aarch64', '/data/data/com.termux/files/usr', 'exists', 'Linux', 'latest', {footprint: 'current'});
+  fixture('darwin-arm64', 'arm64', '', 'exists', 'Darwin', 'file', {footprint: 'other', version: '2.0.0'});
+  // a new version beside only non-AC2 user files installs normally
+  fixture('linux-amd64', 'x86_64', '', 'success', 'Linux', 'file', {version: '2.0.0'});
+  console.log(`install-posix: ${passed} passed, ${skipped} skipped`);
 } finally {
   fs.rmSync(root, {recursive: true, force: true});
 }

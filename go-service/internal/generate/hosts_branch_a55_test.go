@@ -6,14 +6,58 @@ import (
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/pipeline"
 	"archivecenter2/goservice/internal/store"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
+
+// A55 owns its schemas independently of other generate tests and worktrees.
+func a55TestDB(t *testing.T) *store.DB {
+	t.Helper()
+	base := os.Getenv("AC2_TEST_MARIADB_DSN")
+	if base == "" {
+		t.Skip("AC2_TEST_MARIADB_DSN not set")
+	}
+	cfg, err := mysql.ParseDSN(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DBName = ""
+	boot, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { boot.Close() })
+	name := "ac2_test_gen_a55_" + strings.ToLower(rand.Text())
+	if _, err := boot.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := boot.Exec("DROP DATABASE " + name); err != nil {
+			t.Errorf("drop owned database %s: %v", name, err)
+		}
+		var remaining int
+		if err := boot.QueryRow("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", name).Scan(&remaining); err != nil {
+			t.Error(err)
+		} else if remaining != 0 {
+			t.Errorf("owned schema still exists: %s", name)
+		}
+	})
+	cfg.DBName = name
+	cfg.ParseTime = true
+	db, err := store.Open(cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
 
 func a55event(chat string, seq int, rows ...lifecycle.Row) observe.Record {
 	rr := []map[string]any{}
@@ -53,7 +97,7 @@ func a55scope(t *testing.T, db *store.DB, s *lifecycle.Session) []memory.ScopedT
 }
 
 func TestA55DBFirstRecord(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	pr := []lifecycle.Row{row("p1u", "user", "", "q"), row("p1a", "char", "g1", "a"), row("p2u", "user", "", "q"), row("p2a", "char", "g2", "a")}
 	ps := a55apply(t, p, db, "P", 1, pr...)
@@ -84,7 +128,7 @@ func TestA55DBFirstRecord(t *testing.T) {
 }
 
 func TestA55DBOffRows(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	pr := []lifecycle.Row{row("u", "user", "", "q"), row("a", "char", "g1", "same"), row("b", "char", "g2", "same")}
 	pr[1].Disabled = "true"
@@ -105,7 +149,7 @@ func TestA55DBOffRows(t *testing.T) {
 }
 
 func TestA55InitialOffIsMoreThanCost(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	m := &fakeModel{}
 	w := NewWorker(db, m, "fake", time.Second)
@@ -130,7 +174,7 @@ func TestA55InitialOffIsMoreThanCost(t *testing.T) {
 }
 
 func TestA55DBDeferredBoundary(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	cr := []lifecycle.Row{row("cu", "user", "", "q"), marker("P", "p2u", "mk"), row("ca", "char", "g3", "a"), row("next", "user", "", "next")}
 	c := a55apply(t, p, db, "C", 1, cr...)
@@ -149,7 +193,7 @@ func TestA55DBDeferredBoundary(t *testing.T) {
 }
 
 func TestA55CAndBControls(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	m := &fakeModel{}
 	w := NewWorker(db, m, "fake", time.Second)
@@ -202,7 +246,7 @@ func TestA55CAndBControls(t *testing.T) {
 }
 
 func TestA55LateDirectMarker(t *testing.T) {
-	db := testDB(t)
+	db := a55TestDB(t)
 	p := pipeline.New(db)
 	heard := 0
 	p.Changed = func(s *lifecycle.Session) { heard++ }
@@ -242,28 +286,7 @@ func TestA55LateDirectMarker(t *testing.T) {
 }
 
 func TestA55Cleanup(t *testing.T) {
-	db, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var version string
-	if err = db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := db.Query("SELECT schema_name FROM information_schema.schemata WHERE LEFT(schema_name,5) IN ('a55g_','a55s_')")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var n string
-		rows.Scan(&n)
-		names = append(names, n)
-	}
-	t.Logf("A55: MariaDB=%s remaining owned schemas=%v", version, names)
-	if len(names) != 0 {
-		t.Fatal(fmt.Sprint(names))
-	}
+	// The same cleanup assertion runs for every A55-owned schema, including
+	// this test when selected alone; no other process's schemas are inspected.
+	a55TestDB(t)
 }

@@ -19,7 +19,7 @@ func (d *DB) ForgetVectors(model string, hashes []string) error {
 	}
 	defer tx.Rollback()
 	for _, h := range hashes {
-		if _, err := tx.Exec(fmt.Sprintf("DELETE FROM embedding_vectors_%d WHERE model=? AND text_hash=?", dim), model, h); err != nil {
+		if _, err := tx.Exec(fmt.Sprintf("DELETE FROM embedding_vectors_%d WHERE space_key=? AND text_hash=?", dim), embeddingSpaceKey(model, dim), h); err != nil {
 			return err
 		}
 	}
@@ -30,7 +30,7 @@ func (d *DB) ForgetVectors(model string, hashes []string) error {
 // schema remain; access tokens and the sealing key are files, never touched.
 func (d *DB) ResetData(ctx context.Context) error {
 	tables := []string{"memory_user_marks", "memory_revisions", "raw_observations", "pending_observation_scrubs", "logical_turns", "turn_members", "response_rows", "revisions", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events",
-		"name_merges", "name_ref_changes", "gen_jobs", "names", "name_relations", "memories", "memory_was", "effects", "mentions", "awareness", "scenes", "scene_marks", "links", "embedding_models", "gen_grants", "gen_items", "search_words", "search_refs", "chat_labels", "delivery_traces", "body_events", "body_settings"}
+		"name_merges", "name_ref_changes", "gen_jobs", "names", "name_relations", "memories", "memory_was", "mentions", "awareness", "scenes", "scene_marks", "links", "embedding_models", "gen_grants", "gen_items", "search_words", "search_refs", "chat_labels", "delivery_traces", "body_events", "body_settings"}
 	// Dimension tables are created on first use, rather than in the schema.
 	rows, err := d.sql.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()`)
 	if err != nil {
@@ -43,7 +43,7 @@ func (d *DB) ResetData(ctx context.Context) error {
 			rows.Close()
 			return err
 		}
-		if vectorTable.MatchString(name) || backupName.MatchString(name) {
+		if vectorTable.MatchString(name) {
 			tables = append(tables, name)
 		}
 	}

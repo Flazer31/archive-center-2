@@ -674,15 +674,99 @@ func arrayItems(text string) (items []json.RawMessage, broken int, cut bool) {
 			p += int(dec.InputOffset())
 			continue
 		}
-		next := itemStart.FindStringIndex(text[p+1:])
-		if next == nil {
+		next, found := skipItem(text[p:])
+		if !found {
 			cut = true
 			return
 		}
 		broken++
-		p += 1 + next[0]
+		p += next
 	}
 	return
+}
+
+// skipItem finds where reading goes on after an item that does not decode
+// (text starts at the item). It follows the item's strings, escapes and
+// nesting (M-60): an object inside the item (an effect, a knower, a basis)
+// is never read as an item of the array.
+//
+//   - the item closes (its quotes and brackets balance): reading goes on
+//     right after it (a saved glm answer closed a string with a single
+//     quote and still balanced);
+//   - the text ends inside the item outside a string: the item is cut off
+//     (found false), and nothing inside it is read;
+//   - the text ends inside a string (an unclosed or stray quote turned the
+//     rest inside out): the next item start the tracking cannot place
+//     inside the item is taken, as before; one it places inside the item
+//     (read before the quote went wrong) is not.
+func skipItem(text string) (int, bool) {
+	if text == "" || text[0] != '{' {
+		next := itemStart.FindStringIndex(text[min(1, len(text)):])
+		if next == nil {
+			return 0, false
+		}
+		return min(1, len(text)) + next[0], true
+	}
+	var open []byte // the brackets open at this point, the item's own first
+	inString, escaped := false, false
+	var prev byte // the last character outside a string (a closed string is '"')
+	// inner: positions the tracking reads outside a string and inside the item
+	inner := make([]bool, len(text))
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString, prev = false, '"'
+			}
+			continue
+		}
+		if c <= ' ' {
+			continue
+		}
+		inner[i] = len(open) >= 1
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			// directly inside an object a '{' only follows a key's ':'; after
+			// anything else the item lacked its closing brace and this is the
+			// next item (read as before)
+			if len(open) > 0 && open[len(open)-1] == '{' && prev != ':' {
+				return i, true
+			}
+			open = append(open, c)
+		case '[':
+			open = append(open, c)
+		case '}', ']':
+			if len(open) > 0 {
+				open = open[:len(open)-1]
+			}
+			if len(open) == 0 {
+				return i + 1, true
+			}
+		}
+		prev = c
+	}
+	if !inString {
+		return 0, false
+	}
+	for from := 1; from < len(text); {
+		next := itemStart.FindStringIndex(text[from:])
+		if next == nil {
+			return 0, false
+		}
+		at := from + next[0]
+		if !inner[at] {
+			return at, true
+		}
+		from = at + 1
+	}
+	return 0, false
 }
 
 // decodeItem reads an item; a field whose value has the wrong shape is left

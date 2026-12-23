@@ -103,7 +103,7 @@ func applyMemoryPatch(m *memory.Memory, patch MemoryPatch) error {
 			for k, part := range es {
 				found := false
 				for i := range m.Effects {
-					if k == fmt.Sprint(i+1) {
+					if k == fmt.Sprint(m.EffectSlot(i)) {
 						found = true
 						if err := patchObject(&m.Effects[i], part, "about slot before value delta status was"); err != nil {
 							return err
@@ -214,15 +214,23 @@ func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, pat
 	if imp != nil && (*imp < 0 || *imp > 10) {
 		return false, ErrBadImportance
 	}
+	hint, err := d.memoryJobHint(chat, id)
+	if err != nil {
+		return false, err
+	}
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	n, job, m, err := ownMemory(tx, chat, id)
+	// the job and the record are checked again inside the write (M-28): a
+	// remake between the caller's check and this write either moved the row
+	// (the edit goes to the job it is on now) or left it retired (refused)
+	n, job, m, err := ownActiveMemory(tx, chat, id, hint)
 	if err != nil {
 		return false, err
 	}
+	id = fmt.Sprintf("M%d", n)
 	beforeBytes, _ := json.Marshal(m)
 	var before memory.Memory
 	json.Unmarshal(beforeBytes, &before)
@@ -239,13 +247,17 @@ func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, pat
 	if err != nil {
 		return false, err
 	}
+	preserved, err := rebaseReferenceLists(tx, n, &before, &m, patch, origins)
+	if err != nil {
+		return false, err
+	}
 	r, err := userNameResolver(tx)
 	if err != nil {
 		return false, err
 	}
 	var refErr error
 	memoryReferenceSlots(&m, func(path string, p *string) {
-		if refErr != nil || !patchSuppliesRef(patch, path) {
+		if refErr != nil || preserved[path] || !patchSuppliesRef(patch, path) {
 			return
 		}
 		*p, refErr = referenceValue(tx, r, origins, opOnly(0), chat, job, "memories", n, path, *p, true)
@@ -253,7 +265,7 @@ func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, pat
 	if refErr != nil {
 		return false, refErr
 	}
-	names, err := memoryNamesOn(tx, before, m)
+	names, err := memoryNamesOn(tx, chat, before, m)
 	if err != nil {
 		return false, err
 	}
@@ -276,6 +288,11 @@ func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, pat
 	}
 	if err := writeMemoryMirrors(tx, chat, job, n, m); err != nil {
 		return false, err
+	}
+	if string(beforeBytes) != string(afterBytes) || len(ops) > 0 {
+		if _, err := tx.Exec(`UPDATE memories SET revision_seq=revision_seq+1 WHERE id=?`, n); err != nil {
+			return false, err
+		}
 	}
 	if err := applyAwarenessOps(tx, chat, job, ops); err != nil {
 		return false, err

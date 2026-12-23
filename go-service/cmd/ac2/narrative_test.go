@@ -17,6 +17,23 @@ import (
 	"archivecenter2/goservice/internal/store"
 )
 
+func TestWave2B2NarrativePublicWholeAndReasoning(t *testing.T) {
+	d := store.Delivery{
+		IDs:       []string{"public", "secret"},
+		Lines:     []string{"- [text B1]", "- [text B1=\"public text\"] secret context"},
+		Whole:     []string{"- public text", "- secret context"},
+		SecretIDs: map[string]bool{"secret": true},
+	}
+	lines, shown := narrLines(d)
+	if len(shown) != 1 || !strings.Contains(lines, "public text") || strings.Contains(lines, "B1") || strings.Contains(lines, "secret context") {
+		t.Fatalf("narrative lines %q, shown %v", lines, shown)
+	}
+	var v map[string]string
+	if err := firstJSON(`<think><think>nested</think>{"answer":"fake"}</think><ACFinal>{"answer":"real"}</ACFinal>`, &v); err != nil || v["answer"] != "real" {
+		t.Fatalf("helper JSON %v %v", v, err)
+	}
+}
+
 // The real narrative caller must repeat the unedited current input after
 // the dialog and memory, including when saved publisher rules are used.
 func TestNarrativeGuideCurrentInputAtEnd(t *testing.T) {

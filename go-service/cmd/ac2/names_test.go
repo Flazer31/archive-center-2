@@ -116,7 +116,7 @@ func TestU3NamesEditMergeAndSearch(t *testing.T) {
 	raw := dbSQL(t, db)
 	for _, query := range []string{
 		`SELECT COUNT(*) FROM memories WHERE about=? OR owner=?`,
-		`SELECT COUNT(*) FROM effects WHERE about=? OR about=?`,
+		`SELECT COUNT(*) FROM memories m JOIN JSON_TABLE(m.detail,'$.effects[*]' COLUMNS(about LONGTEXT PATH '$.about')) e WHERE e.about=? OR e.about=?`,
 		`SELECT COUNT(*) FROM search_refs WHERE ref=? OR ref=?`,
 		`SELECT COUNT(*) FROM awareness WHERE who=? OR from_who=?`,
 		`SELECT COUNT(*) FROM awareness WHERE target=? OR ref=?`,

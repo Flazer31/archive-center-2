@@ -13,12 +13,13 @@ import (
 )
 
 func TestFitRunesKeepsShortAndCutsByCharacter(t *testing.T) {
-	for _, s := range []string{"", "event", strings.Repeat("가😀", 96)} {
+	const displayRunes = 500
+	for _, s := range []string{"", "event", strings.Repeat("가😀", 250), strings.Repeat("가😀", 250) + "Ω"} {
 		want := []rune(s)
-		if len(want) > effectDeltaRunes {
-			want = want[:effectDeltaRunes]
+		if len(want) > displayRunes {
+			want = want[:displayRunes]
 		}
-		if got := fitRunes(s, effectDeltaRunes); got != string(want) || !utf8.ValidString(got) {
+		if got := fitRunes(s, displayRunes); got != string(want) || !utf8.ValidString(got) {
 			t.Fatalf("fitRunes = %q, want %q", got, string(want))
 		}
 	}
@@ -44,14 +45,14 @@ func TestEffectDeltaGenerationPreservesDetail(t *testing.T) { checkLongEffectDel
 func TestEffectDeltaChatRemapPreservesDetail(t *testing.T)  { checkLongEffectDelta(t, "chat") }
 func TestEffectDeltaNameMirrorsPreserveDetail(t *testing.T) { checkLongEffectDelta(t, "names") }
 
-// Each route executes its production SQL against MariaDB's real VARCHAR(191).
+// Each route executes its production SQL against the canonical detail.
 func checkLongEffectDelta(t *testing.T, route string) {
 	t.Helper()
 	db := testDB(t)
 	delta := strings.Repeat("한글😀", 80)
 	raw := `{"memories":[{"id":"m1","kind":"event","body":"원문 보존","effects":[{"slot":"상태","delta":"` + delta + `"}]}]}`
 	// Seed non-generation routes with a short effect, then put the historical
-	// long value into detail so that generation's truncation cannot mask them.
+	// long value into detail to exercise each independent write path.
 	seed := raw
 	if route != "generation" {
 		seed = strings.Replace(raw, delta, "짧음", 1)
@@ -93,10 +94,10 @@ func checkLongEffectDelta(t *testing.T, route string) {
 		}
 	}
 	var got string
-	if err := db.sql.QueryRow(`SELECT delta FROM effects WHERE memory_id=?`, id).Scan(&got); err != nil {
+	if err := db.sql.QueryRow(`SELECT delta FROM `+canonicalEffectsSQL+` effects WHERE memory_id=?`, id).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if want := string([]rune(delta)[:effectDeltaRunes]); got != want || !utf8.ValidString(got) {
+	if want := delta; got != want || !utf8.ValidString(got) {
 		t.Fatalf("delta = %q, want %q", got, want)
 	}
 	if err := db.sql.QueryRow(`SELECT detail FROM memories WHERE id=?`, id).Scan(&detail); err != nil {
@@ -110,7 +111,7 @@ func checkLongEffectDelta(t *testing.T, route string) {
 		t.Fatal("detail delta was truncated")
 	}
 	var response string
-	if err := db.sql.QueryRow(`SELECT response FROM gen_jobs WHERE job_id=?`, j.ID).Scan(&response); err != nil {
+	if err := db.sql.QueryRow(`SELECT response FROM gen_job_payloads WHERE job_id=?`, j.ID).Scan(&response); err != nil {
 		t.Fatal(err)
 	}
 	if response != seed {

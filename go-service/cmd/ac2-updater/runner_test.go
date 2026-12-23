@@ -31,10 +31,15 @@ import (
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/serve"
+	"archivecenter2/goservice/internal/store"
 	"archivecenter2/goservice/internal/updateapi"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("AC2_TEST_MIGRATION_HANG") == "1" {
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
 	if os.Getenv("AC2_TEST_UPDATE_CHILD") == "1" {
 		if len(os.Args) > 1 && os.Args[1] == "run" {
 			os.Exit(run(os.Args[1:]))
@@ -42,6 +47,110 @@ func TestMain(m *testing.M) {
 		os.Exit(runUpdateChild())
 	}
 	os.Exit(m.Run())
+}
+
+func TestR2SupervisorStopsAfterAdoptionRollback(t *testing.T) {
+	root := t.TempDir()
+	updates := filepath.Join(root, ".updates")
+	if err := os.MkdirAll(updates, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := packageupdate.State{
+		ContractVersion: packageupdate.StateContract, Status: "rolled_back",
+		CurrentVersion: "2.0.0", Adoption: true,
+		DB: packageupdate.DBCheckpoint{HasBackup: true, MigrationStarted: true, MigrationFailed: true},
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(updates, "update-state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBackend(context.Background(), root, filepath.Join(root, "data"), "", nil, nil); !errors.Is(err, packageupdate.ErrAdoptionRolledBack) {
+		t.Fatalf("supervisor did not stop: %v", err)
+	}
+}
+
+func TestR3MigrationHookTimeout(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "ac2"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), raw, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AC2_TEST_MIGRATION_HANG", "1")
+	hooks := managedDBHooks{root: root, args: []string{"-port", "12345"}, timeout: 200 * time.Millisecond}
+	start := time.Now()
+	err = hooks.Migrate(packageupdate.DBCheckpoint{DataDir: root, TargetDir: root, OldVersion: "1.11.0", NewVersion: "2.0.0", HasBackup: true})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+		t.Fatalf("migration timeout: %v elapsed=%v", err, time.Since(start))
+	}
+}
+
+func TestR3SupervisorRetriesFreshAdoption(t *testing.T) {
+	root, data := t.TempDir(), t.TempDir()
+	name := "bin/ac2"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLauncherFixture(t, filepath.Join(root, name), string(raw))
+	writeLauncherFixture(t, filepath.Join(root, "build.txt"), "2.0.0")
+	writeLauncherFixture(t, filepath.Join(data, "token.txt"), "test-token")
+	if err := packageupdate.WritePackageManifest(root, "2.0.0", []string{name, "build.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AC2_TEST_UPDATE_CHILD", "1")
+	t.Setenv(store.FreshDBOwnerEnv, "inherited-owner")
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	_, port, err := net.SplitHostPort(busy.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-data", data, "-port", port, "-listen", "127.0.0.1"}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := runBackend(ctx, root, data, "", args, nil); err == nil || errors.Is(err, packageupdate.ErrAdoptionRolledBack) {
+		t.Fatalf("transient startup error: %v", err)
+	}
+	state, err := packageupdate.Status(root)
+	if err != nil || state.Status != "rolled_back" {
+		t.Fatalf("rollback: %+v %v", state, err)
+	}
+	busy.Close()
+	if err := runBackend(ctx, root, data, "", args, nil); err != nil {
+		t.Fatalf("fresh retry: %v", err)
+	}
+	state, err = packageupdate.Status(root)
+	if err != nil || state.Status != "committed" {
+		t.Fatalf("retry commit: %+v %v", state, err)
+	}
 }
 
 func TestWindowsLauncherContinuationSurvivesReplacement(t *testing.T) {
@@ -165,6 +274,19 @@ func assertLauncherLeavesStagedUpdate(t *testing.T, lock func(string) (func(), e
 }
 
 func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
+	exerciseSupervisorUpdate(t, "", "1", "2")
+}
+
+func TestLegacy111SupervisorCommitsCompatibleBridge(t *testing.T) {
+	legacy := os.Getenv("AC2_LEGACY_RUNNER")
+	if legacy == "" {
+		t.Skip("set AC2_LEGACY_RUNNER to the 1.11.0 updater binary")
+	}
+	exerciseSupervisorUpdate(t, legacy, "1.11.0", "2.0.0")
+}
+
+func exerciseSupervisorUpdate(t *testing.T, legacy, oldVersion, newVersion string) {
+	t.Helper()
 	root, data, candidate := t.TempDir(), t.TempDir(), t.TempDir()
 	name := "bin/ac2"
 	if runtime.GOOS == "windows" {
@@ -179,19 +301,19 @@ func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLauncherFixture(t, filepath.Join(root, name), string(binary))
-	writeLauncherFixture(t, filepath.Join(root, "build.txt"), "1")
-	if err := packageupdate.WritePackageManifest(root, "1", []string{name, "build.txt"}); err != nil {
+	writeLauncherFixture(t, filepath.Join(root, "build.txt"), oldVersion)
+	if err := packageupdate.WritePackageManifest(root, oldVersion, []string{name, "build.txt"}); err != nil {
 		t.Fatal(err)
 	}
 	// The executable doubles as a fixture on both OSes. The candidate's
 	// version file tells the replacement which version to report.
 	writeLauncherFixture(t, filepath.Join(candidate, name), string(binary))
-	writeLauncherFixture(t, filepath.Join(candidate, "build.txt"), "2")
+	writeLauncherFixture(t, filepath.Join(candidate, "build.txt"), newVersion)
 	releaseStatus := packageupdate.PackageReleaseStatusName
 	writeLauncherFixture(t, filepath.Join(candidate, releaseStatus), fmt.Sprintf(
-		`{"contract_version":%q,"target_version":"2","release_ready":true}`, packageupdate.PackageReleaseStatusContract))
+		`{"contract_version":%q,"target_version":%q,"release_ready":true}`, packageupdate.PackageReleaseStatusContract, newVersion))
 	managed := []string{name, "build.txt", releaseStatus}
-	if err := packageupdate.WritePackageManifest(candidate, "2", managed); err != nil {
+	if err := packageupdate.WritePackageManifest(candidate, newVersion, managed); err != nil {
 		t.Fatal(err)
 	}
 	const asset = ".updates/candidate.zip"
@@ -225,7 +347,7 @@ func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(packageupdate.Pending{
-		ContractVersion: packageupdate.PendingContract, CurrentVersion: "1", TargetVersion: "2",
+		ContractVersion: packageupdate.PendingContract, CurrentVersion: oldVersion, TargetVersion: newVersion,
 		AssetPath: asset, RequiredFiles: managed,
 	})
 	if err != nil {
@@ -233,6 +355,7 @@ func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
 	}
 	writeLauncherFixture(t, filepath.Join(root, ".updates", "queued.json"), string(raw))
 	writeLauncherFixture(t, filepath.Join(data, "token.txt"), "test-token")
+	writeLauncherFixture(t, filepath.Join(data, "db.fixture"), "v19")
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -244,6 +367,12 @@ func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := filepath.Join(root, ".updates", "runner", "ac2-fixture", filepath.Base(executable))
+	if legacy != "" {
+		binary, err = os.ReadFile(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeLauncherFixture(t, runner, string(binary))
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -253,8 +382,19 @@ func TestInAppUpdateHandsBackendLockToReplacement(t *testing.T) {
 		t.Fatalf("supervisor: %v\n%s", err, output)
 	}
 	state, err := packageupdate.Status(root)
-	if err != nil || state.Status != "committed" || state.CurrentVersion != "2" {
+	if err != nil || state.Status != "committed" || state.CurrentVersion != newVersion {
 		t.Fatalf("replacement was not committed: %+v, %v", state, err)
+	}
+	if body, err := os.ReadFile(filepath.Join(data, "db.fixture")); err != nil || string(body) != "v19" {
+		t.Fatalf("compatibility handoff touched DB: %q %v", body, err)
+	}
+	if legacy != "" {
+		if err := packageupdate.AdoptVersionLayout(root); err != nil {
+			t.Fatal(err)
+		}
+		if versionRoot, err := packageupdate.ActiveVersionRoot(root); err != nil || versionRoot != filepath.Join(root, "versions", newVersion) {
+			t.Fatalf("handoff pointer %s %v", versionRoot, err)
+		}
 	}
 }
 
@@ -273,10 +413,19 @@ func runUpdateChild() int {
 		if err != nil {
 			return 1, err
 		}
-		if string(version) == "1" {
+		if string(version) == "1" || string(version) == "1.11.0" {
 			updates := filepath.Join(root, ".updates")
 			err := os.Rename(filepath.Join(updates, "queued.json"), filepath.Join(updates, "pending-update.json"))
 			return updateapi.ApplyExitCode, err
+		}
+		state, err := packageupdate.Status(root)
+		if err != nil {
+			return 1, err
+		}
+		if state.HealthRequired && state.DB.Generation == "fresh" {
+			if owner := os.Getenv(store.FreshDBOwnerEnv); owner == "" || owner != state.DB.BackupID {
+				return 1, errors.New("managed child did not receive fresh transaction ownership")
+			}
 		}
 		addr := "127.0.0.1:" + argumentValue(os.Args[1:], "port", "")
 		listener, err := net.Listen("tcp", addr)

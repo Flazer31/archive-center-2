@@ -7,20 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
-	"archivecenter2/goservice/internal/memory"
 )
-
-// sceneContrast centers each score on the other unit vectors in the corpus.
-// Two streamed passes avoid retaining a dimension-sized vector per memory.
-// Missing vectors have no score and keep the baseline delivery decision.
-func (d *DB) sceneContrast(k memory.Known, req DeliveryRequest) (map[string]float64, error) {
-	ids := make([]string, len(k.Memories))
-	for i, m := range k.Memories {
-		ids[i] = m.ID
-	}
-	return d.sceneContrastIDs(ids, req)
-}
 
 func (d *DB) sceneContrastIDs(ids []string, req DeliveryRequest) (map[string]float64, error) {
 	q := unitContrastQuery(req.Query)
@@ -49,11 +36,11 @@ func (d *DB) unitVectors(model string, dim int, ids []string, use func(string, [
 	vector := make([]float64, dim)
 	for start := 0; start < len(ids); start += 500 {
 		part := ids[start:min(start+500, len(ids))]
-		args := []any{model}
+		join, args := documentJoin(model, dim)
 		for _, id := range part {
 			args = append(args, strings.TrimPrefix(id, "M"))
 		}
-		stmt := fmt.Sprintf("SELECT m.id,e.vector FROM memories m JOIN embedding_vectors_%d e ON e.model=? AND e.text_hash=m.doc_hash WHERE m.id IN (", dim) + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
+		stmt := "SELECT m.id,e.vector FROM memories m" + join + " WHERE m.id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
 		rows, err := d.sql.Query(stmt, args...)
 		if err != nil {
 			if strings.Contains(err.Error(), "doesn't exist") {
@@ -195,12 +182,12 @@ func (d *DB) scoreVectors(model string, ids []string, q []float64, qnorm float64
 	raw := make([]float64, dim)
 	for start := 0; start < len(ids); start += 500 {
 		part := ids[start:min(start+500, len(ids))]
-		args := []any{model}
+		join, args := documentJoin(model, dim)
 		for _, id := range part {
 			args = append(args, strings.TrimPrefix(id, "M"))
 		}
 		// the statement similarities reads with: this is its read
-		stmt := fmt.Sprintf("SELECT m.id, e.`vector` FROM memories m JOIN embedding_vectors_%d e ON e.model=? AND e.text_hash=m.doc_hash WHERE m.id IN (", dim) +
+		stmt := "SELECT m.id, e.`vector` FROM memories m" + join + " WHERE m.id IN (" +
 			strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
 		rows, err := d.sql.Query(stmt, args...)
 		if err != nil {

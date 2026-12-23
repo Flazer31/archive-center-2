@@ -24,7 +24,7 @@ func TestA27ScalarDoesNotStoreInventedName(t *testing.T) {
 		t.Fatal(err)
 	}
 	var saved string
-	if err := db.sql.QueryRow("SELECT response FROM gen_jobs WHERE job_id=?", job.ID).Scan(&saved); err != nil {
+	if err := db.sql.QueryRow("SELECT response FROM gen_job_payloads WHERE job_id=?", job.ID).Scan(&saved); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("names=%+v memories=%+v notes=%v raw_preserved=%v", it.Names, it.Memories, notes, saved == raw)

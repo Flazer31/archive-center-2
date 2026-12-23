@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -142,25 +143,13 @@ func prepState(input string, scope []memory.ScopedTurn, window int) string {
 	return b.String()
 }
 
-// deliveryLines are a delivery's rendered record lines, by id, as Go
-// rendered each record (one record may hold line breaks).
-func deliveryLines(d store.Delivery) map[string]string {
-	out := map[string]string{}
-	for i, id := range d.IDs {
-		if i < len(d.Lines) {
-			out[id] = d.Lines[i]
-		}
-	}
-	return out
-}
-
 // wholeLines are a delivery's lines by id with each record's own text (no
 // shared-basis stub): the decision model is asked of one line at a time.
 func wholeLines(d store.Delivery) map[string]string {
 	out := map[string]string{}
 	for i, id := range d.IDs {
-		if i < len(d.Whole) {
-			out[id] = d.Whole[i]
+		if line := d.WholeLine(i); line != "" {
+			out[id] = line
 		}
 	}
 	return out
@@ -170,31 +159,47 @@ func wholeLines(d store.Delivery) map[string]string {
 // returns P(unrelated) by id; requests of 64 go at most prepParallel at once.
 // A failed request leaves its lines unanswered; err is the first failure.
 func askUnrelated(ctx context.Context, dec provider.DecisionClient, state string, ids []string, lines map[string]string, rec *store.PreprocessRecord) (map[string]float64, error) {
+	return askUnrelatedBy(ctx, dec, state, ids, func(id string) string { return lines[id] }, rec)
+}
+
+func askUnrelatedBy(ctx context.Context, dec provider.DecisionClient, state string, ids []string, line func(string) string, rec *store.PreprocessRecord) (map[string]float64, error) {
 	service, endpoint, model := dec.Connection()
 	scene := decisionHash(service, endpoint, model, state)
+	// Read the warm answers once. Later batches must not become cache hits
+	// solely because another batch of this same request just finished.
+	prepDecisionCache.mu.Lock()
+	warm := maps.Clone(prepDecisionCache.scene(scene))
+	prepDecisionCache.mu.Unlock()
 	out := map[string]float64{}
-	keys := make(map[string]decisionDigest, len(ids))
-	var qs []provider.Question
-	for _, id := range ids {
-		q := provider.Question{ID: id, Text: prepQuestion + lines[id], Yes: prepUnrelatedYes, No: prepUnrelatedNo}
-		key := decisionHash(q.Text, q.Yes, q.No)
-		if v, ok := prepDecisionCache.lookup(scene, key); ok {
-			out[id] = v
-			rec.Reused++
-			continue
-		}
-		keys[id] = key
-		qs = append(qs, q)
-	}
 	rec.Asked = len(ids)
 	var mu sync.Mutex
 	var first error
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, prepParallel)
-	for b := 0; b < len(qs); b += 64 {
-		part := qs[b:min(b+64, len(qs))]
-		wg.Add(1)
+	for b := 0; b < len(ids); {
 		slots <- struct{}{}
+		part := make([]provider.Question, 0, 64)
+		keys := make(map[string]decisionDigest, 64)
+		for b < len(ids) && len(part) < 64 {
+			id := ids[b]
+			b++
+			q := provider.Question{ID: id, Text: prepQuestion + line(id), Yes: prepUnrelatedYes, No: prepUnrelatedNo}
+			key := decisionHash(q.Text, q.Yes, q.No)
+			if v, ok := warm[key]; ok {
+				mu.Lock()
+				out[id] = v
+				rec.Reused++
+				mu.Unlock()
+				continue
+			}
+			keys[id] = key
+			part = append(part, q)
+		}
+		if len(part) == 0 {
+			<-slots
+			continue
+		}
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
@@ -232,6 +237,7 @@ func askAI(ctx context.Context, ai provider.Chatter, state string, ids []string,
 	if err != nil {
 		return nil, err
 	}
+	r.Content = memory.FinalOutput(r.Content)
 	at := strings.Index(r.Content, "{")
 	if at < 0 {
 		return nil, errors.New("ai_answer_without_json")
@@ -265,13 +271,16 @@ func pickWide(basic, wide store.Delivery, p map[string]float64, chars, secret in
 	only := map[string]bool{}
 	used := [2]int{}
 	lane := func(id string) int {
-		if wide.SecretIDs[id] || basic.SecretIDs[id] {
+		if wide.SecretIDs[id] {
 			return 1
 		}
 		return 0
 	}
 	pinned := map[string]bool{}
 	for _, r := range basic.Trace {
+		if r.Result == "taken" {
+			size[r.ID] = r.Size
+		}
 		if r.Hold == store.HoldPin {
 			pinned[r.ID] = true // taken regardless of the answer, in its budget
 		}
@@ -283,7 +292,11 @@ func pickWide(basic, wide store.Delivery, p map[string]float64, chars, secret in
 			continue
 		}
 		only[id] = true
-		used[lane(id)] += size[id]
+		l := 0
+		if basic.SecretIDs[id] {
+			l = 1
+		}
+		used[l] += size[id]
 	}
 	order := map[string]int{}
 	var extra []string
@@ -310,6 +323,46 @@ func pickWide(basic, wide store.Delivery, p map[string]float64, chars, secret in
 		}
 	}
 	return only, added
+}
+
+// removeLowerPriorityAdditions resolves a failed admission only against a
+// later successful addition from that same budget lane.
+func removeLowerPriorityAdditions(d store.Delivery, added []string, only, wideSecret map[string]bool) bool {
+	result := map[string]string{}
+	secretLane := maps.Clone(wideSecret)
+	if secretLane == nil {
+		secretLane = map[string]bool{}
+	}
+	for _, row := range d.Trace {
+		result[row.ID] = row.Result
+		if row.Size > 0 {
+			secretLane[row.ID] = row.Secret
+		}
+	}
+	first, last := [2]int{-1, -1}, [2]int{-1, -1}
+	for i, id := range added {
+		if !only[id] {
+			continue
+		}
+		lane := 0
+		if secretLane[id] {
+			lane = 1
+		}
+		if result[id] != "taken" && first[lane] < 0 {
+			first[lane] = i
+		}
+		if result[id] == "taken" {
+			last[lane] = i
+		}
+	}
+	changed := false
+	for lane := range first {
+		if first[lane] >= 0 && last[lane] > first[lane] {
+			delete(only, added[last[lane]])
+			changed = true
+		}
+	}
+	return changed
 }
 
 // preprocess runs the request's mode over the basic delivery and returns the
@@ -340,6 +393,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	var ai map[string]bool
 	var only map[string]bool
 	var added []string // JEV additions, least unrelated first
+	var wideSecret map[string]bool
 	switch p.mode {
 	case store.PreprocessJev:
 		if p.decider == nil {
@@ -347,6 +401,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		}
 		wr := dr
 		wr.Chars, wr.Secret = prepWide, prepWide
+		wr.LazyWhole = true
 		wide, err := db.Deliver(scope, wr)
 		if err != nil {
 			return fail("wide_list_failed", err)
@@ -355,7 +410,13 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		// the rest of the wide list apart: asked within the wide list, 8 of
 		// 193 basic lines fell on the other side of 0.5, while the same
 		// request asked twice moved 1 (11-08); the measured GXW asked so.
-		lines := wholeLines(wide)
+		wideIndex := make(map[string]int, len(wide.IDs))
+		for i, id := range wide.IDs {
+			wideIndex[id] = i
+		}
+		basicLines := wholeLines(basic)
+		restLine := func(id string) string { return wide.WholeLine(wideIndex[id]) }
+		basicLine := func(id string) string { return basicLines[id] }
 		inBasic := map[string]bool{}
 		for _, id := range basic.IDs {
 			inBasic[id] = true
@@ -366,18 +427,13 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 				rest = append(rest, id)
 			}
 		}
-		for id, l := range wholeLines(basic) {
-			if lines[id] == "" {
-				lines[id] = l
-			}
-		}
 		var pb, pr map[string]float64
 		var eb, er error
 		var rb, rr store.PreprocessRecord
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); pb, eb = askUnrelated(ctx, p.decider, decState, basic.IDs, lines, &rb) }()
-		go func() { defer wg.Done(); pr, er = askUnrelated(ctx, p.decider, decState, rest, lines, &rr) }()
+		go func() { defer wg.Done(); pb, eb = askUnrelatedBy(ctx, p.decider, decState, basic.IDs, basicLine, &rb) }()
+		go func() { defer wg.Done(); pr, er = askUnrelatedBy(ctx, p.decider, decState, rest, restLine, &rr) }()
 		wg.Wait()
 		rec.Reused = rb.Reused + rr.Reused
 		rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = rb.Asked+rr.Asked, rb.DecisionCalls+rr.DecisionCalls, rb.DecisionRejected+rr.DecisionRejected, rb.InputTokens+rr.InputTokens
@@ -399,6 +455,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			return fail("decision_failed", askErr)
 		}
 		only, added = pickWide(basic, wide, p0, dr.Chars, dr.Secret)
+		wideSecret = wide.SecretIDs
 		rec.Ran = store.PreprocessJev
 	case store.PreprocessAI:
 		if p.ai == nil {
@@ -494,26 +551,9 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			if d, err = db.Deliver(scope, chosen); err != nil {
 				return fail("final_delivery_failed", err)
 			}
-			result := map[string]string{}
-			for _, r := range d.Trace {
-				result[r.ID] = r.Result
-			}
-			first, last := -1, -1
-			for i, id := range added {
-				if !only[id] {
-					continue
-				}
-				if result[id] != "taken" && first < 0 {
-					first = i
-				}
-				if result[id] == "taken" {
-					last = i
-				}
-			}
-			if first < 0 || last <= first || round == 3 {
+			if round == 3 || !removeLowerPriorityAdditions(d, added, only, wideSecret) {
 				break
 			}
-			delete(only, added[last])
 		}
 	}
 	// what was left out and added, from the delivery sent

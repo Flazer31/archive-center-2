@@ -21,8 +21,7 @@ import (
 )
 
 // The cold start (AC1's session normalize): a chat's earlier turns without
-// memories, and those whose calls were used up (1.6: no separate remake
-// button; POST /memory/turn/remake-failed is kept for API callers), are made
+// memories, and those whose calls were used up, are made
 // on the backend, in the background.
 //
 //	POST /memory/backfill {"chat_id", "max_turns" (0 = all), "order":
@@ -43,11 +42,6 @@ import (
 type coldRun struct {
 	turns   []int
 	started time.Time
-}
-
-func backfillHandler(pipe *pipeline.Pipeline, worker *generate.Worker, db *store.DB) http.HandlerFunc {
-	h, _ := backfillHandlers(pipe, worker, db, nil)
-	return h
 }
 
 // The run's request may carry the plugin's fresh snapshot of the chat with

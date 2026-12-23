@@ -130,8 +130,11 @@ func cycleFamily(origin string, ref int) string {
 // a stored cycle as stored, the days between drawn from the seed with the
 // settings now (each cycle's length, luteal phase, implantation lag and
 // viability). The pregnancy model and the cycle shown read the same cycles.
-func drawCycles(s Spec, seed, origin string, ref int, stored []StoredCycle, day int) []StoredCycle {
+func drawCycles(s Spec, seed, origin string, ref int, stored []StoredCycle, day int, familyRef ...int) []StoredCycle {
 	family := cycleFamily(origin, ref)
+	if len(familyRef) > 0 {
+		family = cycleFamily(origin, familyRef[0])
+	}
 	// where the cycles start: the stored cycle the day is in, else the end
 	// of the last stored cycle before it, else the reference
 	pos, index := ref, 0
@@ -183,6 +186,10 @@ func drawCycles(s Spec, seed, origin string, ref int, stored []StoredCycle, day 
 // day, whether a period is under way, the fertile window and ovulation of
 // the cycle now, and the day the next period starts.
 func CycleOn(s Spec, seed, origin string, ref int, stored []StoredCycle, now int) Cycle {
+	return cycleOn(s, seed, origin, ref, stored, now, ref)
+}
+
+func cycleOn(s Spec, seed, origin string, ref int, stored []StoredCycle, now, familyRef int) Cycle {
 	out := Cycle{Status: "unknown"}
 	if !s.Valid() {
 		out.Reason = "cycle_parameters_unresolved"
@@ -192,7 +199,7 @@ func CycleOn(s Spec, seed, origin string, ref int, stored []StoredCycle, now int
 		out.Reason = "story_date_or_reference_unresolved"
 		return out
 	}
-	for _, c := range drawCycles(s, seed, origin, ref, stored, now) {
+	for _, c := range drawCycles(s, seed, origin, ref, stored, now, familyRef) {
 		if now < c.Start || now >= c.End {
 			continue
 		}
@@ -211,7 +218,7 @@ func CycleOn(s Spec, seed, origin string, ref int, stored []StoredCycle, now int
 		// before this one ends (the pregnancy model reads both)
 		out.Fertile = Range{ovulation + supportStart, ovulation + supportEnd}
 		if now > out.Fertile.Max {
-			for _, n := range drawCycles(s, seed, origin, ref, stored, c.End) {
+			for _, n := range drawCycles(s, seed, origin, ref, stored, c.End, familyRef) {
 				if n.Start == c.End {
 					next := max(n.Start, n.End-n.Luteal)
 					out.Fertile = Range{next + supportStart, next + supportEnd}
@@ -521,6 +528,10 @@ func Conceive(s Spec, seed, origin string, ref int, in ExposureInput) Exposure {
 // before, and a drawn cycle ends where a stored one starts. Whether the
 // person can conceive, and the rest of the rules, are the settings now.
 func conceiveWith(s Spec, seed, origin string, ref int, stored []StoredCycle, in ExposureInput) Exposure {
+	return conceiveWithFamily(s, seed, origin, ref, stored, in, ref)
+}
+
+func conceiveWithFamily(s Spec, seed, origin string, ref int, stored []StoredCycle, in ExposureInput, familyRef int) Exposure {
 	out := Exposure{Version: ModelVersion, Status: "unknown", ExposureDay: in.Day}
 	if explicitlyNot(s, in) {
 		out.Status, out.Reason = "not_applicable", "explicit_exposure_or_world_setting"
@@ -559,9 +570,9 @@ func conceiveWith(s Spec, seed, origin string, ref int, stored []StoredCycle, in
 		out.Reason = "simulation_seed_unavailable"
 		return out
 	}
-	family := cycleFamily(origin, ref)
+	family := cycleFamily(origin, familyRef)
 	dayKey, _ := json.Marshal([]any{"day", in.Day})
-	cycles := drawCycles(s, seed, origin, ref, stored, in.Day)
+	cycles := drawCycles(s, seed, origin, ref, stored, in.Day, familyRef)
 	day := float64(in.Day)
 	found := false
 	var best Exposure

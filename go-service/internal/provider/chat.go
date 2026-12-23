@@ -153,6 +153,7 @@ func New(c Config) (Chatter, error) {
 }
 
 func newChat(c Config) (Chatter, error) {
+	c.Reasoning = NormalizeReasoning(c.Model, c.Reasoning)
 	if err := c.Check(); err != nil {
 		return nil, err
 	}
@@ -212,6 +213,28 @@ func newChat(c Config) (Chatter, error) {
 var gemma4ModelRe = regexp.MustCompile(`(?i)gemma[-_]?4`)
 
 func isGemma4(model string) bool { return gemma4ModelRe.MatchString(model) }
+
+// NormalizeReasoning converts legacy Gemma effort levels to its on/off switch.
+func NormalizeReasoning(model, level string) string {
+	if isGemma4(model) {
+		switch level {
+		case "low", "medium", "high":
+			return "on"
+		}
+	}
+	return level
+}
+
+// ReasoningChoices uses the same model test as the request validator.
+func ReasoningChoices(providerID, model string) []string {
+	if isGemma4(model) {
+		return []string{"", "off", "on"}
+	}
+	if p, ok := Find(providerID); ok {
+		return append([]string{""}, p.Reasoning...)
+	}
+	return []string{""}
+}
 
 // Gemma 4 has a switch, not effort levels. Keep legacy saved levels enabled
 // and translate the switch to valid OpenAI-compatible effort values.
@@ -319,18 +342,15 @@ func openCode(c Config, base string) Chatter {
 	return openAIChat{c: c, endpoint: base + "/chat/completions", glm: isGLM(c.Model, base, c.Provider)}
 }
 
-var httpClient = &http.Client{Timeout: 15 * time.Minute}
+// Credential exchanges use this client directly and must never follow redirects.
+var httpClient = &http.Client{Timeout: 15 * time.Minute, CheckRedirect: noRedirect}
 
 // noRedirect answers a redirect with the redirect itself (not followed).
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// doJSON posts body and returns the status and the raw answer. Every
+// doJSONClient posts body and returns the status and the raw answer. Every
 // credential the request carries (its auth headers, and the keys passed) is
 // masked in an error text before it is shortened.
-func doJSON(ctx context.Context, url string, headers map[string]string, body any, keys ...string) (int, []byte, error) {
-	return doJSONClient(ctx, httpClient, url, headers, body, keys...)
-}
-
 func doJSONClient(ctx context.Context, client *http.Client, url string, headers map[string]string, body any, keys ...string) (int, []byte, error) {
 	secrets := append(credentials(headers), keys...)
 	b, err := json.Marshal(body)
@@ -373,6 +393,27 @@ func WithSession(ctx context.Context, chat string) context.Context {
 func SessionOf(ctx context.Context) string {
 	sid, _ := ctx.Value(sessionKey{}).(string)
 	return sid
+}
+
+type cachePrefixKey struct{}
+
+// WithCachePrefix identifies the fixed instruction prefix of a chat prompt.
+func WithCachePrefix(ctx context.Context, prefix string) context.Context {
+	return context.WithValue(ctx, cachePrefixKey{}, prefix)
+}
+
+// CachePrefixOf returns the fixed prefix, or an empty string when absent.
+func CachePrefixOf(ctx context.Context) string {
+	prefix, _ := ctx.Value(cachePrefixKey{}).(string)
+	return prefix
+}
+
+func splitCachePrefix(ctx context.Context, prompt string) (prefix, suffix string, ok bool) {
+	prefix = CachePrefixOf(ctx)
+	if prefix == "" || len(prompt) <= len(prefix) || !strings.HasPrefix(prompt, prefix) {
+		return "", "", false
+	}
+	return prefix, prompt[len(prefix):], true
 }
 
 // openCodeGoSession is the x-opencode-session OpenCode Go gets, as AC1
@@ -489,8 +530,11 @@ func (o openAIChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
+			PromptTokens        *int `json:"prompt_tokens"`
+			CompletionTokens    *int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
@@ -501,7 +545,7 @@ func (o openAIChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	if thinking == "" {
 		thinking = m.Reasoning
 	}
-	return Result{Content: m.Content, Thinking: thinking, PromptTokens: out.Usage.PromptTokens, OutputTokens: out.Usage.CompletionTokens, Seconds: time.Since(started).Seconds()}, nil
+	return Result{Content: m.Content, Thinking: thinking, PromptTokens: tokenValue(out.Usage.PromptTokens), OutputTokens: tokenValue(out.Usage.CompletionTokens), PromptTokenCount: out.Usage.PromptTokens, OutputTokenCount: out.Usage.CompletionTokens, CacheReadTokens: tokenValue(out.Usage.PromptTokensDetails.CachedTokens), CacheReadTokenCount: out.Usage.PromptTokensDetails.CachedTokens, Seconds: time.Since(started).Seconds()}, nil
 }
 
 // ---- OpenAI Responses API (OpenCode gpt-/grok- models) ----
@@ -530,8 +574,11 @@ func (o responsesChat) Chat(ctx context.Context, prompt string) (Result, error) 
 			} `json:"content"`
 		} `json:"output"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens        *int `json:"input_tokens"`
+			OutputTokens       *int `json:"output_tokens"`
+			InputTokensDetails struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -545,7 +592,7 @@ func (o responsesChat) Chat(ctx context.Context, prompt string) (Result, error) 
 			}
 		}
 	}
-	return Result{Content: text.String(), PromptTokens: out.Usage.InputTokens, OutputTokens: out.Usage.OutputTokens, Seconds: time.Since(started).Seconds()}, nil
+	return Result{Content: text.String(), PromptTokens: tokenValue(out.Usage.InputTokens), OutputTokens: tokenValue(out.Usage.OutputTokens), PromptTokenCount: out.Usage.InputTokens, OutputTokenCount: out.Usage.OutputTokens, CacheReadTokens: tokenValue(out.Usage.InputTokensDetails.CachedTokens), CacheReadTokenCount: out.Usage.InputTokensDetails.CachedTokens, Seconds: time.Since(started).Seconds()}, nil
 }
 
 // ---- Claude (Anthropic messages) ----
@@ -586,6 +633,17 @@ var claudeBudget = map[string]int{"low": 2048, "medium": 8192, "high": 16384, "m
 
 func (o claudeChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	body := map[string]any{"model": o.c.Model, "max_tokens": claudeMaxTokens, "stream": false, "messages": []map[string]string{{"role": "user", "content": prompt}}}
+	if cc := claudeCacheControl(o.c.ClaudePromptCache); o.c.Provider == "claude" && cc != nil {
+		if prefix, suffix, ok := splitCachePrefix(ctx, prompt); ok {
+			body["messages"] = []map[string]any{{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prefix, "cache_control": cc},
+					{"type": "text", "text": suffix},
+				},
+			}}
+		}
+	}
 	if o.c.Reasoning != "" && o.c.Reasoning != "off" {
 		switch claudeThinking(o.c.Model) {
 		case "adaptive":
@@ -609,8 +667,10 @@ func (o claudeChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			Thinking string `json:"thinking"`
 		} `json:"content"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens      *int `json:"input_tokens"`
+			OutputTokens     *int `json:"output_tokens"`
+			CacheReadTokens  *int `json:"cache_read_input_tokens"`
+			CacheWriteTokens *int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -625,7 +685,7 @@ func (o claudeChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			thinking.WriteString(part.Thinking)
 		}
 	}
-	return Result{Content: text.String(), Thinking: thinking.String(), PromptTokens: out.Usage.InputTokens, OutputTokens: out.Usage.OutputTokens, Seconds: time.Since(started).Seconds()}, nil
+	return Result{Content: text.String(), Thinking: thinking.String(), PromptTokens: tokenValue(out.Usage.InputTokens), OutputTokens: tokenValue(out.Usage.OutputTokens), PromptTokenCount: out.Usage.InputTokens, OutputTokenCount: out.Usage.OutputTokens, CacheReadTokens: tokenValue(out.Usage.CacheReadTokens), CacheReadTokenCount: out.Usage.CacheReadTokens, CacheWriteTokens: tokenValue(out.Usage.CacheWriteTokens), CacheWriteTokenCount: out.Usage.CacheWriteTokens, Seconds: time.Since(started).Seconds()}, nil
 }
 
 // ---- Gemini (generateContent) ----
@@ -679,7 +739,7 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 		// Standard fallback after a Flex 503; only the retry is withheld then,
 		// so a Flex request never pays for another attempt.
 		o.vertex.forgetToken(o.bearer)
-		if err != nil && !errors.As(err, &fallback) && headers[vertexSharedRequestType] != "flex" {
+		if err != nil && !errors.As(err, &fallback) && o.c.ServiceTier != "flex" {
 			return Result{}, vertexUnauthorized{err} // vertexChat retries once
 		}
 	}
@@ -696,8 +756,9 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			} `json:"content"`
 		} `json:"candidates"`
 		Usage struct {
-			Prompt     int `json:"promptTokenCount"`
-			Candidates int `json:"candidatesTokenCount"`
+			Prompt        *int `json:"promptTokenCount"`
+			Candidates    *int `json:"candidatesTokenCount"`
+			CachedContent *int `json:"cachedContentTokenCount"`
 		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Candidates) == 0 {
@@ -736,5 +797,5 @@ func (o geminiChat) Chat(ctx context.Context, prompt string) (Result, error) {
 			}
 		}
 	}
-	return Result{Content: text.String(), PromptTokens: out.Usage.Prompt, OutputTokens: out.Usage.Candidates, Seconds: time.Since(started).Seconds()}, nil
+	return Result{Content: text.String(), PromptTokens: tokenValue(out.Usage.Prompt), OutputTokens: tokenValue(out.Usage.Candidates), PromptTokenCount: out.Usage.Prompt, OutputTokenCount: out.Usage.Candidates, CacheReadTokens: tokenValue(out.Usage.CachedContent), CacheReadTokenCount: out.Usage.CachedContent, Seconds: time.Since(started).Seconds()}, nil
 }

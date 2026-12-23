@@ -27,7 +27,7 @@ func TestBodyPregnancyNamesResolved111(t *testing.T) {
 		!slices.Equal(got.HiddenFrom, []string{"윤하"}) || !slices.Equal(got.Unaware, []string{"서라희", "N99"}) {
 		t.Fatalf("names: %+v", got)
 	}
-	out := bodyStateOut{Pregnancy: pregnancyOut(p, name), PregnancyNames: got, Lines: []string{}}
+	out := bodyStateOut{Pregnancy: pregnancyOut(p, body.Day{}, name), PregnancyNames: got, Lines: []string{}}
 	b, err := json.Marshal(out)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestBodyPregnancyNamesResolved111(t *testing.T) {
 			t.Fatalf("JSON lacks %s: %s", want, s)
 		}
 	}
-	// state.pregnancy carries exactly body.Pregnancy's keys plus the names
+	// state.pregnancy carries exactly body.Pregnancy's keys plus the names and since_text
 	var wire struct {
 		State struct {
 			Pregnancy map[string]json.RawMessage `json:"pregnancy"`
@@ -63,14 +63,17 @@ func TestBodyPregnancyNamesResolved111(t *testing.T) {
 			t.Fatalf("key %s: %s, was %s", key, wire.State.Pregnancy[key], value)
 		}
 	}
-	if len(wire.State.Pregnancy) != len(before)+4 {
-		t.Fatalf("keys: %d, want %d + 4", len(wire.State.Pregnancy), len(before))
+	if len(wire.State.Pregnancy) != len(before)+5 {
+		t.Fatalf("keys: %d, want %d + 5", len(wire.State.Pregnancy), len(before))
+	}
+	if string(wire.State.Pregnancy["since_text"]) != `""` {
+		t.Fatalf("since_text: %s, want empty string", wire.State.Pregnancy["since_text"])
 	}
 	// a pregnancy naming nobody keeps no name keys
-	if b, _ := json.Marshal(pregnancyOut(&body.Pregnancy{Observed: true}, name)); strings.Contains(string(b), "visible_to") || !strings.Contains(string(b), `"Observed":true`) {
+	if b, _ := json.Marshal(pregnancyOut(&body.Pregnancy{Observed: true}, body.Day{}, name)); strings.Contains(string(b), "visible_to") || !strings.Contains(string(b), `"Observed":true`) {
 		t.Fatalf("a pregnancy naming nobody: %s", b)
 	}
-	if pregnancyOut(nil, name) != nil {
+	if pregnancyOut(nil, body.Day{}, name) != nil {
 		t.Fatal("a screen pregnancy for none")
 	}
 	// no pregnancy, or one naming nobody: no names object

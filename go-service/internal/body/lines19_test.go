@@ -21,7 +21,7 @@ func all19(states []State, name func(string) string) []string {
 	}
 	for _, st := range states {
 		for _, l := range personLines(st, name) {
-			out = append(out, l.text)
+			out = append(out, l.Line)
 		}
 	}
 	return out
@@ -161,7 +161,7 @@ func TestLines19EveryoneGetsTheirStateNow(t *testing.T) {
 	var latest []string
 	for _, l := range births {
 		if l.kind == lineBirth {
-			latest = append(latest, l.text)
+			latest = append(latest, l.Line)
 		}
 	}
 	n := 0
@@ -199,7 +199,7 @@ func TestLines19StatesNowBeforeHistoryFallback(t *testing.T) {
 	p2 := State{Who: "P2", Now: day(60), Pregnancy: &Pregnancy{Stage: "modeled_implanted_pregnancy", Since: day(20), BirthDay: day(278)}}
 	states := []State{p1, p2, cycle19("P3"), cycle19("P4")}
 	room := Budget - (len([]rune(Header)) + 1)
-	width := func(l bodyLine) int { return len([]rune(l.text)) + 1 }
+	width := func(l bodyLine) int { return len([]rune(l.Line)) + 1 }
 	core := 0 // every state-now line, newlines included
 	var last int
 	for _, st := range states[1:] {
@@ -212,7 +212,7 @@ func TestLines19StatesNowBeforeHistoryFallback(t *testing.T) {
 	}
 	latest := func() bodyLine { return personLines(p1, name)[0] }
 	if l := latest(); l.kind != lineBirth {
-		t.Fatalf("first line of P1 is not the latest birth: %s", l.text)
+		t.Fatalf("first line of P1 is not the latest birth: %s", l.Line)
 	}
 	// size the latest birth so that it and every state now overflow by one
 	// char: taken first it would starve the last person's state now
@@ -234,14 +234,14 @@ func TestLines19StatesNowBeforeHistoryFallback(t *testing.T) {
 			t.Fatalf("missing %q:\n%s", want, strings.Join(got, "\n"))
 		}
 	}
-	if slices.Contains(got, latest().text) {
+	if slices.Contains(got, latest().Line) {
 		t.Fatalf("the latest birth was kept before a state now:\n%s", strings.Join(got, "\n"))
 	}
 	// the first person still gets her history in what is left: the
 	// constitution and the older birth
 	var history []string
 	for _, l := range personLines(p1, name)[1:] {
-		history = append(history, l.text)
+		history = append(history, l.Line)
 	}
 	if !slices.Equal(filter19(got, history), history) {
 		t.Fatalf("history fallback not kept:\n%s", strings.Join(got, "\n"))

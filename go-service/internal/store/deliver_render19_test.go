@@ -363,13 +363,23 @@ func TestDeliverRender19BudgetedAwarenessSubject(t *testing.T) {
 	}
 	scope := []memory.ScopedTurn{{Source: src}}
 	subject := " (what: " + body + ")"
+	wide := bundleDelivery(t, db, scope, DeliveryRequest{Input: input, Chars: 1000, Secret: 4000, Only: map[string]bool{id: true}})
+	base := 0
+	for _, row := range wide.Trace {
+		if row.ID == id {
+			base = row.Size
+		}
+	}
+	if base == 0 {
+		t.Fatal("missing protected pin charge")
+	}
 	for _, tc := range []struct {
 		name, age string
 		budget    int
 		want      bool
 	}{
-		{name: "subject_fits", budget: utf8.RuneCountInString(subject), age: "오늘", want: true},
-		{name: "subject_does_not_fit", budget: utf8.RuneCountInString(subject) - 1, age: "today"},
+		{name: "subject_fits", budget: base + utf8.RuneCountInString(subject), age: "오늘", want: true},
+		{name: "subject_does_not_fit", budget: base + utf8.RuneCountInString(subject) - 1, age: "today"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := db.Deliver(scope, DeliveryRequest{Input: input, Chars: 1000, Secret: tc.budget, Only: map[string]bool{id: true}})

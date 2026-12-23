@@ -433,3 +433,31 @@ func TestMoveConfirmTrailingUnmatchedRefusedBeforeConfirm(t *testing.T) {
 		t.Fatalf("default move: %+v", got)
 	}
 }
+
+func TestW2A2MoveConfirmedTrailingStillRequiresMatch(t *testing.T) {
+	db := modelsDB(t)
+	pipe := pipeline.New(db)
+	s := u2LoadHTTP(t, pipe, "S", 1)
+	u2LoadHTTP(t, pipe, "D", 2)
+	h := chatOpsHandler(pipe, db, nil, nil)
+	ctPost(t, h, "/chats/move", `{"from":"S","to":"D","dry_run":true,"confirm_trailing":true}`, 200)
+	if err := pipe.Locked(func(l pipeline.Locked) error {
+		confirmed, err := l.ConfirmTrailing(s.Key, s.ActiveTurns()[0].ID)
+		if err == nil {
+			ctMake(t, db, memory.Own(confirmed)[0].OwnSource())
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Process([]observe.Record{memEvent(3, "load", "D", memRow(0, "user", "Du", "", "changed input"), memRow(1, "char", "Da", "", "changed reply"))}); err != nil {
+		t.Fatal(err)
+	}
+	ctErrCode(t, h, "/chats/move", `{"from":"S","to":"D","confirm_trailing":true}`, http.StatusConflict, "trailing_unmatched")
+	if after, found, err := db.LoadSession(s.Key); err != nil || !found || len(after.ActiveTurns()) != 1 {
+		t.Fatalf("source was deleted: %v %v", found, err)
+	}
+	if list, err := db.ChatMemories(s.Key, memory.Own(s)); err != nil || len(list) != 1 {
+		t.Fatalf("source memory changed: %v %v", list, err)
+	}
+}

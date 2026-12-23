@@ -3,6 +3,7 @@
 package observe
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,8 +26,8 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "1.11.0"
-var MachineVersion = "1.11.0"
+var ServiceVersion = "2.0.0"
+var MachineVersion = "2.0.0"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""
@@ -71,6 +72,7 @@ const (
 type Batch struct {
 	Contract      string `json:"contract"`
 	PluginVersion string `json:"plugin_version"`
+	ActiveBootID  string `json:"active_boot_id,omitempty"`
 	// DroppedBefore counts observations the plugin's outbox discarded
 	// (overflow) before this batch; it is stored as a gap record.
 	DroppedBefore int               `json:"dropped_before"`
@@ -82,6 +84,7 @@ type Record struct {
 	ReceivedAt    string          `json:"received_at"`
 	ReceiveSeq    uint64          `json:"receive_seq"`
 	PluginVersion string          `json:"plugin_version"`
+	ActiveBootID  string          `json:"active_boot_id,omitempty"`
 	Event         json.RawMessage `json:"event"`
 }
 
@@ -185,13 +188,58 @@ func NewServer(sink Sink) *Server {
 // Public is what the backend serves: every request must carry the access
 // token (Token); a server without one answers nothing.
 func (s *Server) Public() http.Handler {
-	return cors(s.requireToken(s.routes()))
+	return cors(s.requireToken(validateWriteBody(s.routes())))
 }
 
 // Handler serves the same routes without the token check. Only tests and
 // in-process callers use it; the listener serves Public.
 func (s *Server) Handler() http.Handler {
-	return cors(s.routes())
+	return cors(validateWriteBody(s.routes()))
+}
+
+// Validate the complete write body before any handler can change state.
+// Some established operations (claim, rotate, update apply) accept no body.
+func validateWriteBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			// Observation already consumes and unmarshals its entire body
+			// before applying it. Avoid a second large snapshot allocation.
+			if r.URL.Path == "/observe" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			limit := int64(MaxBodyBytes)
+			path := strings.TrimPrefix(r.URL.Path, "/v2")
+			switch {
+			case path == "/host-relay/poll":
+				limit = 4096
+			case path == "/host-relay/complete":
+				limit = 16 << 20
+			case path == "/diagnostics/report":
+				limit = 4 << 20
+			case path == "/body/scan":
+				limit = 8192
+			case strings.HasPrefix(path, "/models/presets"):
+				limit = 256 << 10
+			case strings.HasPrefix(path, "/update/"), strings.HasPrefix(path, "/recovery/"):
+				limit = 1 << 20
+			}
+			body := http.MaxBytesReader(w, r.Body, limit)
+			defer body.Close()
+			raw, err := io.ReadAll(body)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, "body unreadable or too large")
+				return
+			}
+			if len(raw) != 0 && (!json.Valid(raw) || bytes.TrimSpace(raw)[0] != '{') {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid json")
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() *http.ServeMux {
@@ -296,7 +344,7 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "POST only")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
 	if err != nil || len(body) > MaxBodyBytes {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "body unreadable or too large")
 		return
@@ -334,6 +382,9 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Apply(batch Batch) (int, bool, string, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	if s.DatabaseConfigured && s.After == nil {
+		return 0, false, CodeStoreWriteFailed, errors.New("configured database unavailable")
+	}
 	records := s.stamp(batch)
 	stored, err := s.sink.Write(records)
 	if err != nil {
@@ -383,7 +434,7 @@ func (s *Server) stamp(batch Batch) []Record {
 	out := make([]Record, 0, len(events))
 	for _, ev := range events {
 		s.seq++
-		out = append(out, Record{ReceivedAt: at, ReceiveSeq: s.seq, PluginVersion: batch.PluginVersion, Event: ev})
+		out = append(out, Record{ReceivedAt: at, ReceiveSeq: s.seq, PluginVersion: batch.PluginVersion, ActiveBootID: batch.ActiveBootID, Event: ev})
 	}
 	s.received += uint64(len(out))
 	return out

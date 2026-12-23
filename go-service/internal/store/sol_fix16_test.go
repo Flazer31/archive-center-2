@@ -39,7 +39,7 @@ func TestFix16EffectReferencesKeepFact(t *testing.T) {
 			}
 			_, now := detailSave(t, db, src, `{"entities":[{"id":"n1","name":"Ada","type":"person"}],"memories":[{"id":"m1","kind":"event","body":"change","q":"same evidence","effects":`+effects+`},{"id":"m2","kind":"view","body":"fresh view","basis":{"ref":"m1.1","via":"experience"}}]}`)
 			var value, slot string
-			if err := db.sql.QueryRow(`SELECT slot,value FROM effects WHERE memory_id=? AND k=1`, id[1:]).Scan(&slot, &value); err != nil || value != "Paris" || slot != "location" {
+			if err := db.sql.QueryRow(`SELECT slot,value FROM `+canonicalEffectsSQL+` effects WHERE memory_id=? AND k=1`, id[1:]).Scan(&slot, &value); err != nil || value != "Paris" || slot != "location" {
 				t.Fatalf("%s: reference changed to %s/%s: %v", variant, slot, value, err)
 			}
 			it, err := db.ItemsOf([]int64{downstream.ID})
@@ -65,7 +65,7 @@ func TestFix16EffectReferencesKeepFact(t *testing.T) {
 			if len(parts) != 2 {
 				t.Fatal("unresolved fresh reference", target)
 			}
-			if err = db.sql.QueryRow(`SELECT value FROM effects WHERE memory_id=? AND k=?`, parts[0][1:], parts[1]).Scan(&value); err != nil {
+			if err = db.sql.QueryRow(`SELECT value FROM `+canonicalEffectsSQL+` effects WHERE memory_id=? AND k=?`, parts[0][1:], parts[1]).Scan(&value); err != nil {
 				t.Fatal(err)
 			}
 			want := "happy"

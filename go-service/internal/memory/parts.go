@@ -63,11 +63,14 @@ func PartText(src Source, parts []string, k int, earlier Output) string {
 		b.WriteString(parts[0])
 		return b.String()
 	}
-	e, _ := json.Marshal(earlier)
+	var encoded strings.Builder
+	enc := json.NewEncoder(&encoded)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(earlier)
 	b.WriteString(" The user's input and the earlier parts were read before; EARLIER PARTS is what they recorded." +
 		" Use its ids for the same names, memories and scenes, do not write its items again, and give new items new temporary ids." +
 		" elapsed_days: only the days that pass after the end of the previous part.)\n")
-	b.WriteString("EARLIER PARTS: " + string(e) + "\n")
+	b.WriteString("EARLIER PARTS: " + strings.TrimSuffix(encoded.String(), "\n") + "\n")
 	b.WriteString(parts[k])
 	return b.String()
 }
@@ -164,21 +167,27 @@ func renameIDs(v any, ids map[string]string) any {
 	case map[string]any: // an object under an id-named key (none known): its own fields
 		return renameRefs(x, ids)
 	case string:
-		// several sources of a basis, kept joined: each is an id
-		if strings.Contains(x, ",") {
-			return MapSource(x, func(p string) string { return renameIDs(p, ids).(string) })
-		}
-		if to, ok := ids[x]; ok {
-			return to
-		}
-		// an effect of a memory: m3.2
-		if i := strings.IndexByte(x, '.'); i > 0 {
-			if to, ok := ids[x[:i]]; ok {
-				return to + x[i:]
-			}
-		}
+		// several sources of a basis ("n1,n2") or the members of a joint
+		// subject ("n1+n2"), kept joined: each part is an id, read by the one
+		// split every reader uses (M-61: "n1+n2" kept a part's old n1 and met
+		// another part's n1 after the merge)
+		return MapAboutParts(x, func(_ int, p string) string { return renameID(p, ids) })
 	}
 	return v
+}
+
+// renameID rewrites one id: a temporary id the part defines, or an effect of
+// one (m3.2). Anything else is kept.
+func renameID(x string, ids map[string]string) string {
+	if to, ok := ids[x]; ok {
+		return to
+	}
+	if i := strings.IndexByte(x, '.'); i > 0 {
+		if to, ok := ids[x[:i]]; ok {
+			return to + x[i:]
+		}
+	}
+	return x
 }
 
 // MergeParts joins the parts' answers in order: their items one after

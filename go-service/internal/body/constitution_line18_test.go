@@ -50,11 +50,11 @@ func TestConstitutionLine(t *testing.T) {
 	}
 	// a child not tracked: nothing
 	st := State{Who: "N1", Excluded: true, Read: &Reading{Traits: Traits{Fragility: "marked"}, Sources: map[string]string{"fragility": "story T1"}}}
-	if l := constitutionLine(st, "이솔"); l != "" {
+	if l := constitutionPayload(st); l != "" {
 		t.Fatalf("excluded: %s", l)
 	}
 	st.Excluded = false
-	if l := constitutionLine(st, "이솔"); l != "- body 이솔 [story fact, private]: constitution: frailty marked" {
+	if l := constitutionPayload(st); l != "[story fact, private]: constitution: frailty marked" {
 		t.Fatalf("tracked: %s", l)
 	}
 }

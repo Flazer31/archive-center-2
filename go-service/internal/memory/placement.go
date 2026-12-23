@@ -11,6 +11,39 @@ type PayloadMessage struct {
 	CachePoint   any    `json:"cachePoint,omitempty"`
 	CacheControl any    `json:"cache_control,omitempty"`
 	IsCache      any    `json:"isCache,omitempty"`
+	// Optional observations on the first message. Older hosts omit them.
+	Host         string              `json:"host,omitempty"`
+	Provider     string              `json:"provider,omitempty"`
+	CacheMonitor bool                `json:"cache_monitor,omitempty"`
+	CacheUsage   *MeasuredCacheUsage `json:"cache_usage,omitempty"`
+}
+
+// MeasuredCacheUsage preserves explicit zero and absent provider usage separately.
+type MeasuredCacheUsage struct {
+	DeliveryID        int64 `json:"delivery_id,omitempty"`
+	CachedInputTokens *int  `json:"cached_input_tokens,omitempty"`
+	InputTokens       *int  `json:"input_tokens,omitempty"`
+}
+
+// SystemHoistRisk identifies a system insertion moved to the beginning by
+// PocketRisu's Claude or Gemini request conversion. This is diagnostic only.
+func SystemHoistRisk(messages []PayloadMessage, index int) bool {
+	if index <= 0 || len(messages) == 0 {
+		return false
+	}
+	m := messages[0]
+	if !strings.EqualFold(m.Host, "PocketRisu") {
+		return false
+	}
+	switch strings.ToLower(m.Provider) {
+	case "claude", "anthropic", "gemini", "google":
+		for _, before := range messages[:min(index, len(messages))] {
+			if strings.EqualFold(before.Role, "user") || strings.EqualFold(before.Role, "assistant") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type Placement struct {

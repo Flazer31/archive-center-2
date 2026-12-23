@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -402,6 +403,49 @@ func buildDedupPlan(q querier, names []ListedName) dedupPlan {
 			}
 		}
 	}
+	// The affected references are part of the plan. Re-read them through
+	// the same transaction that will execute the merges; stale ListedName
+	// usage counts from the caller cannot hide a changed memory.
+	if len(p.eligible) > 0 && p.err == nil {
+		refs := map[string]bool{}
+		referenceDigest := sha256.New()
+		for _, g := range p.eligible {
+			for _, n := range append([]DedupItem{g.Keep}, g.Merges...) {
+				for _, id := range dedupMemberIDs(byID[n.ID]) {
+					refs[id] = true
+				}
+			}
+		}
+		var after int64
+		for {
+			count := 0
+			e := eachOn(q, `SELECT id,detail FROM memories WHERE id>? ORDER BY id LIMIT 100`, []any{after}, func(rows *sql.Rows) error {
+				var raw string
+				if err := rows.Scan(&after, &raw); err != nil {
+					return err
+				}
+				count++
+				var m memory.Memory
+				if err := json.Unmarshal([]byte(raw), &m); err != nil {
+					return err
+				}
+				memoryReferenceSlots(&m, func(path string, ref *string) {
+					if refs[*ref] {
+						fmt.Fprintf(referenceDigest, "%d/%s/%s\n", after, path, *ref)
+					}
+				})
+				return nil
+			})
+			if e != nil {
+				p.err = e
+				break
+			}
+			if count < 100 {
+				break
+			}
+		}
+		parts = append(parts, hex.EncodeToString(referenceDigest.Sum(nil)))
+	}
 	sort.Strings(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	p.token = hex.EncodeToString(sum[:])
@@ -447,7 +491,12 @@ func (d *DB) previewDedupNames(chat string, names []ListedName, includeCounts bo
 		out.Summary.Memories, out.Summary.OtherSessions, out.Summary.FlatDocuments, out.Summary.ContextualDocuments = previewValue(0), previewValue(0), previewValue(0), previewValue(0)
 		return out, nil
 	}
-	if matched, docs, jobs, err := d.dedupPreviewDocuments(froms, pairs); err == nil {
+	refs, refErr := d.previewReferenceMemories(pairs)
+	if refErr == nil {
+		out.Summary.Memories = previewValue(refs.matched)
+	}
+	if refErr == nil && refs.docsErr == nil {
+		matched, docs, jobs := refs.matched, refs.docs, refs.jobs
 		out.Summary.Memories, out.Summary.FlatDocuments = previewValue(matched), previewValue(docs)
 		var total int64
 		ok := true
@@ -464,135 +513,24 @@ func (d *DB) previewDedupNames(chat string, names []ListedName, includeCounts bo
 			out.Summary.ContextualDocuments = previewValue(total)
 		}
 	}
-	// the same affected scope as PreviewMergeNames, unioned over every merge
-	scope := `SELECT session_key,job_id FROM memories WHERE ` + mergeMemoryRefs + `
-		UNION SELECT session_key,job_id FROM name_relations WHERE name_ref=? OR same_as=?
-		UNION SELECT session_key,job_id FROM mentions WHERE target=?
-		UNION SELECT session_key,job_id FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?
-		UNION SELECT session_key,job_id FROM links WHERE from_ref=? OR to_ref=?
-		UNION SELECT m.session_key,m.job_id FROM memory_was w JOIN memories m ON m.id=w.memory_id WHERE w.target=?
-		UNION SELECT session_key,job_id FROM search_refs WHERE ref=?
-		UNION SELECT session_key,job_id FROM search_words WHERE item=?`
-	others := map[string]bool{}
-	failed := false
-	for _, m := range froms {
-		args := []any{m, m, m, m, m, m, m, m, m, m, m, m, m, chat}
-		if err := d.each(`SELECT DISTINCT session_key FROM (`+scope+`) affected WHERE session_key<>?`, args, func(rows *sql.Rows) error {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				return err
+	if refErr == nil {
+		for _, ref := range froms {
+			if err := d.previewOtherReferenceJobs(ref, refs.scope); err != nil {
+				refErr = err
+				break
 			}
-			others[s] = true
-			return nil
-		}); err != nil {
-			failed = true
-			break
 		}
 	}
-	if !failed {
+	if refErr == nil {
+		others := map[string]bool{}
+		for item := range refs.scope {
+			if item.session != chat {
+				others[item.session] = true
+			}
+		}
 		out.Summary.OtherSessions = previewValue(int64(len(others)))
 	}
 	return out, nil
-}
-
-// dedupPreviewDocuments is mergePreviewDocuments for several merges at once:
-// every matching memory is counted once and compared with all merges applied.
-func (d *DB) dedupPreviewDocuments(froms []string, pairs map[string]string) (int64, int64, []int64, error) {
-	r := resolver{ids: pairs}
-	counted := map[int64]bool{}
-	seenJobs := map[int64]bool{}
-	var matched, docs int64
-	var jobs []int64
-	for start := 0; start < len(froms); start += 50 {
-		part := froms[start:min(start+50, len(froms))]
-		conds := make([]string, len(part))
-		for i := range part {
-			conds[i] = "(" + mergeMemoryRefs + ")"
-		}
-		var after int64
-		for {
-			args := []any{after}
-			for _, f := range part {
-				args = append(args, f)
-			}
-			rows, err := d.sql.Query(`SELECT id,job_id,detail FROM memories WHERE id>? AND (`+strings.Join(conds, " OR ")+`) ORDER BY id LIMIT 100`, args...)
-			if err != nil {
-				return 0, 0, nil, err
-			}
-			type row struct {
-				id, job int64
-				m       memory.Memory
-			}
-			page := []row{}
-			for rows.Next() {
-				var v row
-				var raw string
-				if err = rows.Scan(&v.id, &v.job, &raw); err == nil {
-					err = json.Unmarshal([]byte(raw), &v.m)
-				}
-				if err != nil {
-					rows.Close()
-					return 0, 0, nil, err
-				}
-				page = append(page, v)
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return 0, 0, nil, err
-			}
-			if len(page) == 0 {
-				break
-			}
-			ids := []int64{}
-			unique := map[int64]bool{}
-			for _, v := range page {
-				refs := memory.NameRefs(v.m)
-				for _, ref := range refs {
-					if to, ok := pairs[ref]; ok {
-						refs = append(refs, to)
-					}
-				}
-				for _, ref := range refs {
-					if n, ok := detailID(ref, 'N'); ok && !unique[n] {
-						unique[n] = true
-						ids = append(ids, n)
-					}
-				}
-			}
-			names := map[string]string{}
-			for s := 0; s < len(ids); s += 250 {
-				in, params := inJobs(ids[s:min(s+250, len(ids))])
-				if err = d.each(`SELECT id,name FROM names WHERE id IN `+in, params, func(rows *sql.Rows) error {
-					var id int64
-					var label string
-					if err := rows.Scan(&id, &label); err != nil {
-						return err
-					}
-					names[fmt.Sprintf("N%d", id)] = label
-					return nil
-				}); err != nil {
-					return 0, 0, nil, err
-				}
-			}
-			for _, v := range page {
-				after = v.id
-				if counted[v.id] {
-					continue
-				}
-				counted[v.id] = true
-				matched++
-				if memory.DocText(memory.KnownMemory{Memory: v.m}, names) != memory.DocText(memory.KnownMemory{Memory: r.memory(v.m)}, names) {
-					docs++
-					if !seenJobs[v.job] {
-						seenJobs[v.job] = true
-						jobs = append(jobs, v.job)
-					}
-				}
-			}
-		}
-	}
-	return matched, docs, jobs, nil
 }
 
 // ApplyDedupNames merges every eligible exact group in one transaction. The
@@ -606,7 +544,7 @@ func (d *DB) ApplyDedupNames(chat string, names []ListedName, token string) (Ded
 
 func (d *DB) applyDedupNames(chat string, names []ListedName, token string) (DedupResult, error) {
 	res := DedupResult{MergeIDs: []int64{}, Sessions: []string{}}
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return res, err
 	}
@@ -618,9 +556,10 @@ func (d *DB) applyDedupNames(chat string, names []ListedName, token string) (Ded
 	}
 	// lock every candidate in ascending id order, then re-read them live
 	live := map[string]ListedName{}
-	for start := 0; start < len(ids); start += 250 {
-		in, args := inJobs(ids[start:min(start+250, len(ids))])
-		err = eachOn(tx, `SELECT id,session_key,name,type FROM names WHERE id IN `+in+` ORDER BY id FOR UPDATE`, args, func(rows *sql.Rows) error {
+	for start := 0; start < len(ids); start += replayLockBatch {
+		part := ids[start:min(start+replayLockBatch, len(ids))]
+		in, args := inJobs(part)
+		err = eachOn(tx, `SELECT id,session_key,name,type FROM names WHERE id IN `+in+` ORDER BY id LIMIT 100 FOR UPDATE`, args, func(rows *sql.Rows) error {
 			var id int64
 			var session, name, kind string
 			if err := rows.Scan(&id, &session, &name, &kind); err != nil {
@@ -635,7 +574,7 @@ func (d *DB) applyDedupNames(chat string, names []ListedName, token string) (Ded
 			return res, err
 		}
 		refs := []any{}
-		for _, id := range ids[start:min(start+250, len(ids))] {
+		for _, id := range part {
 			refs = append(refs, fmt.Sprintf("N%d", id))
 		}
 		err = eachOn(tx, `SELECT name_ref FROM name_relations WHERE how='user_alias' AND name_ref IN (`+strings.TrimSuffix(strings.Repeat("?,", len(refs)), ",")+`)`, refs, func(rows *sql.Rows) error {
@@ -658,6 +597,28 @@ func (d *DB) applyDedupNames(chat string, names []ListedName, token string) (Ded
 			n.Inherited = true // gone, merged or not owned: leave out of the plan
 		}
 		current = append(current, n)
+	}
+	// Lock the live memory rows relevant to ranking or the affected plan
+	// in the same bounded PK order used by replay.
+	probe := &resolver{ids: map[string]string{}}
+	for _, n := range current {
+		if candidate[nameNumber(n.ID)] {
+			for _, id := range dedupMemberIDs(n) {
+				probe.ids[id] = id
+			}
+		}
+	}
+	affected, err := memoryReplayCandidates(tx, probe)
+	if err != nil {
+		return res, err
+	}
+	for _, batch := range chunkIDs(affected, replayLockBatch) {
+		if err := eachOn(tx, `SELECT id FROM memories WHERE id IN (`+placeholders(len(batch))+`) ORDER BY id LIMIT 100 FOR UPDATE`, idArgs(batch), func(rows *sql.Rows) error {
+			var id int64
+			return rows.Scan(&id)
+		}); err != nil {
+			return res, err
+		}
 	}
 	plan := buildDedupPlan(tx, current)
 	if plan.err != nil {

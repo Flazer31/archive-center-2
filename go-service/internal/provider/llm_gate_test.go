@@ -298,3 +298,30 @@ func TestLLMGateCancelHandoff(t *testing.T) {
 		r()
 	}
 }
+
+func TestW2C1GateStartsOnlyAfterAcquire(t *testing.T) {
+	gate := NewLLMGate()
+	release, err := gate.Acquire(context.Background(), PriorityBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started, called atomic.Int32
+	c := WrapChat(w2c1ChatFunc(func(context.Context, string) (Result, error) { called.Add(1); return Result{}, nil }), gate, PriorityBackground)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	start := func() error { started.Add(1); return nil }
+	if _, err := ChatWithStart(ctx, c, "fixture", start); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait err=%v", err)
+	}
+	if started.Load() != 0 || called.Load() != 0 {
+		t.Fatal("wait spent an attempt")
+	}
+	release()
+	if _, err := ChatWithStart(context.Background(), c, "fixture", start); err != nil || started.Load() != 1 || called.Load() != 1 {
+		t.Fatalf("execution count start=%d call=%d err=%v", started.Load(), called.Load(), err)
+	}
+}
+
+type w2c1ChatFunc func(context.Context, string) (Result, error)
+
+func (f w2c1ChatFunc) Chat(ctx context.Context, prompt string) (Result, error) { return f(ctx, prompt) }

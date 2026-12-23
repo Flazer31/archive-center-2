@@ -158,13 +158,34 @@ func (c gatedChat) CallTimeout() time.Duration {
 	return 0
 }
 
+// ChatWithStart runs a callback after a slot has been acquired and before
+// entering the underlying provider.
+func ChatWithStart(ctx context.Context, c Chatter, prompt string, start func() error) (Result, error) {
+	if gated, ok := c.(interface {
+		ChatWithStart(context.Context, string, func() error) (Result, error)
+	}); ok {
+		return gated.ChatWithStart(ctx, prompt, start)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if err := start(); err != nil {
+		return Result{}, err
+	}
+	return c.Chat(ctx, prompt)
+}
+
 func (c gatedChat) Chat(ctx context.Context, prompt string) (Result, error) {
+	return c.ChatWithStart(ctx, prompt, func() error { return nil })
+}
+
+func (c gatedChat) ChatWithStart(ctx context.Context, prompt string, start func() error) (Result, error) {
 	release, err := c.gate.Acquire(ctx, c.priority)
 	if err != nil {
 		return Result{}, err
 	}
 	defer release()
-	return c.Chatter.Chat(ctx, prompt)
+	return ChatWithStart(ctx, c.Chatter, prompt, start)
 }
 
 // DecisionClient preserves the connection identity used by preprocessing's cache.

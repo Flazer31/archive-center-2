@@ -55,11 +55,12 @@ func (f *partModel) Chat(ctx context.Context, prompt string) (provider.Result, e
 		return provider.Result{Content: `{"memories":[{"id":"m1","kind":"fact","body":"짧은 턴"}]}`}, nil
 	}
 	k, _ := strconv.Atoi(m[1])
+	zero := 0
 	if after != nil {
 		defer after(k)
 	}
 	if f.broken[k] {
-		return provider.Result{Content: "no answer"}, nil
+		return provider.Result{Content: "no answer", PromptTokens: k * 10, OutputTokenCount: &zero}, nil
 	}
 	lines := replyLine.FindAllStringSubmatch(prompt, -1)
 	if len(lines) == 0 {
@@ -78,7 +79,7 @@ func (f *partModel) Chat(ctx context.Context, prompt string) (provider.Result, e
 	default:
 		c = `{"elapsed_days":2,"memories":[{"id":"m1","kind":"view","owner":"n1001","about":"n1001","aspect":"emotion","body":"구간3 ` + read + `"}]}`
 	}
-	return provider.Result{Content: c}, nil
+	return provider.Result{Content: c, PromptTokens: k * 10, OutputTokenCount: &zero}, nil
 }
 
 func (f *partModel) calls() int {
@@ -122,10 +123,24 @@ func jobRecord(t *testing.T, job int64) (request, response, notes string) {
 	}
 	defer raw.Close()
 	var q, a, n sql.NullString
-	if err := raw.QueryRow(`SELECT request, response, notes FROM gen_jobs WHERE job_id=?`, job).Scan(&q, &a, &n); err != nil {
+	if err := raw.QueryRow(`SELECT request, response, notes FROM gen_job_payloads WHERE job_id=?`, job).Scan(&q, &a, &n); err != nil {
 		t.Fatal(err)
 	}
 	return q.String, a.String, n.String
+}
+
+func jobUsage(t *testing.T, job int64) (sql.NullInt64, sql.NullInt64) {
+	t.Helper()
+	raw, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_gen_"+regexp.MustCompile(`\W`).ReplaceAllString(t.Name(), "_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var p, o sql.NullInt64
+	if err := raw.QueryRow(`SELECT prompt_tokens,output_tokens FROM gen_jobs WHERE job_id=?`, job).Scan(&p, &o); err != nil {
+		t.Fatal(err)
+	}
+	return p, o
 }
 
 // A long reply is read in parts, in order: each part carries its own lines
@@ -176,6 +191,9 @@ func TestLongReplyIsReadInParts(t *testing.T) {
 	jobs, err := db.CurrentJobs(srcs)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if p, o := jobUsage(t, jobs[0]); p != (sql.NullInt64{Int64: 60, Valid: true}) || o != (sql.NullInt64{Valid: true}) {
+		t.Fatalf("split usage: %v %v", p, o)
 	}
 	k, err := db.KnownOf(jobs)
 	if err != nil {
@@ -308,6 +326,16 @@ func TestLongReplyFailureKeepsRawAnswers(t *testing.T) {
 	if !strings.Contains(request, partAnswers) || !strings.Contains(request, `{"part":2,"answer":"no answer"}`) || !strings.Contains(request, `"body":"구간1`) {
 		t.Fatal("the failed turn's record must keep the answers received")
 	}
+	if p, o := jobUsage(t, j.ID); p != (sql.NullInt64{Int64: 50, Valid: true}) || o != (sql.NullInt64{Valid: true}) {
+		t.Fatalf("failed split usage: %v %v", p, o)
+	}
+	m.broken = nil
+	if _, err := Turn(context.Background(), db, m, "fake", nil, src); err != nil {
+		t.Fatal(err)
+	}
+	if p, o := jobUsage(t, j.ID); p != (sql.NullInt64{Int64: 110, Valid: true}) || o != (sql.NullInt64{Valid: true}) {
+		t.Fatalf("retried split usage: %v %v", p, o)
+	}
 }
 
 // The parts' notes are read again when an answer received earlier is
@@ -420,4 +448,57 @@ func (m *markModel) Chat(ctx context.Context, prompt string) (provider.Result, e
 		got.Content = "model commentary" + partSeparator + "part 8:\nquoted" + partAnswers + "[]\n" + got.Content
 	}
 	return got, err
+}
+
+func TestW2C1SplitResume(t *testing.T) {
+	db := testDB(t)
+	s := longSession(t, db)
+	src := memory.Own(s)[0].Source
+	interrupted := false
+	m := &partModel{after: func(part int) {
+		if part == 1 {
+			interrupted = true
+		}
+	}}
+	_, err := turn(context.Background(), db, m, "fake", nil, 0, src, nil, func() bool { return interrupted }, 50000)
+	if !errors.Is(err, errNewer) || m.calls() != 1 {
+		t.Fatalf("first interruption err=%v calls=%d", err, m.calls())
+	}
+	job, err := db.JobFor(src)
+	if err != nil || job.State == "requested" || job.State == "done" || job.Attempts != 1 {
+		t.Fatalf("checkpoint state=%s attempts=%d err=%v", job.State, job.Attempts, err)
+	}
+	m.after = nil
+	if _, err := turn(context.Background(), db, m, "fake", nil, 0, src, nil, nil, 50000); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.JobFor(src)
+	if err != nil || job.State != "done" || m.calls() != 3 || job.Attempts != 3 {
+		t.Fatalf("resume state=%s calls=%d attempts=%d err=%v", job.State, m.calls(), job.Attempts, err)
+	}
+}
+
+func TestW2C1HostGateWait(t *testing.T) {
+	db := testDB(t)
+	s := longSession(t, db)
+	src := memory.Own(s)[0].Source
+	gate := provider.NewLLMGate()
+	release, err := gate.Acquire(context.Background(), provider.PriorityInteractive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	chat, err := provider.New(provider.Config{Provider: "risuai_host", Model: "otherAx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := timedProvider{provider.WrapChat(chat, gate, provider.PriorityBackground), 10 * time.Millisecond}
+	r, err := turn(context.Background(), db, p, "host", nil, 0, src, nil, nil, 50000)
+	if !errors.Is(err, context.DeadlineExceeded) || r.CallFailed {
+		t.Fatalf("gate wait was treated as model failure: %v", err)
+	}
+	j, err := db.JobFor(src)
+	if err != nil || j.Attempts != 0 {
+		t.Fatalf("gate wait spent %d attempts, %v", j.Attempts, err)
+	}
 }

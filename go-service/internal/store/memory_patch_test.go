@@ -40,14 +40,14 @@ func c16Mirrors(t *testing.T, db *DB, id string) {
 	n := memoryRowNumber(id)
 	var body, about, owner, slot, mode, status, aspect, scene string
 	var imp *float64
-	if err := db.sql.QueryRow(`SELECT body,imp,about,owner,slot,mode,status,aspect,scene FROM memories WHERE id=?`, n).Scan(&body, &imp, &about, &owner, &slot, &mode, &status, &aspect, &scene); err != nil {
+	if err := db.sql.QueryRow(`SELECT body,JSON_VALUE(detail,'$.imp'),about,owner,COALESCE(JSON_VALUE(detail,'$.slot'),''),mode,status,COALESCE(JSON_VALUE(detail,'$.aspect'),''),scene FROM memories WHERE id=?`, n).Scan(&body, &imp, &about, &owner, &slot, &mode, &status, &aspect, &scene); err != nil {
 		t.Fatal(err)
 	}
 	if body != m.Body || !reflect.DeepEqual(imp, m.Imp) || about != m.About || owner != m.Owner || slot != m.Slot || mode != m.Mode || status != m.Status || aspect != m.Aspect || scene != m.Scene {
 		t.Fatalf("stale columns: %s %+v", id, m)
 	}
 	var es []memory.Effect
-	rows, err := db.sql.Query(`SELECT k,about,slot,before_value,value,delta,was,status FROM effects WHERE memory_id=? ORDER BY k`, n)
+	rows, err := db.sql.Query(`SELECT k,about,slot,before_value,value,delta,was,status FROM `+canonicalEffectsSQL+` effects WHERE memory_id=? ORDER BY k`, n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +59,7 @@ func c16Mirrors(t *testing.T, db *DB, id string) {
 			t.Fatal(err)
 		}
 		json.Unmarshal([]byte(was), &e.Was)
+		e.EffectUID = k
 		if k != len(es)+1 {
 			t.Fatal("effect k changed")
 		}

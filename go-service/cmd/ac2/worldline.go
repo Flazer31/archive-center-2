@@ -24,20 +24,66 @@ const (
 
 // wlNode is a turn on the map, or a folded range of turns (Fold).
 type wlNode struct {
-	Turn      int        `json:"turn,omitempty"`
-	User      string     `json:"user,omitempty"`
-	Reply     string     `json:"reply,omitempty"`
-	Inherited bool       `json:"inherited,omitempty"` // the parent chat's turn, copied
-	Off       bool       `json:"off,omitempty"`       // turned off in the host
-	Versions  int        `json:"versions,omitempty"`  // other versions (rerolls, edits)
-	Memories  int        `json:"memories,omitempty"`
-	Branches  []wlBranch `json:"branches,omitempty"` // chats branched after this turn
-	Fold      *[2]int    `json:"fold,omitempty"`     // first and last folded turn
+	Turn        int        `json:"turn,omitempty"`
+	DisplayTurn int        `json:"display_turn,omitempty"`
+	TurnID      int        `json:"turn_id,omitempty"`
+	User        string     `json:"user,omitempty"`
+	Reply       string     `json:"reply,omitempty"`
+	Inherited   bool       `json:"inherited,omitempty"` // the parent chat's turn, copied
+	Off         bool       `json:"off,omitempty"`       // turned off in the host
+	Versions    int        `json:"versions,omitempty"`  // other versions (rerolls, edits)
+	Memories    int        `json:"memories,omitempty"`
+	Branches    []wlBranch `json:"branches,omitempty"` // chats branched after this turn
+	Fold        *[2]int    `json:"fold,omitempty"`     // first and last folded turn
+	Cut         *wlCut     `json:"cut,omitempty"`
+}
+
+type wlCut struct {
+	Partial      bool     `json:"partial"`
+	All          bool     `json:"all"`
+	Members      []string `json:"members"`
+	Responses    []string `json:"responses"`
+	OffMembers   []string `json:"off_members"`
+	OffResponses []string `json:"off_responses"`
+}
+
+func worldlineCut(t *lifecycle.Turn) *wlCut {
+	c := &wlCut{Members: []string{}, Responses: []string{}, OffMembers: []string{}, OffResponses: []string{}}
+	var active int
+	for _, m := range t.Members {
+		if m.State != lifecycle.Active {
+			continue
+		}
+		active++
+		if m.Cut {
+			c.Members = append(c.Members, m.Key)
+		}
+		if m.Off {
+			c.OffMembers = append(c.OffMembers, m.Key)
+		}
+	}
+	for _, r := range t.Responses {
+		if r.State != lifecycle.Active {
+			continue
+		}
+		active++
+		if r.Cut {
+			c.Responses = append(c.Responses, r.Key)
+		}
+		if r.Off {
+			c.OffResponses = append(c.OffResponses, r.Key)
+		}
+	}
+	count := len(c.Members) + len(c.Responses)
+	c.Partial = count > 0 && count < active
+	c.All = count > 0 && count == active
+	return c
 }
 
 type wlBranch struct {
-	Chat  string `json:"chat"`
-	Turns int    `json:"turns"`
+	Chat   string `json:"chat"`
+	Turns  int    `json:"turns"`
+	TurnID int    `json:"turn_id"`
 }
 
 type wlVersion struct {
@@ -82,6 +128,10 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			}
 		}
 		n, _ := strconv.Atoi(q.Get("turn"))
+		id, _ := strconv.Atoi(q.Get("turn_id"))
+		if q.Has("turn_id") {
+			n = 0
+		}
 		var own []memory.ScopedTurn
 		var parent [2]string
 		var nodes []wlNode // turns shown, and folds
@@ -91,10 +141,13 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			turns := s.ActiveTurns()
 			own, parent = memory.Own(s), s.BranchOf
 			if detail {
-				if n >= 1 && n <= len(turns) {
-					user, reply, others := turnTexts(turns[n-1])
-					one = map[string]any{"chat": chat, "turn": n, "user": user, "reply": reply,
-						"inherited": own[n-1].Inherited, "off": turns[n-1].Off, "versions": others}
+				if i := turnPosition(own, id, n); i >= 0 {
+					user, reply, others := turnTexts(turns[i])
+					one = map[string]any{"chat": chat, "turn": i + 1, "display_turn": i + 1, "turn_id": turns[i].ID, "user": user, "reply": reply,
+						"inherited": own[i].Inherited, "off": turns[i].Off, "versions": others}
+					if q.Get("view") == "v2" {
+						one["cut"] = worldlineCut(turns[i])
+					}
 				}
 				return
 			}
@@ -104,8 +157,8 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			}
 			branches := map[int][]wlBranch{}
 			for _, c := range children {
-				b := wlBranch{Chat: strings.TrimPrefix(c.Key, "chat:"), Turns: c.Turns}
-				at := forkPlace(s, c.Message)
+				at, id := forkTurn(s, c.TurnID)
+				b := wlBranch{Chat: strings.TrimPrefix(c.Key, "chat:"), Turns: c.Turns, TurnID: id}
 				if at == 0 { // branched before the first turn (the greeting), or where the chat does not show
 					start = append(start, b)
 					continue
@@ -140,8 +193,12 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					fold = 0
 				}
 				user, reply, others := turnTexts(turns[i-1])
-				nodes = append(nodes, wlNode{Turn: i, User: preview(user), Reply: preview(reply), Inherited: own[i-1].Inherited,
-					Off: turns[i-1].Off, Versions: len(others), Branches: branches[i]})
+				node := wlNode{Turn: i, DisplayTurn: i, TurnID: turns[i-1].ID, User: preview(user), Reply: preview(reply), Inherited: own[i-1].Inherited,
+					Off: turns[i-1].Off, Versions: len(others), Branches: branches[i]}
+				if q.Get("view") == "v2" {
+					node.Cut = worldlineCut(turns[i-1])
+				}
+				nodes = append(nodes, node)
 			}
 		})
 		if err != nil {
@@ -158,54 +215,61 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			return
 		}
 
-		count, err := db.MemoryCounts(own)
-		if err != nil {
-			storeFailed(w, http.StatusInternalServerError, err)
-			return
-		}
-		for i := range nodes {
-			nodes[i].Memories = count[nodes[i].Turn]
-		}
-		var from map[string]any
-		if parent[0] != "" {
-			at := 0
-			if err := pipe.WithSession(parent[0], func(p *lifecycle.Session) { at = forkPlace(p, parent[1]) }); err != nil {
+		if r.URL.Query().Get("memory_dots") != "false" {
+			count, err := db.MemoryCounts(own)
+			if err != nil {
 				storeFailed(w, http.StatusInternalServerError, err)
 				return
 			}
-			from = map[string]any{"chat": strings.TrimPrefix(parent[0], "chat:"), "turn": at}
+			for i := range nodes {
+				nodes[i].Memories = count[nodes[i].Turn]
+			}
+		}
+		var from map[string]any
+		if parent[0] != "" {
+			at, turnID := 0, 0
+			branchID, err := db.BranchPoint(parent[0], parent[1])
+			if err != nil {
+				storeFailed(w, http.StatusInternalServerError, err)
+				return
+			}
+			if err := pipe.WithSession(parent[0], func(p *lifecycle.Session) {
+				at, turnID = forkTurn(p, branchID)
+			}); err != nil {
+				storeFailed(w, http.StatusInternalServerError, err)
+				return
+			}
+			from = map[string]any{"chat": strings.TrimPrefix(parent[0], "chat:"), "turn": at, "display_turn": at, "turn_id": turnID}
 		}
 		if nodes == nil {
 			nodes = []wlNode{}
 		}
+		lastAt, err := db.ChatActivity(key)
+		if err != nil {
+			storeFailed(w, http.StatusInternalServerError, err)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"chat": chat, "turns": len(own), "parent": from,
-			"start_branches": start, "nodes": nodes})
+			"start_branches": start, "nodes": nodes, "last_at": lastAt})
 	}
 }
 
-// forkPlace is the place, among a chat's active turns, of the turn holding
+// forkTurn returns the display place and immutable ID of the turn holding
 // a row: a branch made at that row splits after it. A row of a turn deleted
 // since is placed at the active turn before it; the greeting, or a row the
 // chat does not hold, is 0.
-func forkPlace(s *lifecycle.Session, row string) int {
+func forkTurn(s *lifecycle.Session, turnID int) (int, int) {
 	place := 0
 	for _, t := range s.Turns {
 		if !t.Greeting && !t.Inactive {
 			place++
 		}
-		for _, m := range t.Members {
-			if m.Key == row {
-				return place
-			}
-		}
-		for _, r := range t.Responses {
-			if r.Key == row {
-				return place
-			}
+		if t.ID == turnID {
+			return place, t.ID
 		}
 	}
-	return 0
+	return 0, 0
 }
 
 // turnTexts are a turn's input and current reply as the host holds them,

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Options are optional critic request overrides. Nil numbers keep the old
@@ -88,6 +89,10 @@ func mergeBody(dst, src map[string]any, root bool) {
 		}
 		if root {
 			switch strings.ToLower(k) {
+			case "input":
+				if _, owned := dst["input"]; owned {
+					continue
+				}
 			case "model", "messages", "contents", "system", "systeminstruction", "api_key", "apikey", "provider", "endpoint", "stream":
 				continue
 			}
@@ -108,17 +113,16 @@ func requestJSON(ctx context.Context, c Config, transport, endpoint string, head
 	if err := applyOptions(c, transport, headers, body); err != nil {
 		return 0, nil, err
 	}
-	client := httpClient
-	if c.CallTimeout() > 0 || c.NoRedirect {
-		copy := *httpClient
-		if c.CallTimeout() > 0 {
-			copy.Timeout = c.CallTimeout()
-		}
-		if c.NoRedirect {
-			copy.CheckRedirect = noRedirect
-		}
-		client = &copy
+	configured := *httpClient
+	if c.CallTimeout() > 0 {
+		configured.Timeout = c.CallTimeout()
 	}
+	if c.NoRedirect {
+		configured.CheckRedirect = noRedirect
+	} else {
+		configured.CheckRedirect = nil
+	}
+	client := &configured
 	flexSelected := body["service_tier"] == "flex" || body["serviceTier"] == "flex" || headers[vertexSharedRequestType] == "flex"
 	if !flexSelected || c.FlexFallbackStandard != nil && !*c.FlexFallbackStandard {
 		return doJSONClient(ctx, client, endpoint, headers, body, keys...)
@@ -153,19 +157,62 @@ type standardFallbackError struct{ error }
 func (e standardFallbackError) Unwrap() error { return e.error }
 
 func flexFailure(status int, raw []byte, timedOut bool) bool {
-	switch status {
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		message := strings.ToLower(string(raw))
-		if strings.Contains(message, "quota") || strings.Contains(message, "billing") ||
-			strings.Contains(message, "credit") || strings.Contains(message, "plan limit") ||
-			strings.Contains(message, "plan_limit") || strings.Contains(message, "spending limit") ||
-			strings.Contains(message, "payment required") || strings.Contains(message, "balance") {
+	message := string(raw)
+	acronymBoundary := regexp.MustCompile(`(\p{Lu})(\p{Lu}\p{Ll})`)
+	camelBoundary := regexp.MustCompile(`([\p{Ll}\p{Nd}])(\p{Lu})`)
+	separators := strings.NewReplacer("_", " ", "-", " ", ".", " ", ":", " ", "/", " ")
+	normalize := func(value string) string {
+		value = acronymBoundary.ReplaceAllString(value, "$1 $2")
+		value = camelBoundary.ReplaceAllString(value, "$1 $2")
+		return strings.ToLower(separators.Replace(value))
+	}
+	var codes string
+	var envelope struct {
+		Error map[string]any `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil {
+		for _, field := range []string{"code", "type", "status"} {
+			if value, ok := envelope.Error[field].(string); ok {
+				codes += " " + value
+			}
+		}
+		if value, ok := envelope.Error["message"].(string); ok {
+			message = value
+		}
+	}
+	codes = normalize(codes)
+	message = normalize(message)
+	// Pad alphanumeric tokens so denial words and phrases match at word boundaries.
+	words := func(value string) string {
+		return " " + strings.Join(strings.FieldsFunc(value, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+		}), " ") + " "
+	}
+	codeWords := words(codes)
+	denialText := words(message) + codeWords
+	for _, denied := range []string{
+		"quota", "quotas", "billing", "budget", "budgets", "spend", "spends", "spending",
+		"payment", "payments", "credit", "credits", "balance", "balances",
+		"credential", "credentials", "unauthorized", "unauthenticated", "forbidden", "authentication",
+		"access denied", "permission denied", "api key", "invalid key", "invalid grant", "account limit",
+		"cost limit", "plan limit", "spend limit", "insufficient quota", "insufficient credit",
+		"insufficient balance", "insufficient fund", "insufficient funds", "out of credits", "usage limit", "rate plan",
+	} {
+		if strings.Contains(denialText, " "+denied+" ") {
 			return false
 		}
+	}
+	for _, denied := range []string{"cost", "plan", "auth"} {
+		if strings.Contains(codeWords, " "+denied+" ") {
+			return false
+		}
+	}
+	message += " " + codes
+	switch status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return status == http.StatusServiceUnavailable ||
 			strings.Contains(message, "capacity") || strings.Contains(message, "rate limit") ||
-			strings.Contains(message, "rate_limit") || strings.Contains(message, "rate-limit") ||
-			strings.Contains(message, "too many requests") || strings.Contains(message, "too_many_requests") ||
+			strings.Contains(message, "too many requests") ||
 			strings.Contains(message, "overloaded") ||
 			strings.Contains(message, "flex") && (strings.Contains(message, "unavailable") ||
 				strings.Contains(message, "not available") || strings.Contains(message, "try again"))
@@ -277,23 +324,12 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 		return err
 	}
 	mergeBody(body, extra, true)
-	if transport == "claude" && c.MaxTokens != nil {
-		// A typed output override sets an int; extra JSON can replace it
-		// with its own ceiling. Use the thinking budget after the merge.
-		if output, ok := body["max_tokens"].(int); ok {
-			thinking, _ := body["thinking"].(map[string]any)
-			var budget int64
-			switch n := thinking["budget_tokens"].(type) {
-			case int:
-				budget = int64(n)
-			case json.Number:
-				if value, err := n.Int64(); err == nil {
-					budget = value
-				}
-			}
-			if budget > 0 && int64(output) <= budget {
-				body["max_tokens"] = int64(output) + budget
-			}
+	if transport == "claude" {
+		thinking, _ := body["thinking"].(map[string]any)
+		output := tokenCount(body["max_tokens"])
+		budget := tokenCount(thinking["budget_tokens"])
+		if budget > 0 && output > 0 && output <= budget {
+			body["max_tokens"] = output + budget
 		}
 	}
 	h, err := objectJSON(c.ExtraHeadersJSON, "bad_extra_headers_json")
@@ -348,14 +384,45 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 		clearTier(headers, body)
 	}
 	if c.Provider == "claude" {
-		switch c.ClaudePromptCache {
-		case "ephemeral_5m":
-			body["cache_control"] = map[string]any{"type": "ephemeral"}
-		case "ephemeral_1h":
-			body["cache_control"] = map[string]any{"type": "ephemeral", "ttl": "1h"}
+		// claudeChat uses block content only for the explicit prefix breakpoint.
+		// Remove automatic caching even if extra body supplied it.
+		if _, split := body["messages"].([]map[string]any); split && transport == "claude" {
+			delete(body, "cache_control")
+		} else if cc := claudeCacheControl(c.ClaudePromptCache); cc != nil {
+			body["cache_control"] = cc
 		}
 	}
 	return nil
+}
+
+func claudeCacheControl(mode string) map[string]any {
+	switch mode {
+	case "ephemeral_5m":
+		return map[string]any{"type": "ephemeral"}
+	case "ephemeral_1h":
+		return map[string]any{"type": "ephemeral", "ttl": "1h"}
+	default:
+		return nil
+	}
+}
+
+func tokenCount(value any) int64 {
+	switch n := value.(type) {
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	case float64:
+		return int64(n)
+	case json.Number:
+		if v, err := n.Int64(); err == nil {
+			return v
+		}
+		if v, err := n.Float64(); err == nil {
+			return int64(v)
+		}
+	}
+	return 0
 }
 
 // AC1 proxyOpenAIReasoningModel: these models take a completion-token ceiling

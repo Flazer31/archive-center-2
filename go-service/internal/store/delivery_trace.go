@@ -3,8 +3,11 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 	"unicode/utf8"
+
+	"archivecenter2/goservice/internal/body"
 )
 
 // DeliveryLocator is an observation for browsing, never a lifecycle identity.
@@ -26,6 +29,94 @@ type DeliveryStage struct {
 	MS   int64  `json:"ms"`
 }
 
+// InjectedBodyLine is a body line as delivered, for the management view.
+type InjectedBodyLine struct {
+	Kind    string `json:"kind"`             // body_fact, body_tendency, or body_note
+	Person  string `json:"person,omitempty"` // delivered display name
+	Line    string `json:"line"`
+	Payload string `json:"payload,omitempty"`
+}
+
+// InjectedBodyLinesFromDelivered preserves the structured construction of live lines.
+func InjectedBodyLinesFromDelivered(lines []body.DeliveredLine) []InjectedBodyLine {
+	var out []InjectedBodyLine
+	for _, line := range lines {
+		out = append(out, InjectedBodyLine(line))
+	}
+	return out
+}
+
+// ExtractInjectedBodyLines recovers legacy body lines in their original order.
+func ExtractInjectedBodyLines(raw []string) []InjectedBodyLine {
+	var out []InjectedBodyLine
+	inTendencies := false
+	for _, line := range raw {
+		switch line {
+		case body.Header:
+			inTendencies = false
+			continue
+		case body.TendencyHeader:
+			inTendencies = true
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		item := InjectedBodyLine{Kind: "body_fact", Line: line}
+		switch {
+		case line == body.PendingLine:
+			item.Kind = "body_note"
+		case inTendencies:
+			item.Kind = "body_tendency"
+			if rest, ok := strings.CutPrefix(line, "- body tendency "); ok {
+				item.Person, item.Payload = bodyLineParts(rest, " [felt by her")
+			}
+		case strings.HasPrefix(line, "- body "):
+			item.Person, item.Payload = bodyLineParts(strings.TrimPrefix(line, "- body "), " [calculated,", " [story fact,", " [modeled,")
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// bodyLineParts leaves ambiguous legacy lines available as literal text only.
+func bodyLineParts(text string, markers ...string) (string, string) {
+	end := strings.Index(text, " [")
+	if end <= 0 || strings.ContainsAny(text[:end], "[]") {
+		return "", ""
+	}
+	count := 0
+	canonical := false
+	for _, marker := range markers {
+		count += strings.Count(text, marker)
+		canonical = canonical || strings.HasPrefix(text[end:], marker)
+	}
+	if !canonical || count != 1 {
+		return "", ""
+	}
+	return text[:end], text[end+1:]
+}
+
+// ExtractInjectedBodyLinesFromBlock recovers the exact body suffix of an older trace.
+// Its recorded character count distinguishes the section from header text in memories.
+func ExtractInjectedBodyLinesFromBlock(block string, expectedBodyChars int) []InjectedBodyLine {
+	if expectedBodyChars <= 0 {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSuffix(block, "\n"), "\n")
+	chars := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		chars += utf8.RuneCountInString(lines[i]) + 1
+		if chars > expectedBodyChars {
+			break
+		}
+		if chars == expectedBodyChars && (lines[i] == body.Header || lines[i] == body.TendencyHeader) {
+			return ExtractInjectedBodyLines(lines[i:])
+		}
+	}
+	return nil
+}
+
 // DeliverySummary is what a request asked and got, beside its candidates.
 type DeliverySummary struct {
 	Locator         *DeliveryLocator `json:"locator"`
@@ -41,6 +132,8 @@ type DeliverySummary struct {
 	SecretMax       int              `json:"secret_max"`
 	BlockChars      *int             `json:"block_chars,omitempty"`
 	BodyChars       int              `json:"body_chars,omitempty"`
+	BodyFactChars   *int             `json:"body_fact_chars,omitempty"`
+	TendencyChars   *int             `json:"tendency_chars,omitempty"`
 	IDs             []string         `json:"ids"`
 	SecretIDs       []string         `json:"secret_ids"`
 	Warning         string           `json:"warning,omitempty"`
@@ -52,7 +145,8 @@ type DeliverySummary struct {
 	Stages []DeliveryStage `json:"stages,omitempty"`
 	// Memories is the management view of the delivered records as they
 	// were when sent (later edits do not change it).
-	Memories []InjectedMemory `json:"memories"`
+	Memories  []InjectedMemory   `json:"memories"`
+	BodyLines []InjectedBodyLine `json:"body_lines,omitempty"`
 	// Preprocess is what a preprocessing mode did (nil when off)
 	Preprocess *PreprocessRecord `json:"preprocess,omitempty"`
 	// Narrative is what narrative support did (nil when off)
@@ -95,7 +189,16 @@ func (d *DB) SaveDeliveryTrace(session string, at time.Time, sum DeliverySummary
 	if err != nil {
 		return 0, err
 	}
-	result, err := d.sql.Exec(`INSERT INTO delivery_traces (session_key, at, summary, block, trace) VALUES (?,?,?,?,?)`, session, at.UTC(), string(s), block, string(t))
+	projection, err := candidateOutcomes(trace)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`INSERT INTO delivery_traces (session_key, at, summary, row_total) VALUES (?,?,JSON_SET(?, '$.candidate_outcomes', JSON_EXTRACT(?, '$')),?)`, session, at.UTC(), string(s), string(projection), len(trace))
 	if err != nil {
 		return 0, err
 	}
@@ -103,9 +206,28 @@ func (d *DB) SaveDeliveryTrace(session string, at time.Time, sum DeliverySummary
 	if err != nil {
 		return 0, err
 	}
-	_, err = d.sql.Exec(`DELETE FROM delivery_traces WHERE session_key=? AND id <= (
+	if _, err = tx.Exec(`INSERT INTO delivery_trace_details (trace_id, block, trace) VALUES (?,?,?)`, id, block, string(t)); err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(`DELETE FROM delivery_traces WHERE session_key=? AND id <= (
 		SELECT id FROM (SELECT id FROM delivery_traces WHERE session_key=? ORDER BY id DESC LIMIT 1 OFFSET ?) AS older)`, session, session, deliveryTracesKept)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+// Changes needs only the candidate's ID and outcome, not its detail.
+func candidateOutcomes(trace []TraceRow) ([]byte, error) {
+	type outcome struct {
+		ID     string `json:"id"`
+		Result string `json:"result"`
+	}
+	outcomes := make([]outcome, 0, len(trace))
+	for _, row := range trace {
+		outcomes = append(outcomes, outcome{row.ID, row.Result})
+	}
+	return json.Marshal(outcomes)
 }
 
 // DeliveryTraceIndex contains only browsing metadata. Input, error text,
@@ -123,6 +245,36 @@ type DeliveryTraceIndex struct {
 	SecretMax   int              `json:"secret_max"`
 }
 
+// DeliveryHeatmap reads the selected IDs of the last 50 deliveries, without
+// expanding the candidate array or loading memory texts.
+type DeliveryHeatmapRow struct {
+	ID      int64            `json:"delivery_id"`
+	At      time.Time        `json:"at"`
+	Locator *DeliveryLocator `json:"locator"`
+	IDs     []string         `json:"ids"`
+}
+
+func (d *DB) DeliveryHeatmap(session string) ([]DeliveryHeatmapRow, error) {
+	out := []DeliveryHeatmapRow{}
+	err := d.each(`SELECT id,at,JSON_OBJECT('locator',JSON_EXTRACT(summary,'$.locator'),'ids',JSON_QUERY(summary,'$.ids'))
+		FROM delivery_traces WHERE session_key=? ORDER BY id DESC LIMIT ?`, []any{session, deliveryTracesKept}, func(rows *sql.Rows) error {
+		var row DeliveryHeatmapRow
+		var raw string
+		if err := rows.Scan(&row.ID, &row.At, &raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			return err
+		}
+		if row.IDs == nil {
+			row.IDs = []string{}
+		}
+		out = append(out, row)
+		return nil
+	})
+	return out, err
+}
+
 // DeliveryTraceIndex reads a whitelist of scalar JSON paths in SQL. It never
 // transfers the full summary (which includes snapshots) or trace to Go.
 func (d *DB) DeliveryTraceIndex(session string, limit int) ([]DeliveryTraceIndex, error) {
@@ -130,7 +282,7 @@ func (d *DB) DeliveryTraceIndex(session string, limit int) ([]DeliveryTraceIndex
 		'locator', JSON_EXTRACT(summary, '$.locator'),
 		'candidates', JSON_EXTRACT(summary, '$.candidates'),
 		'items', COALESCE(JSON_LENGTH(JSON_QUERY(summary, '$.ids')), 0),
-		'row_total', JSON_LENGTH(trace),
+		'row_total', row_total,
 		'chars', JSON_EXTRACT(summary, '$.chars'),
 		'chars_max', JSON_EXTRACT(summary, '$.chars_max'),
 		'secret_chars', JSON_EXTRACT(summary, '$.secret_chars'),
@@ -175,28 +327,19 @@ func (d *DB) DeliveryTraceRows(session string, id int64, cursor, limit int) (*De
 	if limit <= 0 || limit > DeliveryTracePageMax {
 		limit = DeliveryTracePageMax
 	}
-	page := &DeliveryTracePage{RowCursor: cursor, RowLimit: limit}
-	var summary string
-	err := d.sql.QueryRow(`SELECT id, at, summary, block, JSON_LENGTH(trace)
-		FROM delivery_traces WHERE session_key=? AND id=?`, session, id).
-		Scan(&page.ID, &page.At, &summary, &page.Block, &page.RowTotal)
-	if err == sql.ErrNoRows {
-		return nil, nil
+	page, err := d.DeliveryTraceSummary(session, id)
+	if err != nil || page == nil {
+		return page, err
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal([]byte(summary), &page.Summary); err != nil {
-		return nil, err
-	}
+	page.RowCursor, page.RowLimit = cursor, limit
 	// Bound the arithmetic by the stored array length, including huge cursors.
 	end := page.RowTotal
 	if cursor < end && limit < end-cursor {
 		end = cursor + limit
 	}
-	rows, err := d.sql.Query(`SELECT JSON_EXTRACT(d.trace, CONCAT('$[', j.n-1, ']'))
-		FROM delivery_traces AS d,
-		JSON_TABLE(d.trace, '$[*]' COLUMNS (n FOR ORDINALITY)) AS j
+	rows, err := d.sql.Query(`SELECT JSON_EXTRACT(x.trace, CONCAT('$[', j.n-1, ']'))
+		FROM delivery_traces AS d JOIN delivery_trace_details x ON x.trace_id=d.id,
+		JSON_TABLE(x.trace, '$[*]' COLUMNS (n FOR ORDINALITY)) AS j
 		WHERE d.session_key=? AND d.id=? AND j.n>? AND j.n<=? ORDER BY j.n`, session, id, cursor, end)
 	if err != nil {
 		return nil, err
@@ -223,10 +366,29 @@ func (d *DB) DeliveryTraceRows(session string, id int64, cursor, limit int) (*De
 	return page, nil
 }
 
+// DeliveryTraceSummary reads the saved delivery without loading candidate rows.
+func (d *DB) DeliveryTraceSummary(session string, id int64) (*DeliveryTracePage, error) {
+	page := &DeliveryTracePage{}
+	var summary string
+	err := d.sql.QueryRow(`SELECT d.id, d.at, JSON_REMOVE(d.summary,'$.candidate_outcomes'), x.block, d.row_total
+		FROM delivery_traces d JOIN delivery_trace_details x ON x.trace_id=d.id WHERE d.session_key=? AND d.id=?`, session, id).
+		Scan(&page.ID, &page.At, &summary, &page.Block, &page.RowTotal)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(summary), &page.Summary); err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
 // DeliveryTraces reads a chat's latest deliveries, the newest first.
 func (d *DB) DeliveryTraces(session string, limit int) ([]DeliveryTrace, error) {
 	out := []DeliveryTrace{}
-	rows, err := d.sql.Query(`SELECT id, at, summary, block, trace FROM delivery_traces WHERE session_key=? ORDER BY id DESC LIMIT ?`, session, limit)
+	rows, err := d.sql.Query(`SELECT d.id, d.at, JSON_REMOVE(d.summary,'$.candidate_outcomes'), x.block, x.trace FROM delivery_traces d JOIN delivery_trace_details x ON x.trace_id=d.id WHERE d.session_key=? ORDER BY d.id DESC LIMIT ?`, session, limit)
 	if err != nil {
 		return nil, err
 	}

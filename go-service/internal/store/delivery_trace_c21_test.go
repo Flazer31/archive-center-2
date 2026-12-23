@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -35,7 +34,7 @@ func TestDeliveryTraceC21Projection(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	reopened, err := Open(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +164,7 @@ func (r traceMeterRows) Next(dest []driver.Value) error {
 
 func TestDeliveryTraceC21PageReadsOnlyProjectedRows(t *testing.T) {
 	db := testDB(t)
-	cfg, err := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, err := mysql.ParseDSN(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}

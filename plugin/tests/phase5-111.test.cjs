@@ -37,7 +37,16 @@ class El {
 const elText = (e) => (e == null ? "" : typeof e === "string" ? e : e.text + " " + e.children.map(elText).join(" "));
 
 function newState(extra = {}) {
-  return { storeData: {}, fetches: [], timers: [], timerMs: [], maps: [], clock: { now: T0 }, chat: { id: "chat-1", message: [] }, ...extra };
+  return { storeData: {}, localData: { ac2_device_id: "phase5-device" }, fetches: [], timers: [], timerMs: [], maps: [], clock: { now: T0 }, chat: { id: "chat-1", message: [] }, ...extra };
+}
+
+const outboxBase = (state) => "ac2_outbox_v1:" + state.localData.ac2_device_id;
+function savedOutbox(state) {
+  const base = outboxBase(state);
+  const tabs = state.storeData[base + "@tabs"];
+  assert.ok(Array.isArray(tabs), "the tab outbox index is missing");
+  assert.strictEqual(tabs.length, 1, "one tab owns the outbox");
+  return state.storeData[base + "@" + tabs[0]];
 }
 
 // state.down: every request fails to connect; state.hang: these paths never
@@ -51,6 +60,10 @@ function makeHost(state) {
       // the outbox is kept as its event list (the large texts are not copied)
       setItem: async (k, v) => { state.storeData[k] = v && Array.isArray(v.queue) ? { ...v, queue: [...v.queue] } : v; },
     }),
+    safeLocalStorage: {
+      getItem: async (k) => state.localData[k] ?? null,
+      setItem: async (k, v) => { state.localData[k] = v; },
+    },
     addRisuScriptHandler: async (m, fn) => { handlers[m].push(fn); },
     removeRisuScriptHandler: async () => {},
     addRisuReplacer: async (m, fn) => { handlers[m].push(fn); },
@@ -76,7 +89,7 @@ function makeHost(state) {
       if (state.hang && state.hang.includes(p)) return new Promise(() => {});
       const reply = (json, status = 200) => ({ ok: status < 300, status, text: async () => JSON.stringify(json) });
       if (p === "/memory/inject") return state.injectStatus ? reply({ code: "store_failed" }, state.injectStatus) : reply(state.injectReply || { block: "" });
-      if (p === "/hud") return reply(state.hud || { chat: "chat-1", settings: { enabled: false } });
+      if (p === "/v2/runtime") return reply({ status: { chip: "done" }, hud: state.hud || { chat: "chat-1", settings: { enabled: false } }, memory: null, delivery_timing: null });
       return reply({ status: "ok" });
     },
   };
@@ -163,7 +176,7 @@ test("offline circuit: online keeps the 100 s memory request; unreachable → sh
   // the backend back: the short read answers, the memory request goes with 100 s
   // (the observation and HUD reads held, so only the short read can close it)
   s.down = false;
-  s.hang = ["/observe", "/hud"];
+  s.hang = ["/observe", "/v2/runtime"];
   s.clock.now += 61000;
   mark = s.fetches.length; s.timerMs.length = 0;
   await req();
@@ -208,7 +221,7 @@ test("offline circuit: any other answer (an observation sent) closes it; error s
   // even with the observation unanswered meanwhile
   const w = newState();
   const hw = await loadPlugin(w);
-  w.hang = ["/memory/inject", "/observe", "/hud"];
+  w.hang = ["/memory/inject", "/observe", "/v2/runtime"];
   for (let i = 0; i < 2; i++) {
     const pending = hw.beforeRequest[0](msgs, "model");
     await tick(15);
@@ -236,17 +249,17 @@ test("memory request failure: the HUD tells it (and the offline skip) until a re
   s.injectReply = { block: "", cache_guard: { verdict: "warn", prefix_match_pct: 80, diff_actor: "host+ac2", ttl_window: "1h", reasons: [] } };
   await req();
   let text = elText(root);
-  assert.ok(text.includes("캐시 주의") && text.includes("바꾼 쪽 호스트·AC2") && text.includes("캐시 창 1시간"), text);
+  assert.ok(text.includes("캐시 주의") && text.includes("바꾼 쪽 호스트/AC2") && text.includes("캐시 창 1시간"), text);
   assert.ok(!text.includes("연결 실패"), text);
 
   s.down = true;
   await req();
   text = elText(root);
-  assert.ok(text.includes("AC2 · 연결 실패") && text.includes("연결할 수 없음") && text.includes("이 요청은 기억 없이 보냈어요"), text);
+  assert.ok(text.includes("AC2 연결 실패") && text.includes("연결할 수 없음") && text.includes("이 요청은 기억 없이 보냈어요"), text);
   await req(); // the short read fails: the circuit waits
   await req(); // skipped at once: told as such
   text = elText(root);
-  assert.ok(text.includes("AC2 · 연결 실패") && text.includes("백엔드에 연결되지 않아 잠시 건너뜀"), text);
+  assert.ok(text.includes("AC2 연결 실패") && text.includes("백엔드에 연결되지 않아 잠시 건너뜀"), text);
 
   // back: the next request after the wait reaches it and the warning goes away
   s.down = false;
@@ -263,15 +276,15 @@ test("cache guard text: diff_actor and ttl_window are optional; without them the
   vm.runInContext(SRC.slice(SRC.indexOf("  const CACHE_VERDICT"), SRC.indexOf("  const CACHE_MEASURE_TITLE")) + "\nthis.f = cacheGuardText;", ctx);
   const base = { verdict: "safe", prefix_match_pct: 50.4, elapsed_seconds: 3.2, reasons: ["ttl_near_expiry"] };
   const plain = ctx.f(base);
-  assert.strictEqual(plain.detail, "프리픽스 일치 50% · 직전 요청 뒤 3초");
+  assert.strictEqual(plain.detail, "프리픽스 일치 50%, 직전 요청 뒤 3초");
   assert.strictEqual(plain.label, "캐시 안전");
-  for (const [actor, label] of [["host", "호스트"], ["ac2", "AC2"], ["host+ac2", "호스트·AC2"]]) {
+  for (const [actor, label] of [["host", "호스트"], ["ac2", "AC2"], ["host+ac2", "호스트/AC2"]]) {
     for (const [win, wl] of [["5m", "5분"], ["1h", "1시간"]]) {
-      assert.strictEqual(ctx.f({ ...base, diff_actor: actor, ttl_window: win }).detail, "프리픽스 일치 50% · 직전 요청 뒤 3초 · 바꾼 쪽 " + label + " · 캐시 창 " + wl);
+      assert.strictEqual(ctx.f({ ...base, diff_actor: actor, ttl_window: win }).detail, "프리픽스 일치 50%, 직전 요청 뒤 3초, 바꾼 쪽 " + label + ", 캐시 창 " + wl);
     }
   }
   // a value this plugin does not know is shown as sent; empty or non-text is left out
-  assert.strictEqual(ctx.f({ verdict: "warn", diff_actor: "other", ttl_window: "24h" }).detail, "바꾼 쪽 other · 캐시 창 24h");
+  assert.strictEqual(ctx.f({ verdict: "warn", diff_actor: "other", ttl_window: "24h" }).detail, "바꾼 쪽 other, 캐시 창 24h");
   assert.strictEqual(ctx.f({ verdict: "warn", diff_actor: "", ttl_window: null }).detail, "");
   assert.strictEqual(ctx.f(null).label, "캐시 판단 불가");
 });
@@ -283,7 +296,7 @@ test("outbox byte cap: oldest unsent events go first, a sent-once event is kept,
   await tick(30); // the load's observations are sent while the backend is up
   s.down = true;
   const big = (c, n) => c.repeat(n);
-  const texts = () => s.storeData.ac2_outbox_v1.queue.filter((e) => e.hook === "input").map((e) => e.content.text[0] + ":" + Math.round(e.content.text.length / MiB));
+  const texts = () => savedOutbox(s).queue.filter((e) => e.hook === "input").map((e) => e.content.text[0] + ":" + Math.round(e.content.text.length / MiB));
   await h.input[0](big("a", 9 * MiB)); // sent once (its fate unknown): never dropped
   await tick(20);
   await h.input[0](big("b", 9 * MiB));
@@ -292,19 +305,19 @@ test("outbox byte cap: oldest unsent events go first, a sent-once event is kept,
   await h.input[0](big("c", 9 * MiB)); // 27 MiB: over 24 MiB
   await tick(20);
   assert.deepStrictEqual(texts(), ["a:9", "c:9"], "the oldest unsent event goes");
-  assert.strictEqual(s.storeData.ac2_outbox_v1.dropped, 1);
+  assert.strictEqual(savedOutbox(s).dropped, 1);
   await h.input[0]("small");
   await tick(20);
-  assert.ok(s.storeData.ac2_outbox_v1.queue.some((e) => e.hook === "input" && e.content.text === "small"), "under the cap nothing more goes");
-  assert.strictEqual(s.storeData.ac2_outbox_v1.dropped, 1);
+  assert.ok(savedOutbox(s).queue.some((e) => e.hook === "input" && e.content.text === "small"), "under the cap nothing more goes");
+  assert.strictEqual(savedOutbox(s).dropped, 1);
   // one event larger than the whole cap (a large cold start snapshot) still waits
   await h.input[0](big("e", 25 * MiB));
   await tick(20);
-  const q = s.storeData.ac2_outbox_v1.queue;
+  const q = savedOutbox(s).queue;
   assert.deepStrictEqual(texts(), ["a:9", "e:25"], "the newest event is kept even over the cap");
   assert.strictEqual(q[q.length - 1].content.text.length, 25 * MiB);
   assert.ok(!q.some((e) => e.hook === "input" && e.content.text === "small"));
-  assert.ok(s.storeData.ac2_outbox_v1.dropped >= 3, "every dropped event is counted: " + s.storeData.ac2_outbox_v1.dropped);
+  assert.ok(savedOutbox(s).dropped >= 3, "every dropped event is counted: " + savedOutbox(s).dropped);
 });
 
 test("I327: pdfRequests keeps at most 32 marked requests, each with its time, and lets them go after 10 minutes", async () => {
@@ -376,13 +389,24 @@ test("I326: the cold start poll waits while the settings screen is hidden and go
   }
   const all = (e) => [e, ...e.children.filter((c) => c instanceof E).flatMap(all)];
   const gets = [];
+  const previews = [];
   const timers = [];
   const progress = { total: 2, done: 0, failed: 0, waiting: 2, cancelled: 0, failures: [] };
   const ctx = vm.createContext({ FETCH_TIMEOUT_MS: 8000, BATCH_BYTES: 8 << 20, RETRY_MS: 10000, queue: [], observeFailCount: 0, observeLastError: "", observePacketTooLarge: false,
     observeFailBytes: 0, observeBackoffStep: 0, retryTimer: null, utf8Bytes: (x) => Buffer.byteLength(x, "utf8"), flush: async () => {}, unloaded: false,
     document: { createElement: (t) => new E(t), body: new E("body") }, refreshChip() {},
     setTimeout: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; }, clearTimeout: (t) => { if (t) t.cleared = true; },
-    bridge: async (u, i) => { if (i.method === "GET") { if (!u.startsWith("/memory/backfill/preview")) gets.push(u); return { ok: true, json: progress }; } return { ok: true, json: {} }; } });
+    bridge: async (u, i) => {
+      if (i.method === "GET") {
+        if (u.startsWith("/v2/chats/backfill/preview?")) {
+          previews.push(u);
+          return { ok: true, json: { preview: { total_turns: 2, turns: [] } } };
+        }
+        gets.push(u);
+        return { ok: true, json: progress };
+      }
+      return { ok: true, json: {} };
+    } });
   vm.runInContext(SRC.slice(SRC.indexOf("  // Observation send failures (Issue 7)"), SRC.indexOf("  // ---- hooks ----")) +
     SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // The chat chip")) + "\nthis.run = coldStart; this.visible = settingsVisible;", ctx);
   const fire = async () => { const t = timers.filter((x) => x.ms === 5000 && !x.cleared && !x.fired).pop(); assert.ok(t, "no poll timer"); t.fired = true; t.fn(); await tick(5); };
@@ -390,6 +414,8 @@ test("I326: the cold start poll waits while the settings screen is hidden and go
   const box = ctx.run("chat-1", "채팅");
   await tick(5);
   assert.strictEqual(gets.length, 1, "progress read when drawn");
+  assert.deepStrictEqual(gets, ["/v2/chats/backfill?chat_id=chat-1"]);
+  assert.deepStrictEqual(previews, ["/v2/chats/backfill/preview?chat_id=chat-1&max_turns=0&order=oldest"]);
   await fire();
   assert.strictEqual(gets.length, 2, "read again while shown");
   ctx.visible(false); // 닫기: the frame is hidden, its elements stay connected
@@ -444,13 +470,15 @@ test("P1#9: over the 2,000-event cap of unsent outputs, the newest observation i
   const old = Array.from({ length: 2000 }, (_, i) => ({ boot_id: "old", seq: i + 1, hook: "output", host_time_ms: 1, plugin_version: "1.10.0" }));
   // the observations are never answered: nothing leaves the outbox
   const s = newState({ hang: ["/observe"] });
-  s.storeData.ac2_outbox_v1 = { queue: old, dropped: 0, attempted: [] };
+  const base = outboxBase(s);
+  s.storeData[base + "@tabs"] = ["old"];
+  s.storeData[base + "@old"] = { queue: old, dropped: 0, attempted: [] };
   const h = await loadPlugin(s);
   await tick(20);
-  const before = s.storeData.ac2_outbox_v1.dropped;
+  const before = savedOutbox(s).dropped;
   await h.input[0]("new snapshot");
   await tick(20);
-  const saved = s.storeData.ac2_outbox_v1;
+  const saved = savedOutbox(s);
   assert.ok(saved.queue.some((e) => e.hook === "input" && e.content && e.content.text === "new snapshot"), "the newest observation was dropped");
   assert.strictEqual(saved.queue.length, 2000);
   assert.strictEqual(saved.dropped, before + 1, "one older output goes in its place");

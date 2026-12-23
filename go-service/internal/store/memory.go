@@ -19,18 +19,21 @@ import (
 // sent and the answer, so the answer is stored without calling the model
 // again.
 type Job struct {
-	ID        int64
-	Session   string
-	Turn      int
-	SourceKey string
-	State     string
-	Attempts  int       // model calls started
-	NextAt    time.Time // no new call before this (zero: no wait)
-	Model     string
-	Request   string
-	ReadItems string
-	Response  string
-	Notes     string // the notes kept with the job (JSON), e.g. why its last call failed
+	ID               int64
+	Session          string
+	Turn             int
+	SourceKey        string
+	State            string
+	Attempts         int       // model calls started
+	NextAt           time.Time // no new call before this (zero: no wait)
+	Model            string
+	Request          string
+	ReadItems        string
+	Response         string
+	PromptTokenDelta *int
+	OutputTokenDelta *int
+	Notes            string        // the notes kept with the job (JSON), e.g. why its last call failed
+	readSource       memory.Source // held only in the in-flight job, for late source scrubbing
 }
 
 // JobFor returns the active job of a source, creating it once; a resent or
@@ -43,9 +46,9 @@ func (d *DB) JobFor(src memory.Source) (Job, error) {
 		src.Session, src.Turn, key, string(b), "requested", time.Now().UTC()); err != nil {
 		return Job{}, err
 	}
-	j := Job{Session: src.Session, Turn: src.Turn, SourceKey: key}
+	j := Job{Session: src.Session, Turn: src.Turn, SourceKey: key, readSource: src}
 	var next sql.NullTime
-	err := d.sql.QueryRow(`SELECT job_id, state, attempts, next_at, model, COALESCE(request,''), COALESCE(read_items,''), COALESCE(response,''), COALESCE(notes,'') FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`,
+	err := d.sql.QueryRow(`SELECT j.job_id, state, attempts, next_at, model, IF(state IN ('received','unreadable'),COALESCE(request,''),''), IF(state IN ('received','unreadable'),COALESCE(read_items,''),''), IF(state IN ('received','unreadable'),COALESCE(response,''),''), COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state<>'done' WHERE session_key=? AND turn_id=? AND source_key=?`,
 		src.Session, src.Turn, key).Scan(&j.ID, &j.State, &j.Attempts, &next, &j.Model, &j.Request, &j.ReadItems, &j.Response, &j.Notes)
 	if next.Valid {
 		j.NextAt = next.Time
@@ -60,9 +63,9 @@ func (d *DB) JobFor(src memory.Source) (Job, error) {
 // JobFor): SELECT only. ok is false when the source has no job.
 func (d *DB) ActiveJob(src memory.Source) (j Job, ok bool, err error) {
 	key := src.Key()
-	j = Job{Session: src.Session, Turn: src.Turn, SourceKey: key}
+	j = Job{Session: src.Session, Turn: src.Turn, SourceKey: key, readSource: src}
 	var next sql.NullTime
-	err = d.sql.QueryRow(`SELECT job_id, state, attempts, next_at, model, COALESCE(request,''), COALESCE(read_items,''), COALESCE(response,''), COALESCE(notes,'') FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`,
+	err = d.sql.QueryRow(`SELECT j.job_id, state, attempts, next_at, model, IF(state IN ('received','unreadable'),COALESCE(request,''),''), IF(state IN ('received','unreadable'),COALESCE(read_items,''),''), IF(state IN ('received','unreadable'),COALESCE(response,''),''), COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state<>'done' WHERE session_key=? AND turn_id=? AND source_key=?`,
 		src.Session, src.Turn, key).Scan(&j.ID, &j.State, &j.Attempts, &next, &j.Model, &j.Request, &j.ReadItems, &j.Response, &j.Notes)
 	if err == sql.ErrNoRows {
 		return Job{Session: src.Session, Turn: src.Turn, SourceKey: key}, false, nil
@@ -119,9 +122,9 @@ func sourceWithBodyDate(src memory.Source) memory.Source {
 // or made again. A job already done is not touched.
 func (d *DB) KeepUnreadable(j Job, model, request, readItems, response string, notes []string, retryAt time.Time) error {
 	n, _ := json.Marshal(notes)
-	_, err := d.sql.Exec(`UPDATE gen_jobs SET state='unreadable', model=?, request=?, read_items=?, response=?, notes=?, next_at=?,
-		unread_answers=JSON_ARRAY_APPEND(COALESCE(unread_answers,'[]'), '$', ?) WHERE job_id=? AND state<>'done'`,
-		model, request, readItems, response, string(n), retryAt.UTC(), response, j.ID)
+	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='unreadable', model=?, request=?, read_items=?, response=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?),
+		unread_answers=JSON_ARRAY_APPEND(COALESCE(unread_answers,'[]'), '$', ?) WHERE j.job_id=? AND state<>'done'`,
+		model, request, readItems, response, string(n), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, response, j.ID)
 	return err
 }
 
@@ -148,8 +151,8 @@ func (d *DB) RearmFailedJobs() (int64, error) {
 // store is retried from it without calling the model again. A job already
 // done is not touched.
 func (d *DB) KeepResponse(j Job, model, request, readItems, response string) error {
-	_, err := d.sql.Exec(`UPDATE gen_jobs SET state='received', model=?, request=?, read_items=?, response=? WHERE job_id=? AND state<>'done'`,
-		model, request, readItems, response, j.ID)
+	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='received', model=?, request=?, read_items=?, response=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state<>'done'`,
+		model, request, readItems, response, request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
 	return err
 }
 
@@ -165,9 +168,9 @@ func (d *DB) SameRequestAnswer(session string, turn int, request string, before 
 	if request == "" {
 		return "", "", false, nil
 	}
-	rows, err := d.sql.Query(`SELECT COALESCE(model,''), COALESCE(request,''), COALESCE(response,'') FROM gen_jobs
-		WHERE session_key=? AND turn_id=? AND job_id<? AND state='done' AND COALESCE(response,'')<>''
-		AND NOT EXISTS (SELECT 1 FROM gen_grants g WHERE g.session_key=? AND g.turn_id=?) ORDER BY job_id DESC`, session, turn, before, session, turn)
+	rows, err := d.sql.Query(`SELECT COALESCE(model,''), COALESCE(request,''), COALESCE(response,'') FROM gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id
+		WHERE session_key=? AND turn_id=? AND j.job_id<? AND request_sha256=SHA2(?,256) AND state='done' AND COALESCE(response,'')<>''
+		AND NOT EXISTS (SELECT 1 FROM gen_grants g WHERE g.session_key=? AND g.turn_id=?) ORDER BY j.job_id DESC`, session, turn, before, request, session, turn)
 	if err != nil {
 		return "", "", false, err
 	}
@@ -202,8 +205,8 @@ type Generation struct {
 // touched.
 func (d *DB) FailJob(j Job, model, request, readItems, reason string, retryAt time.Time) error {
 	notes, _ := json.Marshal([]string{reason})
-	_, err := d.sql.Exec(`UPDATE gen_jobs SET state='failed', model=?, request=?, read_items=?, notes=?, next_at=? WHERE job_id=? AND state NOT IN ('done','received')`,
-		model, request, readItems, string(notes), retryAt.UTC(), j.ID)
+	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='failed', model=?, request=?, read_items=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state NOT IN ('done','received')`,
+		model, request, readItems, string(notes), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
 	return err
 }
 
@@ -296,6 +299,28 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return res.LastInsertId()
 	}
 	out := g.Output
+	// a relation the model states is the model's alias: a reserved value it
+	// writes (user_alias, same_as) never gains the user's merge authority
+	// (M-24)
+	out.Entities = append([]memory.Entity(nil), out.Entities...)
+	for i := range out.Entities {
+		if how := modelRelationHow(out.Entities[i].How); how != out.Entities[i].How {
+			notes = append(notes, fmt.Sprintf("entity %s: reserved relation %q read as %q", out.Entities[i].ID, out.Entities[i].How, how))
+			out.Entities[i].How = how
+		}
+	}
+	out.Memories = append([]memory.Memory(nil), out.Memories...)
+	for i := range out.Memories {
+		m := &out.Memories[i]
+		m.EffectSeq = 0
+		m.Effects = append([]memory.Effect(nil), m.Effects...)
+		for k := range m.Effects {
+			m.Effects[k].EffectUID = 0
+		}
+	}
+	// a temporary id given to two new memories: both are kept, and an
+	// awareness update of it keeps its concealment on both (M-02)
+	notes = append(notes, memory.ProtectAmbiguousSiblings(&out)...)
 	scope, scoped, err := identityScope(tx, j)
 	if err != nil {
 		return nil, err
@@ -349,13 +374,16 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			id, err = revisionName(tx, j, claims, e, false)
 		}
 		if err == nil && id == 0 {
-			id, err = insert(`INSERT INTO names (session_key, job_id, name, type, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, e.Name, e.Type, e.Q)
+			id, err = insert(`INSERT INTO names (session_key, job_id, name, type, q) VALUES (?,?,?,?,?)`, j.Session, j.ID, e.Name, fitRunes(e.Type, 500), e.Q)
 		}
 		if err == nil {
 			claims.claim("names", id)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("name: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE names SET person_uid=CONCAT('P-',id) WHERE id=? AND person_uid=''`, id); err != nil {
+			return nil, err
 		}
 		nameIDs = append(nameIDs, fmt.Sprintf("N%d", id))
 		setID(e.ID, fmt.Sprintf("N%d", id))
@@ -407,6 +435,10 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	refreshed := map[int]bool{}
 	suppressed := map[int]bool{}
 	memIDs := make([]int64, len(out.Memories))
+	// late: the user's awareness ops on carried records, replayed again once
+	// bodies, effects and aliases are resolved (M-26)
+	var late []lateManual
+	var refreshedIDs []string // carried records whose awareness the remake writes again
 	for i, m := range out.Memories {
 		if mention(m) {
 			continue // a re-mention or an awareness update of a stored item
@@ -443,6 +475,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("memory: %w", err)
 		}
+		if _, err := tx.Exec(`UPDATE memories SET logical_id=CONCAT('M',id),origin_job=job_id WHERE id=?`, id); err != nil {
+			return nil, err
+		}
 		memIDs[i] = id
 		setID(m.ID, fmt.Sprintf("M%d", id))
 		if err := issued("memories", i, m.ID, fmt.Sprintf("M%d", id)); err != nil {
@@ -470,7 +505,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	for i, l := range out.Links {
 		id, err := revisionRow(tx, j, claims, "links", `from_ref=? AND rel=? AND to_ref=? AND q=?`, r.ref(l.From), l.Rel, r.ref(l.To), l.Q)
 		if err == nil && id == 0 {
-			id, err = insert(`INSERT INTO links (session_key, job_id, from_ref, rel, to_ref, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, "", l.Rel, "", l.Q)
+			id, err = insert(`INSERT INTO links (session_key, job_id, from_ref, rel, to_ref, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, "", fitRunes(l.Rel, 500), "", l.Q)
 		}
 		if err == nil {
 			claims.claim("links", id)
@@ -492,7 +527,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		id, err := revisionRow(tx, j, claims, "name_relations", `name_ref=? AND same_as=? AND how=? AND q=?`, nameIDs[i], r.ref(e.SameAs), e.How, e.Q)
 		if err == nil && id == 0 {
-			id, err = insert(`INSERT INTO name_relations (session_key, job_id, name_ref, same_as, how, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, nameIDs[i], "", e.How, e.Q)
+			id, err = insert(`INSERT INTO name_relations (session_key, job_id, name_ref, same_as, how, q) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, nameIDs[i], "", fitRunes(e.How, 500), e.Q)
 		}
 		if err == nil {
 			claims.claim("name_relations", id)
@@ -528,6 +563,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			notes = append(notes, "a memory without id was given a new id")
 		}
 		m = r.memory(m)
+		m.EnsureEffectUIDs()
 		if mention(m) {
 			target := m.Ref
 			if target == "" {
@@ -557,6 +593,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 				}
 			}
 			manual = manualAwarenessOps(pid, carried[originKeys[i]].manual, canon)
+			if len(manual) > 0 {
+				late = append(late, lateManual{memIDs[i], pid, manual})
+			}
 		}
 		if retained[i] {
 			// an edited record keeps its content; one whose awareness the
@@ -589,6 +628,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		m.ID = pid
 		if refreshed[i] {
+			refreshedIDs = append(refreshedIDs, pid)
 			// the rows are this output's awareness; the detail reads as the
 			// rows do once the user's ops are replayed
 			made := cloneAwareness(m.Awareness)
@@ -596,7 +636,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			if err := writeMemoryMirrors(tx, j.Session, j.ID, memIDs[i], m); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(`UPDATE memories SET q=?,doc_hash='' WHERE id=?`, m.Q, memIDs[i]); err != nil {
+			if _, err := tx.Exec(`UPDATE memories SET q=?,doc_hash='',doc_revision=doc_revision+1 WHERE id=?`, m.Q, memIDs[i]); err != nil {
 				return nil, err
 			}
 			if err := d.saveAwareness(tx, j, pid, made); err != nil {
@@ -608,8 +648,8 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			continue
 		}
 		detail, _ := json.Marshal(m)
-		if _, err := tx.Exec(`UPDATE memories SET body=?, q=?, imp=?, about=?, slot=?, mode=?, status=?, owner=?, aspect=?, scene=?, detail=? WHERE id=?`,
-			m.Body, m.Q, m.Imp, m.About, m.Slot, m.Mode, m.Status, m.Owner, m.Aspect, m.Scene, string(detail), memIDs[i]); err != nil {
+		if _, err := tx.Exec(`UPDATE memories SET body=?, q=?, about=?, mode=?, status=?, owner=?, scene=?, detail=? WHERE id=?`,
+			m.Body, m.Q, m.About, fitRunes(m.Mode, 500), fitRunes(m.Status, 500), fitRunes(m.Owner, 500), fitRunes(m.Scene, 500), string(detail), memIDs[i]); err != nil {
 			return nil, err
 		}
 		if err := indexMemory(tx, j.Session, j.ID, pid, m); err != nil {
@@ -617,12 +657,6 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		for k, w := range m.Was {
 			if _, err := tx.Exec(`INSERT INTO memory_was (memory_id, ord, target) VALUES (?,?,?)`, memIDs[i], k, w); err != nil {
-				return nil, err
-			}
-		}
-		for k, e := range m.Effects {
-			if _, err := tx.Exec(`INSERT INTO effects (memory_id, k, about, slot, before_value, value, delta, was, status) VALUES (?,?,?,?,?,?,?,?,?)`,
-				memIDs[i], k+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
 				return nil, err
 			}
 		}
@@ -644,7 +678,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if target == "" {
 			target = sc.ID
 		}
-		if _, err := tx.Exec(`INSERT INTO scene_marks (session_key, job_id, scene, change_kind, q) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM scene_marks WHERE job_id=? AND scene=? AND change_kind=? AND q=?)`, j.Session, j.ID, r.ref(target), sc.Change, sc.Q, j.ID, r.ref(target), sc.Change, sc.Q); err != nil {
+		if _, err := tx.Exec(`INSERT INTO scene_marks (session_key, job_id, scene, change_kind, q) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM scene_marks WHERE job_id=? AND scene=? AND change_kind=? AND q=?)`, j.Session, j.ID, fitRunes(r.ref(target), 500), sc.Change, sc.Q, j.ID, fitRunes(r.ref(target), 500), sc.Change, sc.Q); err != nil {
 			return nil, err
 		}
 	}
@@ -666,6 +700,15 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return nil, err
 	}
 	notes = append(notes, bodyNotes...)
+	// the user's ops last (M-26): a removal replayed before the remake's
+	// names were resolved to the user's merges missed the row the
+	// resolution then wrote under the merged name
+	if err := replayManualLast(tx, j, late); err != nil {
+		return nil, err
+	}
+	if err := dedupeEffectAwareness(tx, j, refreshedIDs); err != nil {
+		return nil, err
+	}
 	notes = append(notes, r.notes...)
 	days := g.Output.ElapsedDays
 	if days < 0 {
@@ -675,25 +718,170 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	if d := memory.StoryDateOf(g.Output.StoryDate); d != "" {
 		storyDate = d
 	}
-	if _, err := tx.Exec(`UPDATE gen_jobs SET state='done', model=?, request=?, read_items=?, response=?, notes=?, done_at=?, elapsed_days=?, story_date=? WHERE job_id=?`,
-		g.Model, g.Request, g.ReadItems, g.Response, strings.Join(notes, "\n"), time.Now().UTC(), int64(days), storyDate, j.ID); err != nil {
+	if err := ensureJobPayload(tx, j.ID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='done', model=?, request=?, read_items=?, response=?, notes=?, done_at=?, elapsed_days=?, story_date=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=?`,
+		g.Model, g.Request, g.ReadItems, g.Response, strings.Join(notes, "\n"), time.Now().UTC(), int64(days), storyDate, g.Request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID); err != nil {
 		return nil, err
 	}
 	// an answer that comes after its reply was dropped (a reroll or an edit
 	// while the call was under way) keeps no copy of it either (1.4)
-	if droppedSource(src) {
-		keep, err := heldBy(tx, j.Session)
-		if err != nil {
-			return nil, err
-		}
-		if err := scrubJob(tx, j.ID, keep); err != nil {
-			return nil, err
-		}
+	if err := d.scrubLateJob(tx, j); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'apply' FROM gen_jobs WHERE job_id=?`, j.ID); err != nil {
 		return nil, err
 	}
 	return notes, tx.Commit()
+}
+
+// ErrMemoryRetired: the memory stayed on a job a remake replaced and the
+// remake's answer is stored without it. It is ErrMemoryNotFound to callers
+// (the record is not current); an edit of it is refused instead of written
+// where nothing reads it (M-28).
+var ErrMemoryRetired = fmt.Errorf("memory_retired: %w", ErrMemoryNotFound)
+
+// activeMemoryJob is the one rule (C-SRC) by which reading, editing, carrying
+// and remaking tell whether a memory row on job is current: its job is the
+// source's active job, or a job a remake retired whose successor has not
+// stored its answer yet (an edit then marks the row and that save carries
+// it). A row left on a retired job whose successor is stored was not
+// carried: it is history. The jobs on the way are share-locked, so a save of
+// the successor (which locks its job first) is ordered with the caller's
+// write.
+func activeMemoryJob(tx *sql.Tx, job int64) (bool, error) {
+	var key, state string
+	err := tx.QueryRow(`SELECT source_key, state FROM gen_jobs WHERE job_id=? LOCK IN SHARE MODE`, job).Scan(&key, &state)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for seen := map[int64]bool{job: true}; strings.HasPrefix(key, "remade:"); {
+		var next int64
+		err = tx.QueryRow(`SELECT job_id, source_key, state FROM gen_jobs WHERE parent_job=? ORDER BY job_id DESC LIMIT 1 LOCK IN SHARE MODE`, job).Scan(&next, &key, &state)
+		if err == sql.ErrNoRows {
+			return false, nil // retired with no successor (a copied history)
+		}
+		if err != nil {
+			return false, err
+		}
+		if state == "done" || seen[next] {
+			return false, nil
+		}
+		seen[next], job = true, next
+	}
+	return true, nil
+}
+
+// memoryJobHint reads the job before beginning the write transaction. A
+// consistent read of memories inside the transaction before FOR UPDATE can
+// fail with 1020 when indexing changes the row in the meantime.
+func (d *DB) memoryJobHint(chatKey, id string) (int64, error) {
+	n, ok := detailID(id, 'M')
+	if !ok {
+		return 0, ErrMemoryNotFound
+	}
+	var job int64
+	err := d.sql.QueryRow(`SELECT job_id FROM memories WHERE id=? AND session_key=?`, n, chatKey).Scan(&job)
+	if err == sql.ErrNoRows {
+		return 0, ErrMemoryNotFound
+	}
+	return job, err
+}
+
+// ownActiveMemory locks the job before the memory (M-28), in save order.
+func ownActiveMemory(tx *sql.Tx, chatKey, id string, job int64) (int64, int64, memory.Memory, error) {
+	active, err := activeMemoryJob(tx, job)
+	if err != nil {
+		return 0, 0, memory.Memory{}, err
+	}
+	return ownMemoryOnJob(tx, chatKey, id, job, active)
+}
+
+// The hinted job is already locked. If a remake carried the memory since
+// the hint was read, retry from outside the transaction in job-first order.
+func ownMemoryOnJob(tx *sql.Tx, chatKey, id string, job int64, active bool) (int64, int64, memory.Memory, error) {
+	n, locked, m, err := ownMemory(tx, chatKey, id)
+	if err != nil {
+		return 0, 0, m, err
+	}
+	if locked != job {
+		return 0, 0, m, errMemoryJobChanged
+	}
+	if !active {
+		return 0, 0, m, ErrMemoryRetired
+	}
+	return n, locked, m, nil
+}
+
+// dedupeEffectAwareness merges, on the job, the concealment rows of a
+// refreshed record's effects that the carry kept and the remake wrote again
+// (M-06): one row per (target, kind, person), the first kept. Repeated
+// remakes add no stale row.
+func dedupeEffectAwareness(tx *sql.Tx, j Job, ids []string) error {
+	for _, pid := range ids {
+		if _, err := tx.Exec(`DELETE a FROM awareness a JOIN awareness b ON b.job_id=a.job_id AND b.session_key=a.session_key AND b.target=a.target AND b.kind=a.kind AND BINARY b.who=BINARY a.who AND b.id<a.id
+			WHERE a.job_id=? AND a.session_key=? AND a.target LIKE ? AND a.kind IN ('hide_from','unaware')`, j.ID, j.Session, pid+".%"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lateManual is a carried record's resolved manual awareness ops.
+type lateManual struct {
+	id  int64
+	pid string
+	ops []AwarenessOp
+}
+
+// replayManualLast replays the user's awareness ops of carried records after
+// everything else the save writes (bodies, effects, alias and name
+// resolution), on the rows and on the stored detail, in the order the user
+// made them. Ops are idempotent: a row already as the op leaves it is left.
+func replayManualLast(tx *sql.Tx, j Job, late []lateManual) error {
+	for _, l := range late {
+		if err := replayManualAwareness(tx, j.Session, j.ID, l.ops); err != nil {
+			return err
+		}
+		var detail string
+		if err := tx.QueryRow(`SELECT detail FROM memories WHERE id=?`, l.id).Scan(&detail); err != nil {
+			return err
+		}
+		var m memory.Memory
+		if err := json.Unmarshal([]byte(detail), &m); err != nil {
+			return err
+		}
+		before := cloneAwareness(m.Awareness)
+		awarenessOnMemory(&m, l.pid, l.ops)
+		if slices.EqualFunc(before.Knows, m.Knows, func(a, b memory.Knows) bool { return a == b }) &&
+			slices.Equal(before.Unaware, m.Unaware) && slices.Equal(before.HideFrom, m.HideFrom) && slices.Equal(before.AllowTo, m.AllowTo) {
+			continue
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE memories SET detail=? WHERE id=?`, string(b), l.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// modelRelationHow is how a model-stated identity relation is stored: the
+// values only the user's merge writes (user_alias, and same_as written as a
+// kind) are an ordinary alias, however they are cased or spaced (M-24).
+// Every other value is kept as written.
+func modelRelationHow(how string) string {
+	switch strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(how)), "-", "_"), " ", "_") {
+	case "user_alias", "useralias", "same_as", "sameas", "user_merge":
+		return "alias"
+	}
+	return how
 }
 
 // cloneAwareness copies an awareness so its lists are not shared.
@@ -706,6 +894,8 @@ func isEmpty(a memory.Awareness) bool {
 }
 
 func (d *DB) saveAwareness(tx *sql.Tx, j Job, target string, a memory.Awareness) error {
+	// one target, one way of writing it: M01 is saved as M1 (M-54)
+	target = canonicalRecordID(target)
 	add := func(kind, who string, k memory.Knows) error {
 		_, err := tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 			j.Session, j.ID, target, kind, who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q)
@@ -755,6 +945,14 @@ func (r *resolver) ref(s string) string {
 		}
 		return p
 	}
+	// a persistent id written with leading zeros (M01) is the stored one
+	// (M1) when this chat has it (M-54)
+	if c := canonicalRecordID(s); c != s {
+		base, _, _ := strings.Cut(c, ".")
+		if r.persistent[c] || r.persistent[base] {
+			return c
+		}
+	}
 	// an effect of a new memory: m3.2 -> M41.2, only for an effect it has
 	if i := strings.IndexByte(s, '.'); i > 0 {
 		if p, ok := r.ids[s[:i]]; ok {
@@ -802,36 +1000,30 @@ func (r *resolver) awareness(a memory.Awareness) memory.Awareness {
 
 func (r *resolver) memory(m memory.Memory) memory.Memory {
 	m.Time = memory.CleanDate(m.Time)
-	m.Ref, m.At, m.Scene = r.ref(m.Ref), r.ref(m.At), r.ref(m.Scene)
-	m.About, m.Owner = memory.MapAbout(m.About, r.ref), r.ref(m.Owner)
-	m.To = r.list(m.To)
-	m.Was = r.list(m.Was)
-	m.SeenBy = r.list(m.SeenBy)
-	m.Unlike = r.list(m.Unlike)
+	m.To = slices.Clone(m.To)
+	m.Was = slices.Clone(m.Was)
+	m.SeenBy = slices.Clone(m.SeenBy)
+	m.Unlike = slices.Clone(m.Unlike)
 	if m.Roles != nil {
 		ro := *m.Roles
-		ro.Actor, ro.Target, ro.Object = r.list(ro.Actor), r.list(ro.Target), r.list(ro.Object)
-		ro.Place, ro.Speaker, ro.Listener = r.list(ro.Place), r.list(ro.Speaker), r.list(ro.Listener)
+		ro.Actor, ro.Target, ro.Object = slices.Clone(ro.Actor), slices.Clone(ro.Target), slices.Clone(ro.Object)
+		ro.Place, ro.Speaker, ro.Listener = slices.Clone(ro.Place), slices.Clone(ro.Speaker), slices.Clone(ro.Listener)
 		m.Roles = &ro
 	}
-	if len(m.Effects) > 0 {
-		eff := make([]memory.Effect, len(m.Effects))
-		for i, e := range m.Effects {
-			e.About, e.Was = memory.MapAbout(e.About, r.ref), r.list(e.Was)
-			eff[i] = e
-		}
-		m.Effects = eff
+	m.Effects = slices.Clone(m.Effects)
+	for i := range m.Effects {
+		m.Effects[i].Was = slices.Clone(m.Effects[i].Was)
 	}
 	if m.Basis != nil {
 		b := *m.Basis
-		b.From, b.Ref = memory.MapSource(b.From, r.ref), r.ref(b.Ref)
 		m.Basis = &b
 	}
-	m.Awareness = r.awareness(m.Awareness)
+	m.Awareness = cloneAwareness(m.Awareness)
+	memoryReferenceSlots(&m, func(_ string, p *string) {
+		*p = mapStoredReference(r, *p)
+	})
 	return m
 }
-
-const effectDeltaRunes = 191
 
 // fitRunes fits a derived column without changing the full detail or response.
 func fitRunes(s string, max int) string {

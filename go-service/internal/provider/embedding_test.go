@@ -16,6 +16,83 @@ import (
 	"testing"
 )
 
+func TestCanonicalLegacyEligible(t *testing.T) {
+	var absent *Embedder
+	if absent.CanonicalLegacyEligible() {
+		t.Fatal("nil embedder is eligible")
+	}
+	for _, tc := range []struct {
+		name, provider, model, url, deployment string
+		want                                   bool
+	}{
+		{"context default", "voyageai", "voyage-context-4", "", "", true},
+		{"flat default", "voyageai", "voyage-4-large", "", "", true},
+		{"Voyage base", "voyageai", "voyage-context-4", "https://api.voyageai.com/v1/", "", true},
+		{"context endpoint", "voyageai", "voyage-context-4", "https://api.voyageai.com/v1/contextualizedembeddings", "", true},
+		{"context with flat endpoint", "voyageai", "voyage-context-4", "https://api.voyageai.com/v1/embeddings", "", true},
+		{"flat endpoint", "voyageai", "voyage-4-large", "https://api.voyageai.com/v1/embeddings", "", true},
+		{"flat with context endpoint", "voyageai", "voyage-4-large", "https://api.voyageai.com/v1/contextualizedembeddings", "", true},
+		{"OpenAI default", "openai", "text-embedding-3-small", "", "", true},
+		{"OpenAI endpoint", "openai", "text-embedding-3-small", "https://api.openai.com/v1/embeddings", "", true},
+		{"Gemini default", "gemini", "gemini-embedding-001", "", "", true},
+		{"Gemini base", "gemini", "gemini-embedding-001", "https://generativelanguage.googleapis.com/v1beta", " ", true},
+		{"Voyage proxy", "voyageai", "voyage-context-4", "https://proxy.example/v1", "", false},
+		{"Voyage other path", "voyageai", "voyage-context-4", "https://api.voyageai.com/v2", "", false},
+		{"OpenAI proxy", "openai", "text-embedding-3-small", "https://api.openai.com.proxy.example/v1", "", false},
+		{"Gemini proxy", "gemini", "gemini-embedding-001", "https://proxy.example/v1beta", "", false},
+		{"custom provider", "custom", "text-embedding-3-small", "https://api.openai.com/v1", "", false},
+		{"ollama", "ollama", "nomic-embed-text", "", "", false},
+		{"vertex", "vertex", "gemini-embedding-001", "", "", false},
+		{"neuralwatt", "neuralwatt", "nw-embed", "", "", false},
+		{"deployment ID", "voyageai", "voyage-context-4", "", " deployment ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := NewEmbedder(EmbedConfig{Provider: tc.provider, Model: tc.model, URL: tc.url, DeploymentID: tc.deployment, Key: "synthetic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.CanonicalLegacyEligible(); got != tc.want {
+				t.Fatalf("eligible=%t, want %t", got, tc.want)
+			}
+			if got := CanonicalLegacyConfigEligible(tc.provider, tc.url, tc.deployment); got != tc.want {
+				t.Fatalf("config eligible=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSpaceKeyCanonicalEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model string
+		official        []string
+		custom          string
+	}{
+		{"voyageai", "voyage-context-4", []string{"https://api.voyageai.com/v1", "https://api.voyageai.com/v1/embeddings", "https://api.voyageai.com/v1/contextualizedembeddings"}, "https://proxy.example/v1"},
+		{"openai", "text-embedding-3-small", []string{"https://api.openai.com/v1", "https://api.openai.com/v1/embeddings"}, "https://proxy.example/v1/embeddings"},
+		{"gemini", "gemini-embedding-001", []string{"https://generativelanguage.googleapis.com/v1beta"}, "https://proxy.example/v1beta"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			spaceKey := func(address string) string {
+				t.Helper()
+				e, err := NewEmbedder(EmbedConfig{Provider: tc.provider, Model: tc.model, URL: address, Key: "synthetic"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return e.SpaceKey()
+			}
+			want := spaceKey("")
+			for _, address := range tc.official {
+				if got := spaceKey(address); got != want {
+					t.Errorf("%s: SpaceKey=%s, want %s", address, got, want)
+				}
+			}
+			if got := spaceKey(tc.custom); got == want {
+				t.Errorf("custom URL %s shares the official SpaceKey", tc.custom)
+			}
+		})
+	}
+}
+
 func TestEmbeddingClientsRejectRedirects(t *testing.T) {
 	var redirected atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

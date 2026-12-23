@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"os"
 	"strings"
 	"testing"
 
@@ -103,13 +102,9 @@ func (r *chatTraceRows) Next(values []driver.Value) error {
 	}
 	return nil
 }
-func chatTracedDB(t *testing.T, db *DB) (*DB, *chatSQLTrace) {
+func chatTracedDB(t *testing.T) (*DB, *chatSQLTrace) {
 	t.Helper()
-	var name string
-	if err := db.sql.QueryRow("SELECT DATABASE()").Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + name + "?parseTime=true")
+	cfg, err := mysql.ParseDSN(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +123,7 @@ func TestC26BoundedSQLTransport(t *testing.T) {
 	s := u2Session(t, db, "chat:BIG", strings.Repeat("x", 120000))
 	u2Save(t, db, s, 0, `{"memories":[{"kind":"fact","body":"`+strings.Repeat("y", 200000)+`"}]}`)
 	other := u2Session(t, db, "chat:OTHER", "other")
-	traced, trace := chatTracedDB(t, db)
+	traced, trace := chatTracedDB(t)
 	v, err := traced.CompareChats(context.Background(), s.Key, other.Key, [2]ComparePage{{Limit: 1}, {Limit: 1}})
 	if err != nil {
 		t.Fatal(err)

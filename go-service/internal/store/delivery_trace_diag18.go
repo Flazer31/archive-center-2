@@ -107,9 +107,10 @@ func (d *DB) deliveryChangeRows(session string, limit int) ([]deliveryChangeRow,
 			JSON_VALUE(summary, '$.preprocess.ran') AS prep_ran,
 			JSON_VALUE(summary, '$.preprocess.removed') AS prep_removed,
 			JSON_VALUE(summary, '$.preprocess.added') AS prep_added,
-			trace FROM delivery_traces
+			JSON_QUERY(summary, '$.candidate_outcomes') AS outcomes
+			FROM delivery_traces
 			WHERE session_key=? ORDER BY id DESC LIMIT ?) AS d
-		LEFT JOIN JSON_TABLE(d.trace, '$[*]' COLUMNS (
+		LEFT JOIN JSON_TABLE(d.outcomes, '$[*]' COLUMNS (
 			n FOR ORDINALITY,
 			candidate_id TEXT PATH '$.id',
 			result TEXT PATH '$.result'

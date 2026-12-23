@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -51,7 +50,7 @@ func TestC17CountsAndPrivacy(t *testing.T) {
 	// A typed provenance ref changes a memory, but not its DocText.
 	u3Stored(t, db, memory.Source{Session: src.Session, Turn: 3}, fmt.Sprintf(`{"memories":[{"id":"m1","kind":"view","body":"basis only","basis":{"ref":%q}}]}`, merge))
 	p := c17Preview(t, db, src.Session, keep, merge)
-	for key, want := range map[string]int64{"memories": 5, "memories_event": 1, "memories_fact": 2, "memories_view": 2, "effects": 1, "links": 1, "relations": 1, "user_aliases": 0, "mentions": 1, "awareness": 2, "sessions": 2, "jobs": 3, "other_sessions": 1, "other_jobs": 1, "same_name_others": 1, "protected_names": 1, "documents_changed": 4, "flat_documents": 4, "embedding_jobs": 2, "contextual_documents": 6} {
+	for key, want := range map[string]int64{"memories": 5, "memories_event": 1, "memories_fact": 2, "memories_view": 2, "effects": 1, "links": 1, "relations": 1, "user_aliases": 0, "mentions": 1, "awareness": 2, "sessions": 2, "jobs": 3, "other_sessions": 1, "other_jobs": 1, "same_name_others": 1, "protected_names": 1, "documents_changed": 3, "flat_documents": 3, "embedding_jobs": 1, "contextual_documents": 4} {
 		if got := c17Count(t, p, key); got != want {
 			t.Errorf("%s=%d want %d", key, got, want)
 		}
@@ -77,17 +76,25 @@ func TestC17CountsAndPrivacy(t *testing.T) {
 	if !reflect.DeepEqual(p, again) || string(beforeJSON) != string(afterJSON) {
 		t.Fatal("preview changed state")
 	}
+	beforeText := map[string]string{}
+	for _, m := range before.Memories {
+		names, err := db.DocumentNames(m.Job, memory.NameRefs(m.Memory))
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeText[m.ID] = memory.DocText(memory.KnownMemory{Memory: m.Memory}, names)
+	}
 	if _, err := db.MergeNames(src.Session, keep, merge); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := db.ItemsOf([]int64{j.ID, jc.ID})
-	names := map[string]string{}
-	for _, n := range before.Names {
-		names[n.ID] = n.Name
-	}
 	var changed int64
-	for i, m := range before.Memories {
-		if memory.DocText(memory.KnownMemory{Memory: m.Memory}, names) != memory.DocText(memory.KnownMemory{Memory: after.Memories[i].Memory}, names) {
+	for _, m := range after.Memories {
+		names, err := db.DocumentNames(m.Job, memory.NameRefs(m.Memory))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if beforeText[m.ID] != memory.DocText(memory.KnownMemory{Memory: m.Memory}, names) {
 			changed++
 		}
 	}
@@ -243,9 +250,9 @@ func (c c17Conn) QueryContext(ctx context.Context, q string, a []driver.NamedVal
 	}
 	return &c17Rows{Rows: r, meter: c.meter, page: strings.Contains(q, "SELECT id,job_id,detail")}, nil
 }
-func c17Measured(t *testing.T, db *DB, meter *c17Meter) *DB {
+func c17Measured(t *testing.T, meter *c17Meter) *DB {
 	t.Helper()
-	cfg, e := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, e := mysql.ParseDSN(dbDSNForTest(t))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -266,7 +273,7 @@ func TestC17ReadOnlyPartialAndCursor(t *testing.T) {
 	ids, _ := db.ItemIDs(j.ID)
 	keep, merge := ids["entities/0"], ids["entities/1"]
 	meter := &c17Meter{}
-	read := c17Measured(t, db, meter)
+	read := c17Measured(t, meter)
 	p := c17Preview(t, read, src.Session, keep, merge)
 	if c17Count(t, p, "memories") != 1 || c17Count(t, p, "links") != 1 || meter.writes != 0 {
 		t.Fatal(p, meter.writes)
@@ -287,7 +294,7 @@ func TestC17ReadOnlyPartialAndCursor(t *testing.T) {
 	if p.Counts["links"].Status != "unavailable" || p.Counts["links"].Count != nil || c17Count(t, p, "memories") != 1 || c17Count(t, p, "documents_changed") != 1 {
 		t.Fatal("partial read destroyed other counts", p)
 	}
-	meter.fail = "SELECT id,name FROM names"
+	meter.fail = "SELECT id,name,session_key FROM names"
 	p = c17Preview(t, read, src.Session, keep, merge)
 	if p.Counts["documents_changed"].Status != "unavailable" || c17Count(t, p, "memories") != 1 || c17Count(t, p, "links") != 1 {
 		t.Fatal("document failure destroyed independent counts", p)

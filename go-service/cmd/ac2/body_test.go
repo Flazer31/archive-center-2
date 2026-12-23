@@ -148,7 +148,7 @@ func TestBodyEventsFollowTurnsAndAreDelivered(t *testing.T) {
 	var scope []memory.ScopedTurn
 	turn := 0
 	p.WithSession("chat:X", func(s *lifecycle.Session) { scope, turn = memory.ScopeOf(s), tendencyTurnOf(s) })
-	lines, err := bodyLines(db, "chat:X", scope, turn, "")
+	lines, _, err := bodyLines(db, "chat:X", scope, turn, "")
 	// the facts, then the tendencies in their own section (1.1)
 	facts := lines
 	for i, l := range lines {
@@ -195,7 +195,7 @@ func TestBodyEventsFollowTurnsAndAreDelivered(t *testing.T) {
 	}
 	// switched off: no section, no rules
 	bodyCall(t, h, "POST", "/body/settings", `{}`, 200)
-	if lines, _ := bodyLines(db, "chat:X", scope, turn, ""); len(lines) != 0 {
+	if lines, _, _ := bodyLines(db, "chat:X", scope, turn, ""); len(lines) != 0 {
 		t.Fatal("off but delivered")
 	}
 }

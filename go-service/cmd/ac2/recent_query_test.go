@@ -69,20 +69,6 @@ func TestRecentQueryInjectionBatchAndFallback(t *testing.T) {
 	for _, mode := range []string{"batch", "recent_empty", "batch_failed", "all_failed", "first_turn"} {
 		t.Run(mode, func(t *testing.T) {
 			h := hudFixture(t, "", 0)
-			if mode != "first_turn" {
-				scope, _ := injectionSeed(t, h, "A")
-				ids := injectionSave(t, h.db, scope[0].Source, `{"entities":[{"id":"n1","name":"리나"}],"memories":[{"id":"m1","kind":"fact","about":"n1","body":"리나는 약사다"}]}`)
-				id := ids["memories/0"]
-				hash := store.TextHash("synthetic query fixture")
-				if err := h.db.SetDocHashes(map[string]string{id: hash}); err != nil {
-					t.Fatal(err)
-				}
-				if err := h.db.SaveEmbeddings("voyage-4-large", []string{hash}, [][]float32{{1, 0, 0}}); err != nil {
-					t.Fatal(err)
-				}
-			} else if _, err := h.pipe.Process([]observe.Record{memEvent(1, "beforeRequest", "A", memRow(0, "user", "cur", "", "리나의 약속과 생각"))}); err != nil {
-				t.Fatal(err)
-			}
 			var asked [][]string
 			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var b struct {
@@ -113,6 +99,28 @@ func TestRecentQueryInjectionBatchAndFallback(t *testing.T) {
 			defer fake.Close()
 			q, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "voyageai", Model: "voyage-4-large", URL: fake.URL, Key: "synthetic"})
 			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "first_turn" {
+				scope, _ := injectionSeed(t, h, "A")
+				ids := injectionSave(t, h.db, scope[0].Source, `{"entities":[{"id":"n1","name":"리나"}],"memories":[{"id":"m1","kind":"fact","about":"n1","body":"리나는 약사다"}]}`)
+				id := ids["memories/0"]
+				hash := store.TextHash("synthetic query fixture")
+				known, err := h.db.KnownFor([]memory.Source{scope[0].Source})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(known.Memories) != 1 || known.Memories[0].ID != id {
+					t.Fatalf("unexpected seeded memories: %+v", known.Memories)
+				}
+				revisions := map[string]int64{id: known.Memories[0].DocRevision}
+				if err := h.db.SetSpaceDocHashes(q.SpaceKey(), map[string]string{id: hash}, revisions); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.db.SaveEmbeddings(q.SpaceKey(), []string{hash}, [][]float32{{1, 0, 0}}); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := h.pipe.Process([]observe.Record{memEvent(1, "beforeRequest", "A", memRow(0, "user", "cur", "", "리나의 약속과 생각"))}); err != nil {
 				t.Fatal(err)
 			}
 			srv := observe.NewServer(store.RawSink{DB: h.db})
@@ -149,7 +157,7 @@ func TestRecentQueryInjectionBatchAndFallback(t *testing.T) {
 			if mode != "first_turn" {
 				scope := []memory.ScopedTurn{}
 				h.pipe.WithSession("chat:A", func(s *lifecycle.Session) { scope = memory.ScopeOf(s) })
-				baselineReq := store.DeliveryRequest{Input: "리나의 약속과 생각", Payload: []store.TextPrint{{Role: "user"}}, Model: "voyage-4-large", Chars: 2000, Secret: 4000}
+				baselineReq := store.DeliveryRequest{Input: "리나의 약속과 생각", Payload: []store.TextPrint{{Role: "user"}}, Model: q.SpaceKey(), Chars: 2000, Secret: 4000}
 				if mode != "all_failed" {
 					baselineReq.Query = []float32{1, 0, 0}
 				}

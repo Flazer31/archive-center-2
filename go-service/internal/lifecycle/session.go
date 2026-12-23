@@ -430,6 +430,28 @@ func (s *Session) TakeRenames() []Rename {
 // missing coordinate never turns a replacement into an append.
 func (s *Session) Apply(snap Snapshot) {
 	rows := rowKeys(snap.Rows)
+	// Occurrence numbers for rows cut from the front remain reserved.
+	cut := map[string]int{}
+	for _, t := range s.Turns {
+		for _, key := range cutKeys(t) {
+			if base, occurrence, ok := strings.Cut(key, "#"); ok && strings.HasPrefix(base, "f:") {
+				number, _ := strconv.Atoi(occurrence)
+				cut[base] = max(cut[base], number)
+			}
+		}
+	}
+	for i := range rows {
+		r := &rows[i]
+		base, occurrence, ok := strings.Cut(r.fallback, "#")
+		if !ok || cut[base] == 0 {
+			continue
+		}
+		number, _ := strconv.Atoi(occurrence)
+		r.fallback = base + "#" + strconv.Itoa(number+cut[base])
+		if !r.stable {
+			r.key = r.fallback
+		}
+	}
 	s.upgradeKeys(rows)
 	seen := map[string]bool{}
 	// the parent is the last branch marker: a branch of a branch also holds
@@ -607,6 +629,7 @@ func (s *Session) Apply(snap Snapshot) {
 						seen[row.Key] = true
 						offOf[row.Key] = r.Disabled == "true"
 						s.observeGeneration(cur, row, r.GenerationID)
+						s.unresolvedResponse(cur, row, r.Row, snap.Source)
 						parts++
 						continue
 					}
@@ -616,7 +639,7 @@ func (s *Session) Apply(snap Snapshot) {
 				// given meanwhile); it is the same row.
 				if !r.Unreadable {
 					if _, known := s.respRow[r.key]; !known {
-						if ph := nthActive(cur, parts); ph != nil && len(ph.Revisions) == 0 && strings.HasPrefix(ph.Key, "f:") {
+						if ph := nthActive(cur, parts); ph != nil && (len(ph.Revisions) == 0 || len(ph.Revisions) == 1 && ph.Revisions[0].Data == "") && strings.HasPrefix(ph.Key, "f:") {
 							s.rekeyResponse(ph.Key, r.key)
 						}
 					}
@@ -647,10 +670,14 @@ func (s *Session) Apply(snap Snapshot) {
 	// there, not cut away: its gone rows go as before
 	for t := range grew {
 		for _, m := range t.Members {
-			delete(front, m.Key)
+			if !m.Cut && !added[t] {
+				delete(front, m.Key)
+			}
 		}
 		for _, r := range t.Responses {
-			delete(front, r.Key)
+			if !r.Cut && !added[t] {
+				delete(front, r.Key)
+			}
 		}
 	}
 	s.reconcileMissing(seen, added, front)
@@ -741,6 +768,7 @@ func (s *Session) applyResponse(t *Turn, r obsRow, src Source) (*Turn, bool) {
 		s.restore(owner)
 		newGen := s.observeGeneration(owner, row, r.GenerationID)
 		if r.Unreadable {
+			s.unresolvedResponse(owner, row, r.Row, src)
 			return owner, false
 		}
 		n := len(row.Revisions)
@@ -754,7 +782,7 @@ func (s *Session) applyResponse(t *Turn, r obsRow, src Source) (*Turn, bool) {
 			// a text seen without a generation id belongs to the row's
 			// generation known at that time (an edit keeps its generation)
 			rev := Revision{Seq: s.revSeq, Data: r.Data, GenerationID: row.Gen, Source: src}
-			if n == 0 || (genCatchUp && !newGen) {
+			if n == 0 || (n > 0 && row.Revisions[n-1].Data == "") || (genCatchUp && !newGen) {
 				// the first readable text of a row (or generation) already
 				// counted (for example a translation original that arrived
 				// after the output event) keeps the observed completion
@@ -806,6 +834,29 @@ func (s *Session) applyResponse(t *Turn, r obsRow, src Source) (*Turn, bool) {
 	t.Confirmed = false
 	s.emit("response_added", t.ID, r.key)
 	return t, true
+}
+
+// An unresolved fingerprint supersedes the old body even for the same generation.
+// Keep a placeholder on the same row so the eventual body can fill it.
+func (s *Session) unresolvedResponse(owner *Turn, row *ResponseRow, observed Row, src Source) {
+	if observed.Data == "" || len(row.Revisions) == 0 {
+		return
+	}
+	last := row.Revisions[len(row.Revisions)-1]
+	if last.Data == "" {
+		return
+	}
+	for _, rev := range row.Revisions {
+		s.pruned.dropped(row.Key, rev.Data)
+	}
+	s.revSeq++
+	row.Revisions = []Revision{{Seq: s.revSeq, GenerationID: row.Gen, Source: src}}
+	if s.pruned.Trimmed == nil {
+		s.pruned.Trimmed = map[string]int{}
+	}
+	s.pruned.Trimmed[row.Key] = s.revSeq
+	owner.Confirmed = false
+	s.emit("response_unresolved", owner.ID, row.Key)
 }
 
 // observeGeneration records the row's generation id. Only a known id that

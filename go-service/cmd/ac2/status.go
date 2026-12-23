@@ -41,6 +41,8 @@ type injection struct {
 	SecretChars     int       `json:"secret_chars"`
 	BlockChars      *int      `json:"block_chars,omitempty"`
 	BodyChars       int       `json:"body_chars,omitempty"`
+	BodyFactChars   *int      `json:"body_fact_chars,omitempty"`
+	TendencyChars   *int      `json:"tendency_chars,omitempty"`
 	SecretMax       int       `json:"secret_max"`
 	Ranked          string    `json:"ranked"`
 	RecentQueryUsed *bool     `json:"recent_query_used,omitempty"`
@@ -62,9 +64,10 @@ type injection struct {
 	Narrative       *store.NarrativeRecord `json:"narrative,omitempty"`
 	NarrativeDetail *store.NarrativeRecord `json:"-"`
 	// Detailed contents belong only to /injection, never /status or /hud.
-	Block     string                 `json:"-"`
-	Memories  []store.InjectedMemory `json:"-"`
-	ReadError string                 `json:"-"`
+	Block     string                   `json:"-"`
+	Memories  []store.InjectedMemory   `json:"-"`
+	BodyLines []store.InjectedBodyLine `json:"-"`
+	ReadError string                   `json:"-"`
 }
 
 // vectorPath is the last outcome of one kind of vector call: indexing the
@@ -171,11 +174,11 @@ func (s *status) workerEvent(kind, session string, turn int, err error) {
 
 // injected records a memory request's result.
 func (s *status) injected(chat string, d store.Delivery, warning string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, scope ...memory.ScopedTurn) *injection {
-	return s.injectedWhy(chat, d, warning, "", charsMax, secretMax, ms, queryErr, queried, stages, scope...)
+	return s.injectedWhy(chat, d, warning, "", charsMax, secretMax, ms, queryErr, queried, stages, nil, nil, nil, scope...)
 }
 
 // injectedWhy is injected with the reason no record went (emptyReason).
-func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, scope ...memory.ScopedTurn) *injection {
+func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty string, charsMax, secretMax int, ms int64, queryErr error, queried bool, stages []store.DeliveryStage, bodyLines []store.InjectedBodyLine, bodyFactChars, tendencyChars *int, scope ...memory.ScopedTurn) *injection {
 	in := &injection{At: s.now(), Chat: chat, Items: len(d.IDs), Chars: d.Chars, CharsMax: charsMax, SecretChars: d.SecretChars, SecretMax: secretMax, BlockChars: &d.BlockChars, BodyChars: d.BodyChars, Ranked: d.Ranked, Warning: warning, TotalMS: ms, Stages: stages,
 		WindowFrom: d.WindowFrom, EmptyReason: empty}
 	in.RecentQueryUsed = &d.RecentQueryUsed
@@ -188,6 +191,8 @@ func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty strin
 	}
 	in.Narrative, in.NarrativeDetail = narrativeViews(d.Narrative)
 	in.Block = d.Block
+	in.BodyLines = bodyLines
+	in.BodyFactChars, in.TendencyChars = bodyFactChars, tendencyChars
 	in.Memories = []store.InjectedMemory{}
 	if len(d.IDs) > 0 {
 		var err error
@@ -198,7 +203,7 @@ func (s *status) injectedWhy(chat string, d store.Delivery, warning, empty strin
 		}
 	}
 	if s.hud != nil {
-		s.hud.injected(chat, in, d.IDs)
+		s.hud.injected(chat, in)
 	}
 	s.mu.Lock()
 	s.last[chat] = in
@@ -262,12 +267,7 @@ func (s *status) view(chat string) map[string]any {
 	case !index.At.IsZero() || !query.At.IsZero():
 		vstate = "ok"
 	}
-	waitingVectors := 0
-	if model != "" {
-		if n, err := s.db.VectorsWaiting(model); err == nil {
-			waitingVectors = n
-		}
-	}
+	waitingVectors, _ := emb["vectors_waiting"].(int)
 	// the chat's own generation, or the whole backend's without a chat
 	var cs generate.ChatState
 	if chat != "" {

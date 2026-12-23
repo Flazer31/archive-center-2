@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -87,9 +88,9 @@ func detailRefs(id string, m memory.Memory) []detailRef {
 	}
 	add("scene", m.Scene)
 	for k, e := range m.Effects {
-		add("effects", fmt.Sprintf("%s.%d", id, k+1))
+		add("effects", fmt.Sprintf("%s.%d", id, m.EffectSlot(k)))
 		for i, ref := range e.Was {
-			add(fmt.Sprintf("effects.%d.was.%d", k+1, i), ref)
+			add(fmt.Sprintf("effects.%d.was.%d", m.EffectSlot(k), i), ref)
 		}
 	}
 	return refs
@@ -121,6 +122,9 @@ func (d *DB) MemoryDetail(chat string, turnID int, id, cursor string, limit int)
 	if !ok {
 		return out, ErrMemoryNotFound
 	}
+	// M01 is M1: its awareness, links and protection are read under the id
+	// they are stored with (M-54)
+	id = fmt.Sprintf("M%d", n)
 	var job int64
 	var raw string
 	err = d.sql.QueryRow(`SELECT job_id, detail FROM memories WHERE id=?`, n).Scan(&job, &raw)
@@ -178,7 +182,7 @@ func (d *DB) MemoryDetail(chat string, turnID int, id, cursor string, limit int)
 			}
 			row.Field = refs[i].field
 			if !appendRow(row, fmt.Sprintf("refs:%d", i)) {
-				return out, d.detailLabels(&out)
+				return out, d.detailLabels(&out, scope)
 			}
 		}
 		stage, after = "links", 0
@@ -223,7 +227,7 @@ func (d *DB) MemoryDetail(chat string, turnID int, id, cursor string, limit int)
 				return out, err
 			}
 			if !appendRow(row, fmt.Sprintf("links:%d", before)) {
-				return out, d.detailLabels(&out)
+				return out, d.detailLabels(&out, scope)
 			}
 		}
 		stage, after = "awareness", 0
@@ -253,11 +257,11 @@ func (d *DB) MemoryDetail(chat string, turnID int, id, cursor string, limit int)
 			}
 			row := DetailRelated{Kind: "awareness", ID: strconv.FormatInt(pk, 10), Status: "available", Locator: loc, Awareness: &a}
 			if !appendRow(row, fmt.Sprintf("awareness:%d", before)) {
-				return out, d.detailLabels(&out)
+				return out, d.detailLabels(&out, scope)
 			}
 		}
 	}
-	return out, d.detailLabels(&out)
+	return out, d.detailLabels(&out, scope)
 }
 
 func parseDetailCursor(cursor string) (string, int64, error) {
@@ -279,6 +283,33 @@ func parseDetailCursor(cursor string) (string, int64, error) {
 	return "", 0, ErrDetailCursor
 }
 
+// canonicalRecordID writes a persistent id the one way the store keeps it:
+// leading zeros of its number and of an effect number are dropped ("M01" and
+// "M1" are one memory, "M01.02" is "M1.2"). Anything that is not a persistent
+// id (a name, a temporary id) is returned as written (M-54: an awareness row
+// saved on "M01" was not found when "M1" was read, and the other way round).
+func canonicalRecordID(id string) string {
+	m := canonicalIDPattern.FindStringSubmatch(id)
+	if m == nil {
+		return id
+	}
+	n, err := strconv.ParseInt(m[2], 10, 64)
+	if err != nil || n <= 0 {
+		return id
+	}
+	out := m[1] + strconv.FormatInt(n, 10)
+	if m[3] != "" {
+		k, err := strconv.ParseInt(m[3], 10, 64)
+		if err != nil {
+			return id
+		}
+		out += "." + strconv.FormatInt(k, 10)
+	}
+	return out
+}
+
+var canonicalIDPattern = regexp.MustCompile(`^([MNSRL])(\d+)(?:\.(\d+))?$`)
+
 func detailID(id string, prefix byte) (int64, bool) {
 	if len(id) < 2 || id[0] != prefix {
 		return 0, false
@@ -289,7 +320,7 @@ func detailID(id string, prefix byte) (int64, bool) {
 
 func (s *detailScope) node(ref string) (DetailRelated, error) {
 	r := DetailRelated{Kind: "reference", ID: ref, Status: "missing"}
-	base, tail, hasEffect := strings.Cut(ref, ".")
+	base, tail, hasEffect := strings.Cut(canonicalRecordID(ref), ".")
 	if n, ok := detailID(base, 'M'); ok {
 		var j int64
 		// Scope is checked before reading a related node's detail.
@@ -322,7 +353,7 @@ func (s *detailScope) node(ref string) (DetailRelated, error) {
 				return r, nil
 			}
 			for i, e := range m.Effects {
-				if i+1 == k {
+				if m.EffectSlot(i) == k {
 					r.Status, r.Locator, r.Effect = "available", loc, &e
 					break
 				}
@@ -392,7 +423,17 @@ func (s *detailScope) absent(r DetailRelated, base string) (DetailRelated, error
 	return r, nil
 }
 
-func (d *DB) detailLabels(out *MemoryDetail) error {
+// detailLabels names the ids the document shows, with only the names of the
+// chat's read scope (M-03): an id another chat issued (a stale or foreign
+// reference) is shown as its id, never with that chat's name.
+func (d *DB) detailLabels(out *MemoryDetail, scope *detailScope) error {
+	if err := d.namesInScope(out, scope); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (d *DB) namesInScope(out *MemoryDetail, scope *detailScope) error {
 	refs := detailNameRefs(out.Memory)
 	for _, r := range out.Related {
 		if r.Memory != nil {
@@ -406,8 +447,49 @@ func (d *DB) detailLabels(out *MemoryDetail) error {
 		}
 	}
 	names, err := d.NamesByID(refs)
+	if err != nil {
+		out.Labels = names
+		return err
+	}
+	if scope != nil && len(names) > 0 {
+		var nums []any
+		for id := range names {
+			if n, ok := detailID(id, 'N'); ok {
+				nums = append(nums, n)
+			}
+		}
+		jobOf := map[string]int64{}
+		own := map[string]bool{}
+		for start := 0; start < len(nums); start += 500 {
+			part := nums[start:min(start+500, len(nums))]
+			if err := d.each(`SELECT id, job_id, session_key FROM names WHERE id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")+`)`, part, func(rows *sql.Rows) error {
+				var id, job int64
+				var session string
+				if err := rows.Scan(&id, &job, &session); err != nil {
+					return err
+				}
+				key := fmt.Sprintf("N%d", id)
+				jobOf[key], own[key] = job, session == scope.chat
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		for id := range names {
+			if own[id] {
+				continue // a name of the chat itself
+			}
+			loc, err := scope.locate(jobOf[id])
+			if err != nil {
+				return err
+			}
+			if loc == nil {
+				delete(names, id)
+			}
+		}
+	}
 	out.Labels = names
-	return err
+	return nil
 }
 
 func detailNameRefs(m memory.Memory) []string {

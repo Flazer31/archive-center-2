@@ -33,17 +33,22 @@ type bodyPerson struct {
 }
 
 type bodyStateOut struct {
+	*v2BodyStage
 	Now       string            `json:"now,omitempty"`
 	Cycle     *body.Cycle       `json:"cycle,omitempty"`
 	CycleRef  string            `json:"cycle_ref,omitempty"`
 	RefKind   string            `json:"ref_kind,omitempty"`
 	Pregnancy *bodyPregnancyOut `json:"pregnancy,omitempty"`
+	Births    []bodyBirthOut    `json:"births,omitempty"`
 	Recovery  bool              `json:"recovery,omitempty"`
 	Lines     []string          `json:"lines"` // as delivered
 	// PregnancyNames are the people Pregnancy names by id, as their names
 	// (1.11 RP v3 S4-P6: a partner or a viewer who is no card of the screen,
 	// a man, was shown as an id only). Read only; Pregnancy is unchanged.
-	PregnancyNames *bodyPregnancyNames `json:"pregnancy_names,omitempty"`
+	PregnancyNames   *bodyPregnancyNames    `json:"pregnancy_names,omitempty"`
+	CycleWheel       *v2CycleWheel          `json:"cycle_wheel,omitempty"`
+	RecoveryProgress *body.RecoveryProgress `json:"recovery_progress,omitempty"`
+	CauseUnknown     bool                   `json:"cause_unknown,omitempty"`
 }
 
 // bodyPregnancyNames holds each id list of a pregnancy as names, in the same
@@ -61,20 +66,75 @@ type bodyPregnancyNames struct {
 // RP v3 S4-P6, additive): visible_to are the people who know of it.
 type bodyPregnancyOut struct {
 	*body.Pregnancy
-	VisibleTo       []string `json:"visible_to,omitempty"`
-	HiddenFromNames []string `json:"hidden_from_names,omitempty"`
-	UnawareNames    []string `json:"unaware_names,omitempty"`
-	CandidateNames  []string `json:"candidate_names,omitempty"`
+	SinceText         string   `json:"since_text"`
+	BirthDayText      string   `json:"birth_day_text,omitempty"`
+	GestWeek          int      `json:"gest_week,omitempty"`
+	Trimester         string   `json:"trimester,omitempty"`
+	ConfirmedWeeksAgo int      `json:"confirmed_weeks_ago,omitempty"`
+	VisibleTo         []string `json:"visible_to,omitempty"`
+	HiddenFromNames   []string `json:"hidden_from_names,omitempty"`
+	UnawareNames      []string `json:"unaware_names,omitempty"`
+	CandidateNames    []string `json:"candidate_names,omitempty"`
 }
 
 // pregnancyOut is a pregnancy for the screen (nil for none).
-func pregnancyOut(p *body.Pregnancy, name func(string) string) *bodyPregnancyOut {
+func pregnancyOut(p *body.Pregnancy, now body.Day, name func(string) string) *bodyPregnancyOut {
 	if p == nil {
 		return nil
 	}
-	out := &bodyPregnancyOut{Pregnancy: p}
+	out := &bodyPregnancyOut{Pregnancy: p, SinceText: p.Since.Text()}
+	if p.BirthDay.Known() {
+		out.BirthDayText = p.BirthDay.Text()
+	}
+	if p.Stage != "modeled_birth_completed" {
+		if w, ok := body.GestWeek(*p, now); ok {
+			out.GestWeek = w
+			if w > 0 {
+				out.Trimester = body.Trimester(w)
+			}
+		}
+		if out.GestWeek == 0 {
+			if w, ok := body.ConfirmedWeeksAgo(*p, now); ok {
+				out.ConfirmedWeeksAgo = w
+			}
+		}
+	}
 	if n := pregnancyNames(p, name); n != nil {
 		out.VisibleTo, out.HiddenFromNames, out.UnawareNames, out.CandidateNames = n.KnownBy, n.HiddenFrom, n.Unaware, n.Candidates
+	}
+	return out
+}
+
+type bodyBirthOut struct {
+	Day            string   `json:"day"`
+	Visibility     string   `json:"visibility"`
+	Child          string   `json:"child,omitempty"`
+	Mother         string   `json:"mother"`
+	Paternity      string   `json:"paternity"`
+	ModeledParent  bool     `json:"modeled_parent,omitempty"`
+	CandidateNames []string `json:"candidate_names,omitempty"`
+	UnawareNames   []string `json:"unaware_names,omitempty"`
+}
+
+// birthsOut presents the births latest first, as in the delivered lines.
+func birthsOut(st body.State, name func(string) string) []bodyBirthOut {
+	if st.Excluded {
+		return nil
+	}
+	var out []bodyBirthOut
+	for i := len(st.Births) - 1; i >= 0; i-- {
+		b := st.Births[i]
+		birth := bodyBirthOut{Day: b.Day.Text(), Visibility: b.Visibility, Mother: name(st.Who), Paternity: b.Paternity, ModeledParent: b.ModeledParent}
+		if b.Child != "" {
+			birth.Child = name(b.Child)
+		}
+		for _, id := range b.Candidates {
+			birth.CandidateNames = append(birth.CandidateNames, name(id))
+		}
+		for _, id := range b.Unaware {
+			birth.UnawareNames = append(birth.UnawareNames, name(id))
+		}
+		out = append(out, birth)
 	}
 	return out
 }
@@ -136,7 +196,7 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(v)
 		}
-		if r.Method == http.MethodGet {
+		if r.Method == http.MethodGet && r.URL.Path == "/body" {
 			chat := r.URL.Query().Get("chat_id")
 			if chat == "" {
 				settingsError(w, 400, "chat_required")
@@ -183,11 +243,20 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					return
 				}
 				out := bodyPerson{Who: st.Who, Name: name(st.Who), Spec: p.Spec, Facts: []bodyFact{}, State: bodyStateOut{Now: st.Now.Text(), Cycle: st.Cycle,
-					CycleRef: st.CycleRef.Text(), RefKind: st.RefKind, Pregnancy: pregnancyOut(st.Pregnancy, name), Recovery: st.Recovery, Lines: append(append([]string{}, body.Lines([]body.State{st}, name)...), body.TendencyLines([]body.State{st}, name)...)}}
+					CycleRef: st.CycleRef.Text(), RefKind: st.RefKind, Pregnancy: pregnancyOut(st.Pregnancy, st.Now, name), Births: birthsOut(st, name), Recovery: st.Recovery, Lines: append(append([]string{}, body.Lines([]body.State{st}, name)...), body.TendencyLines([]body.State{st}, name)...)}}
 				out.State.PregnancyNames = pregnancyNames(st.Pregnancy, name)
 				out.Intensity, out.Traits, out.Excluded = p.Intensity, p.Traits, st.Excluded
 				if rd := st.Read; rd != nil {
 					out.Intensity, out.Traits, out.Sources = rd.Intensity, rd.Traits, rd.Sources
+				}
+				if r.URL.Query().Get("view") == "v2" {
+					out.State.CycleWheel = cycleWheel(st)
+					if out.Intensity != nil {
+						out.State.RecoveryProgress = body.RecoveryView(st, *out.Intensity)
+					}
+					stage := bodyStage(st, out.State.RecoveryProgress)
+					out.State.v2BodyStage = &stage
+					out.State.CauseUnknown = st.Tendency != nil && st.Tendency.CauseUnknown
 				}
 				if st.Excluded {
 					// not tracked: no intensity and no delivered line on the screen;
@@ -232,7 +301,12 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					return
 				}
 			}
-			reply(map[string]any{"cycle_tracking_enabled": on.Cycle, "automatic_pregnancy_enabled": on.Pregnancy, "wait_for_latest_reply": on.WaitLatest, "budget": body.Budget, "tendency_budget": body.TendencyBudget, "default_spec": body.DefaultSpec(), "people": people, "available_people": available})
+			bodyChars, tendencyChars, err := db.BodyBudgets()
+			if err != nil {
+				storeFailed(w, 500, err)
+				return
+			}
+			reply(map[string]any{"cycle_tracking_enabled": on.Cycle, "automatic_pregnancy_enabled": on.Pregnancy, "wait_for_latest_reply": on.WaitLatest, "budget": bodyChars, "tendency_budget": tendencyChars, "default_spec": body.DefaultSpec(), "people": people, "available_people": available})
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -340,7 +414,11 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				settingsError(w, 500, "store_failed")
 				return
 			}
-			person := body.Person{Who: owner, Spec: spec, Ref: old.Ref, Intensity: old.Intensity, Traits: old.Traits}
+			// the model start is automatic, never the screen's: it is left
+			// unset so SetBodyPerson keeps the one kept when it writes, and
+			// a start the model chose while the screen was open is not set
+			// back to the one read here (M-92)
+			person := body.Person{Who: owner, Spec: spec, Intensity: old.Intensity, Traits: old.Traits}
 			if req.Changed == nil && req.Reset == nil {
 				// a whole save: what is given replaces what is kept; traits
 				// omitted (or given empty) are the ones kept, "pinned":[] is

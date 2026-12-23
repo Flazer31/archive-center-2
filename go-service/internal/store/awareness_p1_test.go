@@ -1009,13 +1009,7 @@ func TestP1RP1EventMariaDB(t *testing.T) {
 			event, child := next.Memories[2+i*2], next.Memories[3+i*2]
 			for _, budget := range []int{0, 4000} {
 				out := p1Delivery(t, db, s, budget, event, child)
-				if i == 0 && budget == 0 {
-					// A direct child boundary uses the existing general charge
-					// for the event but still routes it to the retained block.
-					p1Want(t, out, event, 4000, true)
-				} else {
-					p1Want(t, out, event, budget, true)
-				}
+				p1Want(t, out, event, budget, true)
 				p1Want(t, out, child, budget, true)
 				if strings.Contains(lineOf(out, event.ID), "(formerly ") ||
 					strings.Contains(lineOf(out, child.ID), "(formerly ") {

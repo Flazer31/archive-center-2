@@ -6,6 +6,7 @@ package generate
 
 import (
 	"archivecenter2/goservice/internal/body"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,6 +99,85 @@ func RetryDelay(n int) time.Duration {
 // Answer is a received model answer with what was sent for it.
 type Answer struct {
 	Model, Request, ReadItems, Response string
+	PromptTokenDelta, OutputTokenDelta  *int
+}
+
+// PromptAssembler owns the critic's instructions, reminder and size budget.
+// Its assembled string is the request sent to the provider and the text
+// measured by backfill preview.
+type PromptAssembler struct {
+	instructions string
+	custom       bool
+	bodyOn       bool
+	ceiling      int
+}
+
+func newPromptAssembler(st Store, ceiling int) (PromptAssembler, error) {
+	a := PromptAssembler{instructions: memory.Instructions, ceiling: ceiling}
+	if ps, ok := st.(interface{ CriticPrompt() (string, error) }); ok {
+		text, err := ps.CriticPrompt()
+		if err != nil {
+			return a, err
+		}
+		if text != "" {
+			a.instructions, a.custom = text, true
+		}
+	}
+	if bt, ok := st.(interface{ BodyTracking() (body.Toggles, error) }); ok {
+		on, err := bt.BodyTracking()
+		if err != nil {
+			return a, err
+		}
+		if on.Any() {
+			a.bodyOn = true
+			a.instructions += "\n" + memory.BodyRules
+		}
+	}
+	if Structure {
+		a.instructions += "\n" + memory.StructureRules
+	}
+	return a, nil
+}
+
+func (a PromptAssembler) reminder(src memory.Source, prose string) string {
+	reminder := ""
+	if !a.custom {
+		reminder = memory.ReplyLanguageReminder(src, prose)
+	}
+	if a.bodyOn {
+		reminder = memory.JoinReminders(reminder, memory.BodyReminder)
+	}
+	return reminder
+}
+
+func (a PromptAssembler) assemble(src memory.Source, known, text, reminder string) string {
+	return memory.PromptWithReminder(src, known, a.instructions, text, reminder)
+}
+
+func (a PromptAssembler) measure(src memory.Source, known, text, reminder string) (int, int) {
+	prompt := a.assemble(src, known, text, reminder)
+	return len([]rune(prompt)), estimateTokens(prompt)
+}
+
+func marshalPromptJSON(v any) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
+}
+
+func (a PromptAssembler) knownBudget(src memory.Source, text, reminder string) int {
+	if a.ceiling <= 0 {
+		return 0
+	}
+	bare := len([]rune(a.assemble(src, "x", text, reminder))) - 1
+	return max(a.ceiling-bare, 1)
+}
+
+func (a PromptAssembler) selectKnown(src memory.Source, known memory.Known, text string, earlier []string, reminder string) (memory.Selection, string, int) {
+	sel, left := memory.SelectWithin(known, text, earlier, a.knownBudget(src, text, reminder))
+	return sel, memory.RenderKnown(sel, memory.Superseded(known)), left
 }
 
 // turn is Turn with an answer the caller still holds from an earlier run
@@ -129,16 +209,19 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 	if job.State == "unreadable" && held == nil {
 		// read it again first (a later parser may read it); made again only
 		// when it is still unreadable (it stays in unread_answers)
-		if out, notes := memory.Parse(job.Response); !needsCall(out, notes, false) {
-			held = &Answer{job.Model, job.Request, job.ReadItems, job.Response}
+		if out, notes := memory.Parse(memory.FinalOutput(job.Response)); !needsCall(out, notes, false) {
+			held = &Answer{Model: job.Model, Request: job.Request, ReadItems: job.ReadItems, Response: job.Response}
 		}
 	}
 	if job.State == "received" && held == nil {
-		held = &Answer{job.Model, job.Request, job.ReadItems, job.Response}
+		held = &Answer{Model: job.Model, Request: job.Request, ReadItems: job.ReadItems, Response: job.Response}
 	} else if held != nil && job.State != "unreadable" {
 		// still not kept: keep it now, then store it
+		job.PromptTokenDelta, job.OutputTokenDelta = held.PromptTokenDelta, held.OutputTokenDelta
 		if err := st.KeepResponse(job, held.Model, held.Request, held.ReadItems, held.Response); err != nil {
 			keepNote = append(keepNote, "answer not kept before storing: "+err.Error())
+		} else {
+			job.PromptTokenDelta, job.OutputTokenDelta = nil, nil
 		}
 	}
 	if held != nil {
@@ -173,46 +256,11 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			texts = append(texts, memory.TurnText(memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(e))))
 		}
 		text := memory.TurnText(read)
-		instructions := memory.Instructions
-		customPrompt := false
-		if ps, ok := st.(interface{ CriticPrompt() (string, error) }); ok {
-			text, err := ps.CriticPrompt()
-			if err != nil {
-				return r, err
-			}
-			if text != "" {
-				instructions = text
-				customPrompt = true
-			}
+		assembler, err := newPromptAssembler(st, knownMax)
+		if err != nil {
+			return r, err
 		}
-		// body tracking (1.0 E09/E10): its rules only while it is on, after
-		// the instructions (an edited critic prompt keeps them)
-		bodyOn := false
-		if bt, ok := st.(interface {
-			BodyTracking() (body.Toggles, error)
-		}); ok {
-			on, err := bt.BodyTracking()
-			if err != nil {
-				return r, err
-			}
-			if on.Any() {
-				bodyOn = true
-				instructions += "\n" + memory.BodyRules
-			}
-		}
-		// the structure rules (1.3) follow every prompt, an edited one too
-		if Structure {
-			instructions += "\n" + memory.StructureRules
-		}
-		// An edited prompt keeps its own language rule. Every reply part
-		// gets the same reminders, including the body check while enabled.
-		reminder := ""
-		if !customPrompt {
-			reminder = memory.ReplyLanguageReminder(read, memory.KnownProse(known))
-		}
-		if bodyOn {
-			reminder = memory.JoinReminders(reminder, memory.BodyReminder)
-		}
+		reminder := assembler.reminder(read, memory.KnownProse(known))
 		// the ceiling is on the whole request: what the stored memory may
 		// take is what the instructions, the turn's text and its date
 		// leave; a long reply leaves less (a record that always stays is
@@ -220,17 +268,12 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		// request for one text read as THIS TURN: the stored memory it
 		// reads is selected for that text, within the ceiling
 		build := func(text string) (memory.Selection, string, string) {
-			known1 := 0
-			if knownMax > 0 {
-				bare := len([]rune(memory.PromptWithReminder(read, "x", instructions, text, reminder))) - 1
-				known1 = max(knownMax-bare, 1)
-			}
-			sel, left := memory.SelectWithin(known, text, texts, known1)
-			shown := memory.RenderKnown(sel, memory.Superseded(known))
+			known1 := assembler.knownBudget(read, text, reminder)
+			sel, shown, left := assembler.selectKnown(read, known, text, texts, reminder)
 			if left > 0 {
 				keepNote = append(keepNote, fmt.Sprintf("request over its ceiling (%d chars, %d for stored memory): %d records not shown", knownMax, known1, left))
 			}
-			return sel, shown, memory.PromptWithReminder(read, shown, instructions, text, reminder)
+			return sel, shown, assembler.assemble(read, shown, text, reminder)
 		}
 		// A worker's Host attempt is counted when it finishes or actually
 		// fails. Maintenance can interrupt any part without spending a retry.
@@ -245,8 +288,9 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				if err := st.StartAttempt(job); err != nil {
 					return r, err
 				}
+				job.Attempts++
 			}
-			if ferr := st.FailJob(job, model, prompt, shown, err.Error(), time.Now().Add(RetryDelay(job.Attempts+1))); ferr != nil {
+			if ferr := st.FailJob(job, model, prompt, shown, err.Error(), time.Now().Add(RetryDelay(max(1, job.Attempts)))); ferr != nil {
 				return r, ferr
 			}
 			return r, err
@@ -274,25 +318,42 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				SameRequestAnswer(string, int, string, int64) (string, string, bool, error)
 			}); ok {
 				if madeBy, resp, found, err := sr.SameRequestAnswer(src.Session, src.Turn, r.Prompt, job.ID); err == nil && found {
-					if out, notes := memory.Parse(resp); !needsCall(out, notes, false) {
+					if out, notes := memory.Parse(memory.FinalOutput(resp)); !needsCall(out, notes, false) {
 						model = madeBy
 						r.Result = provider.Result{Content: resp}
 						r.Reused, reused = true, true
+						zero := 0
+						job.PromptTokenDelta, job.OutputTokenDelta = &zero, &zero
 						keepNote = append(keepNote, "same request as an earlier job of this turn: its answer was stored, no call")
 					}
 				}
 			}
 		}
-		if !reused && !deferredAttempt {
-			if err := st.StartAttempt(job); err != nil {
-				return r, err
-			}
+		// Count only after the gate grants the slot.
+		actualStart := false
+		callCtx := provider.WithCachePrefix(ctx, assembler.instructions)
+		call := func(prompt string) (provider.Result, error) {
+			actualStart = false
+			return provider.ChatWithStart(callCtx, p, prompt, func() error {
+				if !deferredAttempt {
+					if err := st.StartAttempt(job); err != nil {
+						return err
+					}
+					job.Attempts++
+				}
+				actualStart = true
+				return nil
+			})
 		}
 		if reused {
 			// stored below as a received answer
 		} else if len(parts) == 1 {
-			r.Result, err = p.Chat(ctx, r.Prompt)
+			r.Result, err = call(r.Prompt)
+			addUsage(&job, r.Result)
 			if err != nil {
+				if !actualStart {
+					return r, err
+				}
 				r.CallFailed = true
 				return fail(r.Prompt, r.Known, err)
 			}
@@ -307,8 +368,48 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			// the record: each part's request, then each answer as
 			// received, under its part (also when a part fails)
 			record := func() string {
-				a, _ := json.Marshal(raws)
+				a := marshalPromptJSON(raws)
 				return strings.Join(prompts, partSeparator) + partAnswers + string(a)
+			}
+			// The stored checkpoint contains only fully parsed parts; reuse it
+			// only for the same model and exact prompt for each completed part.
+			var kept []partAnswer
+			var keptPrompts []string
+			if strings.Contains(job.Notes, interruptedParts) {
+				checkpointModel, checkpointRequest := job.Model, job.Request
+				if reader, ok := st.(interface {
+					InterruptedGenerationRequest(store.Job) (string, string, error)
+				}); ok {
+					checkpointModel, checkpointRequest, err = reader.InterruptedGenerationRequest(job)
+					if err != nil {
+						return r, err
+					}
+				}
+				if checkpointModel == model {
+					if i := strings.LastIndex(checkpointRequest, partAnswers); i >= 0 {
+						_ = json.Unmarshal([]byte(checkpointRequest[i+len(partAnswers):]), &kept)
+						keptPrompts = strings.Split(checkpointRequest[:i], partSeparator)
+					}
+				}
+			}
+			checkpoint := func(cause error) (Report, error) {
+				// Preserve only completed chunks. Failed and interrupted calls are not
+				// committed as a complete answer.
+				count := len(outs)
+				if count > 0 || job.Attempts > 0 {
+					var complete []partAnswer
+					for _, a := range raws {
+						if a.Part <= count {
+							complete = append(complete, a)
+						}
+					}
+					data := strings.Join(prompts[:count], partSeparator) + partAnswers + string(marshalPromptJSON(complete))
+					if err := st.FailJob(job, model, data, strings.Join(shown[:count], partSeparator), interruptedParts, time.Now()); err != nil {
+						return r, err
+					}
+				}
+				r.CallFailed = false
+				return r, cause
 			}
 			for k := range parts {
 				prompt, known := r.Prompt, r.Known
@@ -316,27 +417,55 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 					// a newer notice (a reroll, an edit, a delete) is not
 					// kept waiting for the rest of this reply
 					if newer != nil && newer() {
-						return r, errNewer
+						return checkpoint(errNewer)
 					}
 					_, known, prompt = build(memory.PartText(read, parts, k, memory.MergeParts(outs)))
 				}
 				prompts = append(prompts, prompt)
 				shown = append(shown, known)
 				var out memory.Output
+				if k < len(keptPrompts) && keptPrompts[k] == prompt {
+					var saved *partAnswer
+					for i := range kept {
+						if kept[i].Part == k+1 {
+							saved = &kept[i]
+						}
+					}
+					if saved != nil {
+						parsed, notes := memory.Parse(memory.FinalOutput(saved.Answer))
+						if !needsCall(parsed, notes, false) {
+							raws = append(raws, *saved)
+							outs = append(outs, memory.Renumber(parsed, k+1))
+							continue
+						}
+					}
+				}
+				// A changed part changes all following prompts.
+				keptPrompts = nil
 				for try := 0; ; try++ {
 					if try > 0 && newer != nil && newer() {
-						return r, errNewer
+						return checkpoint(errNewer)
 					}
-					got, err := p.Chat(ctx, prompt)
+					got, err := call(prompt)
+					addUsage(&job, got)
 					if err != nil {
+						if !actualStart || errors.Is(err, provider.ErrHostRelayPreempted) || newer != nil && newer() {
+							return checkpoint(err)
+						}
 						r.CallFailed = true
 						return fail(record(), strings.Join(shown, partSeparator), err)
+					}
+					if deferredAttempt {
+						if err := st.StartAttempt(job); err != nil {
+							return r, err
+						}
+						job.Attempts++
 					}
 					res.PromptTokens += got.PromptTokens
 					res.OutputTokens += got.OutputTokens
 					res.Seconds += got.Seconds
 					var notes []string
-					out, notes = memory.Parse(got.Content)
+					out, notes = memory.Parse(memory.FinalOutput(got.Content))
 					raws = append(raws, partAnswer{k + 1, got.Content})
 					if !needsCall(out, notes, try > 0) {
 						break
@@ -349,7 +478,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				}
 				outs = append(outs, memory.Renumber(out, k+1))
 			}
-			merged, _ := json.Marshal(memory.MergeParts(outs))
+			merged := marshalPromptJSON(memory.MergeParts(outs))
 			res.Content = string(merged)
 			r.Result = res
 			// the stored response is the merged answer; the record keeps
@@ -358,31 +487,31 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			r.Known = strings.Join(shown, partSeparator)
 			keepNote = append(keepNote, partNotes(r.Prompt)...)
 		}
-		if !reused && deferredAttempt {
+		if !reused && deferredAttempt && len(parts) == 1 {
 			if err := st.StartAttempt(job); err != nil {
 				return r, err
 			}
+			job.Attempts++
 		}
 		// kept before storing; if keeping fails, the answer in hand is
 		// still stored now
 		if err := st.KeepResponse(job, model, r.Prompt, r.Known, r.Result.Content); err != nil {
 			keepNote = append(keepNote, "answer not kept before storing: "+err.Error())
+		} else {
+			job.PromptTokenDelta, job.OutputTokenDelta = nil, nil
 		}
 	}
 	notes := keepNote
 	var parseNotes []string
-	r.Output, parseNotes = memory.Parse(r.Result.Content)
+	r.Output, parseNotes = memory.Parse(memory.FinalOutput(r.Result.Content))
 	n := job.Attempts
-	if !r.Reused {
-		n++
-	}
 	if n < 1 {
 		n = 1
 	}
 	// a broken answer already made again once: the kept one was broken too
 	retried := false
 	if job.State == "unreadable" && !r.Reused {
-		prev, prevNotes := memory.Parse(job.Response)
+		prev, prevNotes := memory.Parse(memory.FinalOutput(job.Response))
 		retried = memory.Damaged(prev, prevNotes)
 	}
 	if needsCall(r.Output, parseNotes, retried) {
@@ -392,12 +521,12 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		if err := st.KeepUnreadable(job, model, r.Prompt, r.Known, r.Result.Content, r.Notes, time.Now().Add(RetryDelay(n))); err != nil {
 			// not recorded yet: the answer stays in hand and is recorded on
 			// the next run, without a call
-			r.Answer = &Answer{model, r.Prompt, r.Known, r.Result.Content}
+			r.Answer = &Answer{Model: model, Request: r.Prompt, ReadItems: r.Known, Response: r.Result.Content, PromptTokenDelta: job.PromptTokenDelta, OutputTokenDelta: job.OutputTokenDelta}
 			return r, err
 		}
 		return r, ErrUnreadable
 	}
-	r.Answer = &Answer{model, r.Prompt, r.Known, r.Result.Content}
+	r.Answer = &Answer{Model: model, Request: r.Prompt, ReadItems: r.Known, Response: r.Result.Content, PromptTokenDelta: job.PromptTokenDelta, OutputTokenDelta: job.OutputTokenDelta}
 	notes = append(notes, parseNotes...)
 	// the lists of their own are read into the stored items, and a new
 	// current state names the one it replaces (1.3)
@@ -428,6 +557,8 @@ const partSeparator = "\n\n===== next part =====\n\n"
 
 // partAnswers follows the parts' requests in the record, before the
 // answers each part received (a JSON array of partAnswer).
+const interruptedParts = "internal split interruption"
+
 const partAnswers = "\n\n===== answers as received =====\n\n"
 
 // partAnswer is one answer a part received, kept in the record.
@@ -458,7 +589,7 @@ func partNotes(record string) []string {
 	}
 	notes := []string{fmt.Sprintf("long reply read in %d parts", n)}
 	for k := 1; k <= n; k++ {
-		_, ns := memory.Parse(last[k])
+		_, ns := memory.Parse(memory.FinalOutput(last[k]))
 		for _, x := range ns {
 			notes = append(notes, fmt.Sprintf("part %d: %s", k, x))
 		}
@@ -473,12 +604,16 @@ type timedProvider struct {
 }
 
 func (t timedProvider) Chat(ctx context.Context, prompt string) (provider.Result, error) {
+	return t.ChatWithStart(ctx, prompt, func() error { return nil })
+}
+
+func (t timedProvider) ChatWithStart(ctx context.Context, prompt string, start func() error) (provider.Result, error) {
 	if context.Cause(ctx) == provider.ErrHostRelayPreempted {
 		return provider.Result{}, provider.ErrHostRelayPreempted
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.limit)
 	defer cancel()
-	result, err := t.Provider.Chat(ctx, prompt)
+	result, err := provider.ChatWithStart(ctx, t.Provider, prompt, start)
 	if err != nil && context.Cause(ctx) == provider.ErrHostRelayPreempted {
 		return provider.Result{}, provider.ErrHostRelayPreempted
 	}
@@ -860,14 +995,14 @@ func (w *Worker) callable(session string, n notice, src memory.Source) (ok, noCa
 		return true, err == nil, time.Time{}
 	}
 	if j.State == "unreadable" {
-		if out, notes := memory.Parse(j.Response); !needsCall(out, notes, false) {
+		if out, notes := memory.Parse(memory.FinalOutput(j.Response)); !needsCall(out, notes, false) {
 			return true, true, time.Time{} // read again now, without a call
 		}
 	}
 	if j.State == "failed" && w.now().Before(j.NextAt) && !brokenAnswer(j.Notes) {
 		hold = j.NextAt
 	}
-	if j.Attempts >= 1+w.retries() {
+	if j.Attempts >= 1+w.retries() && !strings.Contains(j.Notes, interruptedParts) {
 		w.giveUp(session, src.Key())
 		// given up: the next turn waits as after the first failed call,
 		// not the longer wait this job's next call would have had
@@ -1190,15 +1325,6 @@ func scopeSources(turns []memory.ScopedTurn) []memory.Source {
 	return srcs
 }
 
-// takeBacklog takes a chat's index request.
-func (w *Worker) takeBacklog(session string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	asked := w.backlog[session]
-	delete(w.backlog, session)
-	return asked
-}
-
 // afterFailure decides when a failed turn runs again, without a new notice:
 // an answer in hand is stored again after a wait (it needs no model call, so
 // the call limit does not apply), at most len(RetryDelays) times, and not
@@ -1227,7 +1353,7 @@ func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Rep
 		w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
 		return
 	}
-	if j.Attempts >= 1+w.retries() {
+	if j.Attempts >= 1+w.retries() && !strings.Contains(j.Notes, interruptedParts) {
 		w.giveUp(session, src.Key())
 		// heard here only, where its last call failed; later runs find it
 		// given up again
@@ -1390,7 +1516,7 @@ func (w *Worker) exhausted(src memory.Source, retries int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if j.Attempts < 1+retries || j.NextAt.IsZero() {
+	if j.Attempts < 1+retries || j.NextAt.IsZero() || strings.Contains(j.Notes, interruptedParts) {
 		return false, nil
 	}
 	// a failed call (a 429, the provider down) still holds the chat's calls
@@ -1513,7 +1639,7 @@ type backfillSelection struct {
 	inherited  int             // read scope turns that are another chat's (branch parent, attached past)
 	past       int             // of inherited: an attached past (C22)
 	off        int             // own turns turned off in the host (disabled/OOC): never made
-	doneSrc   []memory.Source // own made sources and inherited ones: what KNOWN reads
+	doneSrc    []memory.Source // own made sources and inherited ones: what KNOWN reads
 }
 
 // backfillOrder applies the cold start's order and limit to the eligible
@@ -1681,6 +1807,8 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 	// turn holds for each turn made before the next in this run
 	base, growth := 0, knownGrowthChars
 	knownProse := ""
+	var current memory.Known
+	var earlier []string
 	if len(sel.doneSrc) > 0 {
 		k, err := w.st.KnownFor(sel.doneSrc)
 		if err != nil {
@@ -1689,62 +1817,43 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 		all := memory.Selection{Names: k.Names, Relations: k.Relations, Memories: k.Memories, Awareness: k.Awareness, Links: k.Links}
 		base = len([]rune(memory.RenderKnown(all, memory.Superseded(k))))
 		knownProse = memory.KnownProse(k)
+		current = k
+		for _, src := range sel.doneSrc {
+			earlier = append(earlier, memory.TurnText(memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(src))))
+		}
 		if base > 0 {
 			growth = max(base/len(sel.doneSrc), 1)
 		}
 	}
-	instructions := memory.Instructions
-	customPrompt := false
-	if ps, ok := w.st.(interface{ CriticPrompt() (string, error) }); ok {
-		if text, err := ps.CriticPrompt(); err == nil && text != "" {
-			instructions = text
-			customPrompt = true
-		}
+	assembler, err := newPromptAssembler(w.st, w.readMax())
+	if err != nil {
+		return plan, err
 	}
-	bodyOn := false
-	if bt, ok := w.st.(interface {
-		BodyTracking() (body.Toggles, error)
-	}); ok {
-		if on, err := bt.BodyTracking(); err == nil && on.Any() {
-			bodyOn = true
-			instructions += "\n" + memory.BodyRules
-		}
-	}
-	if Structure {
-		instructions += "\n" + memory.StructureRules
-	}
-	ceiling := w.readMax()
-	instrTokens, instrChars := estimateTokens(instructions), len([]rune(instructions))
 	story := append([]memory.Source(nil), asks...)
 	sort.Slice(story, func(i, j int) bool { return story[i].Turn < story[j].Turn })
 	for k, src := range story {
 		read := memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(src))
-		reminder := ""
-		if !customPrompt {
-			reminder = memory.ReplyLanguageReminder(read, knownProse)
-		}
-		if bodyOn {
-			reminder = memory.JoinReminders(reminder, memory.BodyReminder)
-		}
-		bare := memory.PromptWithReminder(read, "", instructions, memory.TurnText(read), reminder)
-		bareChars := len([]rune(bare))
-		remChars, remTokens := 0, 0
-		if reminder != "" {
-			remChars, remTokens = len([]rune(reminder))+2, estimateTokens(reminder)+1
-		}
-		known := base + growth*k
-		if ceiling > 0 {
-			known = min(known, ceiling-bareChars)
-		}
-		known = max(known, 0)
-		// KNOWN is counted as non-ASCII (one token a rune): over, not under
-		plan.EstimatedInputChars += bareChars + known
-		plan.EstimatedInputTokens += estimateTokens(bare) + known
-		// a long reply is sent in parts: each further part repeats the
-		// instructions and KNOWN
-		for p := len(memory.ReplyParts(read)); p > 1; p-- {
-			plan.EstimatedInputChars += instrChars + known + remChars
-			plan.EstimatedInputTokens += instrTokens + known + remTokens
+		read.Turn += sel.past
+		reminder := assembler.reminder(read, knownProse)
+		parts := memory.ReplyParts(read)
+		for i := range parts {
+			text := memory.TurnText(read)
+			if len(parts) > 1 {
+				text = memory.PartText(read, parts, i, memory.Output{})
+			}
+			known := base + growth*k
+			if assembler.ceiling > 0 {
+				known = min(known, assembler.knownBudget(read, text, reminder))
+			}
+			// Future turns have no answer yet; estimate their KNOWN at one
+			// token per character. All actual formatting is shared.
+			_, shown, _ := assembler.selectKnown(read, current, text, earlier, reminder)
+			if k > 0 {
+				shown = strings.Repeat("가", max(known, 0))
+			}
+			chars, tokens := assembler.measure(read, shown, text, reminder)
+			plan.EstimatedInputChars += chars
+			plan.EstimatedInputTokens += tokens
 		}
 	}
 	return plan, nil
@@ -1762,4 +1871,21 @@ func estimateTokens(s string) int {
 		}
 	}
 	return other + (ascii+3)/4
+}
+
+func addUsage(job *store.Job, r provider.Result) {
+	add := func(total **int, reported *int, value int) {
+		if reported == nil && value == 0 {
+			return
+		}
+		if reported != nil {
+			value = *reported
+		}
+		if *total != nil {
+			value += **total
+		}
+		*total = &value
+	}
+	add(&job.PromptTokenDelta, r.PromptTokenCount, r.PromptTokens)
+	add(&job.OutputTokenDelta, r.OutputTokenCount, r.OutputTokens)
 }

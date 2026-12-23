@@ -153,6 +153,42 @@ func modelsDB(t *testing.T) *store.DB {
 	return db
 }
 
+func TestApplyLegacyEmbeddingProvenance(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const model = "text-embedding-3-small"
+	hash := store.TextHash("legacy proxy document")
+	if err := db.SaveEmbeddings("openai:"+model, []string{hash}, [][]float32{{1, 2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	// A migrated database whose source endpoint was the 1.11 proxy.
+	raw, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`INSERT INTO settings(name,value) VALUES ('legacy_embed_provenance',?)`, `{"has_settings":true,"provider":"openai","url":"https://proxy.example/v1","model":"text-embedding-3-small","deployment_id":""}`); err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	settings := store.ModelSettings{EmbedProvider: "openai", EmbedModel: model, EmbedURL: "https://api.openai.com/v1", EmbedKey: "synthetic"}
+	if err := db.SetModelSettings(box, settings); err != nil {
+		t.Fatal(err)
+	}
+	m.apply(settings, true)
+	if e := m.query(); e == nil || !e.CanonicalLegacyEligible() {
+		t.Fatal("official embedding configuration was not applied")
+	} else if have, err := db.HaveEmbeddings(e.SpaceKey(), []string{hash}); err != nil || have[hash] {
+		t.Fatalf("proxy vector promoted: %v %v", have, err)
+	}
+	if have, err := db.HaveEmbeddings("openai:"+model, []string{hash}); err != nil || !have[hash] {
+		t.Fatalf("proxy vector removed: %v %v", have, err)
+	}
+}
+
 func callModels(t *testing.T, h http.HandlerFunc, method, body string) (int, map[string]any, string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -501,6 +537,54 @@ func TestEmbeddingProviderSettings(t *testing.T) {
 	code, v, raw = callModels(t, h, "POST", `{"embedding":{"provider":"voyageai","model":"voyage-4-large"}}`)
 	if e := emb(v); code != 200 || e["key_source"] != "env" || e["vector_model"] != "voyage-4-large" {
 		t.Fatalf("voyage %d %s", code, raw)
+	}
+}
+
+func TestEmbeddingSpaceSettingsReindexAndMirror(t *testing.T) {
+	db := modelsDB(t)
+	box, _ := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	m := &models{db: db, box: box}
+	m.apply(store.ModelSettings{Retries: store.DefaultRetries}, false)
+	h := m.handler()
+	save := func(url, deployment string) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"embedding": map[string]any{"provider": "custom", "model": "same", "url": url, "deployment_id": deployment}})
+		code, v, raw := callModels(t, h, "POST", string(body))
+		if code != 200 {
+			t.Fatal(raw)
+		}
+		return v["embedding"].(map[string]any)
+	}
+	before := save("https://one.example/v1", "same-deployment")
+	space := before["space_namespace"].(string)
+	raw := dbSQL(t, db)
+	hash := store.TextHash("document")
+	res, err := raw.Exec(`INSERT INTO memories(session_key,job_id,kind,body,q,detail) VALUES('chat:spaces',1,'fact','document','','{}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	docID := fmt.Sprintf("M%d", id)
+	if err := db.SetSpaceDocHashes(space, map[string]string{docID: hash}, map[string]int64{docID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEmbeddings(space, []string{hash}, [][]float32{{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	mirror := save("https://mirror.example/v1", "same-deployment")
+	if mirror["space_namespace"] != space || mirror["space_key"] == "" || mirror["dimension"] != float64(2) || mirror["reindex_state"] != "ready" {
+		t.Fatalf("mirror %+v", mirror)
+	}
+	other := save("https://mirror.example/v1", "another-deployment")
+	if other["space_namespace"] == space || other["reindex_state"] != "reindex_required" || other["vectors_waiting"] != float64(1) {
+		t.Fatalf("space change %+v", other)
+	}
+	stored, err := db.ModelSettings(box)
+	if err != nil || stored.EmbedDeployment != "another-deployment" {
+		t.Fatalf("deployment persistence %q %v", stored.EmbedDeployment, err)
 	}
 }
 

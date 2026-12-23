@@ -28,9 +28,14 @@ func TestFromEventIssue9AuxiliaryRequestLearnsTexts(t *testing.T) {
 			if res, err := FromEvent(json.RawMessage(raw), cache); err != nil || len(res) != 0 {
 				t.Fatalf("auxiliary snapshot: %+v, %v", res, err)
 			}
+			for _, rawType := range []string{"false", "7", `{"name":"otherAx"}`, `["otherAx"]`} {
+				raw := fmt.Sprintf(shape, `"type":`+rawType+",", fingerprint(display), fingerprint(original))
+				if res, err := FromEvent(json.RawMessage(raw), cache); err != nil || len(res) != 0 {
+					t.Fatalf("non-string auxiliary %s: %+v %v", rawType, res, err)
+				}
+			}
 			for _, main := range []string{
 				`"type":"model",`, `"type":"",`, `"type":null,`, "",
-				`"type":false,`, `"type":7,`, `"type":{"name":"otherAx"},`, `"type":["otherAx"],`,
 			} {
 				raw := fmt.Sprintf(shape, main, fingerprint(display), fingerprint(original))
 				res, err := FromEvent(json.RawMessage(raw), cache)

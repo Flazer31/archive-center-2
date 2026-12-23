@@ -2,13 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -106,29 +109,54 @@ func TestRawSinkPacketError(t *testing.T) {
 }
 
 // Needs a disposable MariaDB: AC2_TEST_MARIADB_DSN=user@tcp(127.0.0.1:port)/
-// The test creates and drops its own database.
+// Each call creates and owns a unique schema, including across test processes.
 func testDB(t *testing.T) *DB {
 	t.Helper()
 	base := os.Getenv("AC2_TEST_MARIADB_DSN")
 	if base == "" {
 		t.Skip("AC2_TEST_MARIADB_DSN not set")
 	}
-	boot, err := sql.Open("mysql", base)
+	cfg, err := mysql.ParseDSN(base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := "ac2_test_" + t.Name()
-	boot.Exec("DROP DATABASE IF EXISTS " + name)
+	cfg.DBName = ""
+	boot, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { boot.Close() })
+	name := "ac2_test_" + strings.ToLower(rand.Text())
 	if _, err := boot.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { boot.Exec("DROP DATABASE " + name); boot.Close() })
-	db, err := Open(base + name + "?parseTime=true")
+	t.Cleanup(func() {
+		if _, err := boot.Exec("DROP DATABASE " + name); err != nil {
+			t.Errorf("drop owned database %s: %v", name, err)
+		}
+	})
+	cfg.DBName = name
+	cfg.ParseTime = true
+	dsn := cfg.FormatDSN()
+	db, err := Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	testDBDSNs.Store(t, dsn)
+	t.Cleanup(func() { testDBDSNs.Delete(t) })
 	return db
+}
+
+var testDBDSNs sync.Map // *testing.T -> isolated schema DSN
+
+func dbDSNForTest(t *testing.T) string {
+	t.Helper()
+	dsn, ok := testDBDSNs.Load(t)
+	if !ok {
+		t.Fatal("testDB must be called before reopening the schema")
+	}
+	return dsn.(string)
 }
 
 func rec(seq uint64, ev string) observe.Record {
@@ -214,5 +242,71 @@ func TestOpenReadsWithSnapshotIsolation(t *testing.T) {
 		if err := c.QueryRowContext(ctx, `SELECT @@session.innodb_snapshot_isolation`).Scan(&v); err != nil || v != "1" {
 			t.Fatalf("connection %d: innodb_snapshot_isolation %q %v", i, v, err)
 		}
+	}
+}
+
+func TestW2C1BoundedPoolConcurrentReads(t *testing.T) {
+	db := testDB(t)
+	if got := db.sql.(*sql.DB).Stats().MaxOpenConnections; got != 8 {
+		t.Fatalf("pool limit=%d", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const workers = 24
+	result := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			for j := 0; j < 8; j++ {
+				if _, err := db.ScopeRevisionMark(ctx, nil); err != nil {
+					result <- err
+					return
+				}
+				if _, _, err := db.LoadSession("chat:pool-fixture"); err != nil {
+					result <- err
+					return
+				}
+			}
+			result <- nil
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("bounded pool concurrent work did not complete")
+		}
+	}
+}
+
+func TestW2C1ModelSettingsRevisionExcludesKeys(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	before, err := db.ScopeRevisionMark(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.Exec("INSERT INTO settings(name,value) VALUES ('critic_key','fixture-secret')"); err != nil {
+		t.Fatal(err)
+	}
+	key, err := db.ScopeRevisionMark(ctx, nil)
+	if err != nil || key != before {
+		t.Fatalf("secret changed revision: %v", err)
+	}
+	if _, err := db.sql.Exec("INSERT INTO settings(name,value) VALUES ('critic_model','changed-model')"); err != nil {
+		t.Fatal(err)
+	}
+	model, err := db.ScopeRevisionMark(ctx, nil)
+	if err != nil || model == key {
+		t.Fatalf("model did not change revision: %v", err)
+	}
+	if err := db.SetPublisherPrompt("changed publisher prompt"); err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := db.ScopeRevisionMark(ctx, nil)
+	if err != nil || prompt == model {
+		t.Fatalf("prompt did not change revision: %v", err)
 	}
 }

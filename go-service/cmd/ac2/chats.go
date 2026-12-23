@@ -20,8 +20,11 @@ func chatsHandler(db *store.DB) http.HandlerFunc {
 			http.Error(w, "GET only", http.StatusMethodNotAllowed)
 			return
 		}
-		list, err := db.ChatList()
+		list, err := db.ChatListContext(r.Context())
 		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -33,7 +36,7 @@ func chatsHandler(db *store.DB) http.HandlerFunc {
 			}
 			v := map[string]any{"chat_id": strings.TrimPrefix(c.Key, "chat:"), "char_name": c.CharName, "chat_name": c.ChatName,
 				"turns": c.Turns, "memories": map[string]int{"event": c.Memories["event"], "fact": c.Memories["fact"], "view": c.Memories["view"], "total": total},
-				"names": c.Names, "last_at": nil, "branch_of": nil}
+				"names": c.Names, "last_at": nil, "branch_of": nil, "secret_count": c.SecretCount, "sparkline": c.Sparkline}
 			if !c.LastAt.IsZero() {
 				v["last_at"] = c.LastAt.UTC().Format(time.RFC3339)
 			}

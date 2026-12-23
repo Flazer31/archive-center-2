@@ -30,20 +30,11 @@ type memoryTransport struct {
 	CacheHit       bool   `json:"cache_hit"`
 }
 
-// Conversion consumes the already selected final block; it cannot alter delivery.
-func selectedMemoryTransport(mode, block string, settingsErr error) *memoryTransport {
-	return selectedDeliveryTransport(mode, store.Delivery{Block: block, PDFBlock: block}, settingsErr)
-}
-
 type memoryTransportBuilder struct {
 	mu       sync.Mutex
 	text     string
 	doc      pdfmemory.Document
 	generate func(string) (pdfmemory.Document, error)
-}
-
-func selectedDeliveryTransport(mode string, d store.Delivery, settingsErr error) *memoryTransport {
-	return (&memoryTransportBuilder{}).selected(mode, d, settingsErr)
 }
 
 func (b *memoryTransportBuilder) selected(mode string, d store.Delivery, settingsErr error) *memoryTransport {

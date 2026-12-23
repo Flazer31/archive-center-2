@@ -48,6 +48,36 @@ func TestA28PriorNameStableAcrossIndexBatch(t *testing.T) {
 	}
 }
 
+func TestW2A2EmbeddingNamesStayInJobChatScope(t *testing.T) {
+	db := testDB(t)
+	foreign := saveTurn(t, db, `{"entities":[{"id":"n1","name":"PRIVATE-NAME-MARKER","type":"person","hide_from":["observer"]}],"memories":[{"id":"m1","kind":"fact","about":"n1","body":"private"}]}`)
+	k, err := db.KnownOf([]int64{foreign})
+	if err != nil || len(k.Names) != 1 {
+		t.Fatalf("foreign fixture: %+v %v", k, err)
+	}
+	src := memory.Source{Session: "chat:outside", Turn: 1, Members: []memory.SourceMember{{Key: "u", Data: "input"}}, Responses: []memory.SourceResponse{{Key: "a", Seq: 1, Data: "reply"}}}
+	j, err := db.JobFor(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := memory.Output{Memories: []memory.Memory{{ID: "m1", Kind: "fact", About: k.Names[0].ID, Body: "outside record"}}}
+	if _, err := db.SaveGeneration(j, store.Generation{Output: out}); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeVoyage{}
+	srv := f.server(t)
+	defer srv.Close()
+	v := provider.Voyage{URL: srv.URL + "/v1/embeddings", Model: "fake", Key: "test-key", HTTP: srv.Client()}
+	if _, err := Index(context.Background(), db, v, "fake", []int64{j.ID}, 64); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range f.requests[0]["input"].([]any) {
+		if strings.Contains(raw.(string), "PRIVATE-NAME-MARKER") {
+			t.Fatalf("foreign label in embedding: %q", raw)
+		}
+	}
+}
+
 func TestA28DocTextPreservesOnlyDistinctRetrievalCues(t *testing.T) {
 	names := map[string]string{"N1": "민재", "N2": "서진"}
 	cases := []struct {

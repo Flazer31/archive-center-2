@@ -166,7 +166,7 @@ func matchEntity(e memory.Entity, names []memory.KnownName, claims revisionClaim
 		if !ok || claims[fmt.Sprintf("names/%d", id)] || normalizeNameKey(n.Name) != key || normalizeTypeKey(n.Type) != kind {
 			continue
 		}
-		if n.Q == e.Q && !seenExact[id] {
+		if e.Q != "" && n.Q == e.Q && !seenExact[id] {
 			seenExact[id] = true
 			exact = append(exact, id)
 		}

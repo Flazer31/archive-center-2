@@ -35,7 +35,7 @@ func (f *scrubFixture) show(reply string) {
 // the job's request, answer and memory quotes, as stored and as read
 func (f *scrubFixture) job(id int64) (request, response string, column, read map[string]string, words int) {
 	f.t.Helper()
-	if err := f.db.sql.QueryRow(`SELECT COALESCE(request,''), COALESCE(response,'') FROM gen_jobs WHERE job_id=?`, id).Scan(&request, &response); err != nil {
+	if err := f.db.sql.QueryRow(`SELECT COALESCE(request,''), COALESCE(response,'') FROM gen_job_payloads WHERE job_id=?`, id).Scan(&request, &response); err != nil {
 		f.t.Fatal(err)
 	}
 	column, read = map[string]string{}, map[string]string{}
@@ -78,7 +78,7 @@ func TestDroppedReplyLeavesNoCopyInItsJob(t *testing.T) {
 	f.show(first)
 	j, _, _ := a24Save(t, f.db, turnSource(f.s, 0), scrubAnswer)
 	other, _, _ := a24Save(t, f.db, turnSource(f.s, 1), `{"memories":[{"id":"m1","kind":"event","body":"다음","q":"다음"}]}`)
-	if _, err := f.db.sql.Exec(`UPDATE gen_jobs SET request=? WHERE job_id=?`, "REPLY: "+memory.PlainText(first), j.ID); err != nil {
+	if _, err := f.db.sql.Exec(`UPDATE gen_job_payloads SET request=? WHERE job_id=?`, "REPLY: "+memory.PlainText(first), j.ID); err != nil {
 		t.Fatal(err)
 	}
 	f.show("리나는 대답하지 않았다. 그리고 <i>문</i>을 닫았다.")
@@ -352,7 +352,7 @@ func TestScrubMarkupOnlyReadsMatchingJobs(t *testing.T) {
 				t.Fatal(err)
 			}
 			n := sent() - start
-			rows, err := findRows(tx, "SELECT job_id, request FROM gen_jobs WHERE session_key=? ORDER BY turn_id", session)
+			rows, err := findRows(tx, "SELECT j.job_id, request FROM gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id WHERE session_key=? ORDER BY turn_id", session)
 			if err != nil {
 				t.Fatal(err)
 			}

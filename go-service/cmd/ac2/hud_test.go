@@ -497,7 +497,7 @@ func TestHUDPersistedVectorsAndInheritedJob(t *testing.T) {
 		t.Fatalf("saved memory invented vector success %v", s)
 	}
 	e := &hudFakeEmbed{}
-	if _, err = embed.Index(context.Background(), h.db, e, h.st.mods.query().VectorModel(), []int64{j.ID}, 64); err != nil {
+	if _, err = embed.Index(context.Background(), h.db, e, h.st.mods.query().SpaceKey(), []int64{j.ID}, 64); err != nil {
 		t.Fatal(err)
 	}
 	row = hudTurnView(t, hudGet(t, h, "PARENT"), src.Turn)

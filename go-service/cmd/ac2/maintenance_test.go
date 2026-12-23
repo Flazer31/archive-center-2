@@ -111,7 +111,7 @@ func newMaintenanceFixture(t *testing.T, model string) *maintenanceFixture {
 		if v == nil {
 			return nil
 		}
-		_, err := embed.Index(ctx, db, v, v.VectorModel(), jobs, 64)
+		_, err := embed.Index(ctx, db, v, v.SpaceKey(), jobs, 64)
 		return err
 	}
 	pipe := pipeline.New(db)
@@ -212,12 +212,12 @@ func TestMaintenanceReindexMissing(t *testing.T) {
 	if a.Code != 200 || a.V["count"] != preview.V["count"] {
 		t.Fatalf("queue %s", a.Raw)
 	}
-	if n, _ := f.m.db.VectorsWaiting("voyage-4-large"); n != 2 {
+	if n, _ := f.m.db.VectorsWaiting(f.m.mods.query().SpaceKey()); n != 2 {
 		t.Fatalf("waiting %d", n)
 	}
 	f.start(t)
 	eventuallyMaintenance(t, func() bool {
-		n, _ := f.m.db.VectorsWaiting("voyage-4-large")
+		n, _ := f.m.db.VectorsWaiting(f.m.mods.query().SpaceKey())
 		return n == 0 && f.m.worker.Diagnostics()["index_backlog_chats"] == 0
 	})
 	got := f.calls()
@@ -255,7 +255,7 @@ func TestMaintenanceReindexAllSelectedChat(t *testing.T) {
 	}
 	f.start(t)
 	eventuallyMaintenance(t, func() bool {
-		n, _ := f.m.db.VectorsWaiting("voyage-4-large")
+		n, _ := f.m.db.VectorsWaiting(f.m.mods.query().SpaceKey())
 		return n == 0 && f.m.worker.Diagnostics()["index_backlog_chats"] == 0
 	})
 	got := f.calls()
@@ -290,7 +290,7 @@ func TestMaintenanceContextualReindex(t *testing.T) {
 	for _, h := range docs {
 		hashes = append(hashes, h)
 	}
-	if err := f.m.db.ForgetVectors(model, hashes); err != nil {
+	if err := f.m.db.ForgetVectors(f.m.mods.query().SpaceKey(), hashes); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
@@ -305,7 +305,7 @@ func TestMaintenanceContextualReindex(t *testing.T) {
 	}
 	f.start(t)
 	eventuallyMaintenance(t, func() bool {
-		n, _ := f.m.db.VectorsWaiting(model)
+		n, _ := f.m.db.VectorsWaiting(f.m.mods.query().SpaceKey())
 		return n == 0 && f.m.worker.Diagnostics()["index_backlog_chats"] == 0
 	})
 	got := strings.Join(f.calls(), "\n")
@@ -319,7 +319,7 @@ func TestMaintenanceContextualReindex(t *testing.T) {
 		t.Fatal(a.Raw)
 	}
 	eventuallyMaintenance(t, func() bool {
-		n, _ := f.m.db.VectorsWaiting(model)
+		n, _ := f.m.db.VectorsWaiting(f.m.mods.query().SpaceKey())
 		return n == 0 && f.m.worker.Diagnostics()["index_backlog_chats"] == 0
 	})
 	got = strings.Join(f.calls(), "\n")
@@ -421,15 +421,19 @@ func TestMaintenanceResetAndFreshObservation(t *testing.T) {
 		if table == "settings" {
 			continue
 		}
-		// ac2_schema is persistent schema metadata (version and migration
+		// ac2_schema and ac2_schema_meta are persistent schema metadata (version and migration
 		// completion), like settings; it is not chat data.
-		if table == "ac2_schema" {
+		if table == "ac2_schema" || table == "ac2_schema_meta" {
 			continue
 		}
 		var n int
 		if err := raw.QueryRow("SELECT COUNT(*) FROM `" + table + "`").Scan(&n); err != nil || n != 0 {
 			t.Fatalf("reset table %s rows=%d err=%v", table, n, err)
 		}
+	}
+	var version int
+	if err := raw.QueryRow(`SELECT schema_version FROM ac2_schema_meta WHERE id=1`).Scan(&version); err != nil || version != 20 {
+		t.Fatalf("reset schema version=%d err=%v", version, err)
 	}
 	after, err := f.m.db.ModelSettings(f.m.mods.box)
 	if err != nil || !reflect.DeepEqual(saved, after) {

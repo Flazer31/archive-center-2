@@ -14,8 +14,10 @@ import (
 // Memory budgets: ceilings of the memory a request gets. The user changes
 // them in the settings screen (step 9); the backend owns them.
 const (
-	DefaultMemoryChars = 3000
-	DefaultSecretChars = 4000
+	DefaultMemoryChars   = 3000
+	DefaultSecretChars   = 4000
+	DefaultBodyChars     = 3000
+	DefaultTendencyChars = 3000
 )
 
 var settingsSchema = []string{
@@ -25,7 +27,7 @@ var settingsSchema = []string{
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 }
 
-func init() { schema = append(schema, settingsSchema...) }
+func init() { schemaV20 = append(schemaV20, settingsSchema...) }
 
 // CacheTTLSettings uses seconds. A zero guard disables bypass.
 type CacheTTLSettings struct {
@@ -68,10 +70,23 @@ var ErrCacheTTL = errors.New("cache TTL seconds must be nonnegative")
 
 // SaveMemorySettings saves a settings-screen update in one transaction.
 func (d *DB) SaveMemorySettings(chars, secret int, mode, marker string, transport *string, guard, window *int) error {
+	return d.SaveMemorySettingsWithBody(chars, secret, nil, nil, mode, marker, transport, guard, window)
+}
+
+// SaveMemorySettingsWithBody saves all supplied ceilings in the same transaction.
+func (d *DB) SaveMemorySettingsWithBody(chars, secret int, bodyChars, tendencyChars *int, mode, marker string, transport *string, guard, window *int) error {
 	if chars < 0 || secret < 0 {
 		return ErrNegativeBudget
 	}
 	values := map[string]string{"memory_chars": strconv.Itoa(chars), "secret_chars": strconv.Itoa(secret), "memory_placement": memory.PlacementMode(mode), "memory_anchor": strings.TrimSpace(marker)}
+	for name, value := range map[string]*int{"body_chars": bodyChars, "tendency_chars": tendencyChars} {
+		if value != nil {
+			if *value < 0 {
+				return ErrNegativeBudget
+			}
+			values[name] = strconv.Itoa(*value)
+		}
+	}
 	if transport != nil {
 		values["memory_transport_mode"] = MemoryTransportMode(*transport)
 	}
@@ -121,6 +136,33 @@ func (d *DB) MemoryBudgets() (chars, secret int, err error) {
 		*v = n
 	}
 	return chars, secret, nil
+}
+
+// BodyBudgets reads the independent body and tendency ceilings, with defaults
+// for settings that have never been saved.
+func (d *DB) BodyBudgets() (bodyChars, tendencyChars int, err error) {
+	bodyChars, tendencyChars = DefaultBodyChars, DefaultTendencyChars
+	rows, err := d.sql.Query("SELECT name,value FROM settings WHERE name IN (?,?)", "body_chars", "tendency_chars")
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return 0, 0, err
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return 0, 0, err
+		}
+		if name == "body_chars" {
+			bodyChars = n
+		} else {
+			tendencyChars = n
+		}
+	}
+	return bodyChars, tendencyChars, rows.Err()
 }
 
 // ErrNegativeBudget is SetMemoryBudgets' answer to a negative ceiling.

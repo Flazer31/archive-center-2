@@ -1,14 +1,13 @@
 package store
 
 import (
-	"os"
 	"strconv"
 	"testing"
 )
 
 func TestDefaultMemoryBudget19PreservesUserSetting(t *testing.T) {
 	db := testDB(t)
-	dsn := os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true"
+	dsn := dbDSNForTest(t)
 	t.Cleanup(func() { db.Close() })
 
 	reopen := func(t *testing.T) {

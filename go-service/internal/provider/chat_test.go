@@ -549,3 +549,41 @@ func TestNanoGPTRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestW2C1CredentialExchangeRejectsRedirect(t *testing.T) {
+	follow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("credential exchange reached a redirect destination")
+	}))
+	defer follow.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", follow.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+	oldVertex, oldCopilot := vertexTokenURL, copilotTokenURL
+	vertexTokenURL, copilotTokenURL = redirect.URL, redirect.URL
+	defer func() { vertexTokenURL, copilotTokenURL = oldVertex, oldCopilot }()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, _ := json.Marshal(serviceAccount{ClientEmail: "fixture@local", PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
+	vertex, err := New(Config{Provider: "vertex", Model: "fixture", URL: redirect.URL, Key: string(sa), NoRedirect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vertex.Chat(context.Background(), "fixture"); err == nil {
+		t.Fatal("redirected OAuth accepted")
+	}
+	copilot, err := New(Config{Provider: "copilot", Model: "fixture", URL: redirect.URL, Key: "fixture-key", NoRedirect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = copilot.Chat(context.Background(), "fixture"); err == nil {
+		t.Fatal("redirected Copilot request accepted")
+	}
+}

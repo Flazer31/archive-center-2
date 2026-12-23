@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
@@ -129,10 +130,14 @@ func TestU2CopyCurrentJobsAndMatching(t *testing.T) {
 	if count(t, db, "embedding_vectors_3") != 1 {
 		t.Fatal("copy changed vector population")
 	}
-	for _, table := range []string{"gen_items", "search_refs", "search_words", "effects", "memory_was"} {
+	for _, table := range []string{"gen_items", "search_refs", "search_words", "gen_job_payloads", "memory_was"} {
 		if count(t, db, table) == 0 {
 			t.Fatalf("missing copied %s", table)
 		}
+	}
+	var effectCount int
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM ` + canonicalEffectsSQL + ` effects`).Scan(&effectCount); err != nil || effectCount == 0 {
+		t.Fatalf("missing canonical effects: %d %v", effectCount, err)
 	}
 	// Repeating copy leaves all populated destination turns alone.
 	again, err := db.ChatOperation("copy", s.Key, d.Key, false)
@@ -249,10 +254,13 @@ func TestU2DeleteEveryOwnedTableAndSharedVectors(t *testing.T) {
 	if n != 0 {
 		t.Fatal("gen_items left")
 	}
-	for _, table := range []string{"effects", "memory_was"} {
+	for _, table := range []string{"memory_was"} {
 		if count(t, db, table) != 0 {
 			t.Fatalf("%s left", table)
 		}
+	}
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM gen_job_payloads p LEFT JOIN gen_jobs j ON j.job_id=p.job_id WHERE j.job_id IS NULL`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("orphan payloads: %d %v", n, err)
 	}
 	if count(t, db, "raw_observations") != 1 {
 		t.Fatal("wrong raw deletion ownership")
@@ -389,6 +397,42 @@ func TestU2DeleteParentPreservesChildAndDescendantDelivery(t *testing.T) {
 		if normal(previous) != body(d.Block) {
 			t.Fatalf("%s delivery changed\n%s\n%s", c.Key, previous, d.Block)
 		}
+	}
+}
+
+func TestU2TraceOwnershipCopyMoveDelete(t *testing.T) {
+	db := testDB(t)
+	source := u2Session(t, db, "chat:source", "same")
+	target := u2Session(t, db, "chat:target", "same")
+	u2Save(t, db, source, 0, `{"memories":[{"id":"m1","kind":"fact","body":"copied"}]}`)
+	a, err := db.SaveDeliveryTrace(source.Key, time.Now(), DeliverySummary{Input: "source private"}, "source block", []TraceRow{{ID: "M1", Result: "taken"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.SaveDeliveryTrace(target.Key, time.Now(), DeliverySummary{Input: "target private"}, "target block", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ChatOperation("copy", source.Key, target.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, db, "delivery_trace_details") != 2 {
+		t.Fatal("copy changed delivery ownership")
+	}
+	if _, err := db.ChatOperation("move", source.Key, target.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.DeliveryTraceRows(source.Key, a, 0, 1); err != nil || got != nil {
+		t.Fatalf("source delivery retained %+v %v", got, err)
+	}
+	if got, err := db.DeliveryTraceRows(target.Key, b, 0, 1); err != nil || got == nil || got.Block != "target block" {
+		t.Fatalf("target delivery changed %+v %v", got, err)
+	}
+	if _, err := db.ChatOperation("delete", target.Key, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, db, "delivery_trace_details") != 0 || count(t, db, "delivery_traces") != 0 {
+		t.Fatal("orphan or retained trace")
 	}
 }
 

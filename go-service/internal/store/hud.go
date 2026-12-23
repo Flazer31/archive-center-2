@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"archivecenter2/goservice/internal/memory"
@@ -56,7 +57,7 @@ func (d *DB) HUDJob(src memory.Source) (HUDJob, error) {
 	var notes sql.NullString
 	err := d.sql.QueryRow(`SELECT state, attempts, next_at, created_at, done_at, notes,
 		(SELECT COUNT(*) FROM memories m WHERE m.job_id=j.job_id)
-		FROM gen_jobs j WHERE session_key=? AND turn_id=? AND source_key=?`, src.Session, src.Turn, src.Key()).Scan(&j.State, &j.Attempts, &next, &created, &done, &notes, &j.Made)
+		FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state IN ('failed','unreadable') WHERE session_key=? AND turn_id=? AND source_key=?`, src.Session, src.Turn, src.Key()).Scan(&j.State, &j.Attempts, &next, &created, &done, &notes, &j.Made)
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, nil
 	}
@@ -118,7 +119,15 @@ func (d *DB) HUDJobSources(jobs []int64) ([]HUDJobSource, error) {
 // without reading memory bodies or treating a saved job as an indexed job.
 func (d *DB) HUDVectors(src memory.Source, model string) (ready, total int, err error) {
 	hashes := []string{}
-	err = d.each(`SELECT m.doc_hash FROM memories m JOIN gen_jobs j ON j.job_id=m.job_id WHERE j.session_key=? AND j.turn_id=? AND j.source_key=?`, []any{src.Session, src.Turn, src.Key()}, func(rows *sql.Rows) error {
+	query := `SELECT m.doc_hash FROM memories m JOIN gen_jobs j ON j.job_id=m.job_id WHERE j.session_key=? AND j.turn_id=? AND j.source_key=?`
+	args := []any{src.Session, src.Turn, src.Key()}
+	if strings.HasPrefix(model, "space:") {
+		query = `SELECT COALESCE(l.doc_hash,'') FROM memories m JOIN gen_jobs j ON j.job_id=m.job_id
+			LEFT JOIN memory_embedding_links l ON l.memory_id=m.id AND l.space_key=? AND l.doc_revision=m.doc_revision
+			WHERE j.session_key=? AND j.turn_id=? AND j.source_key=?`
+		args = append([]any{model}, args...)
+	}
+	err = d.each(query, args, func(rows *sql.Rows) error {
 		var hash string
 		if err := rows.Scan(&hash); err != nil {
 			return err
@@ -166,7 +175,7 @@ type HUDFailedJob struct {
 
 func (d *DB) HUDFailedJobs(session string) ([]HUDFailedJob, error) {
 	out := []HUDFailedJob{}
-	err := d.each(`SELECT turn_id, source_key, attempts, next_at, notes FROM gen_jobs WHERE session_key=? AND state IN ('failed','unreadable') ORDER BY turn_id DESC`, []any{session}, func(rows *sql.Rows) error {
+	err := d.each(`SELECT turn_id, source_key, attempts, next_at, notes FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id WHERE session_key=? AND state IN ('failed','unreadable') ORDER BY turn_id DESC`, []any{session}, func(rows *sql.Rows) error {
 		var j HUDFailedJob
 		var next sql.NullTime
 		var notes sql.NullString

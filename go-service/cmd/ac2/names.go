@@ -144,7 +144,7 @@ func namesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 		get := r.Method == http.MethodGet && r.URL.Path == "/names"
 		if get {
 			req.ChatID = r.URL.Query().Get("chat_id")
-		} else if r.Method == http.MethodPost {
+		} else if r.Method == http.MethodPost && r.URL.Path != "/names" {
 			if json.NewDecoder(r.Body).Decode(&req) != nil {
 				settingsError(w, 400, "bad_request")
 				return

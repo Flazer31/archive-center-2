@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -17,7 +18,7 @@ var searchSchema = []string{
 	`CREATE TABLE IF NOT EXISTS search_words (
 		session_key VARCHAR(191) NOT NULL,
 		job_id BIGINT NOT NULL,
-		item VARCHAR(500) NOT NULL,        -- M<id>, or the target of a mention (as long as mentions.target)
+		item VARCHAR(500) NOT NULL,        -- M<id>, or the target of a mention
 		field VARCHAR(16) NOT NULL,        -- body | q | slot | ... | mention
 		word LONGTEXT NOT NULL,            -- whole, as long as the text it comes from
 		KEY by_word (session_key, word(100), job_id),
@@ -37,10 +38,9 @@ var searchSchema = []string{
 	`CREATE INDEX IF NOT EXISTS by_from ON links (session_key, from_ref(64))`,
 	`CREATE INDEX IF NOT EXISTS by_to ON links (session_key, to_ref(64))`,
 	`CREATE INDEX IF NOT EXISTS by_target ON memory_was (target(64))`,
-	`CREATE INDEX IF NOT EXISTS by_about ON effects (about(64))`,
 }
 
-func init() { schema = append(schema, searchSchema...) }
+func init() { schemaV20 = append(schemaV20, searchSchema...) }
 
 // indexMemory stores the words and references of a saved memory.
 func indexMemory(tx *sql.Tx, session string, job int64, item string, m memory.Memory) error {
@@ -67,6 +67,12 @@ func indexMemory(tx *sql.Tx, session string, job int64, item string, m memory.Me
 // indexMention stores the words of a re-mention's quote under the item it
 // mentions.
 func indexMention(tx *sql.Tx, session string, job int64, target, q string) error {
+	// search_words keeps its legacy 500-character ID column. Longer
+	// unresolved references still belong to the canonical mentions row,
+	// and cannot be the issued ID of a stored item.
+	if utf8.RuneCountInString(target) > 500 {
+		return nil
+	}
 	var es []memory.IndexEntry
 	for _, w := range memory.Words(q) {
 		es = append(es, memory.IndexEntry{Field: "mention", Value: w})

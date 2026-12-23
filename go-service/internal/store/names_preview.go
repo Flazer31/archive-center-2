@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"archivecenter2/goservice/internal/memory"
@@ -26,27 +27,6 @@ type NameMergePreview struct {
 	Merge    PreviewName             `json:"merge"`
 	Counts   map[string]PreviewCount `json:"counts"`
 	Warnings []string                `json:"warnings"`
-}
-
-// These are the reference slots rewritten by resolver.memory, including slots
-// not indexed by MemoryRefs. JSON containment is applied only to typed slots,
-// never body, q, slot, terms or arbitrary text that happens to contain an ID.
-// A basis naming several sources keeps them joined ("N1,N2"): each one is
-// found too. So is each subject of a composite about ("N1,N2", "N1+N2"), the
-// memory's or an effect's: their JSON list text is flattened to one set. The
-// one id is bound once.
-var mergeMemoryRefs = `EXISTS (SELECT 1 FROM (SELECT ? AS r) q WHERE JSON_CONTAINS(JSON_EXTRACT(detail,
-	'$.ref','$.at','$.scene','$.about','$.owner','$.to','$.was','$.seen_by',
-	'$.roles.actor','$.roles.target','$.roles.object','$.roles.place','$.roles.speaker','$.roles.listener',
-	'$.effects[*].about','$.effects[*].was','$.basis.from','$.basis.ref',
-	'$.unaware','$.hide_from','$.allow_to','$.knows[*].who','$.knows[*].from','$.knows[*].ref'), JSON_QUOTE(q.r))=1
-	OR FIND_IN_SET(q.r, REPLACE(JSON_UNQUOTE(JSON_EXTRACT(detail,'$.basis.from')),' ',''))>0
-	OR FIND_IN_SET(q.r, ` + compositeAboutSet(`JSON_EXTRACT(detail,'$.about','$.effects[*].about')`) + `)>0)`
-
-// compositeAboutSet flattens a JSON value holding abouts into one comma set
-// for FIND_IN_SET: ["N1,N2","N3+N4"] -> N1,N2,N3,N4.
-func compositeAboutSet(expr string) string {
-	return `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(` + expr + `,' ',''),'"',''),'[',''),']',''),'+',',')`
 }
 
 func previewValue(n int64) PreviewCount { return PreviewCount{Count: &n, Status: "available"} }
@@ -83,11 +63,20 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 			out.Counts[key] = previewValue(n)
 		}
 	}
-	for _, kind := range []string{"event", "fact", "view"} {
-		count("memories_"+kind, `SELECT COUNT(*) FROM memories WHERE kind=? AND `+mergeMemoryRefs, kind, merge)
+	refs := referencePreview{kinds: map[string]int64{}, scope: map[referenceJob]bool{}}
+	var refErr error
+	if keep != merge {
+		refs, refErr = d.previewReferenceMemories(map[string]string{merge: keep})
 	}
-	count("memories", `SELECT COUNT(*) FROM memories WHERE `+mergeMemoryRefs, merge)
-	count("effects", `SELECT COUNT(*) FROM memories m JOIN JSON_TABLE(m.detail, '$.effects[*]' COLUMNS (value JSON PATH '$')) e CROSS JOIN (SELECT ? AS r) q WHERE JSON_CONTAINS(JSON_EXTRACT(e.value,'$.about','$.was'),JSON_QUOTE(q.r))=1 OR FIND_IN_SET(q.r, `+compositeAboutSet(`JSON_EXTRACT(e.value,'$.about')`)+`)>0`, merge)
+	for _, kind := range []string{"event", "fact", "view"} {
+		out.Counts["memories_"+kind] = previewValue(refs.kinds[kind])
+	}
+	out.Counts["memories"], out.Counts["effects"] = previewValue(refs.matched), previewValue(refs.effects)
+	if refErr != nil {
+		for _, key := range []string{"memories", "memories_event", "memories_fact", "memories_view", "effects"} {
+			out.Counts[key] = PreviewCount{Status: "unavailable"}
+		}
+	}
 	count("links", `SELECT COUNT(*) FROM links WHERE from_ref=? OR to_ref=?`, merge, merge)
 	count("awareness", `SELECT COUNT(*) FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?`, merge, merge, merge, merge)
 	count("relations", `SELECT COUNT(*) FROM name_relations WHERE name_ref=? OR same_as=?`, merge, merge)
@@ -101,20 +90,23 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 	count("memory_was", `SELECT COUNT(*) FROM memory_was WHERE target=?`, merge)
 	count("search_refs", `SELECT COUNT(*) FROM search_refs WHERE ref=?`, merge)
 	count("search_words", `SELECT COUNT(*) FROM search_words WHERE item=?`, merge)
-	// The same row/job can appear in several mirrors; UNION removes duplicates.
-	scope := `SELECT session_key,job_id FROM memories WHERE ` + mergeMemoryRefs + `
-		UNION SELECT session_key,job_id FROM name_relations WHERE name_ref=? OR same_as=?
-		UNION SELECT session_key,job_id FROM mentions WHERE target=?
-		UNION SELECT session_key,job_id FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?
-		UNION SELECT session_key,job_id FROM links WHERE from_ref=? OR to_ref=?
-		UNION SELECT m.session_key,m.job_id FROM memory_was w JOIN memories m ON m.id=w.memory_id WHERE w.target=?
-		UNION SELECT session_key,job_id FROM search_refs WHERE ref=?
-		UNION SELECT session_key,job_id FROM search_words WHERE item=?`
-	args := []any{merge, merge, merge, merge, merge, merge, merge, merge, merge, merge, merge, merge, merge}
-	count("sessions", `SELECT COUNT(DISTINCT session_key) FROM (`+scope+`) affected`, args...)
-	count("jobs", `SELECT COUNT(DISTINCT job_id) FROM (`+scope+`) affected`, args...)
-	count("other_sessions", `SELECT COUNT(DISTINCT session_key) FROM (`+scope+`) affected WHERE session_key<>?`, append(append([]any{}, args...), chat)...)
-	count("other_jobs", `SELECT COUNT(DISTINCT job_id) FROM (`+scope+`) affected WHERE session_key<>?`, append(append([]any{}, args...), chat)...)
+	scopeErr := refErr
+	if keep != merge && scopeErr == nil {
+		scopeErr = d.previewOtherReferenceJobs(merge, refs.scope)
+	}
+	sessions, jobsAll, otherSessions, otherJobs := map[string]bool{}, map[int64]bool{}, map[string]bool{}, map[int64]bool{}
+	for item := range refs.scope {
+		sessions[item.session], jobsAll[item.job] = true, true
+		if item.session != chat {
+			otherSessions[item.session], otherJobs[item.job] = true, true
+		}
+	}
+	for key, value := range map[string]int{"sessions": len(sessions), "jobs": len(jobsAll), "other_sessions": len(otherSessions), "other_jobs": len(otherJobs)} {
+		out.Counts[key] = previewValue(int64(value))
+		if scopeErr != nil {
+			out.Counts[key] = PreviewCount{Status: "unavailable"}
+		}
+	}
 	// Warnings disclose no surfaces or identity assertions, including disguise.
 	count("same_name_others", `SELECT COUNT(*) FROM names n JOIN names a ON a.id=? JOIN names b ON b.id=? WHERE n.session_key=? AND n.id<>a.id AND n.id<>b.id AND (n.name=a.name OR n.name=b.name)`, strings.TrimPrefix(keep, "N"), strings.TrimPrefix(merge, "N"), chat)
 	count("same_name_pair", `SELECT COUNT(*) FROM names a JOIN names b ON b.id=? WHERE a.id=? AND a.name=b.name`, strings.TrimPrefix(merge, "N"), strings.TrimPrefix(keep, "N"))
@@ -124,7 +116,7 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 	if v := out.Counts["same_name_pair"]; v.Count != nil && *v.Count > 0 {
 		out.Warnings = append(out.Warnings, "same_name_distinct_ids")
 	}
-	if keep != merge && out.Keep.Type != "" && out.Merge.Type != "" && out.Keep.Type != out.Merge.Type {
+	if keep != merge && out.Keep.Type != "" && out.Merge.Type != "" && !referenceNameTypeEqual(out.Keep.Type, out.Merge.Type) {
 		out.Warnings = append(out.Warnings, "different_types")
 	}
 	count("protected_names", `SELECT COUNT(DISTINCT n.id) FROM names n WHERE n.id IN (?,?) AND EXISTS (SELECT 1 FROM awareness a WHERE a.kind IN ('unaware','hide_from') AND (a.target=CONCAT('N',n.id) OR a.target IN (SELECT CONCAT('R',r.id) FROM name_relations r WHERE r.name_ref=CONCAT('N',n.id) OR r.same_as=CONCAT('N',n.id))))`, strings.TrimPrefix(keep, "N"), strings.TrimPrefix(merge, "N"))
@@ -138,7 +130,8 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 		for _, key := range []string{"documents_changed", "embedding_jobs", "flat_documents", "contextual_documents"} {
 			out.Counts[key] = previewValue(0)
 		}
-	} else if docs, jobs, err := d.mergePreviewDocuments(merge, keep); err == nil {
+	} else if refErr == nil && refs.docsErr == nil {
+		docs, jobs := refs.docs, refs.jobs
 		out.Counts["documents_changed"], out.Counts["flat_documents"] = previewValue(docs), previewValue(docs)
 		out.Counts["embedding_jobs"] = previewValue(int64(len(jobs)))
 		var total int64
@@ -159,80 +152,175 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 	return out, nil
 }
 
-// DocText, rather than a changed-field count, defines the embedding range.
-// Only matching rows are read by PK cursor, one page at a time; all other
-// counts are SQL aggregates. Retain job IDs, never a chat's hydrated bodies.
-// This is a potential key-change range, not cache misses or provider calls.
-func (d *DB) mergePreviewDocuments(from, to string) (int64, []int64, error) {
-	var docs, after int64
-	var jobs []int64
+// referencePreview reads the same typed coordinates as merge replay. Only
+// one PK page of details is retained, together with counts and job/session
+// identities for the preview.
+type referencePreview struct {
+	matched, effects, docs int64
+	kinds                  map[string]int64
+	jobs                   []int64
+	scope                  map[referenceJob]bool
+	docsErr                error
+}
+
+type referenceJob struct {
+	session string
+	job     int64
+}
+
+// The SQL predicate is only a coarse candidate filter. Typed slot traversal
+// is the authority, including leading-zero legacy IDs and compound subjects.
+// Unrelated bodies never cross the preview's database connection.
+func referenceCandidateFilter(pairs map[string]string) (string, []any) {
+	var patterns []string
+	for ref := range pairs {
+		if id, ok := detailID(canonicalRecordID(ref), 'N'); ok {
+			patterns = append(patterns, "N0*"+fmt.Sprint(id))
+		}
+	}
+	sort.Strings(patterns)
+	var where []string
+	var args []any
+	for _, chunk := range chunkStrings(patterns, replayTableRefs) {
+		where = append(where, "detail REGEXP ?")
+		args = append(args, strings.Join(chunk, "|"))
+	}
+	if len(where) == 0 {
+		return "FALSE", nil
+	}
+	return "(" + strings.Join(where, " OR ") + ")", args
+}
+
+func (d *DB) previewReferenceMemories(pairs map[string]string) (referencePreview, error) {
+	out := referencePreview{kinds: map[string]int64{}, scope: map[referenceJob]bool{}}
+	r := resolver{ids: pairs}
 	seen := map[int64]bool{}
-	r := resolver{ids: map[string]string{from: to}}
+	var after int64
+	filter, filterArgs := referenceCandidateFilter(pairs)
 	for {
-		rows, err := d.sql.Query(`SELECT id,job_id,detail FROM memories WHERE id>? AND `+mergeMemoryRefs+` ORDER BY id LIMIT 100`, after, from)
+		rows, err := d.sql.Query("SELECT id,job_id,detail,session_key FROM memories WHERE id>? AND "+filter+" ORDER BY id LIMIT 100", append([]any{after}, filterArgs...)...)
 		if err != nil {
-			return 0, nil, err
+			return out, err
 		}
 		type row struct {
 			id, job int64
+			session string
 			m       memory.Memory
 		}
-		page := []row{}
+		var page []row
+		count := 0
 		for rows.Next() {
 			var v row
-			var raw string
-			if err = rows.Scan(&v.id, &v.job, &raw); err == nil {
-				err = json.Unmarshal([]byte(raw), &v.m)
-			}
-			if err != nil {
+			var raw sql.NullString
+			if err := rows.Scan(&v.id, &v.job, &raw, &v.session); err != nil {
 				rows.Close()
-				return 0, nil, err
+				return out, err
 			}
-			page = append(page, v)
+			count++
+			after = v.id
+			if !raw.Valid || json.Unmarshal([]byte(raw.String), &v.m) != nil {
+				continue
+			}
+			if memoryHoldsAlias(&v.m, &r) {
+				page = append(page, v)
+			}
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return 0, nil, err
+			return out, err
 		}
-		if len(page) == 0 {
-			break
-		}
-		ids := []int64{}
-		unique := map[int64]bool{}
+		refsBySession := map[string][]string{}
 		for _, v := range page {
-			for _, ref := range append(memory.NameRefs(v.m), to) {
-				if n, ok := detailID(ref, 'N'); ok && !unique[n] {
-					unique[n] = true
-					ids = append(ids, n)
-				}
-			}
+			memoryReferenceSlots(&v.m, func(_ string, ref *string) {
+				refsBySession[v.session] = append(refsBySession[v.session], *ref, mapStoredReference(&r, *ref))
+			})
 		}
-		names := map[string]string{}
-		for start := 0; start < len(ids); start += 250 {
-			in, args := inJobs(ids[start:min(start+250, len(ids))])
-			if err = d.each(`SELECT id,name FROM names WHERE id IN `+in, args, func(rows *sql.Rows) error {
-				var id int64
-				var label string
-				if err := rows.Scan(&id, &label); err != nil {
-					return err
-				}
-				names[fmt.Sprintf("N%d", id)] = label
-				return nil
-			}); err != nil {
-				return 0, nil, err
+		namesBySession := map[string]map[string]string{}
+		for session, refs := range refsBySession {
+			if out.docsErr != nil {
+				break
 			}
+			names, err := scopedDocumentNamesOn(d.sql, session, refs)
+			if err != nil {
+				out.docsErr = err
+				break
+			}
+			namesBySession[session] = names
 		}
 		for _, v := range page {
-			if memory.DocText(memory.KnownMemory{Memory: v.m}, names) != memory.DocText(memory.KnownMemory{Memory: r.memory(v.m)}, names) {
-				docs++
+			out.matched++
+			out.kinds[v.m.Kind]++
+			out.scope[referenceJob{v.session, v.job}] = true
+			effects := map[string]bool{}
+			memoryReferenceSlots(&v.m, func(path string, ref *string) {
+				if _, ok := pairs[*ref]; ok && strings.HasPrefix(path, "effects.") {
+					slot, _, _ := strings.Cut(strings.TrimPrefix(path, "effects."), ".")
+					effects[slot] = true
+				}
+			})
+			out.effects += int64(len(effects))
+			if out.docsErr == nil && memory.DocText(memory.KnownMemory{Memory: v.m}, namesBySession[v.session]) != memory.DocText(memory.KnownMemory{Memory: r.memory(v.m)}, namesBySession[v.session]) {
+				out.docs++
 				if !seen[v.job] {
 					seen[v.job] = true
-					jobs = append(jobs, v.job)
+					out.jobs = append(out.jobs, v.job)
 				}
 			}
-			after = v.id
+		}
+		if count < 100 {
+			return out, nil
 		}
 	}
-	return docs, jobs, nil
+}
+
+// previewOtherReferenceJobs adds rows outside memory detail, which have
+// independent owners. Body event JSON uses the same typed visitor as replay.
+func (d *DB) previewOtherReferenceJobs(ref string, scope map[referenceJob]bool) error {
+	query := "SELECT session_key,job_id FROM name_relations WHERE name_ref=? OR same_as=?" +
+		" UNION SELECT session_key,job_id FROM mentions WHERE target=?" +
+		" UNION SELECT session_key,job_id FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?" +
+		" UNION SELECT session_key,job_id FROM links WHERE from_ref=? OR to_ref=?" +
+		" UNION SELECT m.session_key,m.job_id FROM memory_was w JOIN memories m ON m.id=w.memory_id WHERE w.target=?" +
+		" UNION SELECT session_key,job_id FROM search_refs WHERE ref=?" +
+		" UNION SELECT session_key,job_id FROM search_words WHERE item=?"
+	args := make([]any, 12)
+	for i := range args {
+		args[i] = ref
+	}
+	if err := d.each(query, args, func(rows *sql.Rows) error {
+		var item referenceJob
+		if err := rows.Scan(&item.session, &item.job); err != nil {
+			return err
+		}
+		scope[item] = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	var after int64
+	for {
+		count := 0
+		err := d.each("SELECT id,session_key,job_id,detail FROM body_events WHERE id>? ORDER BY id LIMIT 100", []any{after}, func(rows *sql.Rows) error {
+			var item referenceJob
+			var raw string
+			if err := rows.Scan(&after, &item.session, &item.job, &raw); err != nil {
+				return err
+			}
+			count++
+			var e memory.BodyEvent
+			if err := json.Unmarshal([]byte(raw), &e); err != nil {
+				return err
+			}
+			memory.BodyReferenceSlots(&e, func(_ string, p *string) {
+				if *p == ref {
+					scope[item] = true
+				}
+			})
+			return nil
+		})
+		if err != nil || count < 100 {
+			return err
+		}
+	}
 }

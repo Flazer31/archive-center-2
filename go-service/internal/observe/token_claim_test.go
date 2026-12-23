@@ -50,6 +50,7 @@ func TestClaimRejectsUntrustedOriginWithoutConsumingToken(t *testing.T) {
 	for _, origin := range []string{"https://evil.example", "https://evil.ts.net", "http://foo.local"} {
 		for _, method := range []string{http.MethodOptions, http.MethodPost} {
 			req := httptest.NewRequest(method, "/settings/token/claim", nil)
+			req.RemoteAddr = "[::1]:6001"
 			req.Header.Set("Origin", origin)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -82,6 +83,7 @@ func TestClaimAllowsTrustedOrigins(t *testing.T) {
 			h := claimServer(tok).Public()
 			for _, method := range []string{http.MethodOptions, http.MethodPost} {
 				req := httptest.NewRequest(method, "/settings/token/claim", nil)
+				req.RemoteAddr = "[::1]:6001"
 				if origin != "" {
 					req.Header.Set("Origin", origin)
 				}
@@ -134,7 +136,7 @@ func TestFirstTokenClaimOnceAndRestart(t *testing.T) {
 	s := claimServer(tok)
 	at := time.Now().UTC().Truncate(time.Second)
 	s.now = func() time.Time { return at }
-	address := httptest.NewRequest(http.MethodPost, "/", nil).RemoteAddr
+	address := "127.0.0.1:6000"
 	var logs bytes.Buffer
 	previous := log.Writer()
 	log.SetOutput(&logs)
@@ -154,7 +156,7 @@ func TestFirstTokenClaimOnceAndRestart(t *testing.T) {
 	}
 	assertClosed := func(h http.Handler) {
 		t.Helper()
-		code, next := claimRequest(t, h, "another-device")
+		code, next := claimRequest(t, h, "127.0.0.1:6001")
 		if code != http.StatusConflict || next.Code != "token_claim_closed" || next.Token != "" || next.At != first.At || next.Address != first.Address || !next.Closed {
 			t.Fatalf("closed claim: status=%d reply=%+v", code, withoutClaimToken(next))
 		}
@@ -179,8 +181,8 @@ func TestFirstTokenClaimOnceAndRestart(t *testing.T) {
 	if err != nil || !made || reopened.Value() == tok.Value() {
 		t.Fatalf("delete and restart: made=%v err=%v", made, err)
 	}
-	status, fresh := claimRequest(t, claimServer(reopened).Public(), "new-device")
-	if status != http.StatusOK || fresh.Token != reopened.Value() || fresh.Address != "new-device" {
+	status, fresh := claimRequest(t, claimServer(reopened).Public(), "127.0.0.1:6002")
+	if status != http.StatusOK || fresh.Token != reopened.Value() || fresh.Address != "127.0.0.1:6002" {
 		t.Fatal("deleting token.txt did not reopen first assignment with the new token")
 	}
 }
@@ -213,7 +215,7 @@ func TestFirstTokenClaimSealedByAuthenticationOrRotation(t *testing.T) {
 					t.Fatalf("GET /version: %d", w.Code)
 				}
 			}
-			status, reply := claimRequest(t, h, "late device")
+			status, reply := claimRequest(t, h, "127.0.0.1:6003")
 			if status != http.StatusConflict || reply.Address != address || !reply.Closed || reply.Token != "" {
 				t.Fatalf("claim returned code %d and metadata %+v", status, withoutClaimToken(reply))
 			}
@@ -239,7 +241,7 @@ func TestFirstTokenClaimRejectsNoCORSWithoutConsumingClaim(t *testing.T) {
 	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), tok.Value()) {
 		t.Fatalf("no-cors claim: status %d", w.Code)
 	}
-	if code, reply := claimRequest(t, h, "first device"); code != http.StatusOK || reply.Token != tok.Value() {
+	if code, reply := claimRequest(t, h, "127.0.0.1:6004"); code != http.StatusOK || reply.Token != tok.Value() {
 		t.Fatalf("first claim after rejection: status %d", code)
 	}
 }
@@ -258,7 +260,7 @@ func TestFirstTokenClaimConcurrent(t *testing.T) {
 		reply claimReply
 	}
 	done := make(chan result, 2)
-	for _, address := range []string{"device-a", "device-b"} {
+	for _, address := range []string{"127.0.0.1:6005", "127.0.0.1:6006"} {
 		go func() {
 			<-start
 			code, reply := claimRequest(t, h, address)
@@ -289,7 +291,7 @@ func TestFirstTokenClaimExistingFileStartsClosed(t *testing.T) {
 		if err != nil || made {
 			t.Fatalf("existing load: made=%v err=%v", made, err)
 		}
-		status, out := claimRequest(t, claimServer(tok).Public(), "device")
+		status, out := claimRequest(t, claimServer(tok).Public(), "127.0.0.1:6007")
 		if status != http.StatusConflict || out.Token != "" || !out.Closed || out.At != "" || out.Address != "" {
 			t.Fatalf("existing file should be closed without invented assignment metadata: %d %+v", status, withoutClaimToken(out))
 		}
@@ -303,7 +305,7 @@ func TestFirstTokenClaimExistingFileStartsClosed(t *testing.T) {
 		if err != nil || made {
 			t.Fatalf("restart: made=%v err=%v", made, err)
 		}
-		status, out := claimRequest(t, claimServer(tok).Public(), "device")
+		status, out := claimRequest(t, claimServer(tok).Public(), "127.0.0.1:6007")
 		if status != http.StatusConflict || out.Token != "" || !out.Closed {
 			t.Fatal("an existing token reopened on restart")
 		}
@@ -322,14 +324,14 @@ func TestFirstTokenClaimCheckOffDoesNotAssign(t *testing.T) {
 	if rec := send(h, http.MethodGet, "/version", "", ""); rec.Code != http.StatusOK {
 		t.Fatal("check off broke normal connection")
 	}
-	status, out := claimRequest(t, h, "device")
+	status, out := claimRequest(t, h, "127.0.0.1:6007")
 	if status != http.StatusOK || out.Checked || out.Token != "" || out.Closed || out.At != "" || out.Address != "" {
 		t.Fatal("check off consumed or disclosed the first token")
 	}
 	if err := tok.SetChecked(true); err != nil {
 		t.Fatal(err)
 	}
-	status, out = claimRequest(t, h, "device")
+	status, out = claimRequest(t, h, "127.0.0.1:6007")
 	if status != http.StatusOK || out.Token != tok.Value() {
 		t.Fatal("check off consumed first assignment")
 	}
@@ -355,8 +357,67 @@ func TestFirstTokenClaimDoesNotChangeOtherRequests(t *testing.T) {
 	if rec := send(h, http.MethodGet, "/settings/token/claim", "", ""); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatal("non-POST consumed assignment")
 	}
-	status, out := claimRequest(t, h, "device")
+	status, out := claimRequest(t, h, "127.0.0.1:6007")
 	if status != http.StatusOK || out.Token != tok.Value() {
 		t.Fatal("unrelated request consumed assignment")
+	}
+}
+
+func TestW2C1ClaimRequiresLoopbackPeer(t *testing.T) {
+	tok, _, err := LoadToken(filepath.Join(t.TempDir(), "token.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := claimServer(tok).Public()
+	for _, peer := range []string{"192.168.1.2:4000", "100.64.0.2:4000", "[2001:db8::1]:4000", "malformed"} {
+		r := httptest.NewRequest(http.MethodPost, "/settings/token/claim", nil)
+		r.RemoteAddr = peer
+		r.Header.Set("Origin", "https://risuai.xyz")
+		r.Header.Set("X-Forwarded-For", "127.0.0.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 403 || strings.Contains(w.Body.String(), tok.Value()) {
+			t.Fatalf("peer %s claim code=%d", peer, w.Code)
+		}
+	}
+	if code, out := claimRequest(t, h, "[::1]:4000"); code != 200 || out.Token != tok.Value() {
+		t.Fatalf("IPv6 loopback code=%d", code)
+	}
+}
+
+func TestW2C1TokenFailureRateLimit(t *testing.T) {
+	tok := FixedToken("fixture-secret")
+	s := claimServer(tok)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	h := s.Public()
+	req := func(token, peer string) int {
+		r := httptest.NewRequest(http.MethodGet, "/version", nil)
+		r.RemoteAddr = peer
+		r.Header.Set(TokenHeader, token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := 0; i < 25; i++ {
+		if status := req("", "127.0.0.1:5000"); status != 401 {
+			t.Fatalf("empty token %d: %d", i, status)
+		}
+	}
+	for i := 0; i < 25; i++ {
+		want := 401
+		if i >= 20 {
+			want = 429
+		}
+		if status := req("wrong", "127.0.0.1:5000"); status != want {
+			t.Fatalf("failure %d: %d", i, status)
+		}
+	}
+	if status := req("fixture-secret", "127.0.0.1:5001"); status != 200 {
+		t.Fatalf("valid token after failures status=%d", status)
+	}
+	now = now.Add(time.Minute)
+	if status := req("fixture-secret", "127.0.0.1:5002"); status != 200 {
+		t.Fatalf("window did not reset: %d", status)
 	}
 }

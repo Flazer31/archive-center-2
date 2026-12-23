@@ -577,9 +577,16 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation me
 	at := 0
 	closure := func() error {
 		for ; at < len(ids); at++ {
+			// the record's evidence: what it names (search_refs) and the
+			// records its awareness rows cite as evidence (knows.ref, M-67: a
+			// held view known only through a fact of the same job kept the
+			// view and retired the fact its awareness rests on)
+			item := fmt.Sprintf("M%d", ids[at])
 			rows, e := tx.Query(`SELECT DISTINCT m.id,COALESCE(u.origin,m.detail),COALESCE(u.edited,FALSE),COALESCE(u.origin_key,'')
-	 FROM search_refs r JOIN memories m ON (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%'))
-	 LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE r.job_id=? AND r.item=? AND m.job_id=?`, parent.Int64, fmt.Sprintf("M%d", ids[at]), parent.Int64)
+	 FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? AND (
+	  EXISTS(SELECT 1 FROM search_refs r WHERE r.job_id=? AND r.item=? AND (r.ref=CONCAT('M',m.id) OR r.ref LIKE CONCAT('M',m.id,'.%')))
+	  OR EXISTS(SELECT 1 FROM awareness a WHERE a.job_id=? AND (a.target=? OR a.target LIKE ?) AND (a.ref=CONCAT('M',m.id) OR a.ref LIKE CONCAT('M',m.id,'.%'))))
+	 ORDER BY m.id`, parent.Int64, parent.Int64, item, parent.Int64, item, item+".%")
 			if e != nil {
 				return e
 			}
@@ -745,6 +752,9 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation me
 			delete(out, key)
 		}
 	}
+	if e = unbindQuoteSiblings(tx, parent.Int64, out, generation, originKeys, names); e != nil {
+		return nil, e
+	}
 	// refreshed: the records whose own awareness the remake writes again. A
 	// preserved (edited) record keeps its rows, unless the user edited its
 	// awareness (1.10): then the remake's awareness is written and the
@@ -757,7 +767,7 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation me
 		}
 	}
 	for _, id := range ids {
-		if _, e = tx.Exec(`UPDATE memories SET origin_job=COALESCE(origin_job,job_id),job_id=? WHERE id=?`, j.ID, id); e != nil {
+		if _, e = tx.Exec(`UPDATE memories SET origin_job=COALESCE(origin_job,job_id),revision_seq=revision_seq+1,doc_revision=doc_revision+1,doc_hash='',job_id=? WHERE id=?`, j.ID, id); e != nil {
 			return nil, e
 		}
 		for _, table := range []string{"search_words", "search_refs"} {
@@ -773,7 +783,14 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation me
 		update := `UPDATE awareness SET job_id=? WHERE job_id=? AND (target LIKE ? OR target=?`
 		args := []any{j.ID, parent.Int64, ref + ".%", ref}
 		if refreshed[id] {
-			update = `UPDATE awareness SET job_id=? WHERE job_id=? AND (target LIKE ?`
+			// M-06: the effect_uid of an effect continues, the old answer's
+			// awareness of it does not. Only the concealment of its effects
+			// (M5.1 hide_from, unaware) is carried; their knows and allow_to
+			// are the old answer's and are written again by the remake, so an
+			// old knows never cancels a hide_from the remake introduces. What
+			// the remake writes again over a carried row is merged by
+			// dedupeEffectAwareness (no stale row accumulates).
+			update = `UPDATE awareness SET job_id=? WHERE job_id=? AND ((target LIKE ? AND kind IN ('hide_from','unaware'))`
 			args = args[:3]
 			rows, err := tx.Query(`SELECT k.who,k.via,k.extent FROM awareness k JOIN gen_jobs g ON g.job_id=k.job_id
 			 WHERE k.session_key=? AND k.target=? AND k.kind='knows' AND k.job_id<>?
@@ -819,6 +836,82 @@ func carryRevision(tx *sql.Tx, j Job, originCounts map[string]int, generation me
 	// stable IDs also preserve references from later turns.
 	e = carryDependencies(tx, j, parent.Int64)
 	return out, e
+}
+
+// unbindQuoteSiblings keeps a carried record from being bound to a remade
+// item that is its sibling, not itself (M-07). Two records of one turn with
+// the same quote and subject (a letter and a ring given in one sentence)
+// share an origin key; when only one of them is anchored (the user removed
+// the letter's concealment) and the remake writes only the other, the key
+// alone bound the ring to the letter's id and replayed the letter's removal
+// onto it. A key the parent job holds for two or more records binds only when
+// the remade item's body is closer to the anchored record than to every
+// sibling; otherwise the anchored record stays as it is (still carried, its
+// own rows kept) and the remade item is a record of its own, with the
+// awareness the remake gives it.
+func unbindQuoteSiblings(tx *sql.Tx, parent int64, out map[string]carryItem, generation memory.Output, originKeys []string, names map[string]string) error {
+	if len(out) == 0 {
+		return nil
+	}
+	siblings := map[string][]replayRecord{}
+	err := eachOn(tx, `SELECT m.id, COALESCE(u.origin, m.detail), COALESCE(u.origin_key,'') FROM memories m LEFT JOIN memory_user_marks u ON u.memory_id=m.id WHERE m.job_id=? ORDER BY m.id`, []any{parent}, func(rows *sql.Rows) error {
+		var id int64
+		var raw, key string
+		if err := rows.Scan(&id, &raw, &key); err != nil {
+			return err
+		}
+		var m memory.Memory
+		if json.Unmarshal([]byte(raw), &m) != nil {
+			return nil
+		}
+		if key == "" || key == originKey(m) {
+			n := m
+			n.About = aboutByName(n.About, names)
+			if name, ok := names[n.Owner]; ok {
+				n.Owner = name
+			}
+			key = originKey(n)
+		}
+		if _, bound := out[key]; bound {
+			siblings[key] = append(siblings[key], replayRecord{id, m, replayBody(m.Body)})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for key, item := range out {
+		if item.deleted || len(siblings[key]) < 2 {
+			continue
+		}
+		cand := -1
+		for i, m := range generation.Memories {
+			if i < len(originKeys) && originKeys[i] == key && !mention(m) {
+				if cand >= 0 {
+					cand = -1 // several remade items: the key binds none (duplicates)
+					break
+				}
+				cand = i
+			}
+		}
+		if cand < 0 {
+			continue
+		}
+		body := replayBody(generation.Memories[cand].Body)
+		own := -1.0
+		for _, s := range siblings[key] {
+			if s.id == item.id {
+				own = replaySimilarity(s.body, body)
+			}
+		}
+		for _, s := range siblings[key] {
+			if s.id != item.id && replaySimilarity(s.body, body) >= own {
+				delete(out, key)
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // The new output has not been written at carry time. Preserve the coordinates

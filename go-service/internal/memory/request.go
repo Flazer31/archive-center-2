@@ -211,7 +211,7 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 		b.WriteString("\n")
 		for k, e := range m.Effects {
 			if e, keep := sel.knownEffect(e); keep {
-				writeEffect(&b, fmt.Sprintf("%s.%d", m.ID, k+1), 0, e, "", superseded)
+				writeEffect(&b, m.EffectRef(k), 0, e, "", superseded)
 			}
 		}
 	}
@@ -419,14 +419,23 @@ func DateShown(text string) string {
 
 // BodyRules is added to the critic's instructions only while body tracking
 // is on (1.0 E09/E10, AC1's body_events rules): the model records body facts
-// the text states and never calculates or guesses them.
-const BodyRules = `
+// the text states and never calculates or guesses them. It is assembled from
+// ProfileRules so the historical body scan can reuse that part directly.
+const BodyRules = bodyRulesHead + ProfileRules + bodyRulesTail
+
+const bodyRulesHead = `
 Body facts (only what THIS TURN's text states; write nothing otherwise):
 At the top level you may add "body_events":[{"kind":"","who":"","stage":"","when":"","scope":"","visibility":"","knows":[],"unaware":[],"hide_from":[],"partners":[],"exposure":{"classification":"","partner_compatibility":"","contraception":"","method":""},"paternity":{"status":"","candidates":[],"unaware":[],"learns":[]},"outcome":"","child":"","q":""}].
 - kind is one of period_start, pregnancy_confirmed, pregnancy_ended, recovery_started, recovery_ended, conception_exposure, emergency_contraception, child_named, paternity_learned, profile, constitution, body_load. who is the person's name id (an id from KNOWN or this answer's entities).
-- profile: a named person's sex and species now, {"kind":"profile","who":"","sex":"female|male|other","species":"","stage":"child|adult","q":""} (no when or scope). stage: child only when the text states the person is actually a child or infant (not a nickname for an adult); adult only when it states a child has grown up; empty otherwise.
+- profile: `
+
+// ProfileRules is the profile (sex, species, stage) part of BodyRules. The
+// historical body scan (cmd/ac2 body_scan.go) uses it as its whole rule text.
+const ProfileRules = `a named person's sex and species now, {"kind":"profile","who":"","sex":"female|male|other","species":"","stage":"child|adult","q":""} (no when or scope). stage: child only when the text states the person is actually a child or infant (not a nickname for an adult); adult only when it states a child has grown up; empty otherwise.
   Write only what KNOWN's "body" for that person does not show yet, or what THIS TURN corrects.
-  sex: write it whenever THIS TURN establishes it for the person, by a pronoun (she/her/그녀 female, he/him/그 male, 그 only as the personal pronoun standing for the person: 그는, 그가, 그의) or by a sex-marked word for the person in the story's language — a gendered noun, kinship term, title or role (woman, girl, mother, wife, daughter, sister, queen, female student, 여자, 여성, 소녀, 여학생, 어머니, 아내, 딸, 누나, 언니 female; man, boy, father, husband, son, brother, king, male student, 남자, 남성, 소년, 남학생, 아버지, 남편, 아들, 형, 오빠 male), also when no pronoun stands next to the name. A name, clothes, speech style or a sex-neutral role (doctor, nurse, student, 의사, 간호사, 학생) alone does not, nor does 그 as the word "that" before a noun (그 의사, 그 간호사, 그 학생, 그 사람), which marks no sex. species: what the person really is, only a non-human kind the text states (elf, demon, dragon) — never the kind a disguise, a transformation or a cover story shows; empty for a human, but write "human" when THIS TURN shows a kind KNOWN shows was wrong.
+  sex: write it whenever THIS TURN establishes it for the person, by a pronoun (she/her/그녀 female, he/him/그 male, 그 only as the personal pronoun standing for the person: 그는, 그가, 그의) or by a sex-marked word for the person in the story's language — a gendered noun, kinship term, title or role (woman, girl, mother, wife, daughter, sister, queen, female student, 여자, 여성, 소녀, 여학생, 어머니, 아내, 딸, 누나, 언니 female; man, boy, father, husband, son, brother, king, male student, 남자, 남성, 소년, 남학생, 아버지, 남편, 아들, 형, 오빠 male), also when no pronoun stands next to the name. A name, clothes, speech style or a sex-neutral role (doctor, nurse, student, 의사, 간호사, 학생) alone does not, nor does 그 as the word "that" before a noun (그 의사, 그 간호사, 그 학생, 그 사람), which marks no sex. species: what the person really is, only a non-human kind the text states (elf, demon, dragon) — never the kind a disguise, a transformation or a cover story shows; empty for a human, but write "human" when THIS TURN shows a kind KNOWN shows was wrong.`
+
+const bodyRulesTail = `
 - period_start: a period starts in the text. pregnancy_confirmed: the text establishes a pregnancy. pregnancy_ended: birth, loss or end of a pregnancy. recovery_started / recovery_ended: recovery after it.
 - conception_exposure: an act that could cause pregnancy happens in the text. partners are the other people's name ids. exposure.classification is potentially_conceiving, not_potentially_conceiving or unknown; partner_compatibility is compatible, incompatible or unknown (when the text does not say); contraception is present only when the text says it is used, else none; with present, exposure.method is condom, pill, withdrawal, iud, implant, injection, patch (a patch or a vaginal ring), magic (a spell, potion or other magical or supernatural way the story has) or other, empty when the text does not say which. When the text says the contraception failed (a torn condom, a missed pill, a slipped ring), contraception is none.
 - constitution: only when THIS TURN states a person's recurring body trait (never from one passing moment; not for every person): {"kind":"constitution","who":"","trait":"","level":"","q":""} (no when or scope); trait cramps, premenstrual, nausea (pregnancy nausea) or pregnancy_discomfort with level none, mild, moderate or severe; recovery_speed with fast, usual or slow; fertility (the person's own established fertility) with usual, subfertile or infertile; fragility (a frail or sickly body) with none, mild or marked.

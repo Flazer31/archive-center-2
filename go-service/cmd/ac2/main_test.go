@@ -113,7 +113,15 @@ func TestBackfillEndpoint(t *testing.T) {
 	conn, _ := sql.Open("mysql", base+"ac2_test_backfill?parseTime=true")
 	defer conn.Close()
 	add := func(turn int, state string, attempts int, notes string) {
-		if _, err := conn.Exec(`INSERT INTO gen_jobs (session_key, turn_id, source_key, source, state, attempts, model, notes, created_at) VALUES ('chat:H',?,?,'{}',?,?,'m',?,NOW())`, turn, fmt.Sprint("k", turn, state), state, attempts, notes); err != nil {
+		res, err := conn.Exec(`INSERT INTO gen_jobs (session_key, turn_id, source_key, source, state, attempts, model, created_at) VALUES ('chat:H',?,?,'{}',?,?,'m',NOW())`, turn, fmt.Sprint("k", turn, state), state, attempts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(`INSERT INTO gen_job_payloads(job_id,notes) VALUES (?,?)`, id, notes); err != nil {
 			t.Fatal(err)
 		}
 	}

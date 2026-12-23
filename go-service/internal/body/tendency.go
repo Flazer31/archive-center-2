@@ -163,7 +163,17 @@ const lossNote = "how she feels depends on what this pregnancy meant to her in t
 // since it began, its stages stretched by her recovery speed; none once it
 // is over or its days cannot be counted on now's axis. It counts from the
 // end, or from a recovery the story started later; base is where.
-func recoveryOf(st State, in Intensity) (*Tendency, Day) {
+type RecoveryProgress struct {
+	Outcome     string `json:"outcome"`
+	ElapsedDays int    `json:"elapsed_days"`
+	Day         int    `json:"day"`
+	Speed       int    `json:"speed"`
+	Boundaries  []int  `json:"boundaries"`
+	TotalDays   int    `json:"total_days"`
+	Active      bool   `json:"active"`
+}
+
+func recoveryProgress(st State, in Intensity) (*RecoveryProgress, Day) {
 	ep := st.Recovering
 	if ep == nil {
 		return nil, Day{}
@@ -186,7 +196,41 @@ func recoveryOf(st State, in Intensity) (*Tendency, Day) {
 	}
 	f := recoveryFactor[speed]
 	days := st.Now.N - base.N
-	within := func(limit int) bool { return float64(days) < float64(limit)*f }
+	limits := []int{42}
+	switch outcome {
+	case "birth":
+		limits = []int{14, 42, 84}
+	case "loss":
+		limits = []int{7, 28}
+	}
+	boundaries := make([]int, len(limits))
+	for i, limit := range limits {
+		// The original strict comparison is against the floating-point
+		// boundary; the first integer outside it is its ceiling.
+		boundaries[i] = int(math.Ceil(float64(limit) * f))
+	}
+	total := boundaries[len(boundaries)-1]
+	return &RecoveryProgress{outcome, days, days + 1, speed, boundaries, total, days < total}, base
+}
+
+func RecoveryView(st State, in Intensity) *RecoveryProgress {
+	p, _ := recoveryProgress(st, in)
+	return p
+}
+
+// CycleFertileWindow describes the current cycle's own ovulation window;
+// Cycle.Fertile may already be pointing at the next cycle after ovulation.
+func CycleFertileWindow(c Cycle) Range {
+	return Range{Min: c.Ovulation.Min + supportStart, Max: c.Ovulation.Max + supportEnd}
+}
+
+func recoveryOf(st State, in Intensity) (*Tendency, Day) {
+	p, base := recoveryProgress(st, in)
+	if p == nil || !p.Active {
+		return nil, base
+	}
+	outcome, days := p.Outcome, p.ElapsedDays
+	within := func(limit int) bool { return float64(days) < float64(limit)*recoveryFactor[p.Speed] }
 	t := &Tendency{}
 	switch outcome {
 	case "birth":
@@ -426,7 +470,22 @@ func tendencyOf(st State, p Person) *Tendency {
 // TendencyLines writes each person's tendency as delivered lines, in the
 // order given, up to TendencyBudget chars with the header.
 func TendencyLines(states []State, name func(string) string) []string {
+	return TendencyLinesWithBudget(states, name, TendencyBudget)
+}
+
+// TendencyLinesWithBudget writes tendencies under the supplied section ceiling.
+func TendencyLinesWithBudget(states []State, name func(string) string, budget int) []string {
+	lines, _ := DeliveredTendencyLinesWithBudget(states, name, budget)
+	return lines
+}
+
+// DeliveredTendencyLinesWithBudget writes tendencies and their structured projection together.
+func DeliveredTendencyLinesWithBudget(states []State, name func(string) string, budget int) ([]string, []DeliveredLine) {
+	if budget <= 0 {
+		return nil, nil
+	}
 	var out []string
+	var delivered []DeliveredLine
 	used := len([]rune(TendencyHeader)) + 1
 	for _, st := range states {
 		t := st.Tendency
@@ -446,24 +505,27 @@ func TendencyLines(states []State, name func(string) string) []string {
 		if t.Note != "" {
 			words += " (" + t.Note + ")"
 		}
-		who := "felt by her"
+		perspective := "felt by her"
 		if t.CauseUnknown {
-			who = "felt by her; modeled, no one knows it is a pregnancy, she only feels the changes"
+			perspective = "felt by her; modeled, no one knows it is a pregnancy, she only feels the changes"
 		}
-		line := fmt.Sprintf("- body tendency %s [%s]: %s — %s", name(st.Who), who, t.Phase, words)
+		who := name(st.Who)
+		payload := fmt.Sprintf("[%s]: %s — %s", perspective, t.Phase, words)
 		if pg := st.Pregnancy; t.ofPregnancy && pg != nil && pg.Observed && len(pg.HiddenFrom) > 0 {
 			// the pregnancy's changes are kept from the people the pregnancy
 			// is, as on its fact line
-			line += " | unaware, hide from: " + names(pg.HiddenFrom, name)
+			payload += " | unaware, hide from: " + names(pg.HiddenFrom, name)
 		}
-		if used+len([]rune(line))+1 > TendencyBudget {
+		line := "- body tendency " + who + " " + payload
+		if used+len([]rune(line))+1 > budget {
 			break
 		}
 		if len(out) == 0 {
 			out = append(out, TendencyHeader)
 		}
 		out = append(out, line)
+		delivered = append(delivered, DeliveredLine{Kind: "body_tendency", Person: who, Line: line, Payload: payload})
 		used += len([]rune(line)) + 1
 	}
-	return out
+	return out, delivered
 }

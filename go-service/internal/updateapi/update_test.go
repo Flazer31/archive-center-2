@@ -126,7 +126,7 @@ func TestUnconfiguredRoutesNeverCallNetwork(t *testing.T) {
 	})}})
 	for _, route := range []struct{ method, path string }{
 		{http.MethodGet, "/update/check"}, {http.MethodGet, "/update/status"},
-		{http.MethodPost, "/update/download"}, {http.MethodPost, "/update/apply"},
+		{http.MethodPost, "/update/apply"},
 	} {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(route.method, route.path, strings.NewReader("{}")))
@@ -134,6 +134,12 @@ func TestUnconfiguredRoutesNeverCallNetwork(t *testing.T) {
 		if rec.Code != http.StatusOK || body["status"] != "not_configured" || body["message"] != "업데이트 위치가 설정되지 않았어요" || body["apply_supported"] != false {
 			t.Fatalf("%s: status=%d body=%v", route.path, rec.Code, body)
 		}
+	}
+	if _, registered := s.Routes()["POST /update/download"]; registered {
+		t.Fatal("retired download route is registered")
+	}
+	if rec := serveUpdate(s, http.MethodPost, "/update/download"); rec.Code != http.StatusNotFound {
+		t.Fatalf("retired download route: %d %s", rec.Code, rec.Body)
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("unconfigured network requests = %d", calls.Load())
@@ -268,7 +274,7 @@ func TestDirectPostIncompatiblePackageReturnsConflict(t *testing.T) {
 				release := releaseServer(t, func() []byte { downloads.Add(1); return asset })
 				s := New(Config{Root: root, Repository: "fixture/project", APIBase: release.URL, CurrentVersion: "1.0.0",
 					RequestShutdown: func(int) { t.Fatal("invalid package requested shutdown") }})
-				rec := serveUpdate(s, http.MethodPost, "/update/"+action)
+				rec := serveUpdateAction(t, s, http.MethodPost, action)
 				body := decodeResponse(t, rec)
 				message, _ := body["message"].(string)
 				if rec.Code != http.StatusConflict || !strings.HasPrefix(fmt.Sprint(body["code"]), "preflight_") || message == "" {
@@ -294,7 +300,7 @@ func TestFailedRetryPreservesExistingPendingUpdate(t *testing.T) {
 		return bad
 	})
 	s := New(Config{Root: root, Repository: "fixture/project", APIBase: release.URL, CurrentVersion: "1.0.0", RequestShutdown: func(int) {}})
-	first := serveUpdate(s, http.MethodPost, "/update/download")
+	first := stageUpdateForTest(t, s)
 	if first.Code != http.StatusOK {
 		t.Fatalf("initial stage status = %d, %s", first.Code, first.Body)
 	}
@@ -305,7 +311,7 @@ func TestFailedRetryPreservesExistingPendingUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFileBytes(t, stagedPath, good)
-	retry := serveUpdate(s, http.MethodPost, "/update/download")
+	retry := stageUpdateForTest(t, s)
 	if retry.Code != http.StatusConflict || downloads.Load() != 2 {
 		t.Fatalf("retry status = %d, asset GETs = %d, body = %s", retry.Code, downloads.Load(), retry.Body)
 	}
@@ -332,7 +338,7 @@ func TestPendingWriteFailurePreservesExistingPendingAndStagedZIP(t *testing.T) {
 	})
 	s := New(Config{Root: root, Repository: "fixture/project", APIBase: release.URL, CurrentVersion: "1.0.0",
 		RequestShutdown: func(int) { t.Fatal("download requested shutdown") }})
-	first := serveUpdate(s, http.MethodPost, "/update/download")
+	first := stageUpdateForTest(t, s)
 	if first.Code != http.StatusOK {
 		t.Fatalf("initial stage status = %d, %s", first.Code, first.Body)
 	}
@@ -358,7 +364,7 @@ func TestPendingWriteFailurePreservesExistingPendingAndStagedZIP(t *testing.T) {
 		assertFileBytes(t, stagedPath, secondZIP)
 		return errors.New(failure)
 	}
-	retry := serveUpdate(s, http.MethodPost, "/update/download")
+	retry := stageUpdateForTest(t, s)
 	if retry.Code != http.StatusBadGateway || !strings.Contains(retry.Body.String(), failure) || downloads.Load() != 2 {
 		t.Fatalf("retry status = %d, asset GETs = %d, body = %s", retry.Code, downloads.Load(), retry.Body)
 	}
@@ -412,8 +418,7 @@ func TestCheckReusesVerifiedAsset(t *testing.T) {
 			if action == "check" {
 				checkForCompatibleUpdate(t, s, root)
 			} else {
-				rec := httptest.NewRecorder()
-				s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/update/"+action, strings.NewReader("{}")))
+				rec := serveUpdateAction(t, s, http.MethodPost, action)
 				body := decodeResponse(t, rec)
 				if rec.Code != http.StatusOK {
 					t.Fatalf("%s status=%d body=%v", action, rec.Code, body)
@@ -543,7 +548,7 @@ func TestFreshArchiveReleaseDigestMismatch(t *testing.T) {
 			if action == "check" {
 				method = http.MethodGet
 			}
-			rec := serveUpdate(s, method, "/update/"+action)
+			rec := serveUpdateAction(t, s, method, action)
 			body := decodeResponse(t, rec)
 			if action == "check" {
 				if rec.Code != http.StatusOK || body["update_available"] != false || !strings.Contains(fmt.Sprint(body["compatibility_reason"]), "release digest") {
@@ -814,6 +819,36 @@ func serveUpdate(s *Server, method, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+// stageUpdateForTest exercises the production staging operation before approval.
+// The HTTP download route is retired; apply still uses this staging operation.
+func stageUpdateForTest(t *testing.T, s *Server) *httptest.ResponseRecorder {
+	t.Helper()
+	current := s.Cfg.CurrentVersion
+	result, err := s.resolveLatestUpdate(t.Context(), current, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.UpdateAvailable || result.SelectedAsset == nil {
+		t.Fatalf("fixture update unavailable: %+v", result)
+	}
+	rec := httptest.NewRecorder()
+	staged, err := s.downloadAndStageUpdateAsset(t.Context(), current, result.LatestVersion, *result.SelectedAsset)
+	if err != nil {
+		writeUpdateDownloadError(rec, err)
+	} else {
+		writeJSON(rec, http.StatusOK, staged)
+	}
+	return rec
+}
+
+func serveUpdateAction(t *testing.T, s *Server, method, action string) *httptest.ResponseRecorder {
+	t.Helper()
+	if action == "download" {
+		return stageUpdateForTest(t, s)
+	}
+	return serveUpdate(s, method, "/update/"+action)
+}
+
 func padTestZIP(t *testing.T, data []byte, size int) []byte {
 	t.Helper()
 	const endRecordSize = 22
@@ -885,8 +920,7 @@ func TestDownloadStagesVerifiedPackageWithoutShutdown(t *testing.T) {
 	asset := testZIP(t, "1.1.0", "")
 	releaseServer := releaseServer(t, func() []byte { return asset })
 	s := New(Config{Root: root, Repository: "fixture/project", APIBase: releaseServer.URL, CurrentVersion: "1.0.0", RequestShutdown: func(int) { t.Fatal("download requested shutdown") }})
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/update/download", strings.NewReader("{}")))
+	rec := stageUpdateForTest(t, s)
 	body := decodeResponse(t, rec)
 	if rec.Code != http.StatusOK || body["apply_timing"] != "next_start" {
 		t.Fatalf("download status=%d body=%v", rec.Code, body)

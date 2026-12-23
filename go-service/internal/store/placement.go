@@ -46,9 +46,13 @@ func (d *DB) SetMemorySettings(chars, secret int, mode, marker string, transport
 }
 
 // MemoryTransportMode follows placement settings: an unsupported choice uses the default.
+var MemoryTransportModes = []string{"text", "google_pdf", "llm_gateway_pdf", "provider_manager_pdf"}
+
 func MemoryTransportMode(mode string) string {
-	if mode == "google_pdf" || mode == "llm_gateway_pdf" || mode == "provider_manager_pdf" {
-		return mode
+	for _, supported := range MemoryTransportModes {
+		if mode == supported {
+			return mode
+		}
 	}
 	return "text"
 }

@@ -172,7 +172,8 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 		return false, err
 	}
 	defer tx.Rollback()
-	// a row of the queue deleted meanwhile (its chat deleted, a reset): done
+	// A reset can explicitly clear the queue. Deleting or moving a chat
+	// retains its pending obligations until they finish.
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_observation_scrubs WHERE id=?)`, p.id).Scan(&exists); err != nil {
 		return false, err
@@ -248,9 +249,6 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 		finish = true
 	}
 	if finish {
-		if _, err := tx.ExecContext(ctx, `UPDATE pending_observation_scrubs SET bare_done=TRUE WHERE id=?`, p.id); err != nil {
-			return false, err
-		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_observation_scrubs WHERE id=?`, p.id); err != nil {
 			return false, err
 		}

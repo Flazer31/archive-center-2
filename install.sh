@@ -2,8 +2,9 @@
 # Archive Center 2 — fresh install for Linux, macOS and Termux.
 #   curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install.sh | sh
 # It downloads the release package for this machine, checks its SHA-256,
-# unpacks it under ~/archive-center2/ac2-<version> and starts it. A folder of
-# that version that already exists is never written into.
+# unpacks it under ~/archive-center2/ac2-<version> and starts it. It is for a
+# fresh install only: an AC2 install already there (any version) stops it
+# before anything is downloaded or created; updates go through the package.
 # The whole script is one function, called on the last line, so a download cut
 # off inside it runs nothing.
 set -eu
@@ -43,7 +44,23 @@ main() {
             fail "이 버전이 이미 설치되어 있습니다. 덮어쓰지 않습니다: $install_dir (시작: sh $install_dir/01_AC2_start.sh)"
         fi
     }
+    # This script only makes a fresh install. Any AC2 install already under
+    # the install root (an ac2-<version> folder of any version, versions/,
+    # .updates/, current, also as a broken link) stops it before any tool is
+    # installed, any network request and anything created: updating is the
+    # installed package's own update path, never this script. Other files
+    # and folders there are not AC2's and do not stop it.
+    check_existing() {
+        for entry in "$install_root"/ac2-[0-9]* "$install_root/versions" "$install_root/.updates" "$install_root/current"; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                hint=
+                [ ! -f "$entry/01_AC2_start.sh" ] || hint=" (시작: sh $entry/01_AC2_start.sh)"
+                fail "이미 설치된 AC2가 있습니다: $entry$hint. 설치 스크립트는 기존 설치를 바꾸거나 업데이트하지 않습니다. 기존 설치를 시작한 뒤 플러그인 설정의 업데이트로 새 버전을 받아 주세요."
+            fi
+        done
+    }
     [ -z "$version" ] || check_version
+    check_existing
 
     os=$(uname -s)
     arch=$(uname -m)
@@ -134,6 +151,8 @@ main() {
     fi
     [ "${actual%% *}" = "$expected" ] || fail "$asset SHA-256 검증에 실패했습니다."
 
+    # an install that appeared while downloading is not written next to
+    check_existing
     mkdir -p -- "$install_root"
     # mkdir makes the folder or fails when it is there: a folder that appeared
     # meanwhile (another install running) is never written into

@@ -73,6 +73,7 @@ type Known struct {
 
 type KnownName struct {
 	ID, Name, Type, Q string
+	PersonUID         string
 	Turn              int
 	// Body is the person's latest recorded profile ("female, 악마"), shown
 	// so the model does not record it again (1.1)
@@ -85,10 +86,14 @@ type KnownRelation struct {
 }
 
 type KnownMemory struct {
-	ID   string
-	Turn int
-	Job  int64  // the generation job that wrote it
-	Date string // the turn's story date (chat variables), when known
+	LogicalID   string
+	OriginJob   *int64
+	RevisionSeq int
+	DocRevision int64 `json:"-"`
+	ID          string
+	Turn        int
+	Job         int64  // the generation job that wrote it
+	Date        string // the turn's story date (chat variables), when known
 	Memory
 	// BodyWords is the stored, name-independent Words(Body) projection.
 	// nil means a legacy/in-memory record; names are still filtered per read.
@@ -107,9 +112,13 @@ type KnownAwareness struct {
 
 // KnownBodyBoundary carries the audience of a stored pregnancy confirmation.
 type KnownBodyBoundary struct {
-	Job       int64
-	Who       string
-	Awareness []KnownAwareness
+	Job          int64
+	Who          string
+	EpisodeID    string
+	EpisodeStart int
+	EpisodeEnd   int
+	EpisodeAfter int
+	Awareness    []KnownAwareness
 }
 
 type KnownLink struct {
@@ -226,7 +235,7 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 			// event by was); the values the event set are replaced
 			if t := byID[w]; t != nil && eventStays(t.Kind, m.Kind) {
 				for i := range t.Effects {
-					out[w+"."+strconv.Itoa(i+1)] = true
+					out[t.EffectRef(i)] = true
 				}
 				continue
 			}
@@ -261,12 +270,12 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 					same := false
 					for i, te := range t.Effects {
 						if te.Slot == e.Slot {
-							out[w+"."+strconv.Itoa(i+1)], same = true, true
+							out[t.EffectRef(i)], same = true, true
 						}
 					}
 					for i := range t.Effects {
 						if !same {
-							out[w+"."+strconv.Itoa(i+1)] = true
+							out[t.EffectRef(i)] = true
 						}
 					}
 				default:
@@ -285,7 +294,7 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 	for _, m := range k.Memories {
 		if out[m.ID] {
 			for i := range m.Effects {
-				out[m.ID+"."+strconv.Itoa(i+1)] = true
+				out[m.EffectRef(i)] = true
 			}
 		}
 	}
@@ -301,6 +310,41 @@ type subjectClasses struct {
 }
 
 func newSubjectClasses(k Known) subjectClasses {
+	return newSubjectClassesWith(k, nil)
+}
+
+// PersonType reports a name type that is a person, however the model or the
+// user wrote it ("person", "Person", "인물"): generation, management and
+// reading tell people apart by the same rule (M-62: a stored "Person" was not
+// a person, and one person's state replaced another's by was).
+func PersonType(t string) bool {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "person", "인물", "사람":
+		return true
+	}
+	return false
+}
+
+// newSubjectClassesWith reads k's names as people with the names an answer
+// itself introduces (entities): a new alias, disguise or true name linked by
+// same_as joins its person's class in the same answer (M-63), and its own
+// type counts as a stored name's would.
+func newSubjectClassesWith(k Known, entities []Entity) subjectClasses {
+	if len(entities) > 0 {
+		extra := k
+		extra.Relations = append([]KnownRelation(nil), k.Relations...)
+		extra.Names = append([]KnownName(nil), k.Names...)
+		for _, e := range entities {
+			if e.ID == "" {
+				continue
+			}
+			extra.Names = append(extra.Names, KnownName{ID: e.ID, Name: e.Name, Type: e.Type})
+			if e.SameAs != "" {
+				extra.Relations = append(extra.Relations, KnownRelation{Name: e.ID, SameAs: e.SameAs, How: e.How})
+			}
+		}
+		k = extra
+	}
 	parent := map[string]string{}
 	var find func(string) string
 	find = func(x string) string {
@@ -332,7 +376,7 @@ func newSubjectClasses(k Known) subjectClasses {
 	for _, n := range k.Names {
 		r := find(n.ID)
 		c.root[n.ID] = r
-		if n.Type == "person" {
+		if PersonType(n.Type) {
 			c.person[r] = true
 		}
 	}
@@ -436,10 +480,13 @@ func wasTarget(byID map[string]*KnownMemory, ref string) *KnownMemory {
 		return target
 	}
 	n, err := strconv.Atoi(suffix)
-	if err != nil || n < 1 || n > len(target.Effects) {
+	if err != nil {
 		return nil
 	}
-	e := target.Effects[n-1]
+	e, found := target.EffectAtSlot(n)
+	if !found {
+		return nil
+	}
 	return &KnownMemory{Memory: Memory{Kind: "fact", Mode: "상태", About: e.About, Slot: e.Slot, Scope: target.Scope}}
 }
 
@@ -554,8 +601,9 @@ func VisibleStandingMemory(standing map[string]bool, m KnownMemory) KnownMemory 
 	}
 	if len(standing) > 0 && len(m.Effects) > 0 {
 		effects := make([]Effect, 0, len(m.Effects))
-		for _, e := range m.Effects {
+		for i, e := range m.Effects {
 			if e, keep := FilterStandingEffect(standing, e); keep {
+				e.EffectUID = m.EffectSlot(i)
 				effects = append(effects, e)
 			}
 		}
@@ -609,7 +657,7 @@ func StatusEffects(k Known) map[string]StatusEffect {
 		for i, e := range m.Effects {
 			target := byID[e.About]
 			if e.Status != "" && target != nil && obligationMode(*target) && !rejectsStandingStatus(standingObligation(*target), e.Status) {
-				status[e.About] = StatusEffect{e.Status, m.ID + "." + strconv.Itoa(i+1)}
+				status[e.About] = StatusEffect{e.Status, m.EffectRef(i)}
 			}
 		}
 	}
@@ -621,6 +669,17 @@ func StatusEffects(k Known) map[string]StatusEffect {
 // Returned records keep their stored text; effects decide eligibility only.
 func CurrentFacts(k Known) []KnownMemory {
 	return currentFacts(k, Superseded(k), StatusEffects(k))
+}
+
+// OpenObligationCount uses the same current-state eligibility as delivery.
+func OpenObligationCount(k Known) int {
+	count := 0
+	for _, m := range CurrentFacts(k) {
+		if obligationMode(m.Memory) {
+			count++
+		}
+	}
+	return count
 }
 
 func currentFacts(k Known, sup map[string]bool, status map[string]StatusEffect) []KnownMemory {
@@ -762,9 +821,9 @@ func SelectWithin(k Known, text string, earlier []string, max int) (Selection, i
 		alone := Selection{Standing: full.Standing}
 		for i, e := range m.Effects {
 			e, keep := full.knownEffect(e)
-			ref := m.ID + "." + strconv.Itoa(i+1)
+			ref := m.EffectRef(i)
 			about := strings.SplitN(e.About, ".", 2)[0] // a name, or a shown record whose value it changes
-			if keep && !sup[ref] && (e.Value != "" || e.Status != "") && shown[about] {
+			if keep && !sup[ref] && (e.Value != "" || e.Status != "") && (shown[about] || aboutIn(shown, e.About)) {
 				alone.Effects = append(alone.Effects, KnownEffect{Ref: ref, Turn: m.Turn, Effect: e})
 			}
 		}
@@ -907,10 +966,14 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 			next := m.About
 			if len(p) == 2 {
 				i, err := strconv.Atoi(p[1])
-				if err != nil || i < 1 || i > len(m.Effects) {
+				if err != nil {
 					break
 				}
-				next = m.Effects[i-1].About
+				effect, found := m.EffectAtSlot(i)
+				if !found {
+					break
+				}
+				next = effect.About
 			} else if m.Kind == "view" && m.Owner != "" {
 				next = m.Owner
 			}
@@ -1152,8 +1215,9 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		// the status it gave a shown obligation; its awareness comes with them
 		for i, e := range m.Effects {
 			e, keep := sel.knownEffect(e)
-			ref := m.ID + "." + strconv.Itoa(i+1)
-			if !keep || sup[ref] || !(((ids[e.About] || ids[subject(e.About)]) && e.Value != "") || (picked[e.About] && e.Status != "")) {
+			ref := m.EffectRef(i)
+			// a joint effect (N1+N2) is a value of each member it names (M-64)
+			if !keep || sup[ref] || !(((ids[e.About] || ids[subject(e.About)] || aboutIn(ids, e.About)) && e.Value != "") || (picked[e.About] && e.Status != "")) {
 				continue
 			}
 			ke := KnownEffect{Ref: ref, Turn: m.Turn, Effect: e}
@@ -1241,7 +1305,7 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		sel.Open = map[string]bool{}
 		person := map[string]bool{}
 		for _, n := range sel.Names {
-			if n.Type == "" || n.Type == "person" {
+			if n.Type == "" || PersonType(n.Type) {
 				person[n.ID] = true
 			}
 		}
@@ -1439,19 +1503,6 @@ func stem(w string) string {
 		}
 	}
 	return w
-}
-
-// contentWords are the distinct words of a record's body, without their
-// particles. Names are left out (a name is a starting point above, not a
-// recall).
-func contentWords(body string, names []string) []string {
-	var out []string
-	for _, w := range Words(body) {
-		if !isName(w, names) {
-			out = append(out, w)
-		}
-	}
-	return out
 }
 
 func memoizedNames(names []string) func(string) bool {

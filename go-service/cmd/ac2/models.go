@@ -84,7 +84,7 @@ func (m *models) critic(s store.ModelSettings) (provider.Config, string) {
 // -embed-model flag), its saved model or the provider's default, and the
 // saved key, else VOYAGE_API_KEY for the official Voyage origin.
 func (m *models) embedding(s store.ModelSettings) (provider.EmbedConfig, string) {
-	c := provider.EmbedConfig{Provider: s.EmbedProvider, Model: s.EmbedModel, URL: s.EmbedURL, Key: s.EmbedKey}
+	c := provider.EmbedConfig{Provider: s.EmbedProvider, Model: s.EmbedModel, URL: s.EmbedURL, Key: s.EmbedKey, DeploymentID: s.EmbedDeployment}
 	if c.Provider == "" {
 		c.Provider = "voyageai"
 	}
@@ -136,6 +136,14 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	if err != nil {
 		v = nil
 	}
+	if m.db != nil && v.CanonicalLegacyEligible() {
+		adopted, err := m.db.AdoptCanonicalLegacySpace(v, saved)
+		if err != nil {
+			log.Printf("embedding: adopt legacy space: %v", err)
+		} else if adopted {
+			log.Printf("embedding: promoted legacy vectors for %s into %s", v.VectorModel(), v.SpaceKey())
+		}
+	}
 	m.mu.Lock()
 	m.saved, m.embedder, m.problem = s, v, problem
 	prev, prevVectors := m.running, m.vectors
@@ -144,7 +152,11 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	}
 	m.vectors = ""
 	if v != nil {
-		m.vectors = signature(ec.Provider+"|"+ec.URL, ec.Model, ec.Key)
+		connection := ec.Provider + "|" + ec.URL
+		if ec.DeploymentID != "" {
+			connection += "|" + ec.DeploymentID
+		}
+		m.vectors = signature(connection, ec.Model, ec.Key)
 	}
 	changed := saved && chat != nil && prev != m.running
 	refill := saved && v != nil && prevVectors != m.vectors
@@ -196,8 +208,25 @@ func (m *models) view() map[string]any {
 	cfg, source := m.critic(s)
 	ec, esource := m.embedding(s)
 	vectorModel := ""
+	spaceKey := ""
+	spaceNamespace := ""
+	dimension := 0
+	reindexState := "off"
+	waiting := 0
 	if emb != nil {
 		vectorModel = emb.VectorModel()
+		spaceNamespace = emb.SpaceKey()
+		reindexState = "unknown"
+		if m.db != nil {
+			spaceKey, dimension, _ = m.db.EmbeddingSpace(spaceNamespace)
+			if n, err := m.db.VectorsWaiting(spaceNamespace); err == nil {
+				waiting = n
+				reindexState = "ready"
+				if n > 0 {
+					reindexState = "reindex_required"
+				}
+			}
+		}
 	}
 	retries := s.Retries
 	if source == "flags" {
@@ -215,6 +244,7 @@ func (m *models) view() map[string]any {
 		"embedding": map[string]any{
 			"provider": ec.Provider, "model": ec.Model, "url": ec.URL, "key_set": ec.Key != "", "key_last4": last4(ec.Key), "key_source": esource,
 			"ready": emb != nil, "vector_model": vectorModel, "suggestions": embedSuggestions,
+			"space_key": spaceKey, "space_namespace": spaceNamespace, "dimension": dimension, "deployment_id": ec.DeploymentID, "reindex_state": reindexState, "vectors_waiting": waiting,
 		},
 		"request_concurrency":    concurrencyMode(s.RequestConcurrency),
 		"providers":              provider.Providers,
@@ -253,11 +283,12 @@ func (m *models) handler() http.HandlerFunc {
 					ClearKey   bool   `json:"clear_key"`
 				} `json:"critic"`
 				Embedding *struct {
-					Provider string `json:"provider"`
-					Model    string `json:"model"`
-					URL      string `json:"url"`
-					Key      string `json:"key"`
-					ClearKey bool   `json:"clear_key"`
+					Provider     string  `json:"provider"`
+					Model        string  `json:"model"`
+					URL          string  `json:"url"`
+					Key          string  `json:"key"`
+					ClearKey     bool    `json:"clear_key"`
+					DeploymentID *string `json:"deployment_id"`
 				} `json:"embedding"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -351,6 +382,11 @@ func (m *models) handler() http.HandlerFunc {
 					s.EmbedKey = ""
 				}
 				s.EmbedProvider, s.EmbedModel, s.EmbedURL = e.Provider, strings.TrimSpace(e.Model), strings.TrimSpace(e.URL)
+				if e.DeploymentID != nil {
+					s.EmbedDeployment = strings.TrimSpace(*e.DeploymentID)
+				} else if e.Provider != cur.Provider || s.EmbedModel != cur.Model || s.EmbedURL != cur.URL {
+					s.EmbedDeployment = ""
+				}
 				if e.ClearKey {
 					s.EmbedKey = ""
 				}

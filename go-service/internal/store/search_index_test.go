@@ -71,7 +71,7 @@ func TestSavedItemsAreIndexedForSearch(t *testing.T) {
 // The reverse lookups records are reached through use their indexes.
 func TestReverseLookupsHaveIndexes(t *testing.T) {
 	db := testDB(t)
-	for _, c := range []struct{ table, key string }{{"links", "by_from"}, {"links", "by_to"}, {"memory_was", "by_target"}, {"effects", "by_about"}, {"search_words", "by_word"}, {"search_refs", "by_ref"}} {
+	for _, c := range []struct{ table, key string }{{"links", "by_from"}, {"links", "by_to"}, {"memory_was", "by_target"}, {"search_words", "by_word"}, {"search_refs", "by_ref"}} {
 		var n int
 		if err := db.sql.QueryRow(`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=?`, c.table, c.key).Scan(&n); err != nil || n == 0 {
 			t.Errorf("%s has no index %s (%v)", c.table, c.key, err)

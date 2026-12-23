@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/store"
@@ -16,6 +17,7 @@ import (
 
 type presetInput struct {
 	ID        string           `json:"id"`
+	Kind      string           `json:"kind"`
 	Name      string           `json:"name"`
 	Provider  string           `json:"provider"`
 	Model     string           `json:"model"`
@@ -27,24 +29,99 @@ type presetInput struct {
 }
 
 type presetView struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Provider  string           `json:"provider"`
-	Model     string           `json:"model"`
-	URL       string           `json:"url"`
-	Origin    string           `json:"origin"`
-	HasKey    bool             `json:"has_key"`
-	Reasoning string           `json:"reasoning"`
-	Options   provider.Options `json:"options"`
+	ID               string           `json:"id"`
+	Kind             string           `json:"kind"`
+	Name             string           `json:"name"`
+	Provider         string           `json:"provider"`
+	Model            string           `json:"model"`
+	URL              string           `json:"url"`
+	Origin           string           `json:"origin"`
+	HasKey           bool             `json:"has_key"`
+	Reasoning        string           `json:"reasoning"`
+	Options          provider.Options `json:"options"`
+	SupportedTargets []string         `json:"supported_targets"`
 }
 
 func publicPreset(p store.ModelPreset) presetView {
-	return presetView{p.ID, p.Name, p.Provider, p.Model, p.URL, p.Origin, p.Key != "", p.Reasoning, p.Options}
+	return presetView{
+		ID: p.ID, Kind: presetKind(p), Name: p.Name, Provider: p.Provider,
+		Model: p.Model, URL: p.URL, Origin: p.Origin, HasKey: p.Key != "",
+		Reasoning: p.Reasoning, Options: p.Options, SupportedTargets: presetTargets(p),
+	}
+}
+
+func legacyDecisionAllowed(p store.ModelPreset, decision provider.DecisionProvider) bool {
+	return p.Provider != "ollama" || p.Origin == "" || p.Origin == endpointOrigin(decision.DefaultURL, "")
+}
+
+func presetKind(p store.ModelPreset) string {
+	switch p.Kind {
+	case store.PresetKindChat, store.PresetKindDecision, store.PresetKindEmbedding:
+		return p.Kind
+	case "":
+		_, chatOK := provider.Find(p.Provider)
+		decision, decisionOK := provider.FindDecision(p.Provider)
+		_, embedOK := provider.FindEmbed(p.Provider)
+		if !chatOK && decisionOK {
+			return store.PresetKindDecision
+		}
+		if chatOK && decisionOK && strings.TrimSpace(p.Model) == "" && legacyDecisionAllowed(p, decision) {
+			return store.PresetKindDecision
+		}
+		if !chatOK && !decisionOK && embedOK {
+			return store.PresetKindEmbedding
+		}
+	}
+	return store.PresetKindChat
+}
+
+func presetTargets(p store.ModelPreset) []string {
+	targets := []string{}
+	switch p.Kind {
+	case store.PresetKindChat:
+		if _, ok := provider.Find(p.Provider); ok {
+			return []string{"critic", "narrative", "preprocess"}
+		}
+	case store.PresetKindDecision:
+		if _, ok := provider.FindDecision(p.Provider); ok {
+			return []string{"decision"}
+		}
+	case store.PresetKindEmbedding:
+		if _, ok := provider.FindEmbed(p.Provider); ok {
+			return []string{"embedding"}
+		}
+	case "":
+		_, chatOK := provider.Find(p.Provider)
+		decision, decisionOK := provider.FindDecision(p.Provider)
+		_, embedOK := provider.FindEmbed(p.Provider)
+		isLegacyEmptyDecision := chatOK && decisionOK && strings.TrimSpace(p.Model) == "" && legacyDecisionAllowed(p, decision)
+		if chatOK && !isLegacyEmptyDecision {
+			targets = append(targets, "critic", "narrative", "preprocess")
+		}
+		if decisionOK && legacyDecisionAllowed(p, decision) {
+			targets = append(targets, "decision")
+		}
+		if !chatOK && !decisionOK && embedOK {
+			targets = append(targets, "embedding")
+		}
+	}
+	return targets
 }
 
 func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, error) {
 	p := store.ModelPreset{ID: strings.TrimSpace(req.ID), Name: strings.TrimSpace(req.Name), Provider: req.Provider, Model: strings.TrimSpace(req.Model), URL: strings.TrimSpace(req.URL), Reasoning: req.Reasoning, Options: req.Options}
-	if p.Name == "" || len(p.Name) > 256 || len(p.ID) > 128 {
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" && previous.ID != "" && p.ID == previous.ID && previous.Kind != "" {
+		kind = previous.Kind
+	}
+	switch kind {
+	case "", store.PresetKindChat, store.PresetKindDecision, store.PresetKindEmbedding:
+		p.Kind = kind
+	default:
+		return p, errors.New("invalid_preset_kind")
+	}
+	p.Reasoning = provider.NormalizeReasoning(p.Model, p.Reasoning)
+	if p.Name == "" || utf8.RuneCountInString(p.Name) > 256 || len(p.ID) > 128 {
 		return p, errors.New("invalid_preset")
 	}
 	if err := p.Options.Check(); err != nil {
@@ -52,10 +129,48 @@ func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, er
 	}
 	chat, chatOK := provider.Find(p.Provider)
 	decision, decisionOK := provider.FindDecision(p.Provider)
-	if !chatOK && !decisionOK {
-		return p, provider.ErrUnknownProvider
+	embed, embedOK := provider.FindEmbed(p.Provider)
+	var providerURL string
+	checkChat := false
+	switch kind {
+	case store.PresetKindChat:
+		if !chatOK {
+			return p, provider.ErrUnknownProvider
+		}
+		providerURL, checkChat = chat.DefaultURL, true
+	case store.PresetKindDecision:
+		if !decisionOK {
+			return p, provider.ErrUnknownProvider
+		}
+		p.Reasoning = ""
+		if p.Provider == provider.HostProviderID {
+			p.Options = provider.Options{AllowPlugins: p.Options.AllowPlugins}
+		} else {
+			p.Options = provider.Options{}
+		}
+		providerURL = decision.DefaultURL
+	case store.PresetKindEmbedding:
+		if !embedOK {
+			return p, provider.ErrUnknownProvider
+		}
+		p.Reasoning, p.Options = "", provider.Options{}
+		if p.Model == "" && embed.DefaultModel == "" {
+			return p, provider.ErrModelRequired
+		}
+		providerURL = embed.DefaultURL
+	case "":
+		switch {
+		case chatOK:
+			providerURL, checkChat = chat.DefaultURL, !(decisionOK && p.Model == "")
+		case decisionOK:
+			providerURL = decision.DefaultURL
+		case embedOK:
+			providerURL = embed.DefaultURL
+		default:
+			return p, provider.ErrUnknownProvider
+		}
 	}
-	if p.Provider == "risuai_host" {
+	if p.Provider == provider.HostProviderID {
 		p.URL = ""
 		if p.Model == "" {
 			p.Model = "otherAx"
@@ -63,12 +178,9 @@ func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, er
 		cfg := provider.Config{Provider: p.Provider, Model: p.Model, Options: p.Options}
 		return p, cfg.Check()
 	}
-	if p.URL == "" {
-		if chatOK {
-			p.URL = chat.DefaultURL
-		} else {
-			p.URL = decision.DefaultURL
-		}
+	defaultURL := p.URL == ""
+	if defaultURL {
+		p.URL = providerURL
 	}
 	if p.URL == "" {
 		return p, provider.ErrURLRequired
@@ -78,14 +190,17 @@ func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, er
 		return p, errors.New("invalid_url")
 	}
 	p.Origin = endpointOrigin(p.URL, "")
+	if defaultURL {
+		p.URL = ""
+	}
 	switch {
 	case req.Key != nil && strings.TrimSpace(*req.Key) != "":
 		p.Key = strings.TrimSpace(*req.Key)
 	case req.ClearKey || req.Key != nil:
-	case p.ID == previous.ID && p.Provider == previous.Provider && p.Origin == previous.Origin:
+	case p.ID == previous.ID && p.Provider == previous.Provider && p.Origin == previous.Origin && ((previous.Kind == p.Kind && presetKind(previous) == presetKind(p)) || (previous.Kind == "" && p.Kind == presetKind(previous))):
 		p.Key = previous.Key
 	}
-	if chatOK && !(decisionOK && p.Model == "") {
+	if checkChat {
 		cfg := presetConfig(p)
 		if err := checkChatConfig(cfg, true); err != nil {
 			return p, err
@@ -98,6 +213,28 @@ func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, er
 // ordinary provider vault is never consulted during apply.
 func presetConfig(p store.ModelPreset) provider.Config {
 	return provider.Config{Provider: p.Provider, Model: p.Model, URL: p.URL, Key: p.Key, Reasoning: p.Reasoning, Options: p.Options, NoRedirect: true}
+}
+
+// Resolve the provider default only when the preset did not specify a URL.
+func presetConfigForRole(p store.ModelPreset, role string) provider.Config {
+	cfg := presetConfig(p)
+	if cfg.URL == "" {
+		switch role {
+		case "decision":
+			if info, ok := provider.FindDecision(cfg.Provider); ok {
+				cfg.URL = info.DefaultURL
+			}
+		case "embedding":
+			if info, ok := provider.FindEmbed(cfg.Provider); ok {
+				cfg.URL = info.DefaultURL
+			}
+		default:
+			if info, ok := provider.Find(cfg.Provider); ok {
+				cfg.URL = info.DefaultURL
+			}
+		}
+	}
+	return cfg
 }
 
 func (m *models) presetsHandler(action string) http.HandlerFunc {
@@ -185,13 +322,23 @@ func (m *models) presetsHandler(action string) http.HandlerFunc {
 			return
 		}
 
+		switch req.Target {
+		case "critic", "preprocess", "narrative", "decision", "embedding":
+		default:
+			settingsError(w, 400, "invalid_target")
+			return
+		}
 		p, err := m.db.ModelPreset(m.box, req.ID)
 		if err != nil {
 			presetStoreError(w, err)
 			return
 		}
-		cfg := presetConfig(p)
-		if p.Provider != "risuai_host" && endpointOrigin(p.URL, "") != p.Origin {
+		if !slices.Contains(presetTargets(p), req.Target) {
+			settingsError(w, 400, "unsupported_target_provider")
+			return
+		}
+		cfg := presetConfigForRole(p, req.Target)
+		if p.Provider != "risuai_host" && (p.URL != "" || p.Key != "") && endpointOrigin(cfg.URL, "") != p.Origin {
 			settingsError(w, 500, "store_failed")
 			return
 		}
@@ -203,14 +350,20 @@ func (m *models) presetsHandler(action string) http.HandlerFunc {
 				settingsError(w, 400, err.Error())
 				return
 			}
-		case "decision":
-			if _, ok := provider.FindDecision(p.Provider); !ok {
+		case "embedding":
+			embed, ok := provider.FindEmbed(p.Provider)
+			if !ok {
 				settingsError(w, 400, "unsupported_target_provider")
 				return
 			}
-		default:
-			settingsError(w, 400, "invalid_target")
-			return
+			if embed.NeedsURL && strings.TrimSpace(p.URL) == "" {
+				settingsError(w, 400, "url_required")
+				return
+			}
+			if strings.TrimSpace(p.Model) == "" && embed.DefaultModel == "" {
+				settingsError(w, 400, "model_required")
+				return
+			}
 		}
 		if err := m.applyPreset(req.Target, p, cfg); err != nil {
 			presetStoreError(w, err)
@@ -218,6 +371,16 @@ func (m *models) presetsHandler(action string) http.HandlerFunc {
 		}
 		writePresetJSON(w, map[string]any{"id": req.ID, "target": req.Target, "applied": true})
 	}
+}
+
+func effectiveEmbedURL(c provider.EmbedConfig) string {
+	u := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+	if u == "" {
+		if info, ok := provider.FindEmbed(c.Provider); ok {
+			u = strings.TrimRight(strings.TrimSpace(info.DefaultURL), "/")
+		}
+	}
+	return u
 }
 
 func (m *models) applyPreset(target string, p store.ModelPreset, cfg provider.Config) error {
@@ -250,6 +413,25 @@ func (m *models) applyPreset(target string, p store.ModelPreset, cfg provider.Co
 		return m.db.SetNarrativeSettings(m.box, s)
 	case "decision":
 		return m.db.SetDecisionConnection(m.box, store.DecisionSettings{Provider: cfg.Provider, Model: cfg.Model, URL: cfg.URL, Key: cfg.Key}, cfg.Options, cfg.Reasoning)
+	case "embedding":
+		m.mu.RLock()
+		s := m.saved
+		m.mu.RUnlock()
+		vault := activeVault(s)
+		prevEmbed, _ := m.embedding(s)
+		s.EmbedProvider = p.Provider
+		s.EmbedModel = strings.TrimSpace(p.Model)
+		s.EmbedURL = strings.TrimSpace(p.URL)
+		s.EmbedKey = p.Key
+		nextEmbed, _ := m.embedding(s)
+		if nextEmbed.Provider != prevEmbed.Provider || nextEmbed.Model != prevEmbed.Model || effectiveEmbedURL(nextEmbed) != effectiveEmbedURL(prevEmbed) {
+			s.EmbedDeployment = ""
+		}
+		if err := m.db.SetModelSettingsWithVault(m.box, s, vault); err != nil {
+			return err
+		}
+		m.apply(s, true)
+		return nil
 	}
 	return errors.New("invalid_target")
 }

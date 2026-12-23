@@ -249,7 +249,7 @@ func chatOpsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Work
 				}
 			}
 			if (!pending && !unfinished) || !req.Confirm || req.Dry {
-				out.ChatOpResult, opErr = run(l, false)
+				out.ChatOpResult, opErr = run(l, req.Confirm && !req.Dry)
 				return nil
 			}
 			// preview first, by the operation's own turn matching: an
@@ -328,7 +328,10 @@ func chatOpsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Work
 						return nil
 					}
 					if !slices.Equal(destNow, destBefore) {
-						opErr = pipeline.ErrTrailingChanged
+						_, opErr = chatOperation(db, op, from, to, true, true)
+						if opErr == nil {
+							opErr = pipeline.ErrTrailingChanged
+						}
 						return nil
 					}
 					// the operation reads the final turn's pair again in its

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -125,6 +124,19 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 			return out, ErrTrailingUnmatched
 		}
 	}
+	var protection *AwarenessBook
+	allowed := map[string]bool{from: true}
+	for _, turn := range memory.ScopeOf(s) {
+		allowed[turn.Source.Session] = true
+		allowed[turn.OwnSource().Session] = true
+	}
+	if op != "delete" && !dry && len(pairs) > 0 {
+		known, err := d.CurrentKnown(s)
+		if err != nil {
+			return out, err
+		}
+		protection = NewAwarenessBook(known)
+	}
 	// Include descendants whose recorded source points straight to this
 	// ancestor, even when their immediate parent is another branch.
 	children := map[string][]chatCopy{}
@@ -159,6 +171,29 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 		return out, err
 	}
 	defer tx.Rollback()
+	if trailing && !dry {
+		current, found, err := loadSessionOn(tx, from)
+		if err != nil {
+			return out, err
+		}
+		if found {
+			own := memory.Own(current)
+			if len(own) > 0 {
+				destination, exists, err := loadSessionOn(tx, to)
+				if err != nil {
+					return out, err
+				}
+				if !exists {
+					return out, ErrTrailingUnmatched
+				}
+				target := memory.Own(destination)
+				last := len(own) - 1
+				if last >= len(target) || !sameChatText(own[last].OwnSource(), target[last].OwnSource()) {
+					return out, ErrTrailingUnmatched
+				}
+			}
+		}
+	}
 	if trailing && !dry && trailingPair != nil {
 		// the final turn's memory is copied by this transaction: its job is
 		// done now, or nothing runs (a move never deletes it uncopied)
@@ -171,7 +206,7 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 		}
 	}
 	if op != "delete" {
-		turns, memories, r, err := copyChatJobs(tx, pairs, dry, false)
+		turns, memories, r, err := copyChatJobs(tx, pairs, dry, false, copyChatContext{protection: protection, manualOwner: from, allowed: allowed})
 		if err != nil {
 			return out, err
 		}
@@ -193,7 +228,7 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			if _, _, _, err := copyChatJobs(tx, children[key], dry, true); err != nil {
+			if _, _, _, err := copyChatJobs(tx, children[key], dry, true, copyChatContext{allowed: allowed}); err != nil {
 				return out, err
 			}
 			if !dry {
@@ -292,7 +327,8 @@ var chatSessionTables = []string{"memory_user_marks", "name_merges", "name_ref_c
 
 func deleteChatRows(tx *sql.Tx, key string) error {
 	var hashes []string
-	if err := eachOn(tx, `SELECT DISTINCT doc_hash FROM memories WHERE session_key=? AND doc_hash<>''`, []any{key}, func(r *sql.Rows) error {
+	if err := eachOn(tx, `SELECT doc_hash FROM memories WHERE session_key=? AND doc_hash<>'' UNION
+		SELECT l.doc_hash FROM memory_embedding_links l JOIN memories m ON m.id=l.memory_id WHERE m.session_key=?`, []any{key, key}, func(r *sql.Rows) error {
 		var hash string
 		if err := r.Scan(&hash); err != nil {
 			return err
@@ -302,7 +338,7 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 	}); err != nil {
 		return err
 	}
-	for _, table := range []string{"effects", "memory_was"} {
+	for _, table := range []string{"memory_was"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE memory_id IN (SELECT id FROM memories WHERE session_key=?)`, key); err != nil {
 			return err
 		}
@@ -322,12 +358,8 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 	if _, err := tx.Exec(`DELETE FROM raw_observations WHERE chat_id=?`, strings.TrimPrefix(key, "chat:")); err != nil {
 		return err
 	}
-	// the clearing still queued for its observations goes with them
-	if strings.HasPrefix(key, "chat:") {
-		if _, err := tx.Exec(`DELETE FROM pending_observation_scrubs WHERE chat_id=?`, strings.TrimPrefix(key, "chat:")); err != nil {
-			return err
-		}
-	}
+	// The durable scrub also owns obligations for unowned and secondary
+	// observations, so deleting the chat must retain the pending work.
 	var dims []int
 	if err := eachOn(tx, `SELECT DISTINCT dim FROM embedding_models`, nil, func(r *sql.Rows) error {
 		var n int
@@ -341,7 +373,7 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 	}
 	for _, dim := range dims {
 		for _, hash := range hashes {
-			if _, err := tx.Exec(fmt.Sprintf(`DELETE v FROM embedding_vectors_%d v WHERE v.text_hash=? AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.doc_hash=v.text_hash)`, dim), hash); err != nil {
+			if _, err := tx.Exec(fmt.Sprintf(`DELETE v FROM embedding_vectors_%d v WHERE v.text_hash=? AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.doc_hash=v.text_hash) AND NOT EXISTS (SELECT 1 FROM memory_embedding_links l WHERE l.doc_hash=v.text_hash)`, dim), hash); err != nil {
 				return err
 			}
 		}
@@ -425,7 +457,7 @@ func chatColumnRef(r *resolver, col, v string) string {
 	if col == "about" {
 		return memory.MapAbout(v, r.ref)
 	}
-	return r.ref(v)
+	return mapStoredReference(r, v)
 }
 
 type chatTable struct {
@@ -444,10 +476,15 @@ var chatItemTables = []chatTable{
 	{"body_events", "", []string{"who"}},
 }
 
-func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int, *resolver, error) {
+type copyChatContext struct {
+	protection  *AwarenessBook
+	manualOwner string
+	allowed     map[string]bool
+}
+
+func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context ...copyChatContext) (int, int, *resolver, error) {
 	jobs := map[int64]int64{}
 	ids := map[string]string{}
-	effects := map[string]int{}
 	var sourceJobs []int64
 	turns, mems := 0, 0
 	var destination string
@@ -500,6 +537,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 			return 0, 0, nil, err
 		}
 		jobs[old] = id
+		if err := copyJobPayload(tx, old, id); err != nil {
+			return 0, 0, nil, err
+		}
 		sourceJobs = append(sourceJobs, old)
 		destination = p.to.Session
 		// Copy retired ancestry as destination-owned jobs, not foreign parent IDs.
@@ -521,6 +561,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 				return 0, 0, nil, err
 			}
 			jobs[ancestor] = copied
+			if err := copyJobPayload(tx, ancestor, copied); err != nil {
+				return 0, 0, nil, err
+			}
 			sourceJobs = append(sourceJobs, ancestor)
 			ancestor = previous
 		}
@@ -565,7 +608,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		for _, row := range rows {
 			row["job_id"] = jobs[rowInt(row["job_id"])]
 			if origin := rowInt(row["origin_job"]); origin != 0 {
-				row["origin_job"] = nullableParent(jobs[origin])
+				if mapped := jobs[origin]; mapped != 0 {
+					row["origin_job"] = mapped
+				}
 			}
 			if _, ok := row["session_key"]; ok {
 				row["session_key"] = destination
@@ -580,6 +625,12 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 				ids[old] = fmt.Sprintf("%s%d", spec.prefix, id)
 				row["id"] = id
 				rowIDs[spec.name+"/"+oldRow] = id
+				if spec.name == "memories" {
+					if _, err := tx.Exec(`INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision)
+						SELECT ?,space_key,doc_hash,doc_revision FROM memory_embedding_links WHERE memory_id=?`, id, oldRow); err != nil {
+						return 0, 0, nil, err
+					}
+				}
 			}
 		}
 		rowsByTable[spec.name] = rows
@@ -587,6 +638,53 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	// Names referenced from an unpaired source turn still need their own
 	// distinct destination IDs. Do not copy that turn's unrelated memories.
 	needed := map[string]bool{}
+	if len(context) > 0 && context[0].manualOwner != "" {
+		owner := context[0].manualOwner
+		facts, err := chatRows(tx, "body_events", `session_key=? AND job_id=0`, owner)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		for _, fact := range facts {
+			for _, ref := range bodyEventRefs(rowString(fact["detail"])) {
+				if strings.HasPrefix(ref, "N") {
+					needed[ref] = true
+				}
+			}
+		}
+		settings, err := findTexts(tx, `SELECT who FROM body_settings WHERE session_key=? AND who<>''`, owner)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		for _, who := range settings {
+			if strings.HasPrefix(who, "N") {
+				needed[who] = true
+			}
+		}
+	}
+	// A derived record whose source was excluded from a selective copy
+	// retains the unresolved audiences evaluated by the production reader.
+	// These are boundary coordinates only, with no copied source quotation.
+	if len(context) > 0 && context[0].protection != nil {
+		for _, row := range rowsByTable["memories"] {
+			var m memory.Memory
+			if err := json.Unmarshal([]byte(rowString(row["detail"])), &m); err != nil {
+				return 0, 0, nil, err
+			}
+			for _, a := range context[0].protection.RecordProvenance(m.ID) {
+				base, _, _ := strings.Cut(a.Target, ".")
+				if ids[base] != "" || !isAwarenessBoundary(a.KnownAwareness) {
+					continue
+				}
+				if strings.HasPrefix(a.Who, "N") {
+					needed[a.Who] = true
+				}
+				rowsByTable["awareness"] = append(rowsByTable["awareness"], chatRow{
+					"session_key": destination, "job_id": row["job_id"], "target": m.ID,
+					"kind": a.Kind, "who": a.Who, "via": "", "from_who": "", "extent": "", "part": "", "ref": "", "q": "",
+				})
+			}
+		}
+	}
 	var marks []chatRow
 	markSeen := map[int64]bool{}
 	for _, p := range pairs {
@@ -666,6 +764,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	}
 	for _, spec := range chatItemTables {
 		for _, row := range rowsByTable[spec.name] {
+			if spec.name == "search_refs" || (spec.name == "search_words" && rowString(row["field"]) != "mention") {
+				continue // these derived rows are rebuilt from typed detail below
+			}
 			for _, col := range spec.refs {
 				for _, v := range chatColumnRefs(col, rowString(row[col])) {
 					if strings.HasPrefix(v, "N") {
@@ -678,17 +779,11 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 				if err := json.Unmarshal([]byte(rowString(row["detail"])), &m); err != nil {
 					return 0, 0, nil, err
 				}
-				for _, ref := range memory.MemoryRefs(m) {
-					if strings.HasPrefix(ref.Value, "N") && !memory.CompositeAbout(ref.Value) {
-						needed[ref.Value] = true
+				memoryReferenceSlots(&m, func(_ string, ref *string) {
+					if strings.HasPrefix(*ref, "N") {
+						needed[*ref] = true
 					}
-				}
-				// each subject of a composite about ("N2,N3") is its own name
-				for _, ref := range memory.NameRefs(m) {
-					if strings.HasPrefix(ref, "N") && !memory.CompositeAbout(ref) {
-						needed[ref] = true
-					}
-				}
+				})
 			}
 			if spec.name == "body_events" {
 				for _, ref := range bodyEventRefs(rowString(row["detail"])) {
@@ -699,7 +794,11 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 			}
 		}
 	}
-	journal, operations, err = copyNameDependencies(tx, destination, jobs, sourceJobs, ids, rowIDs, rowsByTable, needed, journal, operations)
+	var allowed map[string]bool
+	if len(context) > 0 {
+		allowed = context[0].allowed
+	}
+	journal, operations, err = copyNameDependencies(tx, destination, jobs, sourceJobs, ids, rowIDs, rowsByTable, needed, journal, operations, allowed)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -726,7 +825,11 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 			continue
 		}
 		row := rows[0]
+		if allowed != nil && !allowed[rowString(row["session_key"])] {
+			continue
+		}
 		originalJob := row["job_id"]
+		row["q"] = "" // the unpaired source text is not part of the copy
 		row["session_key"], row["job_id"] = destination, jobs[sourceJobs[0]]
 		id, err := insertChatRow(tx, "names", row, "id")
 		if err != nil {
@@ -741,6 +844,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		}
 		for _, a := range aware {
 			a["session_key"], a["job_id"] = destination, jobs[sourceJobs[0]]
+			a["q"] = ""
 			rowsByTable["awareness"] = append(rowsByTable["awareness"], a)
 			for _, col := range []string{"who", "from_who", "ref"} {
 				v := rowString(a[col])
@@ -756,9 +860,52 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 		if err := json.Unmarshal([]byte(rowString(row["detail"])), &m); err != nil {
 			return 0, 0, nil, err
 		}
-		effects[m.ID] = len(m.Effects)
+		for i := range m.Effects {
+			if mapped := ids[m.ID]; mapped != "" {
+				ids[m.EffectRef(i)] = mapped + "." + strconv.Itoa(m.EffectSlot(i))
+			}
+		}
 	}
-	r := resolver{ids: ids, effects: effects}
+	r := resolver{ids: ids}
+	// Retired coordinates can outlive the memory row. Reserve an ID in the
+	// destination namespace even when there is no live row to clone.
+	for _, row := range rowsByTable["awareness"] {
+		inner, retired := strings.CutPrefix(rowString(row["target"]), retiredBasisPrefix)
+		if !retired || ids[inner] != "" {
+			continue
+		}
+		res, err := tx.Exec(`INSERT INTO memories(session_key,job_id,kind,body,q,detail) VALUES (?,?,'fact','','','{}')`, destination, row["job_id"])
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
+			return 0, 0, nil, err
+		}
+		ids[inner] = fmt.Sprintf("M%d", id)
+	}
+	// The opaque subject key is derived from structured coordinates. A
+	// copied active replacement must match the copied retired marker.
+	subjectKeys := map[string]string{}
+	for _, row := range rowsByTable["memories"] {
+		var m memory.Memory
+		if err := json.Unmarshal([]byte(rowString(row["detail"])), &m); err != nil {
+			return 0, 0, nil, err
+		}
+		if key := basisSubjectKey(m); key != "" {
+			subjectKeys[key] = basisSubjectKey(r.memory(m))
+		}
+	}
+	for _, row := range rowsByTable["awareness"] {
+		if rowString(row["kind"]) == retiredBasisKind {
+			if key := subjectKeys[rowString(row["part"])]; key != "" {
+				row["part"] = key
+			}
+		}
+	}
 	for _, row := range marks {
 		var m memory.Memory
 		json.Unmarshal([]byte(rowString(row["origin"])), &m)
@@ -801,6 +948,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 	}
 	for _, spec := range chatItemTables {
 		for _, row := range rowsByTable[spec.name] {
+			if spec.name == "search_refs" || (spec.name == "search_words" && rowString(row["field"]) != "mention") {
+				continue
+			}
 			for _, col := range spec.refs {
 				row[col] = chatColumnRef(&r, col, rowString(row[col]))
 			}
@@ -809,8 +959,10 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 				json.Unmarshal([]byte(rowString(row["detail"])), &m)
 				m = r.memory(m)
 				m.ID = "M" + rowString(row["id"])
-				b, _ := json.Marshal(m)
-				row["detail"] = string(b)
+				if err := writeMemoryMirrors(tx, destination, rowInt(row["job_id"]), rowInt(row["id"]), m); err != nil {
+					return 0, 0, nil, err
+				}
+				continue
 			}
 			if spec.name == "body_events" {
 				row["detail"] = remapBodyEvent(rowString(row["detail"]), &r)
@@ -831,26 +983,6 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool) (int, int
 				if omit == "id" {
 					rowIDs[spec.name+"/"+rowString(row["id"])] = id
 				}
-			}
-		}
-	}
-	for _, table := range []string{"memory_was", "effects"} {
-		rows, err := chatRows(tx, table, `memory_id IN (SELECT id FROM memories WHERE job_id IN `+in+`)`, args...)
-		if err != nil {
-			return 0, 0, nil, err
-		}
-		for _, row := range rows {
-			row["memory_id"] = strings.TrimPrefix(ids["M"+rowString(row["memory_id"])], "M")
-			if table == "memory_was" {
-				row["target"] = r.ref(rowString(row["target"]))
-			} else {
-				row["about"] = memory.MapAbout(rowString(row["about"]), r.ref)
-				var was []string
-				json.Unmarshal([]byte(rowString(row["was"])), &was)
-				row["was"] = jsonList(r.list(was))
-			}
-			if _, err := insertChatRow(tx, table, row, ""); err != nil {
-				return 0, 0, nil, err
 			}
 		}
 	}
@@ -900,7 +1032,7 @@ func deleteChatJob(tx *sql.Tx, job int64) error {
 	if _, err := tx.Exec(`DELETE FROM memory_revisions WHERE job_id=?`, job); err != nil {
 		return err
 	}
-	for _, table := range []string{"effects", "memory_was"} {
+	for _, table := range []string{"memory_was"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE memory_id IN (SELECT id FROM memories WHERE job_id=?)`, job); err != nil {
 			return err
 		}
@@ -918,6 +1050,10 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 	if err := remapNameReferenceRecords(tx, key, r); err != nil {
 		return err
 	}
+	if err := remapChatMarksAndSettings(tx, key, r); err != nil {
+		return err
+	}
+	subjectKeys := map[string]string{}
 	for _, spec := range chatItemTables {
 		if len(spec.refs) == 0 || spec.name == "gen_items" {
 			continue
@@ -930,17 +1066,27 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 			if spec.name == "search_words" || spec.name == "search_refs" {
 				continue
 			} // copied index rows were remapped above
-			for _, col := range spec.refs {
-				row[col] = chatColumnRef(r, col, rowString(row[col]))
-			}
 			if spec.name == "memories" {
 				var m memory.Memory
 				if err := json.Unmarshal([]byte(rowString(row["detail"])), &m); err != nil {
 					return err
 				}
-				m = r.memory(m)
-				b, _ := json.Marshal(m)
-				row["detail"] = string(b)
+				after := r.memory(m)
+				if old := basisSubjectKey(m); old != "" {
+					subjectKeys[old] = basisSubjectKey(after)
+				}
+				if err := writeMemoryMirrors(tx, key, rowInt(row["job_id"]), rowInt(row["id"]), after); err != nil {
+					return err
+				}
+				continue
+			}
+			for _, col := range spec.refs {
+				row[col] = chatColumnRef(r, col, rowString(row[col]))
+			}
+			if spec.name == "awareness" && rowString(row["kind"]) == retiredBasisKind {
+				if subject := subjectKeys[rowString(row["part"])]; subject != "" {
+					row["part"] = subject
+				}
 			}
 			if spec.name == "body_events" {
 				row["detail"] = remapBodyEvent(rowString(row["detail"]), r)
@@ -948,39 +1094,6 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 			if err := updateChatRow(tx, spec.name, row, "id"); err != nil {
 				return err
 			}
-		}
-	}
-	// Rebuild derived rows of existing records from their remapped detail.
-	rows, err := chatRows(tx, "memories", `session_key=?`, key)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		var m memory.Memory
-		json.Unmarshal([]byte(rowString(row["detail"])), &m)
-		id := row["id"]
-		for _, table := range []string{"effects", "memory_was"} {
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE memory_id=?`, id); err != nil {
-				return err
-			}
-		}
-		for i, w := range m.Was {
-			if _, err := tx.Exec(`INSERT INTO memory_was (memory_id,ord,target) VALUES (?,?,?)`, id, i, w); err != nil {
-				return err
-			}
-		}
-		for i, e := range m.Effects {
-			if _, err := tx.Exec(`INSERT INTO effects (memory_id,k,about,slot,before_value,value,delta,was,status) VALUES (?,?,?,?,?,?,?,?,?)`, id, i+1, e.About, e.Slot, e.Before, e.Value, fitRunes(e.Delta, effectDeltaRunes), jsonList(e.Was), e.Status); err != nil {
-				return err
-			}
-		}
-		for _, table := range []string{"search_words", "search_refs"} {
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE session_key=? AND item=? AND field<>'mention'`, key, m.ID); err != nil {
-				return err
-			}
-		}
-		if err := indexMemory(tx, key, rowInt(row["job_id"]), m.ID, m); err != nil {
-			return err
 		}
 	}
 	for old, newID := range r.ids {
@@ -997,22 +1110,13 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 func bodyEventRefs(detail string) []string {
 	var e memory.BodyEvent
 	json.Unmarshal([]byte(detail), &e)
-	refs := append([]string{e.Who}, e.Partners...)
-	if e.Child != "" {
-		refs = append(refs, e.Child)
-	}
-	if e.Paternity != nil {
-		refs = append(refs, e.Paternity.Candidates...)
-		refs = append(refs, e.Paternity.Unaware...)
-		refs = append(refs, e.Paternity.Learns...)
-	}
-	// who knows of the pregnancy itself: a copy must keep these audiences
-	for _, k := range e.Knows {
-		refs = append(refs, k.Who, k.From, k.Ref)
-	}
-	refs = append(refs, e.Unaware...)
-	refs = append(refs, e.HideFrom...)
-	return slices.DeleteFunc(refs, func(s string) bool { return s == "" })
+	var refs []string
+	memory.BodyReferenceSlots(&e, func(_ string, p *string) {
+		if *p != "" {
+			refs = append(refs, *p)
+		}
+	})
+	return refs
 }
 
 // remapBodyEvent maps a copied body event's name ids to the copy's.
@@ -1021,18 +1125,7 @@ func remapBodyEvent(detail string, r *resolver) string {
 	if json.Unmarshal([]byte(detail), &e) != nil {
 		return detail
 	}
-	e.Who, e.Partners = r.ref(e.Who), r.list(e.Partners)
-	if e.Child != "" {
-		e.Child = r.ref(e.Child)
-	}
-	if e.Paternity != nil {
-		p := *e.Paternity
-		p.Candidates, p.Unaware, p.Learns = r.list(p.Candidates), r.list(p.Unaware), r.list(p.Learns)
-		e.Paternity = &p
-	}
-	// the pregnancy's own audience, as saveBodyEvents keeps it
-	a := r.awareness(memory.Awareness{Knows: e.Knows, Unaware: e.Unaware, HideFrom: e.HideFrom})
-	e.Knows, e.Unaware, e.HideFrom = a.Knows, a.Unaware, a.HideFrom
+	memory.BodyReferenceSlots(&e, func(_ string, p *string) { *p = mapStoredReference(r, *p) })
 	b, _ := json.Marshal(e)
 	return string(b)
 }
@@ -1043,11 +1136,30 @@ func remapBodyEvent(detail string, r *resolver) string {
 // person ids. On a move a fact or setting of a person no copied turn names
 // is left out: its person goes with the source.
 func copyBodyOwned(tx *sql.Tx, from, to string, r *resolver, move bool) error {
+	if r == nil {
+		r = &resolver{ids: map[string]string{}}
+	}
+	// Previously copied names retain person_uid. Reuse their established
+	// destination IDs on a repeat, including a copy with zero new turns.
+	if err := eachOn(tx, `SELECT a.id,MIN(b.id) FROM names a JOIN names b ON b.person_uid=a.person_uid WHERE a.session_key=? AND b.session_key=? AND a.person_uid<>'' GROUP BY a.id`, []any{from, to}, func(rows *sql.Rows) error {
+		var old, next int64
+		if err := rows.Scan(&old, &next); err != nil {
+			return err
+		}
+		key := fmt.Sprintf("N%d", old)
+		if r.ids[key] == "" {
+			r.ids[key] = fmt.Sprintf("N%d", next)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	mapped := func(who string) (string, bool) {
-		if r != nil {
-			if v, ok := r.ids[who]; ok && v != "" {
-				return v, true
-			}
+		if v, ok := r.ids[who]; ok && v != "" {
+			return v, true
+		}
+		if _, persistent := detailID(who, 'N'); persistent {
+			return who, false
 		}
 		return who, !move
 	}
@@ -1060,9 +1172,26 @@ func copyBodyOwned(tx *sql.Tx, from, to string, r *resolver, move bool) error {
 		if !ok {
 			continue
 		}
+		unmapped := false
+		for _, ref := range bodyEventRefs(rowString(row["detail"])) {
+			if _, persistent := detailID(ref, 'N'); persistent && r.ids[ref] == "" {
+				unmapped = true
+				break
+			}
+		}
+		if unmapped {
+			continue
+		}
 		row["session_key"], row["who"] = to, who
-		if r != nil {
-			row["detail"] = remapBodyEvent(rowString(row["detail"]), r)
+		row["detail"] = remapBodyEvent(rowString(row["detail"]), r)
+		// Repeating a partial copy must not create another copy of the same
+		// user event when the destination already has it.
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM body_events WHERE session_key=? AND job_id=0 AND who=? AND kind=? AND detail=? AND day_text=?)`, to, who, row["kind"], row["detail"], row["day_text"]).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
 		}
 		if _, err := insertChatRow(tx, "body_events", row, "id"); err != nil {
 			return err

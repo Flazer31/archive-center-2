@@ -260,11 +260,9 @@ func TestRemakeFailedWaitsForTheWorker(t *testing.T) {
 	<-m.entered // the retry is under way
 	done := make(chan []int)
 	go func() {
-		h := remakeFailedHandler(p, db, worker, nil)
-		a := callMem(t, h, "POST", "/memory/turn/remake-failed", `{"chat_id":"X"}`)
-		var turns []int
-		for _, v := range a.V["turns"].([]any) {
-			turns = append(turns, int(v.(float64)))
+		turns, err := remakeFailedTurns(p, db, worker, "X", false)
+		if err != nil {
+			t.Errorf("remake failed: %v", err)
 		}
 		done <- turns
 	}()

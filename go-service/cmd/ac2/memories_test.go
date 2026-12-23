@@ -232,7 +232,7 @@ func TestMemoryScreen(t *testing.T) {
 	raw := dbSQL(t, db)
 	n := strings.TrimPrefix(pid, "M")
 	for _, q := range []string{
-		`SELECT COUNT(*) FROM effects WHERE memory_id=` + n,
+		`SELECT COUNT(*) FROM memories WHERE id=` + n,
 		`SELECT COUNT(*) FROM awareness WHERE target='` + pid + `' OR target LIKE '` + pid + `.%'`,
 		`SELECT COUNT(*) FROM search_words WHERE item='` + pid + `'`,
 		`SELECT COUNT(*) FROM search_refs WHERE item='` + pid + `'`,

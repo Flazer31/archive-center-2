@@ -112,7 +112,7 @@ func TestA25EffectWasArraySQLRoundtrip(t *testing.T) {
 		t.Fatalf("detail/notes %+v %v", it, notes)
 	}
 	var raw string
-	if err := db.sql.QueryRow(`SELECT e.was FROM effects e JOIN memories m ON m.id=e.memory_id WHERE m.job_id=? AND m.body='두 값을 바꿈' AND e.k=1`, j.ID).Scan(&raw); err != nil {
+	if err := db.sql.QueryRow(`SELECT e.was FROM `+canonicalEffectsSQL+` e JOIN memories m ON m.id=e.memory_id WHERE m.job_id=? AND m.body='두 값을 바꿈' AND e.k=1`, j.ID).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var got memory.Refs

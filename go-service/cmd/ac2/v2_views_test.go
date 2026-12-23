@@ -1,0 +1,761 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"archivecenter2/goservice/internal/body"
+	"archivecenter2/goservice/internal/lifecycle"
+	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/observe"
+	"archivecenter2/goservice/internal/store"
+	"archivecenter2/goservice/internal/updateapi"
+)
+
+func TestV2RecoveryBoundaries(t *testing.T) {
+	day := func(n int) body.Day { return body.Day{Axis: "day", N: n} }
+	for _, c := range []struct {
+		outcome      string
+		speed, total int
+		preterm      bool
+	}{
+		{"birth", 1, 59, false}, {"birth", 2, 84, false}, {"birth", 3, 118, false},
+		{"birth", 1, 84, true}, {"birth", 2, 118, true}, {"birth", 3, 118, true},
+		{"loss", 1, 20, false}, {"loss", 2, 28, false}, {"loss", 3, 40, false},
+		{"birth", 0, 84, false}, {"birth", 4, 84, false},
+	} {
+		for _, elapsed := range []int{0, c.total - 1, c.total} {
+			in := body.Intensity{Recovery: c.speed}
+			born := 278
+			if c.preterm {
+				born = 247
+			}
+			recs := []body.Record{
+				{ID: 1, Kind: "period_start", Day: day(0)},
+				{ID: 2, Kind: "conception_exposure", Day: day(11), Result: &body.Exposure{Version: body.ModelVersion, Status: "evaluated", Implanted: true, ExposureDay: 11, OvulationDay: 12, ImplantationDay: 20, BirthDay: 278}},
+				{ID: 3, Kind: "pregnancy_ended", Day: day(born), Outcome: c.outcome},
+			}
+			st, _, _ := body.Assess(body.Toggles{Cycle: true, Pregnancy: true}, "v2", body.Person{Who: "N1", Spec: body.DefaultSpec(), Intensity: &in}, recs, day(born+elapsed))
+			p := body.RecoveryView(st, in)
+			if p == nil || p.TotalDays != c.total || p.Active != (elapsed < c.total) || p.Day != elapsed+1 {
+				t.Fatalf("%+v elapsed=%d: %+v", c, elapsed, p)
+			}
+		}
+	}
+}
+
+func TestV2ActualCycleWheel(t *testing.T) {
+	for _, tc := range []struct {
+		length, slots int
+	}{
+		{1, 1}, {26, 26}, {27, 27}, {33, 33}, {36, 36}, {37, 28}, {60, 28},
+	} {
+		t.Run(fmt.Sprintf("length=%d", tc.length), func(t *testing.T) {
+			const start = 100
+			currentDay, ovDay, periodDays := min(13, tc.length), min(19, tc.length), min(6, tc.length)
+			st := body.State{Now: body.Day{Axis: "day", N: start + currentDay - 1}, Cycle: &body.Cycle{
+				Status: "estimated", CycleDay: body.Range{Min: currentDay, Max: currentDay},
+				NextPeriod: body.Range{Min: start + tc.length, Max: start + tc.length},
+				Ovulation:  body.Range{Min: start + ovDay - 1, Max: start + ovDay - 1}, PeriodDays: periodDays,
+			}}
+			w := cycleWheel(st)
+			if w == nil || w.Length != tc.length || w.CurrentDay != currentDay || w.OvulationDay != ovDay || len(w.Slots) != tc.slots {
+				t.Fatalf("unexpected wheel: %+v", w)
+			}
+			var current, ovulation, prevEnd int
+			for i, slot := range w.Slots {
+				if slot.Slot != i+1 || slot.DayStart != prevEnd+1 || slot.DayEnd < slot.DayStart {
+					t.Fatalf("slot %d does not continue the partition after day %d: %+v", i+1, prevEnd, slot)
+				}
+				if tc.slots == tc.length && (slot.DayStart != i+1 || slot.DayEnd != i+1) {
+					t.Fatalf("slot %d must represent exactly day %d: %+v", i+1, i+1, slot)
+				}
+				prevEnd = slot.DayEnd
+				var wantPeriod, wantFertile, wantCurrent, wantOvulation bool
+				for day := slot.DayStart; day <= slot.DayEnd; day++ {
+					wantPeriod = wantPeriod || day <= periodDays
+					wantFertile = wantFertile || (day >= ovDay-5 && day <= ovDay)
+					wantCurrent = wantCurrent || day == currentDay
+					wantOvulation = wantOvulation || day == ovDay
+				}
+				if slot.Period != wantPeriod || slot.Fertile != wantFertile || slot.Current != wantCurrent || slot.Ovulation != wantOvulation {
+					t.Fatalf("incorrect markers in slot %+v", slot)
+				}
+				if slot.Current {
+					current++
+				}
+				if slot.Ovulation {
+					ovulation++
+				}
+			}
+			if prevEnd != tc.length || current != 1 || ovulation != 1 {
+				t.Fatalf("last day=%d, current markers=%d, ovulation markers=%d", prevEnd, current, ovulation)
+			}
+		})
+	}
+	t.Run("current and ovulation share a bin", func(t *testing.T) {
+		const start, length, currentDay, ovDay = 100, 60, 47, 46
+		st := body.State{Now: body.Day{Axis: "day", N: start + currentDay - 1}, Cycle: &body.Cycle{
+			Status: "estimated", CycleDay: body.Range{Min: currentDay, Max: currentDay},
+			NextPeriod: body.Range{Min: start + length, Max: start + length},
+			Ovulation:  body.Range{Min: start + ovDay - 1, Max: start + ovDay - 1}, PeriodDays: 6,
+		}}
+		w := cycleWheel(st)
+		if w == nil || w.CurrentDay != currentDay || w.OvulationDay != ovDay {
+			t.Fatalf("unexpected wheel: %+v", w)
+		}
+		var marked int
+		for _, slot := range w.Slots {
+			if slot.Current || slot.Ovulation {
+				if !slot.Current || !slot.Ovulation || slot.DayStart != 46 || slot.DayEnd != 47 {
+					t.Fatalf("unexpected markers in slot %+v", slot)
+				}
+				marked++
+			}
+		}
+		if marked != 1 {
+			t.Fatalf("expected one shared bin, got %d", marked)
+		}
+	})
+	t.Run("invalid fertile window", func(t *testing.T) {
+		for _, length := range []int{28, 60} {
+			t.Run(fmt.Sprintf("length=%d", length), func(t *testing.T) {
+				st := body.State{Now: body.Day{Axis: "day", N: 100}, Cycle: &body.Cycle{
+					Status: "estimated", CycleDay: body.Range{Min: 1, Max: 1}, NextPeriod: body.Range{Min: 100 + length, Max: 100 + length},
+					Ovulation: body.Range{Min: 106, Max: 100},
+				}}
+				w := cycleWheel(st)
+				if w == nil || w.OvulationDay != 0 {
+					t.Fatalf("unexpected wheel: %+v", w)
+				}
+				for _, slot := range w.Slots {
+					if slot.Fertile || slot.Period || slot.Ovulation {
+						t.Fatalf("empty range marked in slot %+v", slot)
+					}
+				}
+				encoded, err := json.Marshal(w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(encoded), `"ovulation_day"`) {
+					t.Fatalf("invalid ovulation day exposed in JSON: %s", encoded)
+				}
+			})
+		}
+	})
+	t.Run("overdue cycle", func(t *testing.T) {
+		const start, length, currentDay, ovDay = 100, 28, 32, 14
+		st := body.State{Now: body.Day{Axis: "day", N: start + currentDay - 1}, Cycle: &body.Cycle{
+			Status: "estimated", CycleDay: body.Range{Min: currentDay, Max: currentDay},
+			NextPeriod: body.Range{Min: start + length, Max: start + length},
+			Ovulation:  body.Range{Min: start + ovDay - 1, Max: start + ovDay - 1}, PeriodDays: 6,
+		}}
+		w := cycleWheel(st)
+		if w == nil || w.CurrentDay != currentDay {
+			t.Fatalf("unexpected wheel: %+v", w)
+		}
+		for _, slot := range w.Slots {
+			if slot.Current {
+				t.Fatalf("overdue day marked in slot %+v", slot)
+			}
+		}
+	})
+}
+
+func TestV2BodyLaneChars(t *testing.T) {
+	facts, tendency := bodySectionChars([]string{"몸", body.TendencyHeader, "성향"})
+	if facts != len([]rune(body.Header))+3 || tendency != len([]rune(body.TendencyHeader))+4 {
+		t.Fatalf("%d %d", facts, tendency)
+	}
+	facts, tendency = bodySectionChars([]string{body.TendencyHeader, "성향"})
+	if facts != 0 || tendency != len([]rune(body.TendencyHeader))+4 {
+		t.Fatalf("tendency only: %d %d", facts, tendency)
+	}
+}
+
+func TestV2WorldlinePartialCut(t *testing.T) {
+	turn := &lifecycle.Turn{ID: 17, Members: []*lifecycle.Member{{Key: "u1", State: lifecycle.Active, Cut: true}},
+		Responses: []*lifecycle.ResponseRow{{Key: "a1", State: lifecycle.Active, Off: true}, {Key: "old", State: lifecycle.Deleted, Cut: true}}}
+	c := worldlineCut(turn)
+	if !c.Partial || c.All || len(c.Members) != 1 || len(c.Responses) != 0 || len(c.OffResponses) != 1 {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestV2GraphSharedAndPartialAwareness(t *testing.T) {
+	k := memory.Known{
+		Names: []memory.KnownName{{ID: "N1", Name: "A", Type: "person"}, {ID: "N2", Name: "B", Type: "person"}, {ID: "N3", Name: "C", Type: "person"}},
+		Memories: []memory.KnownMemory{
+			{ID: "M1", Turn: 1, Memory: memory.Memory{Kind: "event", Roles: &memory.Roles{Actor: []string{"N1"}, Target: []string{"N2"}}, Body: "secret"}},
+			{ID: "M2", Turn: 2, Memory: memory.Memory{Kind: "fact", At: "M1", About: "N1", Body: "inherited"}},
+		},
+		Awareness: []memory.KnownAwareness{
+			{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N1"}},
+			{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N2"}},
+			{Target: "M1", Kind: "unaware", Turn: 1, Knows: memory.Knows{Who: "N3"}},
+			{Target: "M1", Kind: "knows", Turn: 2, Knows: memory.Knows{Who: "N3", Extent: "partial"}},
+		},
+	}
+	before, _ := json.Marshal(k)
+	view := graphView(k, nil)
+	after, _ := json.Marshal(k)
+	if string(before) != string(after) {
+		t.Fatal("graph mutated Known")
+	}
+	edges := view["edges"].([]graphEdge)
+	shared, barrier := false, false
+	for _, e := range edges {
+		if e.From == "N1" && e.To == "N2" {
+			if len(e.Concealment) != 0 {
+				t.Fatalf("shared secret counted as concealment: %+v", e)
+			}
+			shared = len(e.Shared) > 0
+		}
+		if e.To == "N3" && len(e.Concealment) > 0 {
+			barrier = true
+		}
+	}
+	records := view["records"].([]graphRecord)
+	if !shared || !barrier || !records[0].MaskTitle || !records[0].MaskEditor || !records[0].MaskDetail || len(records[0].PartialAwareness) == 0 || !records[1].Inherited {
+		t.Fatalf("%+v %+v", edges, records)
+	}
+	for i, record := range records {
+		if !record.Protected || record.Preview != "" || record.Turn != k.Memories[i].Turn {
+			t.Fatalf("protected graph record: %+v", record)
+		}
+	}
+	payload, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(payload), "secret") || strings.Contains(string(payload), `"preview"`) {
+		t.Fatal("protected graph preview leaked into JSON")
+	}
+}
+
+func TestV2GraphPreviewMasking(t *testing.T) {
+	longBody := strings.Repeat("\ud55c", 97)
+	k := memory.Known{Memories: []memory.KnownMemory{
+		{ID: "M1", Turn: 7, Memory: memory.Memory{Kind: "fact", Body: "  public\n\t memory  "}},
+		{ID: "M2", Turn: 8, Memory: memory.Memory{Kind: "fact", Body: longBody}},
+		{ID: "M3", Turn: 9, Memory: memory.Memory{Kind: "fact", Body: strings.Repeat("\ud55c", 96)}},
+	}}
+	records := graphView(k, nil)["records"].([]graphRecord)
+	want := []string{"public memory", strings.Repeat("\ud55c", 95) + "…", strings.Repeat("\ud55c", 96)}
+	for i, record := range records {
+		if record.Protected || record.Turn != k.Memories[i].Turn || record.Preview != want[i] || !utf8.ValidString(record.Preview) || utf8.RuneCountInString(record.Preview) > 96 {
+			t.Fatalf("public graph record: %+v", record)
+		}
+	}
+}
+
+func TestV2GraphEntityTypes(t *testing.T) {
+	k := memory.Known{
+		Names: []memory.KnownName{
+			{ID: "N1", Name: "A", Type: "person"},
+			{ID: "N2", Name: "B", Type: "Person"},
+			{ID: "N3", Name: "Hall", Type: "place"},
+			{ID: "N4", Name: "Key", Type: "item"},
+			{ID: "N5", Name: "Guild", Type: "group"},
+			{ID: "N6", Name: "Secret object", Type: "object"},
+		},
+		Memories: []memory.KnownMemory{{ID: "M1", Turn: 1, Memory: memory.Memory{Kind: "event", Roles: &memory.Roles{
+			Actor: []string{"N1"}, Target: []string{"N2"}, Place: []string{"N3"}, Object: []string{"N4", "N5"},
+		}}}},
+		Awareness: []memory.KnownAwareness{{Target: "N6", Kind: "hide_from", Turn: 1, Knows: memory.Knows{Who: "N1"}}},
+	}
+	for _, tc := range []struct {
+		query string
+		ids   []string
+	}{
+		{"", []string{"N1", "N2"}},
+		{"?include_places=1", []string{"N1", "N2", "N3"}},
+		{"?places=true", []string{"N1", "N2", "N3"}},
+		{"?include_other=1", []string{"N1", "N2", "N4", "N5", "N6"}},
+		{"?include_places=1&include_other=1", []string{"N1", "N2", "N3", "N4", "N5", "N6"}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/v2/memories/graph"+tc.query, nil)
+			view := graphView(k, req.URL.Query())
+			counts := view["entity_counts"].(map[string]int)
+			if len(counts) != 3 || counts["person"] != 2 || counts["place"] != 1 || counts["other"] != 3 {
+				t.Fatal(counts)
+			}
+			nodes := view["nodes"].([]map[string]any)
+			if len(nodes) != len(tc.ids) {
+				t.Fatal(nodes)
+			}
+			for i, node := range nodes {
+				id := tc.ids[i]
+				name := k.Names[int(id[1]-'1')]
+				if node["id"] != id || node["type"] != name.Type {
+					t.Fatal(node)
+				}
+				if id == "N6" && (node["name"] != "" || node["mask_title"] != true || node["mask_editor"] != true || !slices.Equal(node["hidden_from"].([]string), []string{"N1"})) {
+					t.Fatal(node)
+				}
+			}
+			refs := slices.DeleteFunc(slices.Clone(tc.ids), func(id string) bool { return id == "N6" })
+			record := view["records"].([]graphRecord)[0]
+			slices.Sort(record.EntityRefs)
+			slices.Sort(record.Participants)
+			if !slices.Equal(record.EntityRefs, refs) || !slices.Equal(record.Participants, refs) {
+				t.Fatal(record)
+			}
+			if len(record.PersonAwareness) != 2 || record.PersonAwareness["N1"] != "full" || record.PersonAwareness["N2"] != "full" || !slices.Equal(record.FullPeople, []string{"N1", "N2"}) || len(record.PartialPeople) != 0 || len(record.HiddenPeople) != 0 {
+				t.Fatal(record)
+			}
+			edges := view["edges"].([]graphEdge)
+			if len(edges) != len(refs)*(len(refs)-1)/2 {
+				t.Fatal(edges)
+			}
+			for _, e := range edges {
+				if !slices.Contains(refs, e.From) || !slices.Contains(refs, e.To) || !slices.Equal(e.Shared, []string{"M1"}) {
+					t.Fatal(e)
+				}
+			}
+		})
+	}
+}
+
+func TestR3GraphPartialAcrossTargets(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		partial := memory.KnownAwareness{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N2", Extent: "partial"}}
+		full := memory.KnownAwareness{Target: "M1.1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N2"}}
+		rows := []memory.KnownAwareness{partial, full}
+		if reverse {
+			rows[0], rows[1] = rows[1], rows[0]
+		}
+		k := memory.Known{
+			Names:    []memory.KnownName{{ID: "N1", Type: "person"}, {ID: "N2", Type: "person"}, {ID: "N3", Type: "person"}},
+			Memories: []memory.KnownMemory{{ID: "M1", Turn: 1, Memory: memory.Memory{Kind: "event", Roles: &memory.Roles{Actor: []string{"N1"}, Target: []string{"N2"}}, Effects: []memory.Effect{{About: "N2"}}}}},
+			Awareness: append(rows,
+				memory.KnownAwareness{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N1"}},
+				memory.KnownAwareness{Target: "M1", Kind: "unaware", Turn: 1, Knows: memory.Knows{Who: "N3"}}),
+		}
+		view := graphView(k, nil)
+		if got := view["records"].([]graphRecord)[0].PersonAwareness["N2"]; got != "partial" {
+			t.Fatalf("reverse=%t awareness=%s", reverse, got)
+		}
+		found := false
+		for _, e := range view["edges"].([]graphEdge) {
+			if e.From == "N1" && e.To == "N2" {
+				found = true
+				if len(e.Shared) != 0 || len(e.Partial) != 1 || e.Partial[0] != "M1" {
+					t.Fatalf("reverse=%t edge=%+v", reverse, e)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing partial edge")
+		}
+	}
+}
+
+func TestR2GraphPartialAndOpenObligations(t *testing.T) {
+	mode := memory.NormalizeMemoryMode("obligation")
+	k := memory.Known{
+		Names: []memory.KnownName{{ID: "N1", Type: "person"}, {ID: "N2", Type: "person"}, {ID: "N3", Type: "person"}},
+		Memories: []memory.KnownMemory{
+			{ID: "M1", Turn: 1, Memory: memory.Memory{Kind: "event", Roles: &memory.Roles{Actor: []string{"N1"}, Target: []string{"N2"}}}},
+			{ID: "M2", Turn: 1, Memory: memory.Memory{Kind: "fact", Mode: mode}},
+			{ID: "M3", Turn: 1, Memory: memory.Memory{Kind: "fact", Mode: mode, Status: "fulfilled"}},
+			{ID: "M4", Turn: 1, Memory: memory.Memory{Kind: "fact", Mode: mode}},
+			{ID: "M5", Turn: 2, Memory: memory.Memory{Kind: "event", Effects: []memory.Effect{{About: "M4", Status: "fulfilled"}}}},
+		},
+		Awareness: []memory.KnownAwareness{
+			{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N2", Extent: "부분"}},
+		},
+	}
+	view := graphView(k, nil)
+	record := view["records"].([]graphRecord)[0]
+	if record.PersonAwareness["N1"] != "full" || record.PersonAwareness["N2"] != "partial" || record.PersonAwareness["N3"] != "absent" {
+		t.Fatal(record.PersonAwareness)
+	}
+	edges := view["edges"].([]graphEdge)
+	if len(edges) != 1 || len(edges[0].Shared) != 0 || len(edges[0].Partial) != 1 || edges[0].Partial[0] != "M1" {
+		t.Fatalf("edges: %+v", edges)
+	}
+	if view["open_obligations"] != 1 {
+		t.Fatal(view["open_obligations"])
+	}
+}
+
+func TestR2RecoveryPreservesMessage(t *testing.T) {
+	result := newV2Response()
+	result.WriteHeader(http.StatusConflict)
+	_, _ = result.Write([]byte(`{"code":"recovery_failed","message":"backup identity does not match"}`))
+	w := httptest.NewRecorder()
+	v2ForwardError(w, result)
+	var got map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got["detail"] != "backup identity does not match" || w.Code != 409 {
+		t.Fatalf("%d %s: %v", w.Code, w.Body.String(), err)
+	}
+}
+
+func TestR2BodyStageFields(t *testing.T) {
+	day := func(n int) body.Day { return body.Day{Axis: "day", N: n} }
+	recs := []body.Record{
+		{ID: 1, Kind: "period_start", Day: day(0)},
+		{ID: 2, Kind: "conception_exposure", Day: day(11), Result: &body.Exposure{Version: body.ModelVersion, Status: "evaluated", Implanted: true, ExposureDay: 11, OvulationDay: 12, ImplantationDay: 20, BirthDay: 278}},
+	}
+	person := body.Person{Who: "N1", Spec: body.DefaultSpec()}
+	toggles := body.Toggles{Cycle: true, Pregnancy: true}
+	st, _, _ := body.Assess(toggles, "v2", person, recs, day(53))
+	stage := bodyStage(st, nil)
+	if stage.Mode != "unaware" || stage.GestationalWeek != 7 || stage.GestationalDay != 6 || stage.Trimester != 1 || stage.StageLabel == "" {
+		t.Fatalf("%+v", stage)
+	}
+	recs = append(recs, body.Record{ID: 3, Kind: "pregnancy_confirmed", Day: day(54)})
+	st, _, _ = body.Assess(toggles, "v2", person, recs, day(60))
+	if got := bodyStage(st, nil); got.Mode != "confirmed" {
+		t.Fatal(got)
+	}
+	if got := bodyStage(body.State{Recovery: true}, nil); got.Mode != "postpartum" {
+		t.Fatal(got)
+	}
+	if got := bodyStage(body.State{}, &body.RecoveryProgress{Active: false}); got.Mode != "cycle" {
+		t.Fatal(got)
+	}
+	raw, err := json.Marshal(bodyStateOut{v2BodyStage: &stage})
+	var wire map[string]any
+	if err != nil || json.Unmarshal(raw, &wire) != nil || wire["gestational_week"] != float64(7) || wire["mode"] != "unaware" {
+		t.Fatalf("%s %v", raw, err)
+	}
+}
+
+func TestStructuredBodySummary(t *testing.T) {
+	day := func(n int) body.Day { return body.Day{Axis: "day", N: n} }
+	names := map[string]string{"N1": "Alice (M)", "N2": "Bob; Jr", "N3": "Bob | B", "N4": "Child; A"}
+	name := func(id string) string { return names[id] }
+	undated, err := json.Marshal(pregnancyOut(&body.Pregnancy{Observed: true, Stage: "observed", Visibility: "private", Paternity: "confirmed", Candidates: []string{"N1"}}, body.Day{}, name))
+	if err != nil || !strings.Contains(string(undated), `"since_text":""`) {
+		t.Fatalf("undated pregnancy must serialize since_text: %s, %v", undated, err)
+	}
+	observed := &body.Pregnancy{Observed: true, Stage: "observed", Since: day(10), Paternity: "candidates",
+		Candidates: []string{"N2", "N3"}, KnownBy: []string{"N1", "N2"}, HiddenFrom: []string{"N3"}, Unaware: []string{"N1"}}
+	out := pregnancyOut(observed, day(31), name)
+	if out.SinceText != "Day 10" || out.BirthDayText != "" || out.ConfirmedWeeksAgo != 3 || out.GestWeek != 0 || out.Trimester != "" ||
+		!slices.Equal(out.CandidateNames, []string{"Bob; Jr", "Bob | B"}) || !slices.Equal(out.VisibleTo, []string{"Alice (M)", "Bob; Jr"}) ||
+		!slices.Equal(out.HiddenFromNames, []string{"Bob | B"}) || !slices.Equal(out.UnawareNames, []string{"Alice (M)"}) {
+		t.Fatalf("observed pregnancy: %+v", out)
+	}
+	for _, now := range []body.Day{day(9), day(16), {Axis: "calendar", N: 31}} {
+		if got := pregnancyOut(observed, now, name); got.ConfirmedWeeksAgo != 0 {
+			t.Fatalf("unexpected confirmation age at %v: %+v", now, got)
+		}
+	}
+	recs := []body.Record{
+		{ID: 1, Kind: "period_start", Day: day(0)},
+		{ID: 2, Kind: "conception_exposure", Day: day(11), Partners: []string{"N2"}, Result: &body.Exposure{Version: body.ModelVersion, Status: "evaluated", Implanted: true, ExposureDay: 11, OvulationDay: 12, ImplantationDay: 20, BirthDay: 278}},
+	}
+	st, _, _ := body.Assess(body.Toggles{Cycle: true, Pregnancy: true}, "v2", body.Person{Who: "N1", Spec: body.DefaultSpec()}, recs, day(53))
+	if got := pregnancyOut(st.Pregnancy, st.Now, name); got == nil || got.SinceText != "Day 20" || got.BirthDayText != "Day 278" || got.GestWeek != 7 || got.Trimester != "1st" || got.ConfirmedWeeksAgo != 0 {
+		t.Fatalf("modeled pregnancy: %+v", got)
+	}
+	completed := *st.Pregnancy
+	completed.Stage = "modeled_birth_completed"
+	for _, p := range []*body.Pregnancy{&completed, {Observed: true, Stage: "modeled_birth_completed", Since: day(10), BirthDay: day(278)}} {
+		if got := pregnancyOut(p, day(280), name); got.BirthDayText != "Day 278" || got.GestWeek != 0 || got.Trimester != "" || got.ConfirmedWeeksAgo != 0 {
+			t.Fatalf("completed term: %+v", got)
+		}
+	}
+	st = body.State{Who: "N1", Births: []body.Birth{
+		{Day: day(300), Visibility: "private", Child: "N4", Paternity: "confirmed", Candidates: []string{"N2"}, Unaware: []string{"N3"}},
+		{Day: day(600), Visibility: "public", Paternity: "candidates", Candidates: []string{"N2", "N3"}, Unaware: []string{"N1"}},
+		{Day: day(900), Visibility: "private", Paternity: "modeled_link", ModeledParent: true, Candidates: []string{"N3"}},
+		{Day: day(1200), Visibility: "public", Paternity: "modeled_link", Candidates: []string{"N2"}, Unaware: []string{"N1", "N3"}},
+		{Day: day(1500), Visibility: "private", Paternity: "unknown", Unaware: []string{"N2"}},
+		{Day: day(1800), Visibility: "private", Paternity: "candidates", ModeledParent: true, Candidates: []string{"N2", "N3"}},
+	}}
+	want := []bodyBirthOut{
+		{Day: "Day 1800", Visibility: "private", Mother: "Alice (M)", Paternity: "candidates", ModeledParent: true, CandidateNames: []string{"Bob; Jr", "Bob | B"}},
+		{Day: "Day 1500", Visibility: "private", Mother: "Alice (M)", Paternity: "unknown", UnawareNames: []string{"Bob; Jr"}},
+		{Day: "Day 1200", Visibility: "public", Mother: "Alice (M)", Paternity: "modeled_link", CandidateNames: []string{"Bob; Jr"}, UnawareNames: []string{"Alice (M)", "Bob | B"}},
+		{Day: "Day 900", Visibility: "private", Mother: "Alice (M)", Paternity: "modeled_link", ModeledParent: true, CandidateNames: []string{"Bob | B"}},
+		{Day: "Day 600", Visibility: "public", Mother: "Alice (M)", Paternity: "candidates", CandidateNames: []string{"Bob; Jr", "Bob | B"}, UnawareNames: []string{"Alice (M)"}},
+		{Day: "Day 300", Visibility: "private", Child: "Child; A", Mother: "Alice (M)", Paternity: "confirmed", CandidateNames: []string{"Bob; Jr"}, UnawareNames: []string{"Bob | B"}},
+	}
+	raw, err := json.Marshal(bodyStateOut{Pregnancy: out, Births: birthsOut(st, name), Lines: []string{}})
+	var wire bodyStateOut
+	if err != nil || json.Unmarshal(raw, &wire) != nil || !reflect.DeepEqual(wire.Births, want) || !reflect.DeepEqual(wire.Pregnancy, out) {
+		t.Fatalf("structured body JSON: %s (%v)", raw, err)
+	}
+	st.Excluded = true
+	if got := birthsOut(st, name); got != nil {
+		t.Fatalf("excluded births: %+v", got)
+	}
+}
+
+func TestV2WriteEnvelopeAndNoMutation(t *testing.T) {
+	server := observe.NewServer(nil)
+	server.Token = observe.FixedToken("test-token")
+	calls := 0
+	action := func(w http.ResponseWriter, r *http.Request) { calls++; v2JSON(w, map[string]bool{"ok": true}) }
+	server.Routes = map[string]http.HandlerFunc{
+		"/v2/body/scan": v2Route("POST", "/body/scan", action),
+		"/body/scan":    action,
+	}
+	for _, path := range []string{"/v2/body/scan", "/body/scan"} {
+		for _, raw := range []string{`{"a":`, `{} {}`, `{}` + strings.Repeat(" ", 8192)} {
+			req := httptest.NewRequest("POST", path, strings.NewReader(raw))
+			req.Header.Set(observe.TokenHeader, "test-token")
+			w := httptest.NewRecorder()
+			server.Public().ServeHTTP(w, req)
+			var e map[string]string
+			if w.Code != 400 || json.Unmarshal(w.Body.Bytes(), &e) != nil || e["status"] != "error" || e["code"] == "" || e["detail"] == "" || calls != 0 {
+				t.Fatalf("%d %s calls=%d", w.Code, w.Body.String(), calls)
+			}
+		}
+	}
+	req := httptest.NewRequest("GET", "/v2/body/scan", nil)
+	req.Header.Set(observe.TokenHeader, "test-token")
+	w := httptest.NewRecorder()
+	server.Public().ServeHTTP(w, req)
+	if w.Code != 405 || calls != 0 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestV2CacheUsageAndTiming(t *testing.T) {
+	h := requestHistory{chats: map[string]*chatRequestHistory{"A": {monitorID: 7, monitor: &cacheGuard{UsageStatus: "unreported", Reasons: []string{"pocketrisu_system_hoisted"}}}}}
+	v := h.cacheView("A", 7)
+	if v["usage_status"] != "unreported" || v["system_hoist_risk"] != true {
+		t.Fatal(v)
+	}
+	zero := 0
+	h.chats["A"].monitor = &cacheGuard{UsageStatus: "attributed", MeasuredUsage: &memory.MeasuredCacheUsage{DeliveryID: 7, CachedInputTokens: &zero}}
+	v = h.cacheView("A", 7)
+	if v["usage_status"] != "attributed" || *v["usage"].(*memory.MeasuredCacheUsage).CachedInputTokens != 0 {
+		t.Fatal(v)
+	}
+	if h.cacheView("A", 8)["usage_status"] != "unavailable" {
+		t.Fatal("wrong delivery attribution")
+	}
+	in := &injection{TotalMS: 40, Stages: []store.DeliveryStage{{Name: "observe", MS: 2}, {Name: "session", MS: 3}, {Name: "embed", MS: 5}, {Name: "body", MS: 7}, {Name: "select", MS: 11}, {Name: "preprocess", MS: 0}, {Name: "narrative", MS: 3}, {Name: "other", MS: 4}}}
+	timing := deliveryTiming(in)
+	if len(timing["stages"].([]map[string]any)) != 5 || *timing["residual_ms"].(*int64) != 5 {
+		t.Fatal(timing)
+	}
+}
+
+func TestV2D8WireFields(t *testing.T) {
+	raw, err := json.Marshal(hudTurn{})
+	if err != nil || strings.Contains(string(raw), `"ids"`) {
+		t.Fatalf("HUD ids still exposed: %s", raw)
+	}
+	raw, err = json.Marshal(cacheGuard{DiffActor: "host", TTLWindow: "5m", TTLGuardBypass: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"diff_actor", "ttl_window", "ttl_guard_bypass"} {
+		if !strings.Contains(string(raw), `"`+field+`"`) {
+			t.Fatalf("missing consumed field %s", field)
+		}
+	}
+}
+
+func TestV2Capabilities(t *testing.T) {
+	c := v2ModelCapabilities("gemini", "google/gemma-4", "high")
+	if c["reasoning_value"] != "on" || len(c["reasoning_choices"].([]string)) != 3 || c["tier_support"] != "gemini" {
+		t.Fatal(c)
+	}
+	c = v2ModelCapabilities("claude", "claude-model", "low")
+	if c["reasoning_value"] != "low" || c["claude_cache_supported"] != true {
+		t.Fatal(c)
+	}
+	for _, mode := range store.MemoryTransportModes {
+		if store.MemoryTransportMode(mode) != mode {
+			t.Fatalf("transport %s rejected", mode)
+		}
+	}
+}
+
+func TestV2AllDomainMethodsAndAuth(t *testing.T) {
+	server := observe.NewServer(nil)
+	server.Token = observe.FixedToken("test-token")
+	server.Routes = map[string]http.HandlerFunc{}
+	registerV2(server, &hud{}, &status{}, &maintenance{})
+	registerV2System(server, t.TempDir(), nil)
+	public := server.Public()
+	for i, path := range []string{"runtime", "deliveries/latest", "memories", "memories/graph", "body", "names", "worldline", "chats", "settings", "system", "recovery"} {
+		req := httptest.NewRequest("GET", "/v2/"+path, nil)
+		req.RemoteAddr = fmt.Sprintf("127.0.0.%d:12345", i+1)
+		w := httptest.NewRecorder()
+		public.ServeHTTP(w, req)
+		if w.Code != 401 {
+			t.Fatalf("%s unauthorized=%d", path, w.Code)
+		}
+		req = httptest.NewRequest("DELETE", "/v2/"+path, strings.NewReader("{}"))
+		req.Header.Set(observe.TokenHeader, "test-token")
+		w = httptest.NewRecorder()
+		public.ServeHTTP(w, req)
+		var e map[string]string
+		if w.Code != 405 || json.Unmarshal(w.Body.Bytes(), &e) != nil || e["status"] != "error" || e["code"] != "method_not_allowed" || e["detail"] == "" {
+			t.Fatalf("%s wrong method: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestV2DomainsMariaDB(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	m, db, pipe, worker := h.st.mods, h.db, h.pipe, h.worker
+	s := observe.NewServer(store.RawSink{DB: db})
+	s.DatabaseReady = (store.RawSink{DB: db}).Ready
+	s.Token = observe.FixedToken("v2-token")
+	h.st.observe = s
+	s.Routes = map[string]http.HandlerFunc{
+		"/memory/list":               memoriesHandler(pipe, db, worker, h.st),
+		"/body":                      bodyHandler(pipe, db),
+		"/names":                     namesHandler(pipe, db, worker),
+		"/worldline":                 worldlineHandler(pipe, db),
+		"/chats":                     chatsHandler(db),
+		"/settings/models":           m.handler(),
+		"/models/presets":            m.presetsHandler(""),
+		"/settings/decision":         decisionHandler(db, m.box, m),
+		"/settings/preprocess":       preprocessHandler(m),
+		"/settings/narrative":        narrativeHandler(m),
+		"/settings/memory":           settingsHandler(db),
+		"/settings/prompt":           promptHandler(db),
+		"/settings/publisher-prompt": publisherPromptHandler(db),
+		"/settings/hud":              h.handler(),
+	}
+	root := t.TempDir()
+	for path, handler := range updateapi.New(updateapi.Config{Root: root, CurrentVersion: observe.MachineVersion}).Routes() {
+		s.Routes[path] = handler
+	}
+	registerV2(s, h, h.st, &maintenance{db: db, pipe: pipe, mods: m, worker: worker, server: s, status: h.st})
+	registerV2System(s, root, db)
+	for _, path := range []string{"runtime", "deliveries/latest", "memories", "memories/graph", "body", "names", "worldline", "chats", "settings", "system", "recovery"} {
+		req := httptest.NewRequest("GET", "/v2/"+path+"?chat_id=A", nil)
+		w := httptest.NewRecorder()
+		s.Public().ServeHTTP(w, req)
+		if w.Code != 401 {
+			t.Fatalf("%s unauthenticated: %d %s", path, w.Code, w.Body.String())
+		}
+		req.Header.Set(observe.TokenHeader, "v2-token")
+		w = httptest.NewRecorder()
+		s.Public().ServeHTTP(w, req)
+		if w.Code != 200 || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("%s %d %s", path, w.Code, w.Body.String())
+		}
+		if path == "settings" {
+			if strings.Contains(w.Body.String(), "synthetic-key") {
+				t.Fatal("raw key escaped")
+			}
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			p := out["policy"].(map[string]any)
+			for _, key := range []string{"gemma_reasoning", "preset_targets", "tier_support", "claude_cache_modes", "transport_modes", "ttl_guard_default_seconds", "concurrency_modes", "relay_roles", "input_rewrite_position", "name_memory_categories", "saved_key_status_fields"} {
+				if _, ok := p[key]; !ok {
+					t.Fatalf("missing policy %s", key)
+				}
+			}
+			if !reflect.DeepEqual(p["preset_kinds"], []any{"chat", "decision", "embedding"}) {
+				t.Fatalf("wrong preset kinds: %v", p["preset_kinds"])
+			}
+			targets := p["preset_targets"].(map[string]any)
+			if !reflect.DeepEqual(targets["voyageai"], []any{"embedding"}) {
+				t.Fatalf("wrong VoyageAI preset targets: %v", targets["voyageai"])
+			}
+		}
+	}
+	t.Run("independent_body_budgets", func(t *testing.T) {
+		call := func(method, path, payload string, code int) map[string]any {
+			t.Helper()
+			req := httptest.NewRequest(method, path, strings.NewReader(payload))
+			req.Header.Set(observe.TokenHeader, "v2-token")
+			w := httptest.NewRecorder()
+			s.Public().ServeHTTP(w, req)
+			var out map[string]any
+			if w.Code != code || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+				t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+			}
+			return out
+		}
+		assertBudgets := func(out map[string]any, want map[string]int) {
+			t.Helper()
+			for key, n := range want {
+				if out[key] != float64(n) {
+					t.Fatalf("%s: got %v, want %d", key, out[key], n)
+				}
+			}
+		}
+		const path = "/v2/settings/memory"
+		assertBudgets(call("GET", path, "", 200), map[string]int{"body_chars": 3000, "tendency_chars": 3000, "memory_chars": 3000, "secret_chars": 4000})
+		want := map[string]int{"body_chars": 0, "tendency_chars": 6000, "memory_chars": 3000, "secret_chars": 4000}
+		assertBudgets(call("POST", path, `{"body_chars":0,"tendency_chars":6000}`, 200), want)
+		assertBudgets(call("GET", path, "", 200), want)
+		want["memory_chars"] = 1200
+		assertBudgets(call("POST", path, `{"memory_chars":1200}`, 200), want)
+		for _, payload := range []string{`{"body_chars":-1,"tendency_chars":1,"memory_chars":1}`, `{"tendency_chars":-1,"body_chars":1,"secret_chars":1}`} {
+			if out := call("POST", path, payload, 400); out["code"] != "invalid_budget" {
+				t.Fatalf("negative budget: %v", out)
+			}
+			assertBudgets(call("GET", path, "", 200), want)
+		}
+		if err := db.SaveMemorySettings(1200, 4000, "auto", "", nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertBudgets(call("GET", path, "", 200), want)
+		if err := db.SetBodyTracking(body.Toggles{Cycle: true, Pregnancy: true}); err != nil {
+			t.Fatal(err)
+		}
+		mergeChat(t, pipe, db, "Budgets", "period_start")
+		view := call("GET", "/v2/body?chat_id=Budgets", "", 200)
+		assertBudgets(view, map[string]int{"budget": 0, "tendency_budget": 6000})
+		people := view["people"].([]any)
+		if len(people) != 1 || len(people[0].(map[string]any)["state"].(map[string]any)["lines"].([]any)) < 2 {
+			t.Fatalf("body preview lost: %v", view)
+		}
+		settings := call("GET", "/v2/settings", "", 200)
+		assertBudgets(settings["budgets"].(map[string]any), map[string]int{"body": 0, "tendency": 6000, "body_default": 3000, "tendency_default": 3000})
+		for _, route := range []string{"/v2/turn", "/v2/deliveries/latest"} {
+			turn := call("GET", route+"?chat_id=Budgets", "", 200)
+			for _, key := range []string{"ceilings", "configured_ceilings"} {
+				assertBudgets(turn[key].(map[string]any), map[string]int{"body": 0, "tendency": 6000})
+			}
+		}
+		var scope []memory.ScopedTurn
+		if err := pipe.WithSession("chat:Budgets", func(session *lifecycle.Session) { scope = memory.ScopeOf(session) }); err != nil {
+			t.Fatal(err)
+		}
+		checkDelivery := func(factsOn, tendenciesOn bool) {
+			t.Helper()
+			lines, _, err := bodyLines(db, "chat:Budgets", scope, 1, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			facts, tendencies := bodySectionChars(lines)
+			d, err := db.Deliver(scope, store.DeliveryRequest{Body: lines})
+			if err != nil || (facts > 0) != factsOn || (tendencies > 0) != tendenciesOn || d.BodyChars != facts+tendencies || strings.Contains(d.Block, body.Header) != factsOn || strings.Contains(d.Block, body.TendencyHeader) != tendenciesOn {
+				t.Fatalf("body delivery facts=%d tendencies=%d body=%d block=%q err=%v", facts, tendencies, d.BodyChars, d.Block, err)
+			}
+		}
+		checkDelivery(false, true)
+		before, err := db.ScopeRevisionMark(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want["body_chars"] = 6000
+		assertBudgets(call("POST", path, `{"body_chars":6000}`, 200), want)
+		after, err := db.ScopeRevisionMark(t.Context(), scope)
+		if err != nil || before == after {
+			t.Fatalf("body budget change did not invalidate replay: %v", err)
+		}
+		checkDelivery(true, true)
+		want["tendency_chars"] = 0
+		assertBudgets(call("POST", path, `{"tendency_chars":0}`, 200), want)
+		checkDelivery(true, false)
+		want["body_chars"] = 0
+		assertBudgets(call("POST", path, `{"body_chars":0}`, 200), want)
+		checkDelivery(false, false)
+	})
+}

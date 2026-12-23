@@ -15,6 +15,7 @@ function fixture(name, options = {}) {
   const dir = path.join(root, name);
   fs.mkdirSync(path.join(dir, 'bin'), {recursive: true});
   fs.mkdirSync(path.join(dir, 'fake'));
+  fs.mkdirSync(path.join(dir, 'shell-tmp'));
   if (options.platform) write(path.join(dir, 'fake/uname'), `#!/bin/sh\nprintf '%s\\n' '${options.platform}'\n`);
   if (options.platform === 'Darwin') write(path.join(dir, 'fake/brew'), '#!/bin/sh\nexit 0\n');
   // MSYS mkdir -p cannot traverse profile parents in the Windows sandbox.
@@ -29,7 +30,19 @@ exec /usr/bin/mkdir "$@"
   fs.writeFileSync(path.join(dir, 'bin/start.sh'), script);
   write(path.join(dir, 'bin/ac2'), '#!/bin/sh\nexit 0\n');
   if (!options.dependency) write(path.join(dir, 'fake/mariadbd'), '#!/bin/sh\nexit 0\n');
-  write(path.join(dir, 'fake/pkg'), '#!/bin/sh\nprintf "package output\\n"\nprintf "package error\\n" >&2\n' + (options.pkg || 'exit 0\n'));
+  write(path.join(dir, 'fake/pkg'), `#!/bin/sh
+printf '%s\n' "$*" >> pkg-calls
+case "$*" in
+  'install -y ca-certificates')
+    mkdir -p "$PREFIX/etc/tls"
+    printf 'fixture certificate\n' > "$PREFIX/etc/tls/cert.pem" ;;
+  'install -y mariadb')
+    printf 'package output\n'
+    printf 'package error\n' >&2
+    ${options.pkg || 'exit 0'} ;;
+  *) printf 'unexpected pkg invocation: %s\n' "$*" >&2; exit 97 ;;
+esac
+`);
   if (!options.noUpdater) write(path.join(dir, 'bin/ac2-updater'), `#!/bin/sh
 case "$1" in
 prepare-runner) ${options.prepare || 'printf \'%s\\n\' "$PWD/bin/ac2-updater"'} ;;
@@ -46,9 +59,23 @@ esac
   return dir;
 }
 function run(dir, args = [], extraEnv = {}, input = '', termux = true) {
-  const result = spawnSync(bash, ['-c', 'PATH="$PWD/fake:$PATH"; export PATH; ' + (termux ? 'PREFIX=fake; export PREFIX; ' : 'unset PREFIX; ') + 'exec bash bin/start.sh "$@"', 'test', ...args], {
+  // Expose only the shell utilities used by start.sh. A system mariadbd or
+  // package manager must never satisfy the dependency fixture by accident.
+  const shell = `set -e
+PATH=/usr/bin:/bin; export PATH
+for tool in bash uname dirname mkdir chmod rm date sort mktemp mkfifo tee sleep awk cat sed basename; do
+  if [ ! -f "fake/$tool" ]; then
+    real=$(type -P "$tool")
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "fake/$tool"
+    chmod +x "fake/$tool"
+  fi
+done
+PATH="$PWD/fake"; export PATH
+${termux ? 'PREFIX=fake; export PREFIX' : 'unset PREFIX'}
+exec bash bin/start.sh "$@"`;
+  const result = spawnSync(bash, ['-c', shell, 'test', ...args], {
     cwd: dir, encoding: 'utf8', timeout: 28000, input,
-    env: {...process.env, AC2_DNS_SERVERS: '', AC2_DATA_DIR: 'shared-data', AC2_START_LOG: '', HOME: 'isolated-home', XDG_DATA_HOME: '', ...extraEnv},
+    env: {...process.env, BASH_ENV: '', ENV: '', SSL_CERT_FILE: '', SSL_CERT_DIR: '', AC2_DNS_SERVERS: '', AC2_DATA_DIR: 'shared-data', AC2_START_LOG: '', HOME: 'isolated-home', XDG_DATA_HOME: '', TMPDIR: path.join(dir, 'shell-tmp').replaceAll('\\', '/'), ...extraEnv},
   });
   if (result.error) throw result.error;
   return {...result, output: result.stdout + result.stderr};
@@ -128,6 +155,7 @@ try {
     const dir = fixture('dependency', {dependency: true, pkg: 'sleep 16\nexit 37\n'});
     const result = run(dir);
     assert.equal(result.status, 37, result.output);
+    assert.equal(fs.readFileSync(path.join(dir, 'pkg-calls'), 'utf8'), 'install -y ca-certificates\ninstall -y mariadb\n');
     assert.match(result.stdout, /Termux에 MariaDB 서버·클라이언트를 설치합니다/);
     assert.match(result.stdout, /아직 진행 중입니다: MariaDB/);
     const log = fs.readFileSync(path.join(dir, 'shared-data/logs', logs(path.join(dir, 'shared-data/logs'))[0]), 'utf8');
@@ -176,12 +204,14 @@ try {
     const dir = fixture('stdin', {dependency: true, pkg: 'IFS= read -r answer\nprintf "answer:%s\\n" "$answer"\n'});
     const result = run(dir, [], {}, 'interactive-answer\n');
     assert.equal(result.status, 0, result.output);
+    assert.equal(fs.readFileSync(path.join(dir, 'pkg-calls'), 'utf8'), 'install -y ca-certificates\ninstall -y mariadb\n');
     assert.match(result.stdout, /answer:interactive-answer/);
   });
   check('TERM interrupts a dependency and preserves signal exit status', () => {
     const dir = fixture('signal', {dependency: true, pkg: 'kill -TERM "$PPID"\nexit 0\n'});
     const result = run(dir);
     assert.equal(result.status, 143, result.output);
+    assert.equal(fs.readFileSync(path.join(dir, 'pkg-calls'), 'utf8'), 'install -y ca-certificates\ninstall -y mariadb\n');
     assert.match(result.stdout, /종료 요청으로 중단됨: MariaDB/);
   });
   check('TERM reaches the running backend and waits for its cleanup', () => {

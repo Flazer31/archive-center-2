@@ -4,10 +4,103 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
+
+func TestWave2B2ActualGeneralCeilingAndLazyWholeParity(t *testing.T) {
+	for _, body := range []string{"  사과  ", "  multilingual 사과 🌙 evidence  "} {
+		mems := []memory.Memory{
+			{Kind: "event", Body: body, Scene: "S1"},
+			{Kind: "view", Owner: "N1", Body: "first", Basis: &memory.Basis{Ref: "M1"}, Awareness: memory.Awareness{HideFrom: memory.Who{"N1"}}, Scene: "S1"},
+			{Kind: "view", Owner: "N1", Body: "second", Basis: &memory.Basis{Ref: "M1"}, Scene: "S1"},
+		}
+		db := fixtureDB(t, &contrastFixture{memories: mems})
+		req := syntheticRequest()
+		req.Query = nil
+		for chars := 0; chars <= 220; chars++ {
+			req.Chars = chars
+			eager := bundleDelivery(t, db, syntheticScope(), req)
+			_, pdf, _ := strings.Cut(eager.PDFBlock, "\n")
+			if actual := utf8.RuneCountInString(pdf); actual > chars || eager.Chars > chars {
+				t.Fatalf("body=%q budget=%d actual=%d charged=%d: %q", body, chars, actual, eager.Chars, pdf)
+			}
+			req.LazyWhole = true
+			lazy := bundleDelivery(t, db, syntheticScope(), req)
+			req.LazyWhole = false
+			if len(lazy.Whole) != 0 || eager.Block != lazy.Block || len(eager.IDs) != len(lazy.IDs) {
+				t.Fatalf("lazy parity: eager=%+v lazy=%+v", eager, lazy)
+			}
+			for i, want := range eager.Whole {
+				if lazy.WholeLine(i) != want {
+					t.Fatalf("lazy line %d: %q, want %q", i, lazy.WholeLine(i), want)
+				}
+			}
+		}
+	}
+}
+
+func TestWave2B2PinIdentityAndCompletion(t *testing.T) {
+	before := []TraceRow{{ID: "new", Hold: HoldPin, Result: "over_ceiling"}, {ID: "old", Hold: HoldPin, Result: "taken"}}
+	after := []TraceRow{{ID: "new", Hold: HoldPin, Result: "taken"}, {ID: "old", Hold: HoldPin, Result: "over_ceiling"}}
+	if !pinSelectionImproved(before, after) {
+		t.Fatal("equal pin count hid newest pin")
+	}
+	mems := []memory.Memory{
+		{Kind: "event", Body: "pinned event", Scene: "S1"},
+		{Kind: "fact", About: "N1", Slot: "status", Body: "dependent completion", At: "M1", Scene: "S1"},
+	}
+	db := fixtureDB(t, &contrastFixture{memories: mems, holds: map[int64]string{1: HoldPin}})
+	req := syntheticRequest()
+	req.Query = nil
+	req.Only = map[string]bool{}
+	got := bundleDelivery(t, db, syntheticScope(), req)
+	if !has(got.IDs, "M1") || !has(got.IDs, "M2") {
+		t.Fatalf("pinned event lost its completion: %+v", got.Trace)
+	}
+}
+
+func TestWave2B2PreserveOwnerDirectionAndPlace(t *testing.T) {
+	names := map[string]string{"N1": "Alex", "N2": "Bob", "N3": "여관", "N4": "James", "N5": "알렉스"}
+	m := memory.KnownMemory{Memory: memory.Memory{
+		Kind: "view", Owner: "N1", Body: "Alex's sister is worried.",
+	}}
+	if got := deliveryEcholessWith(m, names, nil); got.Owner != "N1" {
+		t.Fatalf("possessive changed the owner: %+v", got)
+	}
+	for _, tc := range []struct{ owner, body string }{{"N4", "James' sister is worried."}, {"N5", "알렉스의 여동생이 걱정한다."}} {
+		m.Owner, m.Body = tc.owner, tc.body
+		if got := deliveryEcholessWith(m, names, nil); got.Owner != tc.owner {
+			t.Fatalf("possessive changed the owner: %+v", got)
+		}
+	}
+	m = memory.KnownMemory{Memory: memory.Memory{
+		Kind: "event", Body: "Alex and Bob spoke.", Setting: "여관 2층",
+		Roles: &memory.Roles{Speaker: memory.Who{"N1"}, Listener: memory.Who{"N2"}, Place: memory.Who{"N3"}},
+	}}
+	got := deliveryEcholessWith(withoutRepeatedRoles(m, names), names, nil)
+	if got.Setting != "여관 2층" || len(got.Roles.Speaker) != 1 || len(got.Roles.Listener) != 1 {
+		t.Fatalf("direction or floor lost: %+v", got)
+	}
+}
+
+func TestWave2B2PublicBasisAfterPinnedSecretDefinition(t *testing.T) {
+	mems := []memory.Memory{
+		{Kind: "view", Owner: "N1", Body: "pinned private inference", Scene: "S1", Basis: &memory.Basis{Ref: "M2"}, Awareness: memory.Awareness{HideFrom: memory.Who{"N1"}}},
+		{Kind: "event", Body: "public basis with sufficient text to share", Scene: "S1"},
+		{Kind: "view", Owner: "N1", Body: "public inference", Scene: "S1", Basis: &memory.Basis{Ref: "M2"}},
+	}
+	db := fixtureDB(t, &contrastFixture{memories: mems, holds: map[int64]string{1: HoldPin}})
+	req := syntheticRequest()
+	req.Query = nil
+	got := bundleDelivery(t, db, syntheticScope(), req)
+	if !strings.Contains(got.PDFBlock, "public inference") || !strings.Contains(got.PDFBlock, mems[1].Body) ||
+		strings.Contains(got.PDFBlock, "based on B1") || !strings.Contains(got.RetainedBlock, "pinned private inference") {
+		t.Fatalf("public definition depends on retained text: %+v", got)
+	}
+}
 
 // deliverChat is a chat of four answered turns and an input not answered
 // yet. Turn 1 holds a long fact about 리나 and a secret kept from 도윤,

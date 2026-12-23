@@ -13,6 +13,35 @@ import (
 	"archivecenter2/goservice/internal/memory"
 )
 
+func TestR3PersonAwarenessPerTarget(t *testing.T) {
+	partial := memory.KnownAwareness{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N2", Extent: "partial"}}
+	full := memory.KnownAwareness{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N2"}}
+	child := full
+	child.Target = "M1.1"
+	boundary := memory.KnownAwareness{Target: "M1", Kind: "unaware", Knows: memory.Knows{Who: "N3"}}
+	k := memory.Known{Memories: []memory.KnownMemory{{ID: "M1", Memory: memory.Memory{Effects: []memory.Effect{{}}}}}}
+	book := NewAwarenessBook(k)
+	protection := RecordProtection{Unresolved: []memory.KnownAwareness{boundary}}
+	for _, tc := range []struct {
+		name string
+		rows []memory.KnownAwareness
+		want string
+	}{
+		{"partial then child", []memory.KnownAwareness{partial, child}, "partial"},
+		{"child then partial", []memory.KnownAwareness{child, partial}, "partial"},
+		{"same target", []memory.KnownAwareness{partial, full}, "full"},
+		{"same target reversed", []memory.KnownAwareness{full, partial}, "full"},
+		{"protected child only", []memory.KnownAwareness{child}, "partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := book.PersonAwareness("M1", []string{"N2", "N3"}, nil, protection, tc.rows)
+			if got["N2"] != tc.want || got["N3"] != "absent" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestAwarenessEval18SynonymTable(t *testing.T) {
 	for _, via := range []string{"추측", "추정", "짐작", "의심", "guess", "guessed", "speculation", "suspect", "suspected", "inferred", "rumor", "rumour", "소문"} {
 		t.Run("via/"+via, func(t *testing.T) {
@@ -60,6 +89,8 @@ func TestAwarenessEval18DirectOrdering(t *testing.T) {
 		{"same turn", "M1.1", 4, "", "", Known},
 		{"later", "M1.1", 5, "", "", Known},
 		{"guess", "M1.1", 5, " GUESS ", "", HiddenOrUnaware},
+		{"unknown Korean extent", "M1.1", 5, "", "일부만", HiddenOrUnaware},
+		{"unknown English extent", "M1.1", 5, "", "partial knowledge", HiddenOrUnaware},
 		{"another effect", "M1.2", 5, "", "", HiddenOrUnaware},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,6 +114,27 @@ func TestAwarenessEval18DirectOrdering(t *testing.T) {
 	k.Awareness = []memory.KnownAwareness{{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N1", Extent: "일부"}}}
 	if got := NewAwarenessBook(k).PersonKnowsRecord("Rin", "M1", AwarenessPlacement{}); got.Status != PartialOrGuess || got.Secret {
 		t.Fatalf("unrestricted partial knowledge: %+v", got)
+	}
+}
+
+func TestR2UnknownExtentPreservesHideFrom(t *testing.T) {
+	for _, extent := range []string{"일부만", "partial knowledge"} {
+		k := memory.Known{
+			Memories: []memory.KnownMemory{{ID: "M1", Turn: 1}},
+			Awareness: []memory.KnownAwareness{
+				{Target: "M1", Kind: "hide_from", Turn: 1, Knows: memory.Knows{Who: "N1"}},
+				{Target: "M1", Kind: "knows", Turn: 2, Knows: memory.Knows{Who: "N1", Extent: extent}},
+			},
+		}
+		book := NewAwarenessBook(k)
+		if got := book.RecordProtection("M1", AwarenessPlacement{}); !got.Protected() {
+			t.Fatalf("%q lifted hide_from", extent)
+		}
+		if got := book.RecordAwarenessRows("M1"); !slices.ContainsFunc(got, func(a memory.KnownAwareness) bool {
+			return a.Kind == "knows" && a.Extent == extent && !IsFullKnowledge(a)
+		}) {
+			t.Fatalf("%q was lost: %+v", extent, got)
+		}
 	}
 }
 
@@ -730,7 +782,7 @@ func testAwarenessEval18ExactGraphDelivery(t *testing.T, obligationField string)
 				}
 			} else if !strings.Contains(line, row.body) || got.SecretIDs[row.id] != row.protected ||
 				(row.protected && !strings.Contains(line, "hide from: "+row.viewer)) {
-				t.Errorf("%s after disclosure=%t, budget=%d: %q\n%s", row.id, released, budget, line, got.Block)
+				t.Errorf("%s after disclosure=%t, budget=%d: %q\n%s\ntrace: %+v", row.id, released, budget, line, got.Block, got.Trace)
 			}
 		}
 	}

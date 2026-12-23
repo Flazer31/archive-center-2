@@ -17,7 +17,7 @@ func setVector(t *testing.T, db *DB, id string, v []float32) {
 	for i, x := range v {
 		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(x))
 	}
-	_, err := db.sql.Exec("UPDATE embedding_vectors_3 e JOIN memories m ON e.model='m' AND e.text_hash=m.doc_hash SET e.`vector`=CAST(? AS BINARY) WHERE m.id=?", b, strings.TrimPrefix(id, "M"))
+	_, err := db.sql.Exec("UPDATE embedding_vectors_3 e JOIN memories m ON e.space_key=? AND e.text_hash=m.doc_hash SET e.`vector`=CAST(? AS BINARY) WHERE m.id=?", embeddingSpaceKey("m", 3), b, strings.TrimPrefix(id, "M"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func similaritiesCase(t *testing.T, old bool) {
 	if hasVec {
 		for name, id := range ids {
 			var sql float64
-			err := db.sql.QueryRow("SELECT 1 - VEC_DISTANCE_COSINE(e.`vector`, VEC_FromText('[0.6,0.8,0.1]')) FROM memories m JOIN embedding_vectors_3 e ON e.model='m' AND e.text_hash=m.doc_hash WHERE m.id=?", strings.TrimPrefix(id, "M")).Scan(&sql)
+			err := db.sql.QueryRow("SELECT 1 - VEC_DISTANCE_COSINE(e.`vector`, VEC_FromText('[0.6,0.8,0.1]')) FROM memories m JOIN embedding_vectors_3 e ON e.space_key=? AND e.text_hash=m.doc_hash WHERE m.id=?", embeddingSpaceKey("m", 3), strings.TrimPrefix(id, "M")).Scan(&sql)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -120,7 +120,7 @@ func TestUncomparableVectorIsNoVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.sql.Exec("DELETE e FROM embedding_vectors_3 e JOIN memories m ON e.model='m' AND e.text_hash=m.doc_hash WHERE m.id=?", strings.TrimPrefix(ids["short"], "M")); err != nil {
+	if _, err := db.sql.Exec("DELETE e FROM embedding_vectors_3 e JOIN memories m ON e.space_key=? AND e.text_hash=m.doc_hash WHERE m.id=?", embeddingSpaceKey("m", 3), strings.TrimPrefix(ids["short"], "M")); err != nil {
 		t.Fatal(err)
 	}
 	absent, err := db.Deliver(scope, req)

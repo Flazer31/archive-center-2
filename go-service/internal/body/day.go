@@ -40,12 +40,30 @@ func storyDays(digits string) (int, bool) {
 
 // DayOf reads a recorded date as AC2 writes it ("name = 2026/01/02",
 // "Day 12"): the first calendar date in it, else its Day N, else unknown.
+//
+// Date variables naming different days ("a = 2026/03/01; b = 2026/04/01")
+// give no day, as the scene clock delivery reads (memory.SceneClock, M-41):
+// the body, delivery and pregnancy awareness never read two clocks.
 func DayOf(text string) Day {
-	if m := calendarDate.FindStringSubmatch(text); m != nil {
-		year := strings.Repeat("0", 4-len(m[1])) + m[1]
-		if t, err := time.Parse("2006/1/2", year+"/"+m[2]+"/"+m[3]); err == nil {
-			return Day{"calendar", int(t.Unix() / 86400)}
+	var day Day
+	for _, part := range strings.Split(text, "; ") {
+		m := calendarDate.FindStringSubmatch(part)
+		if m == nil {
+			continue
 		}
+		year := strings.Repeat("0", 4-len(m[1])) + m[1]
+		t, err := time.Parse("2006/1/2", year+"/"+m[2]+"/"+m[3])
+		if err != nil {
+			continue
+		}
+		d := Day{"calendar", int(t.Unix() / 86400)}
+		if day.Known() && d != day {
+			return Day{}
+		}
+		day = d
+	}
+	if day.Known() {
+		return day
 	}
 	if m := dayN.FindStringSubmatch(text); m != nil {
 		if n, ok := storyDays(m[1]); ok {

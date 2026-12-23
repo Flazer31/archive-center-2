@@ -73,7 +73,7 @@ func TestBodyTendencyIntensityKeptAndDelivered(t *testing.T) {
 	var s *lifecycle.Session
 	p.WithSession("chat:T", func(v *lifecycle.Session) { s = v })
 	scope, turn := memory.ScopeOf(s), tendencyTurnOf(s)
-	lines, err := bodyLines(db, "chat:T", scope, turn, "")
+	lines, _, err := bodyLines(db, "chat:T", scope, turn, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestBodyTendencyIntensityKeptAndDelivered(t *testing.T) {
 	// the next turns carry the facts only; the screen still shows the
 	// tendency (one turn in body.TendencyEvery)
 	for _, more := range []int{1, 2} {
-		got, err := bodyLines(db, "chat:T", scope, turn+more, "")
+		got, _, err := bodyLines(db, "chat:T", scope, turn+more, "")
 		if err != nil || slices.Contains(got, body.TendencyHeader) || len(got) != at {
 			t.Fatalf("turn %d: %v %v", turn+more, got, err)
 		}

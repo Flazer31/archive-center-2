@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -308,7 +307,7 @@ func TestMemoryDetailMissingDeletedAndScope(t *testing.T) {
 
 func TestMemoryDetailColdAndBoundedReads(t *testing.T) {
 	db := testDB(t)
-	cfg, err := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, err := mysql.ParseDSN(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +392,7 @@ func TestMemoryDetailRelatedPageBounded(t *testing.T) {
 	s := lifecycle.Restore("chat:PAGE", []*lifecycle.Turn{tr}, nil)
 	detailSaveSession(t, db, s)
 	j, it := detailSave(t, db, memory.SourceOf(s.Key, tr), `{"memories":[{"id":"m1","kind":"event","body":"선택 기억"}]}`)
-	cfg, err := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, err := mysql.ParseDSN(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"slices"
 	"sync"
-
-	"archivecenter2/goservice/internal/provider"
 )
 
 // About 330 questions per scene in the recorded workload. Bound both
@@ -27,11 +25,6 @@ func decisionHash(parts ...string) decisionDigest {
 	var sum decisionDigest
 	h.Sum(sum[:0])
 	return sum
-}
-
-func decisionStateKey(dec *provider.Decider, state string) decisionDigest {
-	service, endpoint, model := dec.Connection()
-	return decisionHash(service, endpoint, model, state)
 }
 
 type sceneScores struct {

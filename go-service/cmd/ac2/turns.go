@@ -14,13 +14,15 @@ import (
 )
 
 type chatTurn struct {
-	Turn      int    `json:"turn"`
-	User      string `json:"user"`
-	Reply     string `json:"reply"`
-	Memories  int    `json:"memories"`
-	State     string `json:"state"` // made | waiting | failed | none
-	Inherited bool   `json:"inherited"`
-	Off       bool   `json:"off"`
+	Turn        int    `json:"turn"`
+	DisplayTurn int    `json:"display_turn"`
+	TurnID      int    `json:"turn_id"`
+	User        string `json:"user"`
+	Reply       string `json:"reply"`
+	Memories    int    `json:"memories"`
+	State       string `json:"state"` // made | waiting | failed | none
+	Inherited   bool   `json:"inherited"`
+	Off         bool   `json:"off"`
 }
 
 func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, st *status) http.HandlerFunc {
@@ -28,15 +30,15 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 		var req struct {
 			ChatID string `json:"chat_id"`
 			Turn   int    `json:"turn"`
+			TurnID *int   `json:"turn_id"`
 		}
 		get := r.Method == http.MethodGet && r.URL.Path == "/chats/turns"
 		remake := r.Method == http.MethodPost && r.URL.Path == "/memory/turn/remake"
-		clear := r.Method == http.MethodPost && r.URL.Path == "/memory/turn/clear"
 		switch {
 		case get:
 			req.ChatID = r.URL.Query().Get("chat_id")
-		case remake, clear:
-			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Turn < 1 {
+		case remake:
+			if json.NewDecoder(r.Body).Decode(&req) != nil || (req.TurnID == nil && req.Turn < 1) || (req.TurnID != nil && *req.TurnID < 1) {
 				settingsError(w, 400, "bad_request")
 				return
 			}
@@ -105,16 +107,22 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 						label = "none"
 					}
 					u, a, _ := turnTexts(turns[i])
-					rows = append(rows, chatTurn{Turn: i + 1, User: u, Reply: a, Memories: counts[i-offset+1], State: label, Inherited: inherited, Off: t.Off})
+					rows = append(rows, chatTurn{Turn: i + 1, DisplayTurn: i + 1, TurnID: t.OwnSource().Turn, User: u, Reply: a, Memories: counts[i-offset+1], State: label, Inherited: inherited, Off: t.Off})
 				}
 				result = map[string]any{"chat": req.ChatID, "total": len(scope), "offset": offset, "turns": rows}
 				return
 			}
-			if req.Turn > len(scope) {
+			id := 0
+			if req.TurnID != nil {
+				id = *req.TurnID
+			}
+			position := turnPosition(scope, id, req.Turn)
+			if position < 0 {
 				actionErr = errors.New("turn_not_found")
 				return
 			}
-			t := scope[req.Turn-1]
+			t := scope[position]
+			req.Turn = position + 1
 			// Use the same inherited-memory ownership as the memory screen.
 			if t.Inherited {
 				state, e := db.SourceJobState(t.Source)
@@ -127,43 +135,17 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 					return
 				}
 			}
-			if remake {
-				// a turn off in the host (disabled / OOC) is never made: say
-				// so instead of queueing a remake that would do nothing
-				if t.Off {
-					actionErr = errTurnOff
-					return
-				}
-				actionErr = db.RemakeGeneration(t.OwnSource())
-				if actionErr == nil && worker != nil {
-					worker.Notify(key, memory.WithPast(s))
-				}
-			} else {
-				one := append([]memory.ScopedTurn(nil), scope...)
-				for i := range one {
-					one[i].Off = one[i].Off || i+1 != req.Turn
-				}
-				items, e := db.ChatMemories(key, one)
-				if e != nil {
-					actionErr = e
-					return
-				}
-				ids := []string{}
-				for _, m := range items {
-					ids = append(ids, m.ID)
-				}
-				actionErr = db.DeleteMemories(key, ids)
-				if actionErr == nil && worker != nil {
-					worker.Reindex(key)
-				}
-				// a cleared turn is made again, as any turn a deletion empties
-				if actionErr == nil && !t.Off {
-					if actionErr = db.RemakeGeneration(t.OwnSource()); actionErr == nil && worker != nil {
-						worker.Notify(key, memory.WithPast(s))
-					}
-				}
+			// a turn off in the host (disabled / OOC) is never made: say
+			// so instead of queueing a remake that would do nothing
+			if t.Off {
+				actionErr = errTurnOff
+				return
 			}
-			result = map[string]any{"status": "ok"}
+			actionErr = db.RemakeGeneration(t.OwnSource())
+			if actionErr == nil && worker != nil {
+				worker.Notify(key, memory.WithPast(s))
+			}
+			result = map[string]any{"status": "ok", "turn_id": t.OwnSource().Turn, "display_turn": req.Turn}
 		})
 		if err == nil {
 			err = actionErr
@@ -192,7 +174,24 @@ func turnsHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 // OOC), which is never made.
 var errTurnOff = errors.New("turn_off")
 
-// remakeTurns makes the given turns (1-based, the chat's own) again, as
+// turnPosition resolves an explicit immutable local turn ID. Legacy callers
+// supplying only turn retain their display-position contract.
+func turnPosition(scope []memory.ScopedTurn, id, display int) int {
+	if id > 0 {
+		for i, t := range scope {
+			if t.OwnSource().Turn == id {
+				return i
+			}
+		}
+		return -1
+	}
+	if display > 0 && display <= len(scope) {
+		return display - 1
+	}
+	return -1
+}
+
+// remakeTurns makes the given immutable local turn IDs again, as
 // /memory/turn/remake does; a turn turned off or out of range is skipped.
 // It returns the turns remade.
 func remakeTurns(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, chat string, turns []int) ([]int, error) {
@@ -205,10 +204,11 @@ func remakeTurns(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker,
 	if e := pipe.WithSession(key, func(s *lifecycle.Session) {
 		scope := memory.Own(s)
 		for _, n := range turns {
-			if n < 1 || n > len(scope) || scope[n-1].Off {
+			i := turnPosition(scope, n, 0)
+			if i < 0 || scope[i].Off {
 				continue
 			}
-			if err = db.RemakeGeneration(scope[n-1].OwnSource()); err != nil {
+			if err = db.RemakeGeneration(scope[i].OwnSource()); err != nil {
 				return
 			}
 			done = append(done, n)
@@ -222,87 +222,61 @@ func remakeTurns(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker,
 	return done, err
 }
 
-// remakeFailedHandler makes again every turn of a chat whose memory could
-// not be made (C30, AC1's missing-turn rescan): the turns the turns list
-// shows as failed (a failed or unreadable job, retries used up included),
-// through the same remake as one turn. A turn turned off or read from a
-// parent's memory is not one of them.
-//   - POST /memory/turn/remake-failed {"chat_id","dry_run"} -> {"turns":[...]}
-func remakeFailedHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, st *status) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			settingsError(w, 405, "method_not_allowed")
-			return
-		}
-		var req struct {
-			ChatID string `json:"chat_id"`
-			Dry    bool   `json:"dry_run"`
-		}
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req.ChatID == "" {
-			settingsError(w, 400, "bad_request")
-			return
-		}
-		failed := []int{}
-		var readErr error
-		turns := failed
-		// the list and the remake run as one chat operation of the worker:
-		// a retry the worker saves meanwhile is not undone
-		op := func() error {
-			if err := pipe.WithSession("chat:"+req.ChatID, func(s *lifecycle.Session) {
-				for i, t := range memory.Own(s) {
-					if t.Off {
-						continue
-					}
-					src := t.Source
-					if t.Inherited {
-						state, e := db.SourceJobState(src)
-						if e != nil {
-							readErr = e
-							return
-						}
-						if state == "done" {
-							continue // the parent's memory
-						}
-						src = t.OwnSource()
-					}
+// remakeFailedTurns finds failed, unreadable, or exhausted jobs and remakes
+// them under the worker operation lock. Dry runs leave the jobs untouched.
+func remakeFailedTurns(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, chat string, dry bool) ([]int, error) {
+	failed := []int{}
+	var readErr error
+	turns := failed
+	// the list and the remake run as one chat operation of the worker:
+	// a retry the worker saves meanwhile is not undone
+	op := func() error {
+		if err := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) {
+			for _, t := range memory.Own(s) {
+				if t.Off {
+					continue
+				}
+				src := t.Source
+				if t.Inherited {
 					state, e := db.SourceJobState(src)
 					if e != nil {
 						readErr = e
 						return
 					}
-					if state == "failed" || state == "unreadable" {
-						failed = append(failed, i+1)
+					if state == "done" {
+						continue // the parent's memory
 					}
+					src = t.OwnSource()
 				}
-			}); err != nil {
+				state, e := db.SourceJobState(src)
+				if e != nil {
+					readErr = e
+					return
+				}
+				if state == "failed" || state == "unreadable" {
+					failed = append(failed, t.OwnSource().Turn)
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		if readErr != nil {
+			return readErr
+		}
+		turns = failed
+		if !dry && len(failed) > 0 {
+			var err error
+			if turns, err = remakeTurns(pipe, db, worker, chat, failed); err != nil {
 				return err
 			}
-			if readErr != nil {
-				return readErr
-			}
-			turns = failed
-			if !req.Dry && len(failed) > 0 {
-				var err error
-				if turns, err = remakeTurns(pipe, db, worker, req.ChatID, failed); err != nil {
-					return err
-				}
-			}
-			return nil
 		}
-		var err error
-		if worker != nil {
-			err = worker.WithChatOperation(op)
-		} else {
-			err = op()
-		}
-		if err != nil {
-			storeFailed(w, 500, err)
-			return
-		}
-		if !req.Dry && len(turns) > 0 && st != nil {
-			st.add(event{Kind: "turn_memory_changed", Chat: req.ChatID, Detail: r.URL.Path})
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"turns": turns, "dry_run": req.Dry})
+		return nil
 	}
+	var err error
+	if worker != nil {
+		err = worker.WithChatOperation(op)
+	} else {
+		err = op()
+	}
+	return turns, err
 }

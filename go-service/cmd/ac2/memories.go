@@ -19,6 +19,20 @@ import (
 // memoriesPageMax is the most memories one list answer carries.
 const memoriesPageMax = 100
 
+func memoryMatchesQuery(m store.ListedMemory, shownLower string, tokens []string) bool {
+	for _, tok := range tokens {
+		if digits, ok := strings.CutSuffix(tok, "턴"); ok && digits != "" && strings.Trim(digits, "0123456789") == "" {
+			if num, err := strconv.Atoi(digits); err == nil && m.Turn == num {
+				continue
+			}
+		}
+		if !strings.Contains(shownLower, tok) {
+			return false
+		}
+	}
+	return true
+}
+
 // factModes is the generation prompt's fact mode list, in its order: the
 // memory screen's fact groups follow it, any other mode after them.
 var factModes = []string{"상태", "성향", "말투", "습관", "관계", "경계", "세계 규칙", "의무", "질문·위험", "공동 목표"}
@@ -30,6 +44,35 @@ func factModeRank(mode string) string {
 		}
 	}
 	return "99" + mode
+}
+
+func personMemoryPart(m store.ListedMemory) string {
+	if m.Kind == "view" {
+		return "주관 기억"
+	}
+	if m.Mode == "" {
+		return "그 밖의 사실"
+	}
+	return m.Mode
+}
+
+func memoryGroupHeader(kind string, m store.ListedMemory) string {
+	switch kind {
+	case "person":
+		return personMemoryPart(m)
+	case "fact":
+		if m.Mode == "" {
+			return "그 밖의 사실"
+		}
+		return m.Mode
+	case "view":
+		if m.Owner == "" {
+			return "누구의 기억인지 모름"
+		}
+		return m.Owner + "의 기억"
+	default:
+		return strconv.Itoa(m.Turn) + "턴"
+	}
 }
 
 // memoryAwareness reads a memory's per-person awareness (1.10) in the
@@ -142,6 +185,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				return
 			}
 			find := strings.ToLower(strings.TrimSpace(q.Get("q")))
+			tokens := strings.Fields(find)
 			kind := q.Get("kind")
 			var kept []store.ListedMemory
 			kinds := map[string]int{"event": 0, "fact": 0, "view": 0}
@@ -151,11 +195,11 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			for _, m := range all { // in the order made; sorted below
 				// what the screen shows of it: its body, names and slot, and
 				// the names and values its effects change
-				shown := m.Body + "\n" + m.About + "\n" + m.Owner + "\n" + m.Slot
+				shown := m.Body + "\n" + m.About + "\n" + m.Owner + "\n" + m.Slot + "\n" + m.Date
 				for _, e := range m.Effects {
 					shown += "\n" + e.About + "\n" + e.Slot + "\n" + e.Before + "\n" + e.Value
 				}
-				if find == "" || strings.Contains(strings.ToLower(shown), find) {
+				if memoryMatchesQuery(m, strings.ToLower(shown), tokens) {
 					kinds[m.Kind]++
 					if len(m.Effects) > 0 || ((m.Kind == "fact" || m.Kind == "view") && m.Replaced) {
 						history = append(history, m)
@@ -294,12 +338,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 							continue
 						}
 						one = append(one, m)
-						part := m.Mode
-						if m.Kind == "view" {
-							part = "주관 기억"
-						} else if part == "" {
-							part = "그 밖의 사실"
-						}
+						part := personMemoryPart(m)
 						if partOf[part] == nil {
 							partOf[part] = map[string]any{"name": part, "count": 0}
 							parts = append(parts, partOf[part])
@@ -322,6 +361,28 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			w.Header().Set("Content-Type", "application/json")
 			kinds["person"] = people
 			out := map[string]any{"chat": chat, "total": len(kept), "offset": offset, "kinds": kinds, "replaced": replaced, "memories": page}
+			if q.Get("view") == "v2" {
+				counts := map[string]int{}
+				groups := map[string]string{}
+				ordered := []string{}
+				for _, m := range kept {
+					key := memoryGroupHeader(kind, m)
+					if counts[key] == 0 {
+						ordered = append(ordered, key)
+					}
+					counts[key]++
+				}
+				for _, m := range page {
+					groups[m.ID] = memoryGroupHeader(kind, m)
+				}
+				out["group_by_id"] = groups
+				out["group_counts"] = counts
+				headers := []map[string]any{}
+				for _, key := range ordered {
+					headers = append(headers, map[string]any{"key": key, "label": key, "count": counts[key]})
+				}
+				out["groups"] = headers
+			}
 			if kind == "person" {
 				if whoList == nil {
 					whoList = []map[string]any{}
@@ -485,6 +546,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			// a turn left with none of its own memories is made again
 			// (a deletion is seen and the turn regenerated)
 			remade := []int{}
+			remadeIDs := []int{}
 			if !edit {
 				gone := map[string]bool{}
 				for _, id := range ids {
@@ -493,18 +555,23 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				left := map[int]bool{}
 				for _, m := range all {
 					if !m.Inherited && !gone[m.ID] {
-						left[m.Turn] = true
+						left[m.TurnID] = true
 					}
 				}
 				var emptied []int
+				display := map[int]int{}
 				for _, id := range ids {
-					if t := byID[id].Turn; !left[t] && !slices.Contains(emptied, t) {
+					if t := byID[id].TurnID; !left[t] && !slices.Contains(emptied, t) {
 						emptied = append(emptied, t)
+						display[t] = byID[id].Turn
 					}
 				}
-				if remade, err = remakeTurns(pipe, db, worker, req.ChatID, emptied); err != nil {
+				if remadeIDs, err = remakeTurns(pipe, db, worker, req.ChatID, emptied); err != nil {
 					storeFailed(w, http.StatusInternalServerError, err)
 					return
+				}
+				for _, turnID := range remadeIDs {
+					remade = append(remade, display[turnID])
 				}
 				if st != nil {
 					for _, t := range remade {
@@ -513,7 +580,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"status": "ok", "remade": remade})
+			json.NewEncoder(w).Encode(map[string]any{"status": "ok", "remade": remade, "remade_turn_ids": remadeIDs})
 		default:
 			settingsError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		}

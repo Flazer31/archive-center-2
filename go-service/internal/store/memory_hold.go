@@ -46,14 +46,32 @@ func (d *DB) SetMemoryHold(chatKey, id, hold string) (bool, error) {
 	if hold != "" && hold != HoldPin && hold != HoldMute {
 		return false, ErrBadHold
 	}
+	return againOnConflict(func() (bool, error) { return d.setMemoryHold(chatKey, id, hold) })
+}
+
+func (d *DB) setMemoryHold(chatKey, id, hold string) (bool, error) {
+	hint, err := d.memoryJobHint(chatKey, id)
+	if err != nil {
+		return false, err
+	}
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	n, _, m, err := ownMemory(tx, chatKey, id)
+	// on the job the record is current on (M-28, C-SRC)
+	n, _, m, err := ownActiveMemory(tx, chatKey, id, hint)
 	if err != nil {
 		return false, err
+	}
+	// a hold set to what it is changes nothing: no mark is made, so the
+	// memory is not anchored to its turn by a no-op (M-68)
+	var current string
+	if err := tx.QueryRow(`SELECT hold FROM memories WHERE id=?`, n).Scan(&current); err != nil {
+		return false, err
+	}
+	if current == hold {
+		return false, tx.Commit()
 	}
 	if err := markMemory(tx, chatKey, n, m, "hold", hold); err != nil {
 		return false, err
@@ -63,5 +81,32 @@ func (d *DB) SetMemoryHold(chatKey, id, hold string) (bool, error) {
 		return false, err
 	}
 	changed, _ := res.RowsAffected()
+	if hold == "" {
+		if err := dropEmptyMark(tx, n); err != nil {
+			return false, err
+		}
+	}
 	return changed > 0, tx.Commit()
+}
+
+// dropEmptyMark removes a memory's mark once nothing the user did is left in
+// it (M-68): not edited, not deleted, no hold, no awareness op of the memory
+// screen. A released pin was otherwise still an anchor, and the memory was
+// carried through every remake instead of retiring with its turn.
+func dropEmptyMark(tx *sql.Tx, n int64) error {
+	var origin string
+	var edited, deleted bool
+	var hold string
+	err := tx.QueryRow(`SELECT origin, edited, deleted, hold FROM memory_user_marks WHERE memory_id=? FOR UPDATE`, n).Scan(&origin, &edited, &deleted, &hold)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if edited || deleted || hold != "" || len(manualAwarenessOf(origin)) > 0 {
+		return nil
+	}
+	_, err = tx.Exec(`DELETE FROM memory_user_marks WHERE memory_id=?`, n)
+	return err
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -102,8 +101,12 @@ func (d *DB) DoneKeys(session string) (map[string]bool, error) {
 
 // StoredMemory is a memory as stored, with its persistent id and job.
 type StoredMemory struct {
-	ID  string
-	Job int64
+	ID          string
+	Job         int64
+	LogicalID   string
+	OriginJob   *int64
+	RevisionSeq int
+	DocRevision int64
 	memory.Memory
 	BodyWords []string
 }
@@ -121,6 +124,7 @@ type Items struct {
 
 type StoredName struct {
 	ID, Name, Type, Q string
+	PersonUID         string
 	Job               int64
 }
 
@@ -159,10 +163,10 @@ func (d *DB) ItemsOf(jobs []int64) (Items, error) {
 func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 	var it Items
 	in, args := inJobs(jobs)
-	err := d.each(`SELECT id, job_id, name, type, q FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+	err := d.each(`SELECT id, job_id, name, type, q, person_uid FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 		var n StoredName
 		var id int64
-		if err := rows.Scan(&id, &n.Job, &n.Name, &n.Type, &n.Q); err != nil {
+		if err := rows.Scan(&id, &n.Job, &n.Name, &n.Type, &n.Q, &n.PersonUID); err != nil {
 			return err
 		}
 		n.ID = fmt.Sprintf("N%d", id)
@@ -185,12 +189,12 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 	if err != nil {
 		return it, err
 	}
-	err = d.each(`SELECT id, job_id, detail, read_words FROM memories WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+	err = d.each(`SELECT id, job_id, detail, read_words, logical_id, origin_job, revision_seq, doc_revision FROM memories WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 		var m StoredMemory
 		var id int64
 		var detail string
 		var words sql.NullString
-		if err := rows.Scan(&id, &m.Job, &detail, &words); err != nil {
+		if err := rows.Scan(&id, &m.Job, &detail, &words, &m.LogicalID, &m.OriginJob, &m.RevisionSeq, &m.DocRevision); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(detail), &m.Memory); err != nil {
@@ -296,7 +300,7 @@ func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]stri
 }
 
 func (d *DB) knownOfWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day) (memory.Known, error) {
-	return d.readKnownWithDates(jobs, turn, date, pendingDay, true)
+	return d.readKnownWithDates(jobs, turn, date, pendingDay, false)
 }
 
 func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool) (memory.Known, error) {
@@ -312,7 +316,7 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 	k.Links = slices.Grow(k.Links, len(it.Links))
 	k.Scenes = slices.Grow(k.Scenes, len(it.Scenes))
 	for _, n := range it.Names {
-		k.Names = append(k.Names, memory.KnownName{ID: n.ID, Name: n.Name, Type: n.Type, Q: n.Q, Turn: turn[n.Job]})
+		k.Names = append(k.Names, memory.KnownName{ID: n.ID, PersonUID: n.PersonUID, Name: n.Name, Type: n.Type, Q: n.Q, Turn: turn[n.Job]})
 	}
 	for _, r := range it.Relations {
 		how := r.How
@@ -322,7 +326,7 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 		k.Relations = append(k.Relations, memory.KnownRelation{ID: r.ID, Name: r.Name, SameAs: r.SameAs, How: how, Q: r.Q, Turn: turn[r.Job]})
 	}
 	for _, m := range it.Memories {
-		k.Memories = append(k.Memories, memory.KnownMemory{ID: m.ID, Turn: turn[m.Job], Job: m.Job, Date: date[m.Job], Memory: m.Memory, BodyWords: m.BodyWords})
+		k.Memories = append(k.Memories, memory.KnownMemory{ID: m.ID, LogicalID: m.LogicalID, OriginJob: m.OriginJob, RevisionSeq: m.RevisionSeq, DocRevision: m.DocRevision, Turn: turn[m.Job], Job: m.Job, Date: date[m.Job], Memory: m.Memory, BodyWords: m.BodyWords})
 	}
 	for _, a := range it.Awareness {
 		k.Awareness = append(k.Awareness, memory.KnownAwareness{Target: a.Target, Kind: a.Kind, Turn: turn[a.Job], Knows: a.Knows})
@@ -335,7 +339,11 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 		k.Scenes = append(k.Scenes, memory.KnownScene{ID: sc.Ref, Change: sc.Change, Turn: turn[sc.Job]})
 	}
 	sort.SliceStable(k.Scenes, func(i, j int) bool { return k.Scenes[i].Turn < k.Scenes[j].Turn })
-	if err := d.hydrateUserAliases(&k); err != nil {
+	ownNames, ownRelations := len(k.Names), len(k.Relations)
+	if err := d.hydrateUserAliases(&k, jobs); err != nil {
+		return k, err
+	}
+	if err := d.keepScopedNames(&k, jobs, ownNames, ownRelations); err != nil {
 		return k, err
 	}
 	// Pregnancy audiences can protect views, obligations and pregnancy records.
@@ -344,7 +352,7 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 	}) {
 		var now body.Day
 		for _, job := range jobs {
-			if day := body.DayOf(date[job]); day.Known() {
+			if day := turnSceneDay(date[job]); day.Known() {
 				now = day
 			}
 		}
@@ -353,28 +361,76 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 		if pendingDay.Known() && (!now.Known() || (pendingDay.Same(now) && pendingDay.N >= now.N)) {
 			now = pendingDay
 		}
-		var public []memory.KnownBodyBoundary
+		type episodeEvent struct {
+			id, job              int64
+			who, episode, detail string
+		}
+		var events []episodeEvent
 		in, args := inJobs(jobs)
-		err := d.each(`SELECT job_id, who, detail FROM body_events WHERE kind='pregnancy_confirmed' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(rows *sql.Rows) error {
-			var b memory.KnownBodyBoundary
-			var detail string
-			if err := rows.Scan(&b.Job, &b.Who, &detail); err != nil {
+		err := d.each(`SELECT id,job_id,who,episode_id,detail FROM body_events WHERE kind IN ('pregnancy_confirmed','pregnancy_ended') AND job_id IN `+in+` ORDER BY job_id,pos,id`, args, func(rows *sql.Rows) error {
+			var e episodeEvent
+			if err := rows.Scan(&e.id, &e.job, &e.who, &e.episode, &e.detail); err != nil {
 				return err
 			}
+			events = append(events, e)
+			return nil
+		})
+		if err != nil {
+			return k, err
+		}
+		if len(events) == 0 {
+			return k, nil
+		}
+		merged, err := d.bodyPeople(jobs)
+		if err != nil {
+			return k, err
+		}
+		sort.SliceStable(events, func(i, j int) bool { return turn[events[i].job] < turn[events[j].job] })
+		active := map[string][]int{}
+		lastEnd := map[string]int{}
+		// the episodes each person's ended pregnancies had: a later
+		// pregnancy that names one again is still another episode, so its
+		// disclosure never reaches the ended one (M-11)
+		ended := map[string]map[string]bool{}
+		for _, event := range events {
+			b := memory.KnownBodyBoundary{Job: event.job, Who: canonicalBodyID(event.who, merged)}
 			var e memory.BodyEvent
-			if err := json.Unmarshal([]byte(detail), &e); err != nil {
-				return err
+			if err := json.Unmarshal([]byte(event.detail), &e); err != nil {
+				return k, err
 			}
-			// Match body.Record.current and Assess's date check.
-			day := body.EventDay(e.When, body.DayOf(date[b.Job]))
+			// Match body.Record.current and Assess's date check, on the
+			// one scene clock (M-41).
+			day := body.EventDay(e.When, turnSceneDay(date[b.Job]))
 			if e.Scope != "" || (day.Same(now) && day.N > now.N) {
-				return nil
+				continue
+			}
+			if e.Kind == "pregnancy_ended" {
+				for _, i := range active[b.Who] {
+					k.BodyBoundaries[i].EpisodeEnd = turn[b.Job]
+					if ended[b.Who] == nil {
+						ended[b.Who] = map[string]bool{}
+					}
+					ended[b.Who][k.BodyBoundaries[i].EpisodeID] = true
+				}
+				delete(active, b.Who)
+				lastEnd[b.Who] = turn[b.Job]
+				continue
+			}
+			if previous := active[b.Who]; len(previous) > 0 {
+				first := k.BodyBoundaries[previous[0]]
+				b.EpisodeID, b.EpisodeStart, b.EpisodeAfter = first.EpisodeID, first.EpisodeStart, first.EpisodeAfter
+			} else {
+				b.EpisodeID, b.EpisodeStart, b.EpisodeAfter = event.episode, turn[b.Job], lastEnd[b.Who]
+				if b.EpisodeID == "" {
+					b.EpisodeID = fmt.Sprintf("E-%d", event.id)
+				} else if ended[b.Who][b.EpisodeID] {
+					b.EpisodeID = fmt.Sprintf("%s#E-%d", b.EpisodeID, event.id)
+				}
 			}
 			if e.Visibility == "public" {
-				public = append(public, memory.KnownBodyBoundary{Job: b.Job, Who: b.Who,
-					Awareness: []memory.KnownAwareness{{Kind: "public", Turn: turn[b.Job]}}})
+				b.Awareness = append(b.Awareness, memory.KnownAwareness{Kind: "public", Turn: turn[b.Job]})
 			}
-			target := pregnancyAwarenessTarget(b.Who)
+			target := pregnancyAwarenessTarget(b.Who, b.EpisodeID)
 			add := func(kind string, k memory.Knows) {
 				if k.Who != "" {
 					b.Awareness = append(b.Awareness, memory.KnownAwareness{Target: target, Turn: turn[b.Job], Kind: kind, Knows: k})
@@ -389,16 +445,8 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 			for _, who := range e.HideFrom {
 				add("hide_from", memory.Knows{Who: who})
 			}
-			if len(b.Awareness) > 0 {
-				k.BodyBoundaries = append(k.BodyBoundaries, b)
-			}
-			return nil
-		})
-		if err != nil {
-			return k, err
-		}
-		if len(k.BodyBoundaries) > 0 {
-			k.BodyBoundaries = append(k.BodyBoundaries, public...)
+			active[b.Who] = append(active[b.Who], len(k.BodyBoundaries))
+			k.BodyBoundaries = append(k.BodyBoundaries, b)
 		}
 	}
 	return k, nil
@@ -505,37 +553,32 @@ func (d *DB) jobDates(jobs []int64, at map[int64]int, scopeDates map[int64]strin
 // years): beyond it no date is made.
 const maxCarriedDays = 10_000_000
 
-var turnDate = regexp.MustCompile(`^(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$`)
-
 // turnCalendar is the one calendar day a turn's stored date names ("name =
 // value; ..." as memory.DateText writes it; the forms a date variable may
 // take, years of one to four digits). false when it names none or
 // different days.
+//
+// It is memory.SceneClock, the one scene clock (M-41).
 func turnCalendar(text string) (time.Time, bool) {
-	var day time.Time
-	found := false
-	for _, part := range strings.Split(text, "; ") {
-		_, value, ok := strings.Cut(part, " = ")
-		if !ok {
-			value = part
-		}
-		m := turnDate.FindStringSubmatch(memory.CleanDate(value))
-		if m == nil {
-			continue
-		}
-		y, _ := strconv.Atoi(m[1])
-		mo, _ := strconv.Atoi(m[2])
-		d, _ := strconv.Atoi(m[3])
-		t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
-		if t.Year() != y || int(t.Month()) != mo || t.Day() != d {
-			continue
-		}
-		if found && !t.Equal(day) {
-			return time.Time{}, false
-		}
-		day, found = t, true
+	return memory.SceneClock(text)
+}
+
+// turnSceneDay is the scene's day as body.Day on the clock delivery reads
+// (memory.SceneClock): date variables naming different days give no day
+// (M-41), else the day body.DayOf reads.
+func turnSceneDay(text string) body.Day {
+	if t, ok := memory.SceneClock(text); ok {
+		return body.Day{Axis: "calendar", N: int(t.Unix() / 86400)}
 	}
-	return day, found
+	days := map[string]bool{}
+	for _, d := range memory.StoryDates(text) {
+		day, _, _ := strings.Cut(d, " ")
+		days[day] = true
+	}
+	if len(days) > 1 {
+		return body.Day{}
+	}
+	return body.DayOf(text)
 }
 
 // CurrentKnown reads a chat's current memory: the current jobs of the turns
@@ -547,11 +590,104 @@ func (d *DB) CurrentKnown(s *lifecycle.Session) (memory.Known, error) {
 	return k, err
 }
 
+// keepScopedNames drops from k the names (and the merge relations naming
+// them) that reading the user's merges brought in from a chat outside the
+// read scope (M-03): only names of the chats whose jobs are read (the chat
+// itself, its branch parent, an attached past) are known to it. Names the
+// read jobs wrote themselves (k.Names[:own]) always stay.
+func (d *DB) keepScopedNames(k *memory.Known, jobs []int64, own, ownRelations int) error {
+	if len(k.Names) <= own || len(jobs) == 0 {
+		return nil
+	}
+	sessions := map[string]bool{}
+	in, args := inJobs(jobs)
+	if err := d.each(`SELECT DISTINCT session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return err
+		}
+		sessions[s] = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	foreign, err := d.foreignNames(k.Names[own:], sessions)
+	if err != nil || len(foreign) == 0 {
+		return err
+	}
+	k.Names = slices.DeleteFunc(k.Names, func(n memory.KnownName) bool { return foreign[n.ID] })
+	kept := k.Relations[:ownRelations:ownRelations]
+	for _, r := range k.Relations[ownRelations:] {
+		if !foreign[r.Name] && !foreign[r.SameAs] {
+			kept = append(kept, r)
+		}
+	}
+	k.Relations = kept
+	return nil
+}
+
+// foreignNames are the names of the list written in no chat of sessions.
+func (d *DB) foreignNames(names []memory.KnownName, sessions map[string]bool) (map[string]bool, error) {
+	var nums []any
+	for _, n := range names {
+		if num, ok := detailID(n.ID, 'N'); ok {
+			nums = append(nums, num)
+		}
+	}
+	foreign := map[string]bool{}
+	for start := 0; start < len(nums); start += 500 {
+		part := nums[start:min(start+500, len(nums))]
+		err := d.each(`SELECT id, session_key FROM names WHERE id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")+`)`, part, func(rows *sql.Rows) error {
+			var id int64
+			var s string
+			if err := rows.Scan(&id, &s); err != nil {
+				return err
+			}
+			if !sessions[s] {
+				foreign[fmt.Sprintf("N%d", id)] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return foreign, nil
+}
+
 // NamesByID reads the names of the given name ids (N<n>), whatever job
 // wrote them: a name id is issued once and names one entity.
 func (d *DB) NamesByID(ids []string) (map[string]string, error) {
 	out, _, err := d.namesAndTypes(ids)
 	return out, err
+}
+
+// scopedNamesAndTypes resolves labels for memory reads in the chat's scope.
+func (d *DB) scopedNamesAndTypes(ids []string, chat string, scope []memory.ScopedTurn) (map[string]string, map[string]string, error) {
+	names, types, err := d.namesAndTypes(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	sessions := map[string]bool{chat: true}
+	for _, t := range scope {
+		if !t.Off {
+			sessions[t.Source.Session] = true
+			sessions[t.OwnSource().Session] = true
+		}
+	}
+	refs := make([]memory.KnownName, 0, len(names))
+	for id := range names {
+		refs = append(refs, memory.KnownName{ID: id})
+	}
+	foreign, err := d.foreignNames(refs, sessions)
+	if err != nil {
+		return nil, nil, err
+	}
+	for id := range foreign {
+		delete(names, id)
+		delete(types, id)
+	}
+	return names, types, nil
 }
 
 // namesAndTypes is NamesByID with each name's type (person | place | thing
@@ -686,7 +822,7 @@ func (d *DB) ItemIDs(job int64) (map[string]string, error) {
 // in the order they came.
 func (d *DB) UnreadAnswers(job int64) ([]string, error) {
 	var raw sql.NullString
-	if err := d.sql.QueryRow(`SELECT unread_answers FROM gen_jobs WHERE job_id=?`, job).Scan(&raw); err != nil {
+	if err := d.sql.QueryRow(`SELECT unread_answers FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id WHERE j.job_id=?`, job).Scan(&raw); err != nil {
 		return nil, err
 	}
 	var out []string
@@ -762,16 +898,17 @@ type Branch struct {
 	Key     string
 	Message string
 	Turns   int
+	TurnID  int
 }
 
 // BranchesOf lists the chats whose parent is now the given chat.
 func (d *DB) BranchesOf(parent string) ([]Branch, error) {
 	var out []Branch
-	err := d.each(`SELECT b.session_key, b.parent_message,
+	err := d.each(`SELECT b.session_key, b.parent_message, `+branchPoint+`,
 		(SELECT COUNT(*) FROM logical_turns t WHERE t.session_key=b.session_key AND NOT t.inactive AND NOT t.greeting)
 		FROM session_branch b WHERE b.parent_chat=? ORDER BY b.session_key`, []any{parent}, func(rows *sql.Rows) error {
 		var b Branch
-		if err := rows.Scan(&b.Key, &b.Message, &b.Turns); err != nil {
+		if err := rows.Scan(&b.Key, &b.Message, &b.TurnID, &b.Turns); err != nil {
 			return err
 		}
 		out = append(out, b)
@@ -790,7 +927,7 @@ type TurnJob struct {
 // TurnJobs gives each turn of a chat its latest job.
 func (d *DB) TurnJobs(session string) (map[int]TurnJob, error) {
 	out := map[int]TurnJob{}
-	err := d.each(`SELECT turn_id, state, attempts, COALESCE(notes,'') FROM gen_jobs WHERE session_key=? ORDER BY job_id`, []any{session}, func(rows *sql.Rows) error {
+	err := d.each(`SELECT turn_id, state, attempts, COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state IN ('failed','unreadable') WHERE session_key=? ORDER BY j.job_id`, []any{session}, func(rows *sql.Rows) error {
 		var t int
 		var j TurnJob
 		var notes string

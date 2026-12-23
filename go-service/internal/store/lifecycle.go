@@ -537,3 +537,10 @@ func markersJSON(m [][2]string) any {
 	b, _ := json.Marshal(m)
 	return string(b)
 }
+
+// InterruptedGenerationRequest reads a single checkpoint only when the
+// worker is resuming a split. Ordinary failed job reads remain metadata-only.
+func (d *DB) InterruptedGenerationRequest(job Job) (model, request string, err error) {
+	err = d.sql.QueryRow(`SELECT j.model,COALESCE(p.request,'') FROM gen_jobs j JOIN gen_job_payloads p ON j.job_id=p.job_id WHERE j.job_id=? AND j.session_key=? AND j.turn_id=? AND j.source_key=? AND j.state='failed'`, job.ID, job.Session, job.Turn, job.SourceKey).Scan(&model, &request)
+	return
+}

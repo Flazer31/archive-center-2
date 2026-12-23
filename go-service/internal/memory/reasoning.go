@@ -12,11 +12,10 @@ import (
 // keeps them). The names follow AC1 stripHiddenReasoningEnvelopes: the
 // tag name, not a plugin, decides.
 var (
-	reasoningOpen       = regexp.MustCompile(`<\s*([A-Za-z][A-Za-z0-9_:-]{1,40})(?:\s+[^>\n]{0,120})?\s*>`)
+	reasoningTag        = regexp.MustCompile(`(?i)<\s*(/?)\s*([A-Za-z][A-Za-z0-9_:-]{1,40})(?:\s+[^>\n]{0,120})?\s*>`)
 	reasoningName       = regexp.MustCompile(`^(?:internal|hidden|private|model|assistant)?(?:thoughts?|thinking|think|reasoning|reason|analysis|scratchpad|scratch|reflection|reflect|deliberation|rationale|chainofthought|cot)$`)
 	filterComplete      = regexp.MustCompile(`(?i)<__filter_complete__\s*/?>`)
 	manyBreaks          = regexp.MustCompile(`\n{3,}`)
-	reasoningClose      = regexp.MustCompile(`(?i)<\s*/\s*([A-Za-z][A-Za-z0-9_:-]{1,40})\s*>`)
 	reasoningSeparators = strings.NewReplacer(" ", "", "_", "", "-", "", "\t", "")
 )
 
@@ -33,33 +32,15 @@ func WithoutReasoning(text string) string {
 		return text
 	}
 	clean := strings.ReplaceAll(text, "\r\n", "\n")
-	for {
-		cut := false
-		for _, m := range reasoningOpen.FindAllStringSubmatchIndex(clean, -1) {
-			tag := clean[m[2]:m[3]]
-			if !isReasoningName(tag) {
-				continue
-			}
-			end := -1
-			for _, c := range reasoningClose.FindAllStringSubmatchIndex(clean[m[1]:], -1) {
-				if strings.EqualFold(tag, clean[m[1]+c[2]:m[1]+c[3]]) {
-					end = m[1] + c[1]
-					break
-				}
-			}
-			if end >= 0 {
-				clean = clean[:m[0]] + clean[end:]
-			} else {
-				clean = clean[:m[0]]
-			}
-			cut = true
-			break
-		}
-		if !cut {
-			break
-		}
+	spans, _ := ReasoningSpans(clean)
+	var visible strings.Builder
+	start := 0
+	for _, span := range spans {
+		visible.WriteString(clean[start:span[0]])
+		start = span[1]
 	}
-	clean = filterComplete.ReplaceAllString(clean, "")
+	visible.WriteString(clean[start:])
+	clean = visible.String()
 	return strings.TrimSpace(manyBreaks.ReplaceAllString(clean, "\n\n"))
 }
 
@@ -70,27 +51,28 @@ func ReasoningSpans(text string) (spans [][2]int, unclosed bool) {
 	if !strings.Contains(text, "<") {
 		return nil, false
 	}
-	closes := reasoningClose.FindAllStringSubmatchIndex(text, -1)
-	end, closeAt := 0, 0
-	for _, m := range reasoningOpen.FindAllStringSubmatchIndex(text, -1) {
-		if m[0] < end || !isReasoningName(text[m[2]:m[3]]) {
+	var stack []string
+	start := 0
+	for _, m := range reasoningTag.FindAllStringSubmatchIndex(text, -1) {
+		name := strings.ToLower(text[m[4]:m[5]])
+		if !isReasoningName(name) {
 			continue
 		}
-		end = len(text)
-		found := false
-		for closeAt < len(closes) {
-			c := closes[closeAt]
-			closeAt++
-			if c[0] >= m[1] && strings.EqualFold(text[m[2]:m[3]], text[c[2]:c[3]]) {
-				end, found = c[1], true
-				break
+		if text[m[2]:m[3]] == "" {
+			if len(stack) == 0 {
+				start = m[0]
+			}
+			stack = append(stack, name)
+		} else if len(stack) > 0 && stack[len(stack)-1] == name {
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				spans = append(spans, [2]int{start, m[1]})
 			}
 		}
-		spans = append(spans, [2]int{m[0], end})
-		if !found {
-			unclosed = true
-			break
-		}
+	}
+	if len(stack) > 0 {
+		spans = append(spans, [2]int{start, len(text)})
+		unclosed = true
 	}
 	// The reasoning cleanup also removes the filter-completion markers.
 	// Merge those ranges with envelopes so every hidden byte maps once.
@@ -146,6 +128,7 @@ func blocks(text string, tags ...string) []string {
 
 // FinalOutput is the reply as a postprocessor marked it final, else the reply.
 func FinalOutput(text string) string {
+	text = WithoutReasoning(text)
 	if !strings.Contains(text, "<") {
 		return text
 	}
@@ -164,14 +147,13 @@ func FinalOutput(text string) string {
 	return text
 }
 
-// SourceWithoutReasoning is the turn as generation reads it: each reply as
-// its final output, without reasoning (AC1 cleaned the assistant text only,
-// in this order).
+// SourceWithoutReasoning is the turn as generation reads it: reasoning is
+// removed before selecting the final output, and the original reply is kept.
 func SourceWithoutReasoning(src Source) Source {
 	out := src
 	out.Responses = append([]SourceResponse(nil), src.Responses...)
 	for i := range out.Responses {
-		out.Responses[i].Data = WithoutReasoning(FinalOutput(out.Responses[i].Data))
+		out.Responses[i].Data = FinalOutput(out.Responses[i].Data)
 	}
 	return out
 }

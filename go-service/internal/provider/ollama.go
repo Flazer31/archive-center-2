@@ -26,11 +26,17 @@ type Ollama struct {
 
 // Result is one model answer with what the provider reported.
 type Result struct {
-	Content      string
-	Thinking     string
-	PromptTokens int
-	OutputTokens int
-	Seconds      float64
+	Content              string
+	Thinking             string
+	PromptTokens         int
+	PromptTokenCount     *int
+	OutputTokenCount     *int
+	OutputTokens         int
+	CacheReadTokens      int
+	CacheReadTokenCount  *int
+	CacheWriteTokens     int
+	CacheWriteTokenCount *int
+	Seconds              float64
 }
 
 func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
@@ -77,8 +83,8 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 			Content  string `json:"content"`
 			Thinking string `json:"thinking"`
 		} `json:"message"`
-		PromptEvalCount int `json:"prompt_eval_count"`
-		EvalCount       int `json:"eval_count"`
+		PromptEvalCount *int `json:"prompt_eval_count"`
+		EvalCount       *int `json:"eval_count"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Result{}, fmt.Errorf("ollama %d: %s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000))
@@ -89,5 +95,12 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	if res.StatusCode >= 300 {
 		return Result{}, fmt.Errorf("ollama %d: %s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000))
 	}
-	return Result{Content: out.Message.Content, Thinking: out.Message.Thinking, PromptTokens: out.PromptEvalCount, OutputTokens: out.EvalCount, Seconds: time.Since(started).Seconds()}, nil
+	return Result{Content: out.Message.Content, Thinking: out.Message.Thinking, PromptTokens: tokenValue(out.PromptEvalCount), OutputTokens: tokenValue(out.EvalCount), PromptTokenCount: out.PromptEvalCount, OutputTokenCount: out.EvalCount, Seconds: time.Since(started).Seconds()}, nil
+}
+
+func tokenValue(n *int) int {
+	if n == nil {
+		return 0
+	}
+	return *n
 }

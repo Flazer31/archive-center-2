@@ -39,7 +39,7 @@ func TestClosedAsChangedIsNotOpen(t *testing.T) {
 // The closing rule tells the critic to close records the story went past, and
 // keeps a standing rule open when it is broken or kept once, and never closes
 // by age or silence alone (v1 closed three standing address rules as missed).
-// v4 (Sol's independent judgment of v3): the scene only moving on is not the
+// v4 (independent review of v3): the scene only moving on is not the
 // story going past it, a line with several parts stays open while a part is
 // left, and a policy or long-term goal carried out once or partly reached
 // stays open.

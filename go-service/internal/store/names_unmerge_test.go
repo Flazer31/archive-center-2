@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
@@ -146,10 +145,6 @@ func TestC17UnmergeOriginChainEdit(t *testing.T) {
 	if leak != 0 {
 		t.Fatal("body snapshot in journal")
 	}
-}
-
-func dbDSNForTest(t *testing.T) string {
-	return os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true"
 }
 
 func TestC17TransactionRollback(t *testing.T) {

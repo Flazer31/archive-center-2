@@ -35,9 +35,9 @@ func validBufferPoolSize(s string) (string, bool) {
 }
 
 // bufferPoolForRAM is the managed MariaDB's buffer pool for a host with
-// total bytes of RAM (0: not known). Android (Termux) keeps at most 256M so
-// the low-memory killer does not stop the server.
-func bufferPoolForRAM(total uint64, android bool) string {
+// total bytes of RAM (0: not known). The automatic allocation is capped at
+// 256M on all platforms; Android also caps explicit overrides.
+func bufferPoolForRAM(total uint64, _ bool) string {
 	var v string
 	switch {
 	case total == 0:
@@ -46,14 +46,7 @@ func bufferPoolForRAM(total uint64, android bool) string {
 		v = "64M"
 	case total < 4*gib:
 		v = "128M"
-	case total < 8*gib:
-		v = "256M"
-	case total < 16*gib:
-		v = "512M"
 	default:
-		v = "1024M"
-	}
-	if android && (v == "512M" || v == "1024M") {
 		v = "256M"
 	}
 	return v
@@ -91,8 +84,8 @@ func resolveMariaDBBufferPool(flagValue, envValue, installValue string, auto fun
 			}
 			return v, c.source
 		}
-		log.Printf("경고: %s 값 %q는 버퍼 풀 크기가 아니라서 무시합니다 (예: 256M, 1G). 자동 계산값을 씁니다.", c.source, c.value)
-		break
+		log.Printf("WARNING: invalid %s buffer-pool size %q; checking the next priority", c.source, c.value)
+		continue
 	}
 	return auto(), "auto"
 }

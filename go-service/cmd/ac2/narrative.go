@@ -100,8 +100,9 @@ type narrGuide struct {
 // inputRewrite replaces the user's text From (the host row Go read) by To in
 // the main model's request only.
 type inputRewrite struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From string       `json:"from"`
+	To   string       `json:"to"`
+	Span *rewriteSpan `json:"span,omitempty"`
 }
 
 const narrGuideHead = `You are a narrative editor who helps with the next reply in a roleplay. Instead of writing the reply itself, you write a short guide.
@@ -269,6 +270,7 @@ Output only one of the two, with no code block or commentary.`
 // firstJSON decodes the answer's first JSON object into v (a model may add
 // prose around it).
 func firstJSON(s string, v any) error {
+	s = memory.FinalOutput(s)
 	at := strings.Index(s, "{")
 	if at < 0 {
 		return errors.New("ai_answer_without_json")
@@ -442,7 +444,11 @@ func narrLines(d store.Delivery) (string, map[string]bool) {
 		n++
 		label := fmt.Sprintf("L%d", n)
 		shown[label] = true
-		fmt.Fprintf(&b, "%s %s\n", label, strings.TrimPrefix(d.Lines[i], "- "))
+		line := d.Lines[i]
+		if whole := d.WholeLine(i); whole != "" {
+			line = whole
+		}
+		fmt.Fprintf(&b, "%s %s\n", label, strings.TrimPrefix(line, "- "))
 	}
 	return b.String(), shown
 }

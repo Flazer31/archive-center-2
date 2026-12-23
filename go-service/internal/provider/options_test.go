@@ -42,7 +42,20 @@ func TestFlexSingleShot(t *testing.T) {
 		{"plan limit", 429, "rate limit: account plan limit reached", nil, 1, false},
 		{"unknown 429", 429, "unexpected error", nil, 1, false},
 		{"unavailable", 503, "capacity", nil, 2, true},
+		{"503 insufficient capacity", 503, `{"error":{"message":"insufficient capacity, try again"}}`, nil, 2, true},
+		{"503 insufficient capacity raw", 503, "insufficient capacity", nil, 2, true},
+		{"503 monthly budget exhausted", 503, `{"error":{"message":"monthly budget exhausted"}}`, nil, 1, false},
+		{"503 access denied code", 503, `{"error":{"code":"access_denied","message":"Request rejected"}}`, nil, 1, false},
+		{"503 exceeded your quota", 503, `{"error":{"message":"you have exceeded your quota"}}`, nil, 1, false},
+		{"503 word boundaries", 503, `{"error":{"code":"capacity_planning","message":"accreditation service unavailable"}}`, nil, 2, true},
+		{"503_camel_quota_exceeded", 503, `{"error":{"code":"QuotaExceeded","message":"Request rejected"}}`, nil, 1, false},
+		{"503_camel_billing_disabled", 503, `{"error":{"code":"BillingDisabled","message":"Request rejected"}}`, nil, 1, false},
+		{"503_camel_api_key_invalid", 503, `{"error":{"code":"APIKeyInvalid","message":"Request rejected"}}`, nil, 1, false},
+		{"503_camel_capacity_planning", 503, `{"error":{"code":"CapacityPlanning","message":"accreditation check"}}`, nil, 2, true},
+		{"503 spend limit", 503, `{"error":{"type":"spend-limit","message":"Request rejected"}}`, nil, 1, false},
 		{"503 billing", 503, "capacity blocked by billing limit", nil, 1, false},
+		{"503 spending limit", 503, `{"error":{"code":"spending_limit_exceeded"}}`, nil, 1, false},
+		{"503 monthly budget", 503, `{"error":{"code":"monthly_budget_exceeded"}}`, nil, 1, false},
 		{"503 quota", 503, `{"error":{"code":"insufficient_quota"}}`, nil, 1, false},
 		{"503 credits", 503, "account has no credits remaining", nil, 1, false},
 		{"503 balance", 503, "insufficient balance", nil, 1, false},
@@ -573,5 +586,67 @@ func TestU5TimeoutOverridesTransportDefault(t *testing.T) {
 	c, _ = New(Config{Provider: "custom", Model: "test", URL: s.URL})
 	if _, err := c.Chat(context.Background(), "test"); err == nil {
 		t.Fatal("unset timeout changed transport default")
+	}
+}
+
+func TestW2C1FlexRejectsBillingAuthQuotaBeforeTierClassification(t *testing.T) {
+	for _, message := range []string{
+		"service_tier unavailable / quota exceeded", "service tier invalid: billing disabled", "capacity unavailable: authentication failed", "flex tier unavailable: permission denied",
+		"capacity unavailable: AccessDenied", "capacity unavailable: quotas exceeded", "capacity unavailable: budgets exhausted",
+		"capacity unavailable: payments rejected", "capacity unavailable: balances depleted", "capacity unavailable: spends limited",
+	} {
+		for _, status := range []int{400, 429, 503, 504} {
+			if flexFailure(status, []byte(message), false) {
+				t.Fatalf("paid escalation: %d %q", status, message)
+			}
+		}
+	}
+}
+
+func TestW2C1ResponsesInputAndClaudeMergedNumbers(t *testing.T) {
+	body := map[string]any{"input": "original"}
+	if err := applyOptions(Config{Provider: "openai", Options: Options{ExtraBodyJSON: `{"input":"injected"}`}}, "responses", map[string]string{}, body); err != nil || body["input"] != "original" {
+		t.Fatalf("input=%v err=%v", body, err)
+	}
+	for _, number := range []any{1000, float64(1000), json.Number("1000")} {
+		body := map[string]any{"max_tokens": number, "thinking": map[string]any{"budget_tokens": 2000}}
+		if err := applyOptions(Config{Provider: "claude"}, "claude", map[string]string{}, body); err != nil || tokenCount(body["max_tokens"]) != 3000 {
+			t.Fatalf("headroom=%v err=%v", body, err)
+		}
+	}
+}
+
+func TestW2C1NoRedirectAcrossChatTransports(t *testing.T) {
+	follow := 0
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		follow++
+		t.Errorf("redirect followed: authorization present %v, body size %d", r.Header.Get("Authorization") != "", r.ContentLength)
+	}))
+	defer destination.Close()
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", destination.URL)
+			w.WriteHeader(status)
+		}))
+		for _, id := range []string{"custom", "openai", "claude", "gemini", "ollama", "openrouter", "opencode", "opencode-go"} {
+			c, err := New(Config{Provider: id, URL: source.URL, Model: "fixture", Key: "fixture-key", NoRedirect: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = c.Chat(context.Background(), "fixture prompt"); err == nil {
+				t.Fatalf("%s accepted 3xx %d", id, status)
+			}
+		}
+		c, err := New(Config{Provider: "custom", URL: source.URL + "/responses", Model: "fixture", Key: "fixture-key", NoRedirect: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.Chat(context.Background(), "fixture prompt"); err == nil {
+			t.Fatalf("Responses accepted 3xx %d", status)
+		}
+		source.Close()
+	}
+	if follow != 0 {
+		t.Fatalf("redirect count %d", follow)
 	}
 }

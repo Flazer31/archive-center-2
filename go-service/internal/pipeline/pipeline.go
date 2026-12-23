@@ -105,6 +105,19 @@ func (p *Pipeline) Process(records []observe.Record) (resendText bool, err error
 			if res.Snapshot.SessionKey == "" {
 				continue
 			}
+			// A restored event from another host boot can fill history until
+			// this chat has a live snapshot from the active boot. After that it
+			// remains a raw observation and cannot roll the chat back.
+			if rec.ActiveBootID != "" && boot != "" && boot != rec.ActiveBootID {
+				s, err := p.session(res.Snapshot.SessionKey)
+				if err != nil {
+					return resendText, err
+				}
+				if _, applied := s.Progress[rec.ActiveBootID]; applied {
+					p.resent++
+					continue
+				}
+			}
 			p.label(res)
 			if err := p.apply(res.Snapshot, boot, progressMark(seq, part)); err != nil {
 				p.fail(err)

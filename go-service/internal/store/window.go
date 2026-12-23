@@ -388,7 +388,7 @@ func (row windowRow) last(n windowNeedle) int {
 	}
 	// Reverse comparison consumes the entire visible request fragment, and
 	// is allowed only when it could be a shortened version of the stored reply.
-	if dbLen*10 >= reqLen*9 {
+	if dbLen*10 >= reqLen*9 && (row.Role != "system" || !row.whole) {
 		if reqLen >= 96 {
 			anchors = windowAnchors(req)
 			if p, _ := orderedWindowAnchors(anchors, db, max(3, (len(anchors)*65+99)/100), false, true, distinctWindowAnchors(anchors, prior)); p >= 0 {
@@ -468,6 +468,19 @@ func takeWindowMember(rows []windowRow, members, previous []windowNeedle) ([]win
 		if k < 0 {
 			continue
 		}
+		if members[k].reply && rows[i].Role == "system" && rows[i].whole {
+			// A system quote by itself is no assistant turn. The supported
+			// merged-history format supplies a second, earlier occurrence,
+			// or has already been cut at the actual current input.
+			if at <= 0 {
+				continue
+			}
+			prefix := rows[i]
+			prefix.truncate(at)
+			if earlier, _ := prefix.lastMember(members[k].prior); earlier < 0 {
+				continue
+			}
+		}
 		if at == 0 {
 			return rows[:i], k
 		}
@@ -500,6 +513,11 @@ func requestWindow(done []memory.ScopedTurn, payload []TextPrint, input string) 
 	// identify their boundary by text.
 	for i := len(rows) - 1; i >= 0; i-- {
 		if rows[i].Role == "user" && rows[i].lastExact(cut) >= 0 {
+			if current > i {
+				if windowText(memory.PlainText(rows[current].Text)) == cut.text {
+					break
+				}
+			}
 			current = i
 			break
 		}
@@ -540,10 +558,47 @@ func requestWindow(done []memory.ScopedTurn, payload []TextPrint, input string) 
 		// the reply first: an input is often short or quoted again
 		rows, k = takeWindowMember(rows, replies, nil)
 		if k < 0 {
-			rows, k = takeWindowMember(rows, inputs, nil)
+			// A repeated input alone cannot identify the newer occurrence.
+			// Require a distinct reply or enough occurrences to reach it.
+			var eligible []windowNeedle
+			var inputPositions []int
+			for position, input := range inputs {
+				occurrences := 0
+				for j := 0; j <= i; j++ {
+					for _, member := range done[j].Source.Members {
+						if windowText(member.Data) == input.text {
+							occurrences++
+							break
+						}
+					}
+				}
+				if occurrences > 1 {
+					present := 0
+					for _, row := range rows {
+						for {
+							at := row.last(input)
+							if at < 0 {
+								break
+							}
+							present++
+							if at == 0 {
+								break
+							}
+							row.truncate(at)
+						}
+					}
+					if present < occurrences {
+						continue
+					}
+				}
+				eligible = append(eligible, input)
+				inputPositions = append(inputPositions, position)
+			}
+			rows, k = takeWindowMember(rows, eligible, previous)
 			if k < 0 {
 				break
 			}
+			k = inputPositions[k]
 		} else {
 			k += len(inputs)
 		}

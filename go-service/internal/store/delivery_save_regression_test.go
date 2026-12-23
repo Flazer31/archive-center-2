@@ -144,26 +144,30 @@ func TestA24FullDetailRoundTrip(t *testing.T) {
 	for i, m := range it.Memories {
 		want := original.Memories[i]
 		want.ID = m.ID
+		want.EffectSeq = len(want.Effects)
+		for k := range want.Effects {
+			want.Effects[k].EffectUID = k + 1
+		}
 		if !reflect.DeepEqual(want, m.Memory) {
 			t.Errorf("detail mismatch %d: want=%+v got=%+v", i, want, m.Memory)
 		}
 	}
 	var n int
-	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event')`, j.ID).Scan(&n); err != nil || n != 2 {
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM `+canonicalEffectsSQL+` effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event')`, j.ID).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("effects count=%d err=%v", n, err)
 	}
 	var before, value, delta, was string
-	if err := db.sql.QueryRow(`SELECT before_value,value,delta,was FROM effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event') AND k=1`, j.ID).Scan(&before, &value, &delta, &was); err != nil {
+	if err := db.sql.QueryRow(`SELECT before_value,value,delta,was FROM `+canonicalEffectsSQL+` effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event') AND k=1`, j.ID).Scan(&before, &value, &delta, &was); err != nil {
 		t.Fatal(err)
 	}
 	if before != "10냥" || value != "7냥" || delta != "-3냥" || was != `["M1.1"]` {
 		t.Fatal("effect SQL value loss")
 	}
 	var zero float64
-	if err := db.sql.QueryRow(`SELECT imp FROM memories WHERE job_id=? AND kind='event'`, j.ID).Scan(&zero); err != nil || zero != 0 {
+	if err := db.sql.QueryRow(`SELECT JSON_VALUE(detail,'$.imp') FROM memories WHERE job_id=? AND kind='event'`, j.ID).Scan(&zero); err != nil || zero != 0 {
 		t.Fatalf("SQL imp zero: %v %v", zero, err)
 	}
-	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM memories WHERE job_id=? AND imp IS NULL`, j.ID).Scan(&n); err != nil || n != 2 {
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM memories WHERE job_id=? AND JSON_VALUE(detail,'$.imp') IS NULL`, j.ID).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("SQL imp null count=%d err=%v", n, err)
 	}
 	if len(it.Awareness) != 4 {
@@ -183,7 +187,7 @@ func TestA24FullDetailRoundTrip(t *testing.T) {
 		t.Fatalf("knowledge/disclosure kinds mixed: %v", kinds)
 	}
 	var status string
-	if err := db.sql.QueryRow(`SELECT status FROM effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event') AND k=2`, j.ID).Scan(&status); err != nil || status != "partial" {
+	if err := db.sql.QueryRow(`SELECT status FROM `+canonicalEffectsSQL+` effects WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event') AND k=2`, j.ID).Scan(&status); err != nil || status != "partial" {
 		t.Fatalf("SQL obligation effect=%s err=%v", status, err)
 	}
 	rows, err := db.sql.Query(`SELECT target FROM memory_was WHERE memory_id=(SELECT id FROM memories WHERE job_id=? AND kind='event') ORDER BY ord`, j.ID)
@@ -206,7 +210,7 @@ func TestA24FullDetailRoundTrip(t *testing.T) {
 		t.Fatalf("SQL was array lost: %v", targets)
 	}
 	var storedRaw string
-	if err := db.sql.QueryRow(`SELECT response FROM gen_jobs WHERE job_id=?`, j.ID).Scan(&storedRaw); err != nil || storedRaw != raw {
+	if err := db.sql.QueryRow(`SELECT response FROM gen_job_payloads WHERE job_id=?`, j.ID).Scan(&storedRaw); err != nil || storedRaw != raw {
 		t.Fatal("raw response loss")
 	}
 }

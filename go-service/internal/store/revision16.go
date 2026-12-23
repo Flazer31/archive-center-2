@@ -158,37 +158,61 @@ func stableRevisionEffects(tx *sql.Tx, id int64, m memory.Memory, temp string, r
 	}
 	var n int
 	pattern := fmt.Sprintf("M%d.%%", id)
-	err := tx.QueryRow(`SELECT (EXISTS(SELECT 1 FROM search_refs WHERE ref LIKE ?) OR EXISTS(SELECT 1 FROM awareness WHERE target LIKE ? OR ref LIKE ?) OR EXISTS(SELECT 1 FROM mentions WHERE target LIKE ?) OR EXISTS(SELECT 1 FROM links WHERE from_ref LIKE ? OR to_ref LIKE ?))`, pattern, pattern, pattern, pattern, pattern, pattern).Scan(&n)
-	if err != nil || (n == 0 && !preserve) {
+	// a body event's knows.ref (stored in its detail) consumes a slot too
+	// (M-66)
+	bodyPattern := fmt.Sprintf(`%%"ref":"M%d.%%`, id)
+	err := tx.QueryRow(`SELECT (EXISTS(SELECT 1 FROM search_refs WHERE ref LIKE ?) OR EXISTS(SELECT 1 FROM awareness WHERE target LIKE ? OR ref LIKE ?) OR EXISTS(SELECT 1 FROM mentions WHERE target LIKE ?) OR EXISTS(SELECT 1 FROM links WHERE from_ref LIKE ? OR to_ref LIKE ?) OR EXISTS(SELECT 1 FROM body_events WHERE detail LIKE ?))`, pattern, pattern, pattern, pattern, pattern, pattern, bodyPattern).Scan(&n)
+	if err != nil {
 		return m, err
 	}
+	old.EnsureEffectUIDs()
 	fresh := m.Effects
 	stable := append([]memory.Effect(nil), old.Effects...)
+	if n == 0 && !preserve {
+		stable = nil
+	}
+	seq := old.EffectSeq
+	claimed := map[int]bool{}
+	// an effect is matched with its was read as stored (M-66): a temporary
+	// was (m2, m2.1) is resolved first, so a reordered list ([A,B] -> [B,A])
+	// finds each effect's old slot, and every reference to an effect, the
+	// external ones (a body event's knows.ref) too, keeps reading it
+	norm := resolver{ids: r.ids, effects: r.effects, persistent: r.persistent}
 	for i, e := range fresh {
-		matches := []int{}
-		for k, prior := range stable {
-			if reflect.DeepEqual(e, prior) {
-				matches = append(matches, k)
+		e.EffectUID = 0
+		cmp := e
+		cmp.Was = norm.list(e.Was)
+		slot := 0
+		for k, prior := range old.Effects {
+			uid := old.EffectSlot(k)
+			prior.EffectUID = 0
+			if !claimed[uid] && (reflect.DeepEqual(e, prior) || reflect.DeepEqual(cmp, prior)) {
+				slot = uid
+				break
 			}
 		}
-		slot := 0
-		if len(matches) > 0 {
-			slot = matches[0] + 1
-		} else {
+		if slot == 0 {
 			if preserve {
 				if temp != "" && r.ids[temp] != "" {
 					r.ids[fmt.Sprintf("%s.%d", temp, i+1)] = ""
 				}
 				continue
 			}
+			seq++
+			slot = seq
+			e.EffectUID = slot
 			stable = append(stable, e)
-			slot = len(stable)
+		} else if n == 0 && !preserve {
+			e.EffectUID = slot
+			stable = append(stable, e)
 		}
+		claimed[slot] = true
 		if temp != "" && r.ids[temp] != "" {
 			r.ids[fmt.Sprintf("%s.%d", temp, i+1)] = fmt.Sprintf("M%d.%d", id, slot)
 		}
 	}
 	m.Effects = stable
+	m.EffectSeq = seq
 	return m, nil
 }
 

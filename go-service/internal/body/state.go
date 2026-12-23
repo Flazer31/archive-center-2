@@ -572,6 +572,16 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 	cspec, infertile := conceptionSpec(p)
 	recs := append([]Record(nil), records...)
 	st.Facts = recs
+	originalRef := p.Ref
+	p.Ref = alignedRef(p.Ref, recs)
+	// Moving the model's start moves its dates, but keeps the seed family
+	// of the original start for both the displayed and conception cycles.
+	familyRef := func(ref Day, kind string) int {
+		if kind == "model_initialization" && originalRef.Same(ref) {
+			return originalRef.N
+		}
+		return ref.N
+	}
 	// a fact the story has reached: not dated after now on the same axis
 	// (a fact on another axis or undated keeps its place in story order;
 	// AC1: a missing optional date never removes an observed fact)
@@ -599,7 +609,9 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 		}
 		anchor := now
 		for _, r := range recs {
-			if r.Day.Same(now) && r.Day.N < anchor.N {
+			// only a record the story has reached now moves it (M-90): a
+			// flashback, plan or hypothesis is history only
+			if r.current() && r.Day.Same(now) && r.Day.N < anchor.N {
 				anchor = r.Day
 			}
 		}
@@ -780,8 +792,11 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 	// an exposure in the fertile window of the model's ovulation day, read
 	// with the settings the pregnancy was drawn with (an exposure whose
 	// contraception never conceives — magic — is no parent of it)
+	// M-89: the same check for every exposure of the window, before or after
+	// the one that conceived: an incompatible partner is never a candidate
 	inWindow := func(e Record, x *Exposure, ovulation int) bool {
-		return e.Exposure.Classification != "not_potentially_conceiving" && !e.Exposure.neverConceives() && conditional(specOf(x), float64(e.Day.N-ovulation)) > 0
+		return e.Exposure.Classification != "not_potentially_conceiving" && e.Exposure.Compatibility != "incompatible" &&
+			!e.Exposure.neverConceives() && conditional(specOf(x), float64(e.Day.N-ovulation)) > 0
 	}
 	addPartners := func(pg *Pregnancy, r Record) {
 		if len(r.Partners) == 0 {
@@ -858,6 +873,10 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 				if r.Paternity != "" {
 					latest.Unaware = unawareAfter(latest.Unaware, latest.Candidates, r)
 					latest.Paternity, latest.Candidates, latest.ModeledParent = r.Paternity, r.Candidates, false
+				} else if len(r.Unaware) > 0 || len(r.Learns) > 0 {
+					// the father omitted: the people not knowing him are added
+					// to (M-16), a learns lifts one
+					latest.Unaware = unawareAfter(latest.Unaware, latest.Candidates, r)
 				}
 				if r.Visibility != "" {
 					latest.Visibility = r.Visibility
@@ -1068,7 +1087,7 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 					// around the cycles already stored, which keep their days and
 					// settings; whether the person can conceive is the setting now,
 					// and new cycles are drawn with her fertility now
-					got = conceiveWith(cspec, seed, p.Who, ref.N, storedCycles(recs, ref, r.Day), in)
+					got = conceiveWithFamily(cspec, seed, p.Who, ref.N, storedCycles(recs, ref, r.Day), in, familyRef(ref, kind))
 				} else {
 					got = Exposure{Version: ModelVersion, Status: "unknown", Reason: "exact_event_date_or_reference_unresolved"}
 				}
@@ -1180,7 +1199,7 @@ func Assess(t Toggles, seed string, p Person, records []Record, now Day) (State,
 			// of every length
 			c := EstimateCycle(p.Spec, ref.N, now.N)
 			if seed != "" {
-				c = CycleOn(p.Spec, seed, p.Who, ref.N, storedCycles(recs, ref, now), now.N)
+				c = cycleOn(p.Spec, seed, p.Who, ref.N, storedCycles(recs, ref, now), now.N, familyRef(ref, kind))
 			}
 			st.Cycle, st.CycleRef, st.RefKind = &c, ref, kind
 		}
@@ -1216,17 +1235,48 @@ func (st State) Refs() []string {
 	return refs
 }
 
+// alignedRef is the model start kept, on the days the story numbers now
+// (M-91). A frozen result keeps its days relative to its exposure, and the
+// model start was kept on the days of the first result drawn after it; when
+// a past is attached before them the story's day numbers move (+10 days),
+// the first frozen exposure on the start's axis shows by how much, and the
+// start moves with it, so the cycle read and the frozen result agree before
+// and after the attach. With no frozen exposure on that axis it is kept.
+func alignedRef(ref Day, recs []Record) Day {
+	if !ref.Known() {
+		return ref
+	}
+	for _, r := range recs {
+		x := r.Result
+		if r.Kind != "conception_exposure" || !r.current() || x == nil || !r.Day.Same(ref) ||
+			x.Status != "evaluated" || x.Ref != ref.N {
+			continue
+		}
+		return Day{ref.Axis, ref.N + r.Day.N - x.ExposureDay}
+	}
+	return ref
+}
+
 // unawareAfter is who does not know the father once r speaks of him: the
 // people r names as not knowing, else (r names the same father, or none) the
 // ones before; less the people r shows learning it. A father named again is
 // no sign that anyone learned it.
+//
+// The same father named again with others not knowing adds them: [A] then
+// [B] is [A, B] (M-16); only a learns lifts one. Another father starts over
+// from the people r names.
 func unawareAfter(before, fathers []string, r Record) []string {
 	out := before
 	switch {
-	case len(r.Unaware) > 0:
-		out = r.Unaware
 	case r.Paternity != "" && !sameNames(fathers, r.Candidates):
-		out = nil // another father: what was kept from whom was about the one before
+		out = r.Unaware // another father: what was kept from whom was about the one before
+	case len(r.Unaware) > 0:
+		out = slices.Clone(before)
+		for _, id := range r.Unaware {
+			if !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
 	}
 	var kept []string
 	for _, id := range out {

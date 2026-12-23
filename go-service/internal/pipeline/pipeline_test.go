@@ -437,3 +437,21 @@ func TestIssue9AuxiliarySwipeBackRequestsFullTextBeforeConfirmation(t *testing.T
 		t.Fatalf("main request confirmed the wrong revision: %+v", rev)
 	}
 }
+
+func TestW2C1RestoredBootDoesNotRevertLiveSnapshot(t *testing.T) {
+	st := &memStore{saved: map[string][]*lifecycle.Turn{}}
+	p := New(st)
+	record := func(boot string, seq int, rows string) observe.Record {
+		return observe.Record{ActiveBootID: "current", Event: json.RawMessage(fmt.Sprintf(`{"hook":"beforeRequest","boot_id":%q,"seq":%d,"stored_chat":{"chat_id":"A","rows":%s}}`, boot, seq, rows))}
+	}
+	if _, err := p.Process([]observe.Record{record("old", 1, r1), record("current", 1, r2)}); err != nil {
+		t.Fatal(err)
+	}
+	p = New(st)
+	if _, err := p.Process([]observe.Record{record("old", 2, r1)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.saved["chat:A"]) != 2 || st.saved["chat:A"][1].Inactive {
+		t.Fatal("restored boot rolled back current input")
+	}
+}

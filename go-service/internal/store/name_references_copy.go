@@ -2,14 +2,18 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+
+	"archivecenter2/goservice/internal/memory"
 )
 
 // A copied later job can use an alias created in an unpaired earlier turn.
 // Carry only connected user-alias metadata and its origins, never that turn's
 // memories or model-declared identities. This matches hydrateUserAliases.
-func copyNameDependencies(tx *sql.Tx, destination string, jobs map[int64]int64, sourceJobs []int64, ids map[string]string, rowIDs map[string]int64, rowsByTable map[string][]chatRow, needed map[string]bool, journal, operations []chatRow) ([]chatRow, []chatRow, error) {
+func copyNameDependencies(tx *sql.Tx, destination string, jobs map[int64]int64, sourceJobs []int64, ids map[string]string, rowIDs map[string]int64, rowsByTable map[string][]chatRow, needed map[string]bool, journal, operations []chatRow, allowed map[string]bool) ([]chatRow, []chatRow, error) {
 	seenNames, seenEdges, seenOps := map[string]bool{}, map[int64]bool{}, map[int64]bool{}
 	for _, op := range operations {
 		seenOps[rowInt(op["id"])] = true
@@ -34,7 +38,22 @@ func copyNameDependencies(tx *sql.Tx, destination string, jobs map[int64]int64, 
 					args = append(args, name)
 				}
 			}
-			edges, err := chatRows(tx, "name_relations", `how='user_alias' AND session_key<>? AND (name_ref IN `+in+` OR same_as IN `+in+`) ORDER BY id`, args...)
+			where := `how='user_alias' AND session_key<>? AND (name_ref IN ` + in + ` OR same_as IN ` + in + `)`
+			if allowed != nil {
+				var sessions []string
+				for session := range allowed {
+					sessions = append(sessions, session)
+				}
+				sort.Strings(sessions)
+				allowedIn := "(" + placeholders(len(sessions)) + ")"
+				where += ` AND EXISTS(SELECT 1 FROM names a WHERE CONCAT('N',a.id)=name_relations.name_ref AND a.session_key IN ` + allowedIn + `) AND EXISTS(SELECT 1 FROM names b WHERE CONCAT('N',b.id)=name_relations.same_as AND b.session_key IN ` + allowedIn + `)`
+				for i := 0; i < 2; i++ {
+					for _, session := range sessions {
+						args = append(args, session)
+					}
+				}
+			}
+			edges, err := chatRows(tx, "name_relations", where+` ORDER BY id`, args...)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -73,6 +92,7 @@ func copyNameDependencies(tx *sql.Tx, destination string, jobs map[int64]int64, 
 					journal = append(journal, history...)
 				}
 				edge["job_id"], edge["session_key"] = jobs[sourceJobs[0]], destination
+				edge["q"] = ""
 				id, err := insertChatRow(tx, "name_relations", edge, "id")
 				if err != nil {
 					return nil, nil, err
@@ -113,6 +133,7 @@ func copyNameReferenceRecords(tx *sql.Tx, destination string, jobs map[int64]int
 			if len(relations) > 0 {
 				edge := relations[0]
 				edge["session_key"], edge["job_id"] = destination, job
+				edge["q"] = ""
 				edge["name_ref"], edge["same_as"] = r.ref(rowString(edge["name_ref"])), r.ref(rowString(edge["same_as"]))
 				rel, err = insertChatRow(tx, "name_relations", edge, "id")
 				if err != nil {
@@ -176,6 +197,63 @@ func remapNameReferenceRecords(tx *sql.Tx, key string, r *resolver) error {
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// A materialized child owns its existing edits and body settings. Their
+// reference coordinates must follow the new copies of the parent IDs.
+func remapChatMarksAndSettings(tx *sql.Tx, key string, r *resolver) error {
+	marks, err := chatRows(tx, "memory_user_marks", `session_key=?`, key)
+	if err != nil {
+		return err
+	}
+	for _, row := range marks {
+		raw := rowString(row["origin"])
+		var m memory.Memory
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return err
+		}
+		beforeKey, err := originKeyOn(tx, m)
+		if err != nil {
+			return err
+		}
+		m = r.memory(m)
+		m.ID = mapStoredReference(r, m.ID)
+		manual := manualAwarenessOf(raw)
+		for i := range manual {
+			manual[i].Who = mapStoredReference(r, manual[i].Who)
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		origin, err := withManualAwareness(string(b), manual)
+		if err != nil {
+			return err
+		}
+		originHash := rowString(row["origin_key"])
+		if originHash == "" || originHash == beforeKey {
+			originHash, err = originKeyOn(tx, m)
+			if err != nil {
+				return err
+			}
+		}
+		id := mapStoredReference(r, "M"+rowString(row["memory_id"]))
+		if _, err := tx.Exec(`UPDATE memory_user_marks SET memory_id=?, origin=?, origin_key=? WHERE memory_id=? AND session_key=?`, strings.TrimPrefix(id, "M"), origin, originHash, row["memory_id"], key); err != nil {
+			return err
+		}
+	}
+	for old, next := range r.ids {
+		if !strings.HasPrefix(old, "N") || old == next || next == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT IGNORE INTO body_settings (session_key,who,spec) SELECT session_key,?,spec FROM body_settings WHERE session_key=? AND who=?`, next, key, old); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM body_settings WHERE session_key=? AND who=?`, key, old); err != nil {
+			return err
 		}
 	}
 	return nil

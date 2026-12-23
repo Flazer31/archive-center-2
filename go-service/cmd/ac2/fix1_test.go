@@ -235,6 +235,7 @@ func TestFix1MemoryDetails(t *testing.T) {
 	basis.From, basis.Ref = input.Entities[0].Name, stored.Memories[0].ID
 	check("basis", view["basis"], basis)
 	effect := input.Memories[0].Effects[0]
+	effect.EffectUID = 1
 	effect.About = input.Entities[1].Name
 	check("effects", event["effects"], []memory.Effect{effect})
 	check("at", fact["at"], stored.Memories[1].At)

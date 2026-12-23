@@ -85,6 +85,7 @@ type lexicon struct {
 }
 
 var lexCalendar = regexp.MustCompile(`\b(\d{4})[-/](\d{2})(?:[-/](\d{2}))?\b`)
+var lexKoreanMonth = regexp.MustCompile(`([0-9]{4})\s*년\s*([0-9]{1,2})\s*월`)
 
 func dateQueryWord(w string) bool {
 	w = strings.ToLower(w)
@@ -115,31 +116,6 @@ func bareCalendarYear(w string) bool {
 	return true
 }
 
-// documentWords adds each calendar token once, including the turn's date
-// and relative times resolved against it at their original precision.
-func (l *lexicon) documentWords(m memory.Memory, dates ...string) []memory.IndexEntry {
-	return l.withCalendar(memory.MemoryWords(m), m.Time, dates...)
-}
-
-func (l *lexicon) withCalendar(ws []memory.IndexEntry, recordTime string, dates ...string) []memory.IndexEntry {
-	if !l.dates {
-		return ws
-	}
-	ws = ws[:len(ws):len(ws)] // date additions leave the base projection intact
-	seen := map[string]bool{}
-	for _, w := range ws {
-		seen[w.Value] = true
-	}
-	addDateWord := func(w string) {
-		if !seen[w] {
-			ws = append(ws, memory.IndexEntry{Field: "date", Value: w})
-			seen[w] = true
-		}
-	}
-	addCalendarWords(recordTime, dates, addDateWord)
-	return ws
-}
-
 func addCalendarWords(recordTime string, dates []string, addDateWord func(string)) {
 	turnDates := strings.Join(dates, "; ")
 	texts := []string{turnDates, recordTime}
@@ -167,6 +143,13 @@ func addCalendarWords(recordTime string, dates []string, addDateWord func(string
 		}
 	}
 	for _, text := range texts {
+		for _, match := range lexKoreanMonth.FindAllStringSubmatch(text, -1) {
+			y, _ := strconv.Atoi(match[1])
+			mo, _ := strconv.Atoi(match[2])
+			if mo >= 1 && mo <= 12 {
+				addMonth(time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC))
+			}
+		}
 		for _, match := range lexCalendar.FindAllStringSubmatch(text, -1) {
 			y, _ := strconv.Atoi(match[1])
 			mo, _ := strconv.Atoi(match[2])
@@ -227,7 +210,7 @@ func newLexicon(k memory.Known, input, last string) *lexicon {
 		// Words splits numeric dates at separators; retain their year-month
 		// token as well so a specific month can reach the calendar index.
 		addCalendarWords(text, nil, func(w string) {
-			if len(w) == 7 && lexCalendar.MatchString(w) {
+			if bareCalendarYear(w) || len(w) == 7 && lexCalendar.MatchString(w) {
 				words = append(words, w)
 			}
 		})
@@ -287,15 +270,6 @@ func (l *lexicon) calendarValues(words []string, recordTime string, dates ...str
 		}
 	})
 	return words
-}
-
-// bm25 is a record's sparse word score against the said words (BM25, k1 1.2,
-// b 0.75): a word few records hold counts more than a common one.
-func (l *lexicon) bm25(m *memory.Memory, dates ...string) float64 {
-	if l == nil || len(l.words) == 0 || l.avgLen == 0 {
-		return 0
-	}
-	return l.scoreWords(l.calendarValues(memory.MemoryWordValues(*m), m.Time, dates...))
 }
 
 func (l *lexicon) scoreWords(ws []string) float64 {
@@ -739,7 +713,7 @@ func (a sceneAnchors) sharesWords(m *memory.KnownMemory) bool {
 // later record replaced (its result now).
 func lasting(m *memory.KnownMemory, sup map[string]bool) bool {
 	for i := range m.Effects {
-		if !sup[m.ID+"."+strconv.Itoa(i+1)] {
+		if !sup[m.EffectRef(i)] {
 			return true
 		}
 	}
@@ -842,21 +816,6 @@ func recordLane(m *memory.KnownMemory, current map[string]bool) int {
 type unitSum struct {
 	sum   []float64
 	count int
-}
-
-// generalOrder is the general lane's order: one current fact for each
-// entity the input names, then the kinds in turn. Its records are those
-// Select found (by words, the open scene and links) and the current
-// records an anchor reaches (a fact current as CurrentFacts reads it); it
-// leaves out what is replaced, held, in the request, a link, or a line
-// secretLine says is shown as a secret (the secret lane keeps those).
-// similar gives each record's similarity to the input (none when the
-// request has no input vector) and, from the same read, the sum and count
-// of their unit vectors.
-func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
-	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
-	similar func(ids []string) (map[string]float64, []float64, int, error)) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
-	return generalOrderNear(k, place, scope, cut, n, input, sup, holds, selected, current, secretLine, similar, generalOptions{})
 }
 
 // generalOptions are generalOrder's optional inputs. nearby gives the
@@ -1517,7 +1476,7 @@ func effectValueNames(value string) []string {
 // that carried it were replaced by ones without it). A relation kept from someone (its unaware or hide_from
 // awareness) is a secret line carrying that awareness, as a record's line
 // does.
-func aliasLines(k memory.Known, a sceneAnchors, aware map[string][]memory.KnownAwareness, secret map[string]bool) (general, secrets []string) {
+func aliasLines(k memory.Known, a sceneAnchors, book *AwarenessBook) (general, secrets []string) {
 	name := map[string]string{}
 	for _, nm := range k.Names {
 		name[nm.ID] = nm.Name
@@ -1534,18 +1493,19 @@ func aliasLines(k memory.Known, a sceneAnchors, aware map[string][]memory.KnownA
 			how = r.How
 		}
 		line := "- (T" + strconv.Itoa(r.Turn) + ") name/" + how + " " + x + " = " + y
-		for _, w := range aware[r.ID] {
-			who := w.Who
-			if n, ok := name[who]; ok {
-				who = n
-			}
-			line += " | " + strings.ReplaceAll(w.Kind, "_", " ") + ": " + who
+		var boundaries []memory.KnownAwareness
+		protected := false
+		for _, id := range append([]string{r.ID}, append(memory.SplitAbout(r.Name), memory.SplitAbout(r.SameAs)...)...) {
+			p := book.RecordProtection(id, AwarenessPlacement{})
+			protected = protected || p.Protected()
+			boundaries = append(boundaries, p.Unresolved...)
 		}
+		line += awarenessText(distinctAwareness(boundaries), name)
 		if seen[line] {
 			continue
 		}
 		seen[line] = true
-		if secret[r.ID] {
+		if protected {
 			secrets = append(secrets, line)
 		} else {
 			general = append(general, line)

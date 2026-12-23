@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -36,7 +38,7 @@ func (d *DB) ScopeRevisionMark(ctx context.Context, scope []memory.ScopedTurn) (
 		}
 	}
 	slices.Sort(sessions)
-	if len(sessions) == 0 {
+	if d == nil || d.sql == nil {
 		return fmt.Sprintf("%x", h.Sum(nil)), nil
 	}
 	tx, err := d.sql.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -44,22 +46,93 @@ func (d *DB) ScopeRevisionMark(ctx context.Context, scope []memory.ScopedTurn) (
 		return "", err
 	}
 	defer tx.Rollback()
+	// Read the noncredential delivery settings in the same snapshot as the rows.
+	rows, err := tx.QueryContext(ctx, `SELECT name, value FROM settings WHERE name IN (
+ 'body_chars','tendency_chars',
+ 'guide_level','guide_chars','guide_input','guide_ai_own','guide_ai_provider','guide_ai_model','guide_ai_url','guide_ai_reasoning',
+ 'prep_mode','prep_ai_own','prep_ai_provider','prep_ai_model','prep_ai_url','prep_ai_reasoning',
+ 'critic_provider','critic_model','critic_url','critic_reasoning','critic_known_chars',
+ 'embed_provider','embed_model','embed_url','embed_deployment',
+ 'decision_provider','decision_model','decision_url','decision_reasoning','request_concurrency',
+ 'critic_options','guide_ai_options','prep_ai_options','decision_options')
+ OR name IN ('critic_prompt','publisher_prompt') ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if strings.HasSuffix(name, "_options") {
+			value = publicOptionsMark(value)
+		}
+		fmt.Fprintf(h, "%q %q\n", name, value)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", err
+	}
 	for _, session := range sessions {
-		var revisions, memories, marks, awareness string
+		var revisions, memories, marks, awareness, names, merges, relations string
 		err := tx.QueryRowContext(ctx, `SELECT
 			(SELECT CONCAT(COUNT(*),':',COALESCE(MAX(r.write_seq),0))
 			 FROM gen_jobs g JOIN memory_revisions r ON g.job_id=r.job_id WHERE g.session_key=?),
 			(SELECT CONCAT(COUNT(*),':',COALESCE(MAX(id),0)) FROM memories WHERE session_key=?),
 			(SELECT CONCAT(COUNT(*),':',BIT_XOR(CRC32(CONCAT_WS(':',memory_id,origin_key,edited,deleted,hold))))
 			 FROM memory_user_marks WHERE session_key=?),
-			(SELECT CONCAT(COUNT(*),':',COALESCE(MAX(id),0)) FROM awareness WHERE session_key=?)`,
-			session, session, session, session).Scan(&revisions, &memories, &marks, &awareness)
+			(SELECT CONCAT(COUNT(*),':',BIT_XOR(CRC32(CONCAT_WS(':',id,target,kind,who,via,from_who,extent,part,ref,q)))) FROM awareness WHERE session_key=?),
+   (SELECT CONCAT(COUNT(*),':',BIT_XOR(CRC32(CONCAT_WS(':',id,name,type,q,person_uid)))) FROM names WHERE session_key=?),
+   (SELECT CONCAT(COUNT(*),':',BIT_XOR(CRC32(CONCAT_WS(':',id,keep_ref,merge_ref,COALESCE(undone_at,''))))) FROM name_merges WHERE session_key=?),
+   (SELECT CONCAT(COUNT(*),':',BIT_XOR(CRC32(CONCAT_WS(':',id,name_ref,same_as,how,q)))) FROM name_relations WHERE session_key=?)`,
+			session, session, session, session, session, session, session).Scan(&revisions, &memories, &marks, &awareness, &names, &merges, &relations)
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%q %s %s %s %s\n", session, revisions, memories, marks, awareness)
+		fmt.Fprintf(h, "%q %s %s %s %s %s %s %s\n", session, revisions, memories, marks, awareness, names, merges, relations)
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// Settings can contain arbitrary headers and body JSON. Credential fields
+// are omitted from the replay identity while request options are retained.
+func publicOptionsMark(raw string) string {
+	var options map[string]any
+	if json.Unmarshal([]byte(raw), &options) != nil {
+		return ""
+	}
+	delete(options, "extra_headers_json")
+	if body, ok := options["extra_body_json"].(string); ok {
+		var data map[string]any
+		if json.Unmarshal([]byte(body), &data) == nil {
+			stripCredentialFields(data)
+			options["extra_body_json"] = data
+		} else {
+			delete(options, "extra_body_json")
+		}
+	}
+	out, _ := json.Marshal(options)
+	return string(out)
+}
+
+func stripCredentialFields(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			switch strings.ToLower(key) {
+			case "authorization", "api_key", "apikey", "key", "token", "access_token", "password", "secret", "client_secret", "x-api-key", "x-goog-api-key":
+				delete(v, key)
+			default:
+				stripCredentialFields(item)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			stripCredentialFields(item)
+		}
+	}
 }
 
 // BodySettingsRevisionMark includes every settings owner, including aliases

@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,8 @@ type EmbedConfig struct {
 	Model    string
 	URL      string // empty: the provider's default address
 	Key      string // Vertex AI: the service account JSON
+	// DeploymentID explicitly identifies the same deployment across URL mirrors.
+	DeploymentID string
 }
 
 // EmbedProviders are AC1's six embedding providers, in its order, and
@@ -87,6 +91,9 @@ func NewEmbedder(c EmbedConfig) (*Embedder, error) {
 // Model is the model the connection asks for.
 func (e *Embedder) Model() string { return e.c.Model }
 
+// Provider is the provider the connection uses.
+func (e *Embedder) Provider() string { return e.c.Provider }
+
 // VectorModel names the vectors this connection makes: a Voyage model by
 // its name (as stored before other providers came), another as
 // provider:model, so two providers' models of one name never share vectors.
@@ -95,6 +102,63 @@ func (e *Embedder) VectorModel() string {
 		return e.c.Model
 	}
 	return e.c.Provider + ":" + e.c.Model
+}
+
+// CanonicalLegacyEligible permits reuse of 1.11 vectors for official embedding
+// endpoints whose document format and model identity are unchanged.
+func (e *Embedder) CanonicalLegacyEligible() bool {
+	return e != nil && CanonicalLegacyConfigEligible(e.c.Provider, e.c.URL, e.c.DeploymentID)
+}
+
+// CanonicalLegacyConfigEligible checks the official endpoints shared by
+// current connections and saved legacy embedding provenance.
+func CanonicalLegacyConfigEligible(providerName, rawURL, deploymentID string) bool {
+	if strings.TrimSpace(deploymentID) != "" {
+		return false
+	}
+	base := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if base == "" {
+		p, _ := FindEmbed(providerName)
+		base = p.DefaultURL
+	}
+	switch providerName {
+	case "voyageai":
+		return base == "https://api.voyageai.com/v1" ||
+			base == "https://api.voyageai.com/v1/embeddings" ||
+			base == "https://api.voyageai.com/v1/contextualizedembeddings"
+	case "openai":
+		return base == "https://api.openai.com/v1" || base == "https://api.openai.com/v1/embeddings"
+	case "gemini":
+		return base == "https://generativelanguage.googleapis.com/v1beta"
+	default:
+		return false
+	}
+}
+
+// SpaceKey identifies the document space before its returned dimension is
+// known. The store incorporates the actual dimension into its persisted key.
+func (e *Embedder) SpaceKey() string {
+	deployment := strings.TrimSpace(e.c.DeploymentID)
+	if deployment == "" {
+		deployment = e.base
+		if e.CanonicalLegacyEligible() {
+			p, _ := FindEmbed(e.c.Provider)
+			deployment = p.DefaultURL
+		}
+		if e.c.Provider == "vertex" && strings.Contains(deployment, "PROJECT_ID") {
+			var sa serviceAccount
+			if json.Unmarshal([]byte(e.c.Key), &sa) == nil {
+				deployment = strings.ReplaceAll(deployment, "PROJECT_ID", url.PathEscape(sa.ProjectID))
+			}
+		}
+	}
+	mode := "flat"
+	if e.Contextual() {
+		mode = "context"
+	}
+	b, _ := json.Marshal([]string{e.c.Provider, e.c.Model, deployment, mode, "doc-v1"})
+	h := sha256.Sum256(b)
+	return "space:" + mode + ":" + hex.EncodeToString(h[:])
 }
 
 // Contextual reports whether the connection embeds a turn's memories as one

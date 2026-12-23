@@ -3,7 +3,6 @@ package store
 import (
 	"database/sql"
 	"fmt"
-	"os"
 	"reflect"
 	"regexp"
 	"strings"
@@ -36,7 +35,7 @@ func TestDeliveryTraceChangesMariaDB(t *testing.T) {
 	stillOut := save(30, 3, "three", []string{"R", "D", "F"})
 	returned := save(40, 4, "four", []string{"R", "A", "B", "C", "F", "F"})
 
-	cfg, err := mysql.ParseDSN(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, err := mysql.ParseDSN(dbDSNForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}

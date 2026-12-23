@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -70,11 +71,28 @@ func run(args []string) int {
 	data := flags.String("data", "", "persistent data directory (diagnostics)")
 	version := flags.String("version", "", "machine package version (manifest build)")
 	files := flags.String("files", "", "comma-separated build-owned files (manifest build)")
+	artifact := flags.String("artifact", "", "relative artifact path to clean")
 	if err := flags.Parse(args[1:]); err != nil {
 		return failure(action, "usage", err)
 	}
+	if *root == "" && action != "manifest" {
+		executable, executableErr := os.Executable()
+		if executableErr == nil && strings.EqualFold(strings.TrimSuffix(filepath.Base(executable), ".exe"), "ac2-updater") {
+			*root, executableErr = packageupdate.ResolveInstallRoot(executable)
+		}
+		if executableErr != nil {
+			return failure(action, "invalid_root", executableErr)
+		}
+	}
 	if (flags.NArg() != 0 && action != "run" && action != "data-path") || *root == "" {
 		return failure(action, "usage", fmt.Errorf("--root is required and positional arguments are not accepted"))
+	}
+	if action != "manifest" {
+		resolved, err := packageupdate.ResolveInstallRoot(*root)
+		if err != nil {
+			return failure(action, "invalid_root", err)
+		}
+		*root = resolved
 	}
 	var (
 		result packageupdate.Result
@@ -122,21 +140,43 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stdout, runnerPath)
 		return 0
 	case "apply-pending":
+		var dataArgs []string
+		if *data != "" {
+			dataArgs = []string{"-data", *data}
+		}
+		dataDir, _, resolveErr := resolveBackendData(*root, dataArgs)
+		if resolveErr != nil {
+			return failure(action, "data_path_failed", resolveErr)
+		}
 		if runtime.GOOS == "windows" {
 			runnerPath, executableErr := os.Executable()
 			if executableErr != nil {
 				return failure(action, "runner_identity_invalid", executableErr)
 			}
-			result, err = packageupdate.ApplyPendingFromRunner(*root, runnerPath)
+			result, err = packageupdate.ApplyPendingWithDB(*root, runnerPath, dataDir, managedDBHooks{root: *root})
 		} else {
-			result, err = packageupdate.ApplyPending(*root)
+			result, err = packageupdate.ApplyPendingWithDB(*root, "", dataDir, managedDBHooks{root: *root})
 		}
 	case "commit":
 		result, err = packageupdate.Commit(*root)
 	case "rollback":
-		result, err = packageupdate.Rollback(*root)
+		result, err = packageupdate.RollbackWithDB(*root, managedDBHooks{root: *root})
 	case "status":
 		result, err = packageupdate.Status(*root)
+	case "artifacts":
+		items, err := packageupdate.InspectArtifacts(*root)
+		if err != nil {
+			return failure(action, "artifact_status_failed", err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(items); err != nil {
+			return failure(action, "output_failed", err)
+		}
+		return 0
+	case "cleanup":
+		if err := packageupdate.CleanupArtifact(*root, *artifact); err != nil {
+			return failure(action, "artifact_cleanup_failed", err)
+		}
+		result = packageupdate.Result{ContractVersion: packageupdate.ResultContract, Action: action, Status: "cleaned"}
 	default:
 		return failure(action, "usage", fmt.Errorf("unsupported command %q", action))
 	}
@@ -152,10 +192,6 @@ func run(args []string) int {
 		return failure(action, "output_failed", err)
 	}
 	return 0
-}
-
-func writeFailure(action, code string, err error) int {
-	return writeFailureTo(os.Stderr, action, code, err)
 }
 
 func writeFailureTo(w io.Writer, action, code string, err error) int {

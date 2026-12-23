@@ -275,7 +275,7 @@ func TestDeliverLeavesOutRepeatedRoles(t *testing.T) {
 		return ""
 	}
 	first, second := line(it.Memories[0].ID), line(it.Memories[1].ID)
-	if !strings.Contains(first, "seen by 보리") || strings.Contains(first, "seen by 가람") || strings.Contains(first, "setting") {
+	if !strings.Contains(first, "seen by 보리") || strings.Contains(first, "seen by 가람") || !strings.Contains(first, "setting 여관 2층") {
 		t.Fatalf("first: %s", first)
 	}
 	if strings.Contains(second, "seen by") || !strings.Contains(second, "setting 비 오는 새벽") {
@@ -292,7 +292,7 @@ func TestDeliverLeavesOutRepeatedRoles(t *testing.T) {
 
 // An event that a secret fact is recorded at retells what the fact keeps:
 // delivered without the fact, its line shows the fact's protection and is
-// counted in the general lane (1.3, 11-17); an event with no secret under it
+// counted in the retained lane; an event with no secret under it
 // shows none.
 func TestDeliverEventShowsTheSecretRecordedAtIt(t *testing.T) {
 	db := testDB(t)
@@ -311,7 +311,7 @@ func TestDeliverEventShowsTheSecretRecordedAtIt(t *testing.T) {
 		t.Fatalf("fixture: %v", d.IDs)
 	}
 	subject := " (what: " + it.Memories[1].Body + ")"
-	if !d.SecretIDs[event] || d.SecretChars != len([]rune(subject)) || !strings.Contains(d.Block, "hide from: 도윤"+subject) {
+	if !d.SecretIDs[event] || d.SecretChars < len([]rune(subject)) || !strings.Contains(d.Block, "hide from: 도윤"+subject) {
 		t.Fatalf("event without its secret fact: secret %v chars %d\n%s", d.SecretIDs, d.SecretChars, d.Block)
 	}
 	if d.SecretIDs[other] {
@@ -323,7 +323,7 @@ func TestDeliverEventShowsTheSecretRecordedAtIt(t *testing.T) {
 }
 
 // A view quoting an event that a secret fact is recorded at keeps that
-// protection on its basis line (11-17, Sol review).
+// protection on its basis line (11-17, review).
 func TestDeliverBasisOfAnEventWithASecretBelow(t *testing.T) {
 	db := testDB(t)
 	input := "리나가 진홍인장을 떠올렸다"

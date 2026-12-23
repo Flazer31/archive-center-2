@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -39,13 +40,16 @@ type Output struct {
 // this answer or of KNOWN); with no such item, What says it in one sentence
 // and Whose names whom it is about.
 type Boundary struct {
-	On       string `json:"on,omitempty"`
-	What     string `json:"what,omitempty"`
-	Whose    string `json:"whose,omitempty"`
-	Knows    Who    `json:"knows,omitempty"`
-	Unaware  Who    `json:"unaware,omitempty"`
-	HideFrom Who    `json:"hide_from,omitempty"`
-	Q        string `json:"q,omitempty"`
+	On    string `json:"on,omitempty"`
+	What  string `json:"what,omitempty"`
+	Whose string `json:"whose,omitempty"`
+	// Knows keeps each knower's details (via, extent, part, from, ref) as
+	// written: a partial knower read as a bare name became full knowledge
+	// (M-01).
+	Knows    KnowsList `json:"knows,omitempty"`
+	Unaware  Who       `json:"unaware,omitempty"`
+	HideFrom Who       `json:"hide_from,omitempty"`
+	Q        string    `json:"q,omitempty"`
 }
 
 // Closed is an open record (an obligation, a shared goal, a question) this
@@ -94,10 +98,10 @@ type BodyEvent struct {
 	// Knows, Unaware and HideFrom are who the text shows knowing, not
 	// knowing or to be kept from a pregnancy itself (1.7; not the father:
 	// that is Paternity.Unaware), as a memory's awareness is written
-	Knows    []Knows `json:"knows,omitempty"`
-	Unaware  Who     `json:"unaware,omitempty"`
-	HideFrom Who     `json:"hide_from,omitempty"`
-	Q        string  `json:"q,omitempty"`
+	Knows    KnowsList `json:"knows,omitempty"`
+	Unaware  Who       `json:"unaware,omitempty"`
+	HideFrom Who       `json:"hide_from,omitempty"`
+	Q        string    `json:"q,omitempty"`
 }
 
 // BodyExposure is how the text describes a conception exposure.
@@ -154,10 +158,59 @@ func (s *StandingFlag) UnmarshalJSON(b []byte) error {
 // knowledge (someone does not know); hide_from is a disclosure policy; they
 // are kept apart.
 type Awareness struct {
-	Knows    []Knows `json:"knows,omitempty"`
-	Unaware  Who     `json:"unaware,omitempty"`
-	HideFrom Who     `json:"hide_from,omitempty"`
-	AllowTo  Who     `json:"allow_to,omitempty"`
+	Knows    KnowsList `json:"knows,omitempty"`
+	Unaware  Who       `json:"unaware,omitempty"`
+	HideFrom Who       `json:"hide_from,omitempty"`
+	AllowTo  Who       `json:"allow_to,omitempty"`
+}
+
+// KnowsList is the knowers of an item. The model may write one person ("N2"),
+// one object ({"who":"N2","extent":"부분"}) or a list of either; each reads
+// as the same list, every detail kept (M-01: a single object was dropped
+// whole as a shape error, and its partial extent with it).
+type KnowsList []Knows
+
+func (l *KnowsList) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*l = nil
+		return nil
+	}
+	if len(trimmed) > 0 && (trimmed[0] == '"' || trimmed[0] == '{') {
+		var one Knows
+		if err := json.Unmarshal(trimmed, &one); err != nil {
+			return err
+		}
+		if one.Who == "" {
+			*l = KnowsList{}
+			return nil
+		}
+		*l = KnowsList{one}
+		return nil
+	}
+	var many []Knows
+	if err := json.Unmarshal(trimmed, &many); err != nil {
+		return err
+	}
+	*l = KnowsList(many)
+	return nil
+}
+
+// Partial reports a knower who knows only part of the thing, by hearsay
+// short of certainty, or by guess: such a row never counts as knowing it
+// whole (M-01). An explicit whole extent ("전부") keeps a named part full.
+func (k Knows) Partial() bool {
+	switch strings.ToLower(strings.TrimSpace(k.Via)) {
+	case "추측", "추정", "짐작", "의심", "guess", "guessed", "speculation", "suspect", "suspected", "inferred", "rumor", "rumour", "소문":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(k.Extent)) {
+	case "부분", "일부", "부분적", "일부분", "partial", "partially", "incomplete", "fragment", "vague", "part", "some":
+		return true
+	case "전부", "전체", "모두", "완전", "full", "all", "whole", "complete", "entire":
+		return false
+	}
+	return k.Extent != "" || strings.TrimSpace(k.Part) != ""
 }
 
 type Knows struct {
@@ -241,12 +294,13 @@ type Memory struct {
 	Scene string   `json:"scene,omitempty"`
 
 	// event
-	Roles   *Roles   `json:"roles,omitempty"`
-	Time    string   `json:"time,omitempty"`
-	Effects []Effect `json:"effects,omitempty"`
-	Outcome string   `json:"outcome,omitempty"` // attempt | success | partial | failed | interrupted | cancelled; empty = not recorded
-	Setting string   `json:"setting,omitempty"`
-	SeenBy  Who      `json:"seen_by,omitempty"`
+	Roles     *Roles   `json:"roles,omitempty"`
+	Time      string   `json:"time,omitempty"`
+	Effects   []Effect `json:"effects,omitempty"`
+	EffectSeq int      `json:"effect_seq,omitempty"`
+	Outcome   string   `json:"outcome,omitempty"` // attempt | success | partial | failed | interrupted | cancelled; empty = not recorded
+	Setting   string   `json:"setting,omitempty"`
+	SeenBy    Who      `json:"seen_by,omitempty"`
 
 	// fact
 	About    string       `json:"about,omitempty"`
@@ -285,13 +339,14 @@ type Roles struct {
 // Effect is one change an event caused: a value change or an obligation
 // status change. Go gives each effect its own reference (M<n>.<k>).
 type Effect struct {
-	About  string `json:"about,omitempty"`
-	Slot   string `json:"slot,omitempty"`
-	Before string `json:"before,omitempty"`
-	Value  string `json:"value,omitempty"`
-	Delta  string `json:"delta,omitempty"`
-	Was    Refs   `json:"was,omitempty"`
-	Status string `json:"status,omitempty"`
+	EffectUID int    `json:"effect_uid,omitempty"`
+	About     string `json:"about,omitempty"`
+	Slot      string `json:"slot,omitempty"`
+	Before    string `json:"before,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Delta     string `json:"delta,omitempty"`
+	Was       Refs   `json:"was,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 // UnmarshalJSON reads before, value and delta written as a string or a
@@ -392,7 +447,10 @@ func CompositeAbout(about string) bool {
 }
 
 // SplitAbout lists the subjects an about names: a composite about gives each
-// trimmed, non-empty part; a single one (or "") is returned as written.
+// trimmed, non-empty part once, in written order ("N2+N3,N2" is N2, N3); a
+// single one (or "") is returned as written. KNOWN, search and history read
+// the members of a joint effect through it, so each member is found and none
+// twice (M-64).
 func SplitAbout(about string) []string {
 	if !CompositeAbout(about) {
 		if about == "" {
@@ -402,12 +460,16 @@ func SplitAbout(about string) []string {
 	}
 	var out []string
 	for _, p := range strings.FieldsFunc(about, func(r rune) bool { return strings.ContainsRune(aboutSeparators, r) }) {
-		if p = strings.TrimSpace(p); p != "" {
+		if p = strings.TrimSpace(p); p != "" && !slices.Contains(out, p) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
+
+// AboutMembers is SplitAbout for a caller that matches members: the subjects
+// an about names, each once; nil for "".
+func AboutMembers(about string) []string { return SplitAbout(strings.TrimSpace(about)) }
 
 // MapAboutParts applies f to each part of a composite about, giving the
 // part's position among the raw segments, and keeps the separators and the
@@ -503,7 +565,11 @@ func (w *Who) UnmarshalJSON(b []byte) error {
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(b, &items); err != nil {
-		return err
+		if trimmed := bytes.TrimSpace(b); len(trimmed) != 0 && trimmed[0] == '{' {
+			items = []json.RawMessage{trimmed}
+		} else {
+			return err
+		}
 	}
 	out := Who{}
 	for _, it := range items {

@@ -42,7 +42,20 @@ func (d *DB) SetAsyncObservationScrub(on bool) { d.asyncObservationScrub = on }
 // transaction read them fails with 1020 and is run again (againOnConflict)
 // instead of overwriting that change; 1.1 serves older servers that have
 // the setting off.
-func Open(dsn string) (*DB, error) {
+func Open(dsn string) (*DB, error) { return OpenWithOptions(dsn, OpenOptions{}) }
+
+// ProbeLegacyDatabase is the compatibility-only readiness check during the
+// old runner's health handoff. It opens no application repository or schema.
+func ProbeLegacyDatabase(dsn string) error {
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.Ping()
+}
+
+func OpenWithOptions(dsn string, opts OpenOptions) (*DB, error) {
 	cfg, err := connConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -51,6 +64,8 @@ func Open(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(2)
 	if err := db.Ping(); err != nil {
 		db.Close()
 		var my *mysql.MySQLError
@@ -91,7 +106,7 @@ func Open(dsn string) (*DB, error) {
 	migCfg := cfg.Clone()
 	migCfg.ReadTimeout, migCfg.WriteTimeout = 0, 0
 	migDSN := migCfg.FormatDSN()
-	if err := migrate(migDSN); err != nil {
+	if err := MigrateToV20(context.Background(), migDSN, opts); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -104,35 +119,6 @@ func (d *DB) MaxAllowedPacket() int64 {
 		return 0
 	}
 	return d.maxAllowedPacket
-}
-
-// migrate brings the database to the current schema on a timeout-free pool.
-func migrate(migDSN string) error {
-	migDB, err := sql.Open("mysql", migDSN)
-	if err != nil {
-		return err
-	}
-	defer migDB.Close()
-	migDB.SetMaxOpenConns(4)
-	start := time.Now()
-	log.Print("[시작] DB 스키마 1.6 확인")
-	release, err := prepare16(migDB)
-	if err != nil {
-		return err
-	}
-	defer release()
-	log.Printf("[시작] DB 백업 확인 완료 (%d ms)", time.Since(start).Milliseconds())
-	for _, stmt := range schema {
-		if _, err := migDB.Exec(stmt); err != nil {
-			return fmt.Errorf("schema: %w", err)
-		}
-	}
-	log.Printf("[시작] DB 스키마 적용 완료 (%d ms)", time.Since(start).Milliseconds())
-	if err := finish16(migDB); err != nil {
-		return err
-	}
-	log.Printf("[시작] DB 스키마 1.6 완료 (%d ms)", time.Since(start).Milliseconds())
-	return nil
 }
 
 // rawObservationIndexes are the raw_observations indexes 1.6 reads (the chat

@@ -1,8 +1,10 @@
 // Package store keeps AC2 data in MariaDB (canonical truth storage).
 package store
 
-// schema is applied on open; every statement is idempotent.
-var schema = []string{
+// schemaV20 is the direct fresh schema. Legacy alterations belong exclusively
+// to MigrateToV20.
+var schemaV20 = []string{
+	`CREATE TABLE IF NOT EXISTS ac2_schema_meta (id TINYINT PRIMARY KEY, schema_version INT NOT NULL, migrated_from INT NULL, migrated_at DATETIME(6) NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS raw_observations (
 		id BIGINT AUTO_INCREMENT PRIMARY KEY,
 		received_at DATETIME(6) NOT NULL,
@@ -37,6 +39,7 @@ var schema = []string{
 	`CREATE TABLE IF NOT EXISTS turn_members (
 		session_key VARCHAR(191) NOT NULL,
 		member_key VARCHAR(191) NOT NULL,
+		cut BOOL NOT NULL DEFAULT FALSE,
 		turn_id INT NOT NULL,
 		ord INT NOT NULL,
 		data LONGTEXT NOT NULL,
@@ -52,6 +55,7 @@ var schema = []string{
 		state VARCHAR(16) NOT NULL,
 		generation_id VARCHAR(191) NOT NULL DEFAULT '',
 		awaiting_replacement BOOL NOT NULL DEFAULT FALSE,
+		cut BOOL NOT NULL DEFAULT FALSE,
 		off BOOL NOT NULL DEFAULT FALSE, -- the reply is disabled in the host
 		PRIMARY KEY (session_key, row_key),
 		KEY by_turn (session_key, turn_id, ord)
@@ -111,8 +115,6 @@ var schema = []string{
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	// rows cut away from the front of the host chat (/cut, /del) are kept;
 	// the mark survives a restart
-	`ALTER TABLE turn_members ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
-	`ALTER TABLE response_rows ADD COLUMN IF NOT EXISTS cut BOOL NOT NULL DEFAULT FALSE`,
 	// the raw_observations indexes an older table lacks are built after the
 	// backend is ready (EnsureRawObservationIndexes): on a large table
 	// (issue #1: 1.9 GB of events) they take longer than the start may wait
@@ -128,7 +130,6 @@ var schema = []string{
 		stage TINYINT NOT NULL DEFAULT 0,
 		last_obs_id BIGINT NOT NULL DEFAULT 0,
 		max_obs_id BIGINT NOT NULL DEFAULT 0,
-		bare_done BOOL NOT NULL DEFAULT FALSE,
 		attempts INT NOT NULL DEFAULT 0,
 		next_try_at DATETIME(6) NOT NULL,
 		last_error TEXT NOT NULL,
@@ -136,5 +137,4 @@ var schema = []string{
 		KEY by_due (next_try_at, id),
 		KEY by_chat (chat_id, id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
-	`ALTER TABLE pending_observation_scrubs ADD COLUMN IF NOT EXISTS max_obs_id BIGINT NOT NULL DEFAULT 0`,
 }

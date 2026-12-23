@@ -8,6 +8,73 @@ import (
 	"archivecenter2/goservice/internal/memory"
 )
 
+func TestWave2B2UnselectedBasisAndRetainedBudget(t *testing.T) {
+	mems := []memory.Memory{
+		{Kind: "fact", About: "N1", Body: "Basis secret", Scene: "S1", Awareness: memory.Awareness{HideFrom: memory.Who{"N1"}}},
+		{Kind: "view", Owner: "N1", Body: "Direct secret", Scene: "S1", Basis: &memory.Basis{Ref: "M1"}, Awareness: memory.Awareness{HideFrom: memory.Who{"N2"}}},
+	}
+	for _, muted := range []bool{false, true} {
+		f := &contrastFixture{memories: mems}
+		if muted {
+			f.holds = map[int64]string{1: HoldMute}
+		}
+		db := fixtureDB(t, f)
+		req := syntheticRequest()
+		req.Query = nil
+		req.Only = map[string]bool{"M2": true}
+		req.Secret = 0
+		zero := bundleDelivery(t, db, syntheticScope(), req)
+		if strings.Contains(zero.Block, "Direct secret") || strings.Contains(zero.Block, "Basis secret") {
+			t.Fatalf("muted=%v zero budget leaked: %+v", muted, zero)
+		}
+		req.Secret = 4000
+		got := bundleDelivery(t, db, syntheticScope(), req)
+		if !got.SecretIDs["M2"] || got.PDFBlock != "" || got.Chars != 0 || !strings.Contains(got.RetainedBlock, "hide from: 대상") || !strings.Contains(got.RetainedBlock, "hide from: N2") {
+			t.Fatalf("muted=%v lost boundary or wrong budget: %+v", muted, got)
+		}
+		if muted && strings.Contains(got.RetainedBlock, "Basis secret") {
+			t.Fatalf("muted basis leaked: %q", got.RetainedBlock)
+		}
+	}
+}
+
+func TestWave2B2QualifierAndDateTransport(t *testing.T) {
+	names := map[string]string{"N1": "Alice", "N2": "Bob"}
+	a := memory.KnownAwareness{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N1", From: "N2", Via: "guess", Part: "the door"}}
+	line := awarenessText([]memory.KnownAwareness{a}, names)
+	for _, want := range []string{"guess", "from Bob", "the door"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("qualifier %q lost in %q", want, line)
+		}
+	}
+	if strings.Contains(line, " partial") {
+		t.Fatalf("synthetic qualifier added in %q", line)
+	}
+	if _, groupable := awarenessGroupSep([]memory.KnownAwareness{a}, names, " | "); groupable {
+		t.Fatal("partial awareness was made groupable")
+	}
+	withExtent := memory.KnownAwareness{Target: "M1", Kind: "knows", Knows: memory.Knows{Who: "N1", Extent: "부분"}}
+	if line := awarenessText([]memory.KnownAwareness{withExtent}, names); !strings.Contains(line, "부분") {
+		t.Fatalf("extent lost in %q", line)
+	}
+	if _, groupable := awarenessGroupSep([]memory.KnownAwareness{withExtent}, names, " | "); groupable {
+		t.Fatal("awareness with partial extent was made groupable")
+	}
+	records := []renderedRecord{
+		{memory: &memory.KnownMemory{ID: "A", Turn: 1}, dateHdr: "D1"},
+		{memory: &memory.KnownMemory{ID: "B", Turn: 2}, dateHdr: "D2"},
+		{memory: &memory.KnownMemory{ID: "C", Turn: 3}, dateHdr: "D1"},
+	}
+	lines := []string{"- (T1, D1) event A", "- (T2, D2) event B", "- (T3, D1) event C"}
+	labels := make([]boundaryLabel, len(lines))
+	dated := []datedLine{{header: "D1", turn: 1}, {header: "D2", turn: 2}, {header: "D1", turn: 3}}
+	order, keep := contradictionTransportOrder(records, []memory.KnownLink{{From: "A", To: "B", Rel: "contradicts"}}, nil, lines, labels)
+	pos := transportPositions(lines, labels, order, dated, keep)
+	if pos[0]+1 != pos[1] && pos[1]+1 != pos[0] {
+		t.Fatalf("date grouping broke contradiction adjacency: %v", pos)
+	}
+}
+
 func TestDeliverNamesInheritedSecrets(t *testing.T) {
 	hidden := memory.Awareness{HideFrom: memory.Who{"N1"}}
 	first, second := "열쇠는 푸른 상자 안에 있다", "편지는 다락에 있다 🌙"
@@ -56,21 +123,13 @@ func TestDeliverNamesInheritedSecrets(t *testing.T) {
 	}
 	req.Secret = 0
 	tight := deliver()
-	if !slices.Equal(tight.IDs, d.IDs) || tight.Chars != d.Chars || tight.SecretChars != 0 {
-		t.Fatalf("annotation changed the general selection: %+v / %+v", tight, d)
+	if len(tight.IDs) != 0 || tight.Chars != 0 || tight.SecretChars != 0 || d.Chars != 0 {
+		t.Fatalf("inherited protection must consume the retained lane budget: %+v / %+v", tight, d)
 	}
-	extra := 0
-	for i, line := range d.Lines {
-		extra += lineSize(line) - lineSize(tight.Lines[i])
-	}
-	if extra <= 0 || d.SecretChars != extra {
-		t.Errorf("secret budget counted %d for %d extra characters", d.SecretChars, extra)
-	}
-	req.Secret = extra - 1
+	req.Secret = d.SecretChars - 1
 	partial := deliver()
-	if !slices.Equal(partial.IDs, d.IDs) || partial.SecretChars > req.Secret ||
-		strings.Count(partial.RetainedBlock, "번째 생각") != len(req.Only) {
-		t.Fatalf("tight secret ceiling changed the records: %+v", partial)
+	if partial.Chars != 0 || partial.SecretChars > req.Secret || partial.PDFBlock != "" {
+		t.Fatalf("tight secret ceiling charged the wrong lane: %+v", partial)
 	}
 	req.Secret = 4000
 	req.Only = map[string]bool{"M7": true}

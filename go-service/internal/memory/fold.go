@@ -53,6 +53,52 @@ func replacesState(slot, old string) bool {
 // PlaceSlot is the slot of an identity fact saying where a place is (1.3).
 const PlaceSlot = "위치"
 
+// ProtectAmbiguousSiblings handles an awareness update ({ref, hide_from}) of
+// a temporary id this answer gives to two or more new memories (M-02): the
+// store cannot tell which one it is about, so every sibling keeps its
+// concealment (unaware, hide_from) and none is given its open knows. The
+// update itself is left with no awareness (a quote stays a re-mention).
+// Both memories are kept as written. Fold runs it, and the store runs it
+// again on what it saves (an answer saved without Fold); a second run
+// changes nothing.
+func ProtectAmbiguousSiblings(out *Output) []string {
+	all := map[string][]int{}
+	for i, m := range out.Memories {
+		if m.ID != "" {
+			all[m.ID] = append(all[m.ID], i)
+		}
+	}
+	var notes []string
+	drop := map[int]bool{}
+	for n := range out.Memories {
+		m := out.Memories[n]
+		list := all[m.Ref]
+		if m.ID != "" || len(list) < 2 || len(m.Unaware)+len(m.HideFrom)+len(m.Knows) == 0 {
+			continue
+		}
+		for _, i := range list {
+			s := &out.Memories[i]
+			s.Unaware = append(append(Who{}, s.Unaware...), m.Unaware...)
+			s.HideFrom = append(append(Who{}, s.HideFrom...), m.HideFrom...)
+		}
+		notes = append(notes, fmt.Sprintf("memories[%d]: awareness update of ambiguous temporary id %s: concealment kept on %d items, knows not copied", n, m.Ref, len(list)))
+		out.Memories[n].Awareness = Awareness{}
+		if strings.TrimSpace(m.Q) == "" {
+			drop[n] = true
+		}
+	}
+	if len(drop) > 0 {
+		kept := out.Memories[:0:0]
+		for i, m := range out.Memories {
+			if !drop[i] {
+				kept = append(kept, m)
+			}
+		}
+		out.Memories = kept
+	}
+	return notes
+}
+
 // Fold reads the lists of their own (boundaries, closed) into the items the
 // store already keeps, and names the earlier current state a new one
 // replaces (1.3). Unusable entries are noted and the rest of the answer is
@@ -77,43 +123,74 @@ func Fold(out Output, k Known) (Output, []string) {
 	out.Memories = append([]Memory(nil), out.Memories...)
 	out.Entities = append([]Entity(nil), out.Entities...)
 	if len(out.Boundaries) > 0 {
+		// every item of this answer under an id: a temporary id written twice
+		// names both items (M-02), and neither loses a boundary on it
+		all := map[string][]int{}
 		at := map[string]int{}
 		for i, m := range out.Memories {
 			if m.ID != "" {
+				all[m.ID] = append(all[m.ID], i)
 				at[m.ID] = i
 			}
 		}
 		// a name of this answer: its awareness goes on the entity, so a name
 		// written as another's alias is protected on that relation as the
 		// store keeps it (11-17)
-		ent := map[string]int{}
+		ents := map[string][]int{}
 		for i, e := range out.Entities {
 			if e.ID != "" {
-				ent[e.ID] = i
+				ents[e.ID] = append(ents[e.ID], i)
 			}
 		}
 		protectName := func(id string, a Awareness) bool {
-			i, ok := ent[id]
+			list, ok := ents[id]
 			if !ok {
 				return false
 			}
-			e := &out.Entities[i]
-			e.Knows = append(append([]Knows{}, e.Knows...), a.Knows...)
-			e.Unaware = append(append(Who{}, e.Unaware...), a.Unaware...)
-			e.HideFrom = append(append(Who{}, e.HideFrom...), a.HideFrom...)
+			if len(list) > 1 {
+				// which name is meant is not known: each keeps the concealment,
+				// none is given an open knows (M-02)
+				a.Knows = nil
+				notes = append(notes, fmt.Sprintf("boundary on ambiguous temporary id %s: concealment kept on %d items, knows not copied", id, len(list)))
+			}
+			for _, i := range list {
+				e := &out.Entities[i]
+				e.Knows = append(append(KnowsList{}, e.Knows...), a.Knows...)
+				e.Unaware = append(append(Who{}, e.Unaware...), a.Unaware...)
+				e.HideFrom = append(append(Who{}, e.HideFrom...), a.HideFrom...)
+			}
 			return true
 		}
 		// protectItem gives an item of this answer the awareness
 		protectItem := func(i int, a Awareness) {
 			m := &out.Memories[i]
-			m.Knows = append(append([]Knows{}, m.Knows...), a.Knows...)
+			m.Knows = append(append(KnowsList{}, m.Knows...), a.Knows...)
 			m.Unaware = append(append(Who{}, m.Unaware...), a.Unaware...)
 			m.HideFrom = append(append(Who{}, m.HideFrom...), a.HideFrom...)
 		}
 		for n, b := range out.Boundaries {
 			a := Awareness{Unaware: b.Unaware, HideFrom: b.HideFrom}
-			for _, w := range b.Knows {
-				a.Knows = append(a.Knows, Knows{Who: w, Q: b.Q})
+			for _, k := range b.Knows {
+				// via, extent, part, from and ref stay as written (M-01)
+				if k.Q == "" {
+					k.Q = b.Q
+				}
+				a.Knows = append(a.Knows, k)
+			}
+			if list := all[b.On]; len(list) > 1 {
+				// a temporary id written twice (M-02): the boundary may be on
+				// either item, so both keep the concealment; an open knows is
+				// not copied onto a sibling it may not be about. A secret it
+				// says (what) is still a fact of its own with the awareness.
+				for _, i := range list {
+					protectItem(i, Awareness{Unaware: a.Unaware, HideFrom: a.HideFrom})
+				}
+				notes = append(notes, fmt.Sprintf("boundaries[%d]: on ambiguous temporary id %s: concealment kept on %d items, knows not copied", n, b.On, len(list)))
+				if b.What != "" {
+					out.Memories = append(out.Memories, Memory{ID: fmt.Sprintf("bd%d", n+1), Kind: "fact", Mode: IdentityMode,
+						About: b.Whose, Body: b.What, Q: b.Q, Awareness: a})
+				}
+				continue
 			}
 			i, here := at[b.On]
 			switch {
@@ -158,6 +235,7 @@ func Fold(out Output, k Known) (Output, []string) {
 		}
 		out.Boundaries = nil
 	}
+	notes = append(notes, ProtectAmbiguousSiblings(&out)...)
 	standing := StandingTargets(k)
 	carrier := -1
 	for i, m := range out.Memories {
@@ -250,7 +328,9 @@ func Fold(out Output, k Known) (Output, []string) {
 		}
 		if current == nil {
 			current = map[string][]state{}
-			subjects = newSubjectClasses(k)
+			// a name this answer introduces as another's alias is that
+			// person here too (M-63): its new place replaces the old one
+			subjects = newSubjectClassesWith(k, out.Entities)
 			sup := Superseded(k)
 			for _, km := range k.Memories {
 				if km.Kind == "fact" && km.Mode == "상태" && stateSlot(km.Slot) && strings.TrimSpace(km.Scope) == "" && !sup[km.ID] && km.About != "" {

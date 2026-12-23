@@ -10,6 +10,24 @@ import (
 
 func calDay(y, m, d int) time.Time { return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC) }
 
+func TestWave2B2SharedClockScoreOOC(t *testing.T) {
+	base := calDay(2024, 5, 1)
+	for _, text := range []string{"[8/10]", "[점수 8/10]", "환상서점에서 기다린다"} {
+		members := []memory.SourceMember{{Data: text}}
+		if !pendingUserDay(members, base).IsZero() || hasUserDateTransitionCue(members) {
+			t.Fatalf("false date transition %q", text)
+		}
+	}
+	for _, text := range []string{"(OOC: 다음날 아침부터 시작)", "환상서점에서 기다린다 (OOC: 다음날 아침부터 시작)"} {
+		if !hasUserDateTransitionCue([]memory.SourceMember{{Data: text}}) {
+			t.Fatalf("OOC transition missed: %q", text)
+		}
+	}
+	if _, ok := pendingVariableDay(map[string]string{"a": "2024/05/01", "b": "2024/05/02"}); ok {
+		t.Fatal("conflicting date variables selected a clock")
+	}
+}
+
 // A plain relative day is read against the turn's own day; a time that
 // names no one day is left as written (nothing guessed).
 func TestDeliverDatesRelativeDay(t *testing.T) {
@@ -104,11 +122,11 @@ func TestDeliverDatesRelativeMonthAndYear(t *testing.T) {
 func TestDeliverDatesLine(t *testing.T) {
 	today := calDay(2023, 8, 28)
 	m := memory.KnownMemory{ID: "M1", Turn: 15, Date: "date = 2023/08/20 15:19", Memory: memory.Memory{Kind: "event", Body: "리나가 왔다"}}
-	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/08/20, 8일 전) ") {
+	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/08/20 15:19, 8일 전) ") {
 		t.Fatalf("line %q", got)
 	}
 	m.Date = "clock = 2023-08-28 15:19"
-	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/08/28, 오늘) ") {
+	if got := deliveryLineOn(today, m, nil, "", nil); !strings.HasPrefix(got, "- (T15, 2023/08/28 15:19, 오늘) ") {
 		t.Fatalf("same day %q", got)
 	}
 	m.Date, m.Time = "date = 2023/07/06", "yesterday"

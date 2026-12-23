@@ -2,8 +2,10 @@ package main
 
 import (
 	"flag"
+	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -31,7 +33,16 @@ func TestRunBackendLogHelper(t *testing.T) {
 	}
 	// under the parent test's temporary folder, which the parent removes
 	dir := parent + "\n[시작] SYNTHETIC_PRIVATE"
-	os.Args = []string{os.Args[0], "-data", dir, "-port", "1", "-listen", "127.0.0.1"}
+	// Keep an ephemeral port occupied so the backend exits on its bind check
+	// after logging the data path, without starting a server.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	os.Args = []string{os.Args[0], "-data", dir, "-port", port, "-listen", "127.0.0.1"}
 	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
-	os.Exit(runBackend())
+	code := runBackend()
+	listener.Close()
+	os.Exit(code)
 }

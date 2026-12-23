@@ -45,7 +45,7 @@ func TestBirthThroughTheStore(t *testing.T) {
 		`{"kind":"pregnancy_ended","who":%q,"outcome":"birth","visibility":"public"}]}`, rina))
 	u3Save(t, db, scope[4].Source, fmt.Sprintf(`{"elapsed_days":0,"entities":[{"id":"n1","name":"하늘","type":"person"}],"memories":[{"id":"m1","kind":"event","body":"아이의 이름을 하늘로 지었다"}],"body_events":[`+
 		`{"kind":"child_named","who":%q,"child":"n1"}]}`, rina))
-	lines, err := bodyLines(db, "chat:BB", scope, 1, "")
+	lines, _, err := bodyLines(db, "chat:BB", scope, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestBirthThroughTheStore(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal("destination", ok, err)
 	}
-	moved, err := bodyLines(db, "chat:BB2", memory.ScopeOf(s2), 1, "")
+	moved, _, err := bodyLines(db, "chat:BB2", memory.ScopeOf(s2), 1, "")
 	if err != nil || !strings.Contains(strings.Join(moved, "\n"), want) {
 		t.Fatalf("after the move: %v\n%s", err, strings.Join(moved, "\n"))
 	}
@@ -94,7 +94,7 @@ func TestOneReplysBodyEventsInAnyOrder(t *testing.T) {
 		`{"kind":"paternity_learned","who":%q,"paternity":{"status":"confirmed","candidates":["n1"],"learns":[%q]}},`+
 		`{"kind":"profile","who":%q,"sex":"female"},`+
 		`{"kind":"pregnancy_confirmed","who":%q,"visibility":"private"}]}`, rina, rina, rina, rina))
-	lines, err := bodyLines(db, "chat:BO", scope, 1, "")
+	lines, _, err := bodyLines(db, "chat:BO", scope, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestALearningBeforeALossStaysWithThatPregnancy(t *testing.T) {
 		`{"kind":"paternity_learned","who":%q,"paternity":{"status":"confirmed","candidates":["n1"],"learns":[%q]}},`+
 		`{"kind":"pregnancy_ended","who":%q,"outcome":"loss"},`+
 		`{"kind":"pregnancy_confirmed","who":"n2","visibility":"private"}]}`, rina, rina, rina))
-	lines, err := bodyLines(db, "chat:BL", scope, 1, "")
+	lines, _, err := bodyLines(db, "chat:BL", scope, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestANameUnderHerOtherName(t *testing.T) {
 	u3Save(t, db, scope[1].Source, fmt.Sprintf(`{"elapsed_days":300,"entities":[{"id":"n1","name":"린","type":"person","same_as":%q,"how":"alias"},{"id":"n2","name":"하늘","type":"person"}],"memories":[{"id":"m1","kind":"event","body":"아이가 태어났다"}],"body_events":[`+
 		`{"kind":"child_named","who":"n1","child":"n2"},`+
 		`{"kind":"pregnancy_ended","who":%q,"outcome":"birth","visibility":"public"}]}`, rina, rina))
-	lines, err := bodyLines(db, "chat:BA", scope, 1, "")
+	lines, _, err := bodyLines(db, "chat:BA", scope, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}

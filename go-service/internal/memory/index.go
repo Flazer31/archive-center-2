@@ -73,35 +73,39 @@ func eachMemoryWord(m Memory, emit func(field, word string)) {
 // later records that replaced an earlier one (was).
 func MemoryRefs(m Memory) []IndexEntry {
 	var out []IndexEntry
-	add := func(field string, refs ...string) {
-		for _, r := range refs {
-			if r != "" {
-				out = append(out, IndexEntry{field, r})
-			}
+	seenAbout := map[string]bool{}
+	ReferenceSlots(&m, func(path string, ref *string) {
+		if *ref == "" {
+			return
 		}
-	}
-	add("about", SplitAbout(m.About)...)
-	add("owner", m.Owner)
-	add("to", m.To...)
-	add("at", m.At)
-	add("seen_by", m.SeenBy...)
-	if m.Roles != nil {
-		add("actor", m.Roles.Actor...)
-		add("target", m.Roles.Target...)
-		add("object", m.Roles.Object...)
-		add("place", m.Roles.Place...)
-		add("speaker", m.Roles.Speaker...)
-		add("listener", m.Roles.Listener...)
-	}
-	add("was", m.Was...)
-	add("unlike", m.Unlike...)
-	for _, e := range m.Effects {
-		add("effect", SplitAbout(e.About)...)
-		add("effect_was", e.Was...)
-	}
-	if m.Basis != nil {
-		add("basis", m.Basis.Ref)
-		add("basis_from", SourceParts(m.Basis.From)...)
-	}
+		parts := strings.Split(path, ".")
+		field := parts[0]
+		switch field {
+		case "roles":
+			field = parts[1]
+		case "effects":
+			field = "effect"
+			if parts[2] == "was" {
+				field = "effect_was"
+			}
+		case "basis":
+			if parts[1] == "from" {
+				field = "basis_from"
+			}
+		case "knows":
+			field = "knows_" + parts[2]
+		}
+		if field == "about" || field == "effect" {
+			key := field + "\x00" + *ref
+			if field == "effect" {
+				key = parts[1] + "\x00" + key
+			}
+			if seenAbout[key] {
+				return
+			}
+			seenAbout[key] = true
+		}
+		out = append(out, IndexEntry{field, *ref})
+	})
 	return out
 }

@@ -11,12 +11,64 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/store"
 )
+
+type wave2BatchDecider struct {
+	peak atomic.Uint64
+}
+
+func (d *wave2BatchDecider) Model() string { return "wave2-memory-fixture" }
+func (d *wave2BatchDecider) Connection() (string, string, string) {
+	return "fixture", "local", d.Model()
+}
+func (d *wave2BatchDecider) Ask(_ context.Context, _ string, questions []provider.Question) (provider.Answers, error) {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	for old := d.peak.Load(); stats.HeapAlloc > old && !d.peak.CompareAndSwap(old, stats.HeapAlloc); old = d.peak.Load() {
+	}
+	answer := provider.Answers{Yes: map[string]float64{}, Calls: 1}
+	for _, q := range questions {
+		answer.Yes[q.ID] = .25
+	}
+	return answer, nil
+}
+
+func TestWave2B2JevBatchHeap(t *testing.T) {
+	const count = 100000
+	const length = 4000
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	basis := strings.Repeat("a", length)
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	dec := &wave2BatchDecider{}
+	var rec store.PreprocessRecord
+	got, err := askUnrelatedBy(context.Background(), dec, t.Name(), ids, func(id string) string {
+		return id + " based on " + basis
+	}, &rec)
+	if err != nil || len(got) != count || rec.Asked != count {
+		t.Fatalf("answers=%d asked=%d err=%v", len(got), rec.Asked, err)
+	}
+	for _, id := range ids {
+		if got[id] != .25 {
+			t.Fatalf("decision parity failed for %s", id)
+		}
+	}
+	peak := dec.peak.Load() - min(dec.peak.Load(), baseline.HeapAlloc)
+	t.Logf("100000 x 4000 chars: peak sampled heap increase %d bytes; eager text alone %d bytes", peak, count*length)
+	if peak >= count*length/2 {
+		t.Fatalf("batch heap increased by %d bytes", peak)
+	}
+}
 
 // Expect exact packets, in any arrival order. Each run drains the script,
 // so an unexpected HTTP call fails even if preprocessing recovers from it.

@@ -21,12 +21,15 @@ type failureStore17 struct {
 	vectors map[string][]float32
 }
 
-func (s *failureStore17) KnownOf([]int64) (memory.Known, error)         { return s.known, nil }
-func (s *failureStore17) NamesByID([]string) (map[string]string, error) { return nil, nil }
+func (s *failureStore17) KnownOf([]int64) (memory.Known, error)                    { return s.known, nil }
+func (s *failureStore17) DocumentNames(int64, []string) (map[string]string, error) { return nil, nil }
 func (s *failureStore17) JobSources([]int64) (map[int64]memory.Source, error) {
 	return map[int64]memory.Source{1: s.source}, nil
 }
-func (s *failureStore17) SetDocHashes(h map[string]string) error { s.docs = h; return nil }
+func (s *failureStore17) SetSpaceDocHashes(_ string, h map[string]string, _ map[string]int64) error {
+	s.docs = h
+	return nil
+}
 func (s *failureStore17) HaveEmbeddings(_ string, h []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, k := range h {

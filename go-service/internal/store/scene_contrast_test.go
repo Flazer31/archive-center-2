@@ -22,6 +22,7 @@ import (
 type contrastFixture struct {
 	vectors      map[int64][]float32
 	memories     []memory.Memory
+	jobs         []int64 // optional job per memory; nil keeps the single-turn fixture
 	queries      []string
 	holds        map[int64]string // C18 flags by memory number
 	missingTable bool
@@ -105,7 +106,11 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 		if f.missingTable {
 			return nil, fmt.Errorf("table doesn't exist")
 		}
-		if len(args) < 2 || args[0].Value != "synthetic" {
+		var dim int
+		if _, err := fmt.Sscanf(q[strings.Index(q, "embedding_vectors_"):], "embedding_vectors_%d", &dim); err != nil {
+			return nil, err
+		}
+		if len(args) < 2 || args[0].Value != embeddingSpaceKey("synthetic", dim) {
 			return nil, fmt.Errorf("unexpected vector args: %v", args)
 		}
 		r.fixture = f
@@ -134,30 +139,50 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 			return nil, fmt.Errorf("unexpected source")
 		}
 		r.rows = [][]driver.Value{{int64(1), args[2].Value}}
-	case strings.HasPrefix(q, "SELECT id, job_id, name, type, q FROM names"):
-		r.rows = [][]driver.Value{{int64(1), int64(1), "대상", "person", ""}}
-	case strings.HasPrefix(q, "SELECT id, job_id, detail, read_words FROM memories"):
+		if f.jobs != nil {
+			r.rows = nil
+			for i := 0; i < len(args); i += 3 {
+				r.rows = append(r.rows, []driver.Value{args[i+1].Value, args[i+2].Value})
+			}
+		}
+	case strings.HasPrefix(q, "SELECT id, job_id, name, type, q, person_uid FROM names"):
+		r.rows = [][]driver.Value{{int64(1), int64(1), "대상", "person", "", "P-1"}}
+	case strings.HasPrefix(q, "SELECT id, job_id, detail, read_words, logical_id, origin_job, revision_seq, doc_revision FROM memories"):
 		for i, m := range f.memories {
 			b, _ := json.Marshal(m)
-			r.rows = append(r.rows, []driver.Value{int64(i + 1), int64(1), string(b), nil})
+			job := int64(1)
+			if f.jobs != nil {
+				job = f.jobs[i]
+			}
+			r.rows = append(r.rows, []driver.Value{int64(i + 1), job, string(b), nil, fmt.Sprintf("M%d", i+1), job, int64(1), int64(1)})
 		}
 	case strings.HasPrefix(q, "SELECT g.job_id, g.turn_id, t.dates"):
 		r.cols = []string{"job_id", "turn_id", "dates", "body_date", "elapsed_days", "state", "story_date"}
 		r.rows = [][]driver.Value{{int64(1), int64(1), nil, nil, nil, "done", nil}}
+		if f.jobs != nil {
+			r.rows = nil
+			for _, arg := range args {
+				r.rows = append(r.rows, []driver.Value{arg.Value, arg.Value, nil, nil, nil, "done", nil})
+			}
+		}
 	case strings.HasPrefix(q, "SELECT job_id, target, kind, who,"):
 		for i, m := range f.memories {
+			job := int64(1)
+			if f.jobs != nil {
+				job = f.jobs[i]
+			}
 			for _, who := range m.HideFrom {
-				r.rows = append(r.rows, []driver.Value{int64(1), fmt.Sprintf("M%d", i+1), "hide_from", who, "", "", "", "", "", ""})
+				r.rows = append(r.rows, []driver.Value{job, fmt.Sprintf("M%d", i+1), "hide_from", who, "", "", "", "", "", ""})
 			}
 			for _, k := range m.Knows {
-				r.rows = append(r.rows, []driver.Value{int64(1), fmt.Sprintf("M%d", i+1), "knows", k.Who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q})
+				r.rows = append(r.rows, []driver.Value{job, fmt.Sprintf("M%d", i+1), "knows", k.Who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q})
 			}
 		}
 	case strings.Contains(q, " FROM scene_marks "):
 		if len(f.memories) > 0 && f.memories[0].Scene != "" {
 			r.rows = [][]driver.Value{{int64(1), f.memories[0].Scene, "open", ""}}
 		}
-	case strings.HasPrefix(q, "SELECT job_id, who, detail FROM body_events WHERE kind='pregnancy_confirmed'"):
+	case strings.HasPrefix(q, "SELECT id,job_id,who,episode_id,detail FROM body_events WHERE kind IN ('pregnancy_confirmed','pregnancy_ended')"):
 		// These synthetic scopes contain no body confirmations.
 	case strings.Contains(q, " FROM name_relations "), strings.Contains(q, " FROM mentions "), strings.Contains(q, " FROM links "):
 	case strings.HasPrefix(q, "SELECT id, hold FROM memories"):

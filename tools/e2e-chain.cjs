@@ -2,22 +2,26 @@
 // HTTP -> MariaDB, through the five permanent-contract cases. It replaces
 // only the RisuAI host (scripted chat) and the provider (no model call).
 // usage: node tools/e2e-chain.cjs <ac2.exe> <mariadb client exe> <port> <dbport>
-const fs = require("fs"), path = require("path"), vm = require("vm"), os = require("os");
+const fs = require("fs"), path = require("path"), vm = require("vm");
+const { randomUUID } = require("crypto");
 const { spawn, execFileSync } = require("child_process");
 const [exe, client, port, dbport] = process.argv.slice(2);
-const DB = "ac2_e2e";
+const DB = "ac2_e2e_" + randomUUID().replaceAll("-", "");
 const sql = (q) => execFileSync(client, ["-h127.0.0.1", "-P" + dbport, "-uroot", "-N", "-B", "-e", q], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (name, ok, detail) => { console.log((ok ? "PASS " : "FAIL ") + name + (ok ? "" : "  " + detail)); if (!ok) failures++; };
 
 (async () => {
-  sql(`DROP DATABASE IF EXISTS ${DB}; CREATE DATABASE ${DB} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`);
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac2e2e-"));
+  let createdDB = false;
+  let dataDir;
   let backend;
+  let backendDone;
   let blog = "";
   const startBackend = async () => {
     backend = spawn(exe, ["-port", port, "-data", dataDir, "-mariadb-dsn", `root@tcp(127.0.0.1:${dbport})/${DB}?parseTime=true`], { stdio: ["ignore", "ignore", "pipe"] });
+    backendDone = new Promise((resolve) => backend.once("close", resolve));
+    backend.on("error", (err) => (blog += String(err)));
     backend.stderr.on("data", (d) => (blog += d));
     // the backend makes its access token on first start; every request carries it
     let up = false;
@@ -32,11 +36,15 @@ const check = (name, ok, detail) => { console.log((ok ? "PASS " : "FAIL ") + nam
   };
   let token = "";
   const stopBackend = async () => {
-    const done = new Promise((r) => backend.once("exit", r));
+    if (!backend) return;
     backend.kill();
-    await done;
+    await backendDone;
+    backend = null;
   };
   try {
+    sql(`CREATE DATABASE ${DB} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`);
+    createdDB = true;
+    dataDir = fs.mkdtempSync(path.join(__dirname, "..", ".ac2e2e-"));
     await startBackend();
     const noToken = await fetch(`http://127.0.0.1:${port}/health`);
     const wrongToken = await fetch(`http://127.0.0.1:${port}/observe`, { method: "POST", headers: { "X-AC2-Token": "ac2-wrong" }, body: "{}" });
@@ -144,10 +152,12 @@ const check = (name, ok, detail) => { console.log((ok ? "PASS " : "FAIL ") + nam
     check("every plugin event stored exactly once", seqs[0] === seqs[1] && seqs[1] === seqs[2] && seqs[3] === 1, seqs.join(" "));
     check("unload event delivered", q(`SELECT COUNT(*) FROM raw_observations WHERE hook='unload'`) === "1", "");
   } finally {
-    backend.kill();
-    await tick(300);
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    try { sql(`DROP DATABASE IF EXISTS ${DB}`); } catch (_) {}
+    try {
+      await stopBackend();
+      if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+    } finally {
+      if (createdDB) sql(`DROP DATABASE ${DB}`);
+    }
   }
   console.log(failures ? `${failures} FAILED` : "ALL PASS");
   process.exit(failures ? 1 : 0);

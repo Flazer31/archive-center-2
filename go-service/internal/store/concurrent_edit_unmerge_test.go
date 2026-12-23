@@ -9,7 +9,6 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -59,7 +58,7 @@ func TestConcurrentExplicitEditAndUnmergeBothSucceed(t *testing.T) {
 	a, b, id := ids["entities/0"], ids["entities/1"], ids["memories/0"]
 	op := c17MergeID(t, db, src.Session, b, a)
 	// connections as the backend makes them (Open: snapshot isolation)
-	cfg, e := connConfig(os.Getenv("AC2_TEST_MARIADB_DSN") + "ac2_test_" + t.Name() + "?parseTime=true")
+	cfg, e := connConfig(dbDSNForTest(t))
 	if e != nil {
 		t.Fatal(e)
 	}

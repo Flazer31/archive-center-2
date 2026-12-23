@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -91,6 +92,9 @@ func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string,
 		if plainHeld[memory.PlainText(t)] {
 			continue
 		}
+		if err := scrubDeliveryTexts(tx, s.Key, t, heldTexts(held)); err != nil {
+			return err
+		}
 		if used, err := usedElsewhere(tx, s.Key, t); err != nil {
 			return err
 		} else if used {
@@ -101,6 +105,111 @@ func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string,
 		}
 	}
 	return nil
+}
+
+// Delivery snapshots are owned by the chat that received them. Scrub the
+// retired text in both projections, leaving other chats' snapshots intact.
+func scrubDeliveryTexts(tx *sql.Tx, session, text string, keep []string) error {
+	type snapshot struct {
+		id                    int64
+		summary, block, trace string
+	}
+	var snapshots []snapshot
+	if err := eachOn(tx, `SELECT d.id,d.summary,x.block,x.trace FROM delivery_traces d JOIN delivery_trace_details x ON x.trace_id=d.id WHERE d.session_key=? FOR UPDATE`, []any{session}, func(r *sql.Rows) error {
+		var s snapshot
+		if err := r.Scan(&s.id, &s.summary, &s.block, &s.trace); err != nil {
+			return err
+		}
+		snapshots = append(snapshots, s)
+		return nil
+	}); err != nil {
+		return err
+	}
+	plain := memory.PlainText(text)
+	replace := func(value string) string {
+		value = strings.ReplaceAll(value, text, "")
+		if plain != "" && plain != text {
+			value = strings.ReplaceAll(value, plain, "")
+		}
+		return value
+	}
+	for _, s := range snapshots {
+		var retiredQuotes []string
+		keepQuote := func(q string) bool {
+			if !strings.Contains(text, q) && !strings.Contains(plain, q) {
+				return true
+			}
+			for _, held := range keep {
+				if strings.Contains(held, q) {
+					return true
+				}
+			}
+			retiredQuotes = append(retiredQuotes, q)
+			return false
+		}
+		summary, err := scrubDeliveryJSON(s.summary, replace, keepQuote)
+		if err != nil {
+			return err
+		}
+		trace, err := scrubDeliveryJSON(s.trace, replace, keepQuote)
+		if err != nil {
+			return err
+		}
+		block := replace(s.block)
+		sort.Slice(retiredQuotes, func(i, j int) bool { return len(retiredQuotes[i]) > len(retiredQuotes[j]) })
+		for _, q := range retiredQuotes {
+			block = strings.ReplaceAll(block, q, "")
+		}
+		if summary != s.summary {
+			if _, err := tx.Exec(`UPDATE delivery_traces SET summary=? WHERE id=?`, summary, s.id); err != nil {
+				return err
+			}
+		}
+		if block != s.block || trace != s.trace {
+			if _, err := tx.Exec(`UPDATE delivery_trace_details SET block=?,trace=? WHERE trace_id=?`, block, trace, s.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func scrubDeliveryJSON(raw string, replace func(string) string, keepQuote func(string) bool) (string, error) {
+	var value any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return "", err
+	}
+	changed := dropQuotes(value, keepQuote)
+	var visit func(any) any
+	visit = func(v any) any {
+		switch x := v.(type) {
+		case string:
+			next := replace(x)
+			changed = changed || next != x
+			return next
+		case []any:
+			for i, item := range x {
+				x[i] = visit(item)
+			}
+		case map[string]any:
+			for k, item := range x {
+				switch k {
+				case "id", "ids", "secret_ids", "parent", "kind", "result", "candidate_outcomes", "locator":
+					continue
+				}
+				x[k] = visit(item)
+			}
+		}
+		return v
+	}
+	visit(value)
+	if !changed {
+		return raw, nil
+	}
+	b, err := json.Marshal(value)
+	return string(b), err
 }
 
 // fragment is the longest run of a text that stored JSON writes the same
@@ -483,15 +592,15 @@ var quoteTables = []string{"names", "name_relations", "memories", "mentions", "a
 // made from it. Such a job read a turn no chat has any more.
 func scrubJob(tx *sql.Tx, job int64, keep []string) error {
 	var request, response sql.NullString
-	if err := tx.QueryRow(`SELECT request, response FROM gen_jobs WHERE job_id=?`, job).Scan(&request, &response); err != nil {
+	if err := tx.QueryRow(`SELECT request, response FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id WHERE j.job_id=?`, job).Scan(&request, &response); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE gen_jobs SET request=?, response=? WHERE job_id=?`, removedText(request), removedText(response), job); err != nil {
+	if _, err := tx.Exec(`UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET request=?, response=?, read_items=NULL, notes=NULL, request_sha256=NULL WHERE j.job_id=?`, removedText(request), removedText(response), job); err != nil {
 		return err
 	}
 	// answers kept unreadable before a later one was stored
 	var unread sql.NullString
-	if err := tx.QueryRow(`SELECT unread_answers FROM gen_jobs WHERE job_id=?`, job).Scan(&unread); err != nil {
+	if err := tx.QueryRow(`SELECT unread_answers FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id WHERE j.job_id=?`, job).Scan(&unread); err != nil {
 		return err
 	}
 	if unread.Valid && unread.String != "" {
@@ -504,7 +613,7 @@ func scrubJob(tx *sql.Tx, job int64, keep []string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE gen_jobs SET unread_answers=? WHERE job_id=?`, string(b), job); err != nil {
+			if _, err := tx.Exec(`UPDATE gen_job_payloads SET unread_answers=? WHERE job_id=?`, string(b), job); err != nil {
 				return err
 			}
 		}
@@ -571,6 +680,27 @@ func scrubJobIndex(tx *sql.Tx, job int64, kept func(string) bool) error {
 		}
 		if it.q == "" {
 			if _, err := tx.Exec(`DELETE FROM search_words WHERE job_id=? AND item=? AND field='q'`, job, "M"+strconv.FormatInt(it.id, 10)); err != nil {
+				return err
+			}
+		}
+	}
+	// Body events retain the same source evidence as memories, including
+	// the quotes on nested knowledge entries.
+	events, err := findRows(tx, `SELECT id, detail FROM body_events WHERE job_id=?`, job)
+	if err != nil {
+		return err
+	}
+	for _, event := range events {
+		var v any
+		if err := json.Unmarshal([]byte(event.body), &v); err != nil {
+			return err
+		}
+		if dropQuotes(v, kept) {
+			b, err := marshalRawJSON(v)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE body_events SET detail=? WHERE id=?`, string(b), event.id); err != nil {
 				return err
 			}
 		}
@@ -655,6 +785,66 @@ func droppedSource(src memory.Source) bool {
 		}
 	}
 	return false
+}
+
+// scrubLateJob runs under the job write transaction after any completion
+// path has stored its payload. A reroll can have cleared the source while
+// the provider was still returning its answer.
+func (d *DB) scrubLateJob(tx *sql.Tx, job Job) error {
+	var raw, session string
+	err := tx.QueryRow(`SELECT source,session_key FROM gen_jobs WHERE job_id=? FOR UPDATE`, job.ID).Scan(&raw, &session)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var src memory.Source
+	if err := json.Unmarshal([]byte(raw), &src); err != nil {
+		return err
+	}
+	if !droppedSource(src) {
+		return nil
+	}
+	keep, err := heldBy(tx, session)
+	if err != nil {
+		return err
+	}
+	if err := scrubJob(tx, job.ID, keep); err != nil {
+		return err
+	}
+	// An in-flight host call can leave another bare observation after the
+	// original reroll scrub's observation ceiling. Use the same durable
+	// obligation (or synchronous scrub) for the dropped coordinates.
+	chat, ok := strings.CutPrefix(session, "chat:")
+	if !ok {
+		return nil
+	}
+	held := map[string]bool{}
+	for _, text := range keep {
+		held[text] = true
+	}
+	dropped := map[string]bool{}
+	for _, prior := range job.readSource.Responses {
+		if prior.Data == "" || held[prior.Data] || held[memory.PlainText(prior.Data)] {
+			continue
+		}
+		for _, current := range src.Responses {
+			if prior.Key == current.Key && prior.Seq == current.Seq && current.Data == "" {
+				dropped[prior.Data] = true
+			}
+		}
+	}
+	for text := range dropped {
+		if d.asyncObservationScrub {
+			if err := enqueueObservationScrub(tx, chat, text, held); err != nil {
+				return err
+			}
+		} else if err := scrubObservations(tx, chat, text, held); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // heldBy are the texts a stored chat holds (its rows and their revisions),

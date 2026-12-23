@@ -48,7 +48,7 @@ func TestHotfixAlongsideParentKeepsSecretBoundary(t *testing.T) {
 	}
 
 	// Through Deliver: the fact delivered with its secret event stays a
-	// secret line with the event's boundary, counted in the general lane,
+	// secret line with the event's boundary, counted in the secret lane,
 	// and does not quote the event's body again (that charged the event
 	// twice in the secret lane). Alone, it still names the event it hides.
 	event := strings.Repeat("비밀 사건 ", 60)
@@ -78,7 +78,7 @@ func TestHotfixAlongsideParentKeepsSecretBoundary(t *testing.T) {
 	if n := strings.Count(strings.Join(both.Lines, "\n"), event); n != 1 {
 		t.Fatalf("the event body is written %d times: %q", n, both.Lines)
 	}
-	if both.Chars == 0 || both.SecretChars >= 2*utf8.RuneCountInString(event) {
+	if both.Chars != 0 || both.SecretChars <= 0 || both.SecretChars >= 2*utf8.RuneCountInString(event) {
 		t.Fatalf("lanes: general %d, secret %d (event %d runes)", both.Chars, both.SecretChars, utf8.RuneCountInString(event))
 	}
 	// The label itself: without its event delivered the fact names what it

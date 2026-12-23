@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func TestBufferPoolForRAM(t *testing.T) {
 		want    string
 	}{
 		{0, false, "128M"}, {1 * g, false, "64M"}, {2*g - 1, false, "64M"}, {2 * g, false, "128M"},
-		{4 * g, false, "256M"}, {8 * g, false, "512M"}, {16*g - 1, false, "512M"}, {16 * g, false, "1024M"}, {64 * g, false, "1024M"},
+		{4 * g, false, "256M"}, {8 * g, false, "256M"}, {16*g - 1, false, "256M"}, {16 * g, false, "256M"}, {64 * g, false, "256M"},
 		{1 * g, true, "64M"}, {3 * g, true, "128M"}, {6 * g, true, "256M"}, {12 * g, true, "256M"}, {32 * g, true, "256M"},
 	} {
 		if got := bufferPoolForRAM(c.ram, c.android); got != c.want {
@@ -50,11 +51,16 @@ func TestResolveMariaDBBufferPoolOrder(t *testing.T) {
 		{"", "", "128M", "128M", "install.json mariadb_buffer_pool"},
 		{"", "", "", "256M", "auto"},
 		// a value that is no size is skipped for the size by RAM
-		{"lots", "512M", "128M", "256M", "auto"},
+		{"lots", "512M", "128M", "512M", "AC2_MARIADB_BUFFER_POOL"},
+		{"lots", "invalid", "128M", "128M", "install.json mariadb_buffer_pool"},
 		{"", "", "64", "256M", "auto"},
 	} {
 		got, source := resolveMariaDBBufferPool(c.flag, c.env, c.install, auto)
-		if got != c.want || source != c.source {
+		want := c.want
+		if runtime.GOOS == "android" && (want == "1G" || want == "512M") {
+			want = "256M"
+		}
+		if got != want || source != c.source {
 			t.Fatalf("%+v: %s (%s)", c, got, source)
 		}
 	}

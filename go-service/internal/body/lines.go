@@ -118,12 +118,12 @@ func weeksAgo(w int) string {
 	return fmt.Sprintf("%d weeks ago", w)
 }
 
-// recoveryLine is the recovery fact; after a birth it tells the week since
+// recoveryPayload is the recovery fact; after a birth it tells the week since
 // the birth only where the birth is as open as the line: a private birth
 // is never told on a public recovery line, nor a twin of it born the day
 // before (1.8 ①).
-func recoveryLine(st State, who string) string {
-	line := fmt.Sprintf("- body %s [story fact, %s]: recovering", who, visibility(st.RecoveryVisibility))
+func recoveryPayload(st State) string {
+	line := fmt.Sprintf("[story fact, %s]: recovering", visibility(st.RecoveryVisibility))
 	ep := st.Recovering
 	w, ok := PostpartumWeek(ep, st.Now)
 	if !ok {
@@ -154,11 +154,11 @@ var constitutionLabels = [][2]string{{"fertility", "fertility"}, {"fragility", "
 	{"premenstrual", "premenstrual symptoms"}, {"nausea", "pregnancy nausea"}, {"pregnancy_discomfort", "pregnancy discomfort"},
 	{"recovery_speed", "recovery"}}
 
-// constitutionLine tells the recurring body traits the story itself stated
+// constitutionPayload tells the recurring body traits the story itself stated
 // of the person (1.8 ④⑦), as read (st.Read: a field whose source is the
 // story, so no pin holds over it); never a drawn, default or manual value,
 // never "usual", nothing for a child not tracked. "" when there is none.
-func constitutionLine(st State, who string) string {
+func constitutionPayload(st State) string {
 	rd := st.Read
 	if rd == nil || st.Excluded {
 		return ""
@@ -186,7 +186,7 @@ func constitutionLine(st State, who string) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("- body %s [story fact, private]: constitution: %s", who, strings.Join(parts, "; "))
+	return fmt.Sprintf("[story fact, private]: constitution: %s", strings.Join(parts, "; "))
 }
 
 // The kinds of a person's body line. The states now (a pregnancy, a
@@ -200,8 +200,16 @@ const (
 	lineConstitution
 )
 
+// DeliveredLine keeps the identity and clause from body line construction.
+type DeliveredLine struct {
+	Kind    string // body_fact, body_tendency, or body_note
+	Person  string // exact delivered display name
+	Line    string // exact delivered line
+	Payload string // Go-generated clause starting at "["
+}
+
 type bodyLine struct {
-	text string
+	DeliveredLine
 	kind int
 }
 
@@ -217,15 +225,31 @@ type bodyLine struct {
 // person at a time (births latest first, then the constitution). A line is
 // written whole or not at all; the kept lines stay in the order given.
 func Lines(states []State, name func(string) string) []string {
+	return LinesWithBudget(states, name, Budget)
+}
+
+// LinesWithBudget writes body facts under the supplied section ceiling.
+func LinesWithBudget(states []State, name func(string) string, budget int) []string {
+	lines, _ := DeliveredLinesWithBudget(states, name, budget)
+	return lines
+}
+
+// DeliveredLinesWithBudget writes facts and their structured projection together.
+func DeliveredLinesWithBudget(states []State, name func(string) string, budget int) ([]string, []DeliveredLine) {
+	if budget <= 0 {
+		return nil, nil
+	}
 	var out []string
+	var delivered []DeliveredLine
 	used := len([]rune(Header)) + 1 // the section's header is inside the budget
-	fits := func(line string) bool { return used+len([]rune(line))+1 <= Budget }
+	fits := func(line string) bool { return used+len([]rune(line))+1 <= budget }
 	for _, st := range states {
 		if st.Pending {
 			if !fits(PendingLine) {
-				return out
+				return out, delivered
 			}
 			out = append(out, PendingLine)
+			delivered = append(delivered, DeliveredLine{Kind: "body_note", Line: PendingLine})
 			used += len([]rune(PendingLine)) + 1
 			break
 		}
@@ -239,11 +263,11 @@ func Lines(states []State, name func(string) string) []string {
 	// take keeps line j of person i if it is not kept yet and fits; a line
 	// that does not fit never fits later (used only grows)
 	take := func(i, j int) bool {
-		if taken[i][j] || !fits(people[i][j].text) {
+		if taken[i][j] || !fits(people[i][j].Line) {
 			return false
 		}
 		taken[i][j] = true
-		used += len([]rune(people[i][j].text)) + 1
+		used += len([]rune(people[i][j].Line)) + 1
 		return true
 	}
 	// of lists the indexes of person i's lines of the kinds, kind by kind
@@ -308,11 +332,21 @@ func Lines(states []State, name func(string) string) []string {
 	for i := range people {
 		for j, l := range people[i] {
 			if taken[i][j] {
-				out = append(out, l.text)
+				out = append(out, l.Line)
+				delivered = append(delivered, l.DeliveredLine)
 			}
 		}
 	}
-	return out
+	return out, delivered
+}
+
+// ConfirmedWeeksAgo reports whole weeks since a story-confirmed pregnancy.
+func ConfirmedWeeksAgo(p Pregnancy, now Day) (int, bool) {
+	if !p.Observed || p.startModeled || !p.Since.Same(now) || now.N < p.Since.N {
+		return 0, false
+	}
+	w := (now.N - p.Since.N) / 7
+	return w, w > 0
 }
 
 // personLines writes one person's body lines in the order they are
@@ -320,16 +354,20 @@ func Lines(states []State, name func(string) string) []string {
 // constitution, the cycle.
 func personLines(st State, name func(string) string) []bodyLine {
 	var out []bodyLine
-	add := func(line string, kind int) { out = append(out, bodyLine{line, kind}) }
 	who := name(st.Who)
+	add := func(payload string, kind int) {
+		out = append(out, bodyLine{DeliveredLine: DeliveredLine{
+			Kind: "body_fact", Person: who, Line: "- body " + who + " " + payload, Payload: payload,
+		}, kind: kind})
+	}
 	if p := st.Pregnancy; p != nil {
 		var line string
 		if p.Observed {
-			line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s", who, visibility(p.Visibility), p.Since.Text())
+			line = fmt.Sprintf("[story fact, %s]: pregnancy confirmed %s", visibility(p.Visibility), p.Since.Text())
 			// the configured term is the model's, never an observed birth (AC1)
 			switch {
 			case p.Stage == "modeled_birth_completed":
-				line = fmt.Sprintf("- body %s [story fact, %s]: pregnancy confirmed %s; modeled term reached %s (no birth observed, modeled, not known to anyone)", who, visibility(p.Visibility), p.Since.Text(), p.BirthDay.Text())
+				line = fmt.Sprintf("[story fact, %s]: pregnancy confirmed %s; modeled term reached %s (no birth observed, modeled, not known to anyone)", visibility(p.Visibility), p.Since.Text(), p.BirthDay.Text())
 			default:
 				if p.BirthDay.Known() {
 					line += fmt.Sprintf("; modeled term ends %s (modeled, not known to anyone)", p.BirthDay.Text())
@@ -338,14 +376,12 @@ func personLines(st State, name func(string) string) []bodyLine {
 				// else the weeks since the confirmation, a story fact
 				if w, ok := GestWeek(*p, st.Now); ok {
 					line += fmt.Sprintf("; gestational week %d, %s trimester (modeled, not known to anyone)", w, Trimester(w))
-				} else if !p.startModeled && p.Since.Same(st.Now) && st.Now.N >= p.Since.N {
-					if w := (st.Now.N - p.Since.N) / 7; w > 0 {
-						line += "; confirmed " + weeksAgo(w)
-					}
+				} else if w, ok := ConfirmedWeeksAgo(*p, st.Now); ok {
+					line += "; confirmed " + weeksAgo(w)
 				}
 			}
 		} else {
-			line = fmt.Sprintf("- body %s [modeled, private, not known to anyone]: %s since %s, modeled birth %s", who,
+			line = fmt.Sprintf("[modeled, private, not known to anyone]: %s since %s, modeled birth %s",
 				map[string]string{"modeled_implanted_pregnancy": "pregnancy", "modeled_birth_completed": "modeled term reached (no birth observed)"}[p.Stage],
 				p.Since.Text(), p.BirthDay.Text())
 			if w, ok := GestWeek(*p, st.Now); ok && p.Stage != "modeled_birth_completed" {
@@ -378,21 +414,21 @@ func personLines(st State, name func(string) string) []bodyLine {
 		add(line, linePregnancy)
 	}
 	if st.Recovery {
-		add(recoveryLine(st, who), lineRecovery)
+		add(recoveryPayload(st), lineRecovery)
 	}
 	// the children she bore, the latest first (1.1: the mother and the
 	// father stay after a birth; a father the mother does not know is a
 	// secret)
 	for i := len(st.Births) - 1; i >= 0; i-- {
 		b := st.Births[i]
-		line := fmt.Sprintf("- body %s [story fact, %s]: gave birth %s", who, visibility(b.Visibility), b.Day.Text())
+		line := fmt.Sprintf("[story fact, %s]: gave birth %s", visibility(b.Visibility), b.Day.Text())
 		if b.Child != "" {
 			line += "; child " + name(b.Child)
 		}
 		line += "; mother " + who + "; father " + fatherOf(b, who, name)
 		add(line, lineBirth)
 	}
-	if line := constitutionLine(st, who); line != "" {
+	if line := constitutionPayload(st); line != "" {
 		add(line, lineConstitution)
 	}
 	// a person with nothing of her body observed (State.FirstEncounter, set
@@ -414,11 +450,11 @@ func personLines(st State, name func(string) string) []bodyLine {
 		if quietCycle(st, c) {
 			// a routine day: the cycle day and when the next cycle starts,
 			// without period wording (1.10)
-			line = fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); fertile window possible: %s; next cycle starts %s",
-				who, kind, st.Now.Text(), span(c.CycleDay), ref, yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
+			line = fmt.Sprintf("[calculated, private, not known to anyone]: %son %s cycle day %s (%s); fertile window possible: %s; next cycle starts %s",
+				kind, st.Now.Text(), span(c.CycleDay), ref, yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
 		} else {
-			line = fmt.Sprintf("- body %s [calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
-				who, kind, st.Now.Text(), span(c.CycleDay), ref,
+			line = fmt.Sprintf("[calculated, private, not known to anyone]: %son %s cycle day %s (%s); period %s; fertile window possible: %s; next period %s",
+				kind, st.Now.Text(), span(c.CycleDay), ref,
 				map[bool]string{true: "now", false: map[bool]string{true: "possible", false: "no"}[c.MenstruationPossible]}[c.Menstruation],
 				yesNo(c.FertilePossible), dayRange(st.Now.Axis, c.NextPeriod))
 		}
