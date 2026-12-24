@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 2.0.1
+//@display-name Archive Center 2 2.0.2
 //@api 3.0
-//@version 2.0.1
+//@version 2.0.2
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "2.0.1";
+  const PLUGIN_VERSION = "2.0.2";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -4518,8 +4518,22 @@
       // The Go request owns release lookup, download, verification and staging.
       // Like AC1, these two operations wait for its result without the short
       // observation timeout. A manual status refresh reads the restart result.
-      const res = await bridge((legacy ? LEGACY_UPDATE_PATHS : UPDATE_PATHS)[kind], kind === "apply" ? { method: "POST", body: "{}", timeoutMs: 0 }
-        : { method: "GET", ...(kind === "check" ? { timeoutMs: 0 } : {}) });
+      // target: the backend a v2 apply is for; its fallback below goes to the same one
+      const target = !legacy && kind === "apply" ? await conn() : undefined;
+      let res = await bridge((legacy ? LEGACY_UPDATE_PATHS : UPDATE_PATHS)[kind], kind === "apply" ? { method: "POST", body: "{}", timeoutMs: 0 }
+        : { method: "GET", ...(kind === "check" ? { timeoutMs: 0 } : {}) }, target);
+      // 2.0.0 and 2.0.1 refuse every apply on the v2 route before starting it;
+      // their /update/apply works. Only this refusal is sent there, once, and
+      // not at all when the connection was changed while the first one ran.
+      if (target && !res.ok && res.status === 500
+        && (res.code === "update_ack_flush_unsupported" || (res.json && res.json.code === "update_ack_flush_unsupported"))) {
+        const now = await conn();
+        if (now.url !== target.url || now.token !== target.token) {
+          for (const b of actions.children) b.disabled = false;
+          return note.show("연결 설정이 바뀌어 업데이트를 중단했어요. 상태를 새로고침한 뒤 다시 시도해 주세요.", false);
+        }
+        res = await bridge(LEGACY_UPDATE_PATHS.apply, { method: "POST", body: "{}", timeoutMs: 0 }, target);
+      }
       // a route this backend does not have (a 404 with a code is the route's own
       // answer): the other version's backend, or a 1.x without the updater
       if (!res.ok && res.status === 404 && !res.code) {

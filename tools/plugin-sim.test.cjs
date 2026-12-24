@@ -4779,6 +4779,145 @@ test("updates: Go verification failures are displayed and transport failure leav
   assert.strictEqual(s.timers.length, 0);
 });
 
+const V2_FLUSH_REFUSED = { ok: false, status: 500, code: "update_ack_flush_unsupported", json: { status: "error", code: "update_ack_flush_unsupported", detail: "the HTTP transport cannot flush the update acknowledgement" } };
+const applyCalls = (s) => s.calls.filter((c) => c.path.endsWith("/apply")).map((c) => [c.path, c.method, c.timeoutMs]);
+async function updateReadyToApply(v2Apply, directApply) {
+  const s = uiSim([
+    ["/v2/recovery", OK({ status: "idle" })],
+    ["/v2/recovery/check", OK({ status: "ok", update_available: true, apply_supported: true })],
+    ["/v2/recovery/apply", v2Apply], ["/update/apply", directApply],
+  ]);
+  await s.ctx.updateTab(s.body);
+  await s.btn("업데이트 확인").listeners.click();
+  return s;
+}
+
+test("updates: a 2.0.0/2.0.1 backend's flush refusal is sent once to /update/apply", async () => {
+  // the code may be known from the body only
+  for (const refused of [V2_FLUSH_REFUSED, { ...V2_FLUSH_REFUSED, code: undefined }]) {
+    let finish;
+    const direct = new Promise((resolve) => { finish = resolve; });
+    const s = await updateReadyToApply(refused, () => direct);
+    const pending = s.btn("지금 업데이트").listeners.click();
+    await tick();
+    assert.deepStrictEqual(applyCalls(s), [["/v2/recovery/apply", "POST", 0], ["/update/apply", "POST", 0]]);
+    assert.ok(s.btn("지금 업데이트").disabled && s.btn("업데이트 확인").disabled && s.btn("상태 새로고침").disabled, "no second press during the fallback");
+    finish(OK({ status: "accepted", latest_version: "fixture-target", shutdown_requested: true }));
+    await pending;
+    assert.deepStrictEqual(s.posts("/update/apply"), [{}]);
+    assert.strictEqual(applyCalls(s).length, 2);
+    assert.ok(uiText(s.body).includes("재시작 요청됨") && uiText(s.body).includes("fixture-target") && !s.btn("지금 업데이트"));
+    assert.ok(!uiText(s.body).includes("flush"), "the refusal is not shown");
+    assert.strictEqual(s.timers.length, 0);
+    uiNoNull(s.body);
+  }
+});
+
+test("updates: a failed fallback shows its own error and sends nothing more", async () => {
+  // a second flush refusal is not sent again either
+  for (const failure of [
+    { ok: false, status: 409, code: "update_already_approved", json: { status: "error", code: "update_already_approved", message: "an approved update is awaiting shutdown" } },
+    { ...V2_FLUSH_REFUSED, json: { code: "update_ack_flush_unsupported", message: "direct route refused too" } },
+  ]) {
+    const s = await updateReadyToApply(V2_FLUSH_REFUSED, failure);
+    await s.btn("지금 업데이트").listeners.click();
+    const note = uiAll(s.body).find((e) => e.role === "status");
+    assert.ok(uiShown(note) && uiText(note).includes(failure.json.message), uiText(note));
+    assert.ok(!s.btn("지금 업데이트").disabled && !s.btn("업데이트 확인").disabled && !s.btn("상태 새로고침").disabled);
+    assert.deepStrictEqual(applyCalls(s).map((c) => c[0]), ["/v2/recovery/apply", "/update/apply"]);
+    assert.strictEqual(s.timers.length, 0);
+  }
+});
+
+test("updates: no other apply failure falls back to /update/apply", async () => {
+  for (const failure of [
+    { ok: false, status: 500, code: "update_staging_invalid", json: { code: "update_staging_invalid", message: "fixture staging failure" } },
+    { ...V2_FLUSH_REFUSED, status: 503 },
+    { ok: false, kind: "connect_failed" },
+  ]) {
+    const s = await updateReadyToApply(failure, OK({ status: "accepted" }));
+    await s.btn("지금 업데이트").listeners.click();
+    assert.deepStrictEqual(applyCalls(s).map((c) => c[0]), ["/v2/recovery/apply"]);
+    assert.ok(uiShown(uiAll(s.body).find((e) => e.role === "status")) && !s.btn("지금 업데이트").disabled);
+  }
+});
+
+// The update tab on the real conn, saveConn, bridge and bridgeOnce; only the
+// host's storage and nativeFetch are the test's. The v2 apply waits for refuse().
+async function updateOnRealConnection() {
+  const A = { url: "http://backend-a", token: "token-a" };
+  const s = uiSim([]);
+  const local = { ac2_conn_v1: JSON.stringify(A) }, shared = { ac2_token_v1: A.token };
+  const sent = [];
+  let refuse;
+  const refused = new Promise((resolve) => { refuse = () => resolve(httpReply(V2_FLUSH_REFUSED.json, 500)); });
+  Object.assign(s.ctx, {
+    AbortController, FETCH_TIMEOUT_MS: 8000, arg: async (k, fallback) => fallback,
+    store: { getItem: async (k) => shared[k] ?? null, setItem: async (k, v) => { shared[k] = v; } },
+  });
+  Object.assign(s.ctx.api, {
+    safeLocalStorage: { getItem: async (k) => local[k] ?? null, setItem: async (k, v) => { local[k] = v; } },
+    nativeFetch: async (url, init) => {
+      const { origin, pathname } = new URL(url);
+      sent.push([init.method, origin, pathname, init.headers["X-AC2-Token"]]);
+      if (pathname === "/v2/recovery") return httpReply({ update: { status: "idle" } });
+      if (pathname === "/v2/recovery/check") return httpReply({ status: "ok", update_available: true, apply_supported: true });
+      if (pathname === "/v2/recovery/apply") return refused;
+      if (pathname === "/update/apply") return httpReply({ status: "accepted", latest_version: "fixture-target", shutdown_requested: true });
+      throw new Error("unexpected request " + url);
+    },
+  });
+  vm.runInContext("(() => {\n" + SRC.slice(SRC.indexOf("  const CONN_KEY"), SRC.indexOf("  // Short content fingerprint")) +
+    SRC.slice(SRC.indexOf("  async function bridge("), SRC.indexOf("  // Sending never blocks")) +
+    "\nObject.assign(globalThis, { conn, saveConn, bridge });\n})();", s.ctx);
+  await s.ctx.updateTab(s.body);
+  await s.btn("업데이트 확인").listeners.click();
+  return { s, A, refuse, applies: () => sent.filter((r) => r[0] === "POST") };
+}
+
+test("updates: a connection changed during the v2 apply cancels the fallback", async () => {
+  for (const next of [
+    { url: "http://backend-b", token: "token-b" },
+    { url: "http://backend-b", token: "token-a" },
+    { url: "http://backend-a", token: "token-b" },
+  ]) {
+    const { s, refuse, applies } = await updateOnRealConnection();
+    const pending = s.btn("지금 업데이트").listeners.click();
+    await tick();
+    const first = [["POST", "http://backend-a", "/v2/recovery/apply", "token-a"]];
+    assert.deepStrictEqual(applies(), first);
+    await s.ctx.saveConn(next);
+    assert.ok(s.btn("지금 업데이트").disabled, "still waiting for A");
+    refuse();
+    await pending;
+    assert.deepStrictEqual(applies(), first, "/update/apply goes to neither backend");
+    const note = uiAll(s.body).find((e) => e.role === "status");
+    assert.ok(uiShown(note) && uiText(note).includes("연결 설정이 바뀌어 업데이트를 중단했어요."), uiText(note));
+    for (const label of ["지금 업데이트", "업데이트 확인", "상태 새로고침"]) assert.ok(!s.btn(label).disabled, label);
+    uiNoNull(s.body);
+  }
+});
+
+test("updates: the v2 apply and its fallback go to the backend and token the press was for", async () => {
+  // resaved: the same values saved again meanwhile are no change
+  for (const resaved of [false, true]) {
+    const { s, A, refuse, applies } = await updateOnRealConnection();
+    const pending = s.btn("지금 업데이트").listeners.click();
+    // changed right after the press and back: the first request is A's too
+    if (resaved) await s.ctx.saveConn({ url: "http://backend-b", token: "token-b" });
+    await tick();
+    if (resaved) await s.ctx.saveConn(A);
+    refuse();
+    await pending;
+    assert.deepStrictEqual(applies(), [
+      ["POST", A.url, "/v2/recovery/apply", A.token],
+      ["POST", A.url, "/update/apply", A.token],
+    ]);
+    assert.ok(uiText(s.body).includes("재시작 요청됨") && uiText(s.body).includes("fixture-target") && !s.btn("지금 업데이트"));
+    uiNoNull(s.body);
+  }
+});
+
 test("update transport: production bridge can wait for Go staging while ordinary requests keep their timeout", async () => {
   const timers = [], requests = [];
   let finish;

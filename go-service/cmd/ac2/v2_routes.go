@@ -27,6 +27,39 @@ func (r *v2Response) Write(p []byte) (int, error) {
 	return r.Body.Write(p)
 }
 
+// v2FlushResponse buffers like v2Response until the handler flushes: the first
+// Flush sends the buffered answer (an error in the v2 envelope), and later
+// writes go straight to dst. It has no Unwrap, which would let
+// http.ResponseController flush dst past the buffer.
+type v2FlushResponse struct {
+	*v2Response
+	dst     http.ResponseWriter
+	flusher http.Flusher
+	flushed bool
+}
+
+func (r *v2FlushResponse) WriteHeader(code int) {
+	if !r.flushed {
+		r.v2Response.WriteHeader(code)
+	}
+}
+
+func (r *v2FlushResponse) Write(p []byte) (int, error) {
+	if r.flushed {
+		return r.dst.Write(p)
+	}
+	return r.v2Response.Write(p)
+}
+
+func (r *v2FlushResponse) Flush() {
+	if !r.flushed {
+		r.flushed = true
+		v2Finish(r.dst, r.v2Response)
+		r.Body.Reset()
+	}
+	r.flusher.Flush()
+}
+
 // ViewModels use existing domain operations for all mutations. The adapter
 // supplies stable HTTP errors and the legacy operation's original path.
 func v2Route(methods, path string, handler http.HandlerFunc) http.HandlerFunc {
@@ -49,7 +82,22 @@ func v2Error(w http.ResponseWriter, status int, code, detail string) {
 
 func v2Forward(w http.ResponseWriter, r *http.Request, handler http.HandlerFunc) {
 	result := newV2Response()
-	handler(result, r)
+	// A transport that cannot flush gets the plain buffer, so a handler that
+	// needs a flush still sees that it has none.
+	if flusher, ok := w.(http.Flusher); ok {
+		fr := &v2FlushResponse{v2Response: result, dst: w, flusher: flusher}
+		handler(fr, r)
+		if fr.flushed {
+			return
+		}
+	} else {
+		handler(result, r)
+	}
+	v2Finish(w, result)
+}
+
+// v2Finish sends the buffered answer.
+func v2Finish(w http.ResponseWriter, result *v2Response) {
 	result.WriteHeader(http.StatusOK)
 	if result.Code >= 400 {
 		v2ForwardError(w, result)

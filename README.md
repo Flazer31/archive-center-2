@@ -1,6 +1,6 @@
 # Archive Center 2
 
-**[Archive Center 2 2.0.1](https://github.com/Flazer31/archive-center-2/releases/tag/v2.0.1)**
+**[Archive Center 2 2.0.2](https://github.com/Flazer31/archive-center-2/releases/tag/v2.0.2)**
 
 RisuAI와 PocketRisu에서 쓰는 장기 기억 도구예요. 대화가 길어져 앞부분이 요청에서 빠지기 시작하면, 지난 대화로 만들어 둔 기억 가운데 지금 장면에 필요한 것을 골라 요청에 함께 넣어요.
 
@@ -26,7 +26,7 @@ RisuAI와 PocketRisu에서 쓰는 장기 기억 도구예요. 대화가 길어�
 
 ## 현재 버전
 
-이 소스의 버전은 **2.0.1**이에요. 사용 중인 버전은 플러그인 표시와 AC2의 설정 → 관리에 있는 '프로그램 업데이트'에서 확인하고, 플러그인과 백엔드는 같은 릴리스의 것을 맞춰 쓰세요.
+이 소스의 버전은 **2.0.2**이에요. 사용 중인 버전은 플러그인 표시와 AC2의 설정 → 관리에 있는 '프로그램 업데이트'에서 확인하고, 플러그인과 백엔드는 같은 릴리스의 것을 맞춰 쓰세요.
 
 ## 설치
 
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/inst
 기기에 맞는 패키지를 받아 SHA-256을 확인하고 `~/archive-center2/ac2-<버전>`에 풀어 바로 시작해요. 새 설치 전용이고, 같은 버전 폴더가 있으면 아무것도 바꾸지 않고 멈춰요. 다음부터는 그 폴더의 `01_AC2_start.sh`(macOS는 `01_AC2_start.command`)로 시작해요. 버전을 지정하려면 아래처럼 써요.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install.sh | sh -s -- --version 2.0.1
+curl -fsSL https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install.sh | sh -s -- --version 2.0.2
 ```
 
 시작한 뒤에는 아래 ZIP 설치의 3번부터 이어 가세요.
@@ -57,7 +57,7 @@ irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-win
 Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-center2\ac2-<버전>`에 풀어 바로 시작해요. 새 설치 전용이고, 같은 버전 폴더가 있으면 아무것도 바꾸지 않고 멈춰요. 다음부터는 그 폴더의 `01_AC2_시작.cmd`로 시작해요. 버전을 지정하려면 아래처럼 써요.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-windows.ps1))) -Version 2.0.1
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Flazer31/archive-center-2/main/install-windows.ps1))) -Version 2.0.2
 ```
 
 시작한 뒤에는 아래 ZIP 설치의 3번부터 이어 가세요.
@@ -68,10 +68,10 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 
    | 운영체제 | 파일 | 시작 |
    |---|---|---|
-   | Windows x64 | `ac2-2.0.1-windows-amd64.zip` | `01_AC2_시작.cmd` 두 번 클릭 |
-   | Linux x64 / arm64 | `ac2-2.0.1-linux-amd64.zip` / `-linux-arm64.zip` | `sh 01_AC2_start.sh` |
-   | macOS Intel / Apple Silicon | `ac2-2.0.1-darwin-amd64.zip` / `-darwin-arm64.zip` | `01_AC2_start.command` |
-   | Termux arm64 | `ac2-2.0.1-android-arm64.zip` | `sh 01_AC2_start.sh` (Termux 홈 폴더 안에서) |
+   | Windows x64 | `ac2-2.0.2-windows-amd64.zip` | `01_AC2_시작.cmd` 두 번 클릭 |
+   | Linux x64 / arm64 | `ac2-2.0.2-linux-amd64.zip` / `-linux-arm64.zip` | `sh 01_AC2_start.sh` |
+   | macOS Intel / Apple Silicon | `ac2-2.0.2-darwin-amd64.zip` / `-darwin-arm64.zip` | `01_AC2_start.command` |
+   | Termux arm64 | `ac2-2.0.2-android-arm64.zip` | `sh 01_AC2_start.sh` (Termux 홈 폴더 안에서) |
 
    `bin` 폴더의 실행 파일을 직접 실행하지 마세요.
 
@@ -87,17 +87,18 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 
 5. 대화를 진행하면 돼요. 기억은 다음 입력이 들어올 때 앞 턴의 것을 만들고, 대화가 한 번에 보내는 범위(RisuAI 최대 컨텍스트)를 넘어선 뒤부터 요청에 들어가요. 그 전에도 기억은 만들어 두고 있어요. 긴 문맥에 약한 모델이라면 최대 컨텍스트를 AC2 몫(기본 일반 3,000자·비밀 4,000자)만큼 낮춰 두세요.
 
-자세한 순서와 문제 해결은 릴리스에 함께 있는 `AC2-2.0.1-guide-ko.txt`를 보세요.
+자세한 순서와 문제 해결은 릴리스에 함께 있는 `AC2-2.0.2-guide-ko.txt`를 보세요.
 
 ## 데이터와 업데이트
 
 - data(기억·설정·키·토큰)는 프로그램 폴더 밖 공용 위치에 있어요(Windows: `%LOCALAPPDATA%\ArchiveCenter2\data`). 프로그램 폴더를 지워도 남아요.
-- **2.0.0에서 2.0.1로 올릴 때**: DB 스키마 변경 없이 바로 이어져요. 설정 → 관리의 '프로그램 업데이트'에서 「업데이트 확인」 → 「지금 업데이트」로 백엔드를 올린 뒤, RisuAI·PocketRisu 플러그인 화면에서 2.0.1 플러그인으로 업데이트하세요.
-  - 2.0.0에서 Neuralwatt 임베딩이 기존 1.11 벡터를 이어받지 못해 일부만 재임베딩된 경우에도, 2.0.1로 시작하면 같은 차원의 남은 1.11 벡터를 자동으로 병합해 이어받아요.
-- **1.x에서 2.0.1로 올릴 때**: 2.0.1은 DB 스키마를 2.0 구조(`v20`)로 한 번 자동 변환해요. 기존 기억·설정·임베딩 벡터는 이어져요. **올리기 전에 AC2를 끄고 `data` 폴더를 꼭 복사해 두세요.** 변환할 때 자동으로 만드는 백업은 실패했을 때 되돌리는 데만 쓰고 성공하면 지워서, 1.11.0으로 돌아갈 방법은 직접 복사해 둔 폴더뿐이에요.
+- **2.0.0 / 2.0.1에서 2.0.2로 올릴 때**: DB 스키마 변경 없이 바로 이어져요.
+  - **순서(중요)**: 2.0.0과 2.0.1 백엔드의 `/v2/recovery/apply` 경로에 `500 update_ack_flush_unsupported` 오류가 있으므로, **먼저 RisuAI·PocketRisu 플러그인 화면에서 2.0.2 플러그인으로 업데이트**한 뒤 설정 → 관리의 '프로그램 업데이트'에서 「업데이트 확인」 → 「지금 업데이트」를 눌러 주세요. 2.0.2 플러그인이 이전 백엔드의 우회 경로(`/update/apply`)로 자동 전환해 수동 설치 없이 백엔드까지 올려 줍니다.
+  - 2.0.0에서 Neuralwatt 임베딩이 기존 1.11 벡터를 이어받지 못해 일부만 재임베딩된 경우에도, 2.0.2로 시작하면 같은 차원의 남은 1.11 벡터를 자동으로 병합해 이어받아요.
+- **1.x에서 2.0.2로 올릴 때**: 2.0.2는 DB 스키마를 2.0 구조(`v20`)로 한 번 자동 변환해요. 기존 기억·설정·임베딩 벡터는 이어져요. **올리기 전에 AC2를 끄고 `data` 폴더를 꼭 복사해 두세요.** 변환할 때 자동으로 만드는 백업은 실패했을 때 되돌리는 데만 쓰고 성공하면 지워서, 1.11.0으로 돌아갈 방법은 직접 복사해 둔 폴더뿐이에요.
   - **순서**: 백엔드를 먼저 올리고(1.x 플러그인 설정의 '업데이트' 화면 → 「업데이트 확인」 → 「지금 업데이트」), AC2를 끄고 시작 파일로 한 번 더 켠 뒤(DB는 이때 변환돼요), 플러그인을 마지막에 바꾸는 것을 권해요.
-  - **플러그인을 먼저 바꿨을 때**: 기억은 그대로 있어요. 2.0.1 플러그인이 이전 백엔드를 알아보고 "백엔드 업데이트 필요"라고 알려 줘요. `data` 폴더를 먼저 복사해 둔 다음, 홈이나 설정 → 관리에서 「업데이트 확인」 → 「지금 업데이트」를 누르고, 끝나면 AC2를 끄고 시작 파일로 한 번 더 켜세요.
-  - **ZIP으로 올릴 때**: AC2를 끄고 `data` 폴더를 복사해 둔 뒤, 2.0.1 ZIP을 새 폴더에 풀어 그 안의 시작 파일을 켜요. 공용 위치의 `data`를 그대로 이어받으니 옮기지 않아도 돼요(`-data` 옵션이나 `AC2_DATA_DIR`로 위치를 정해 쓰던 분은 똑같이 정해 주세요).
+  - **플러그인을 먼저 바꿨을 때**: 기억은 그대로 있어요. 2.0.2 플러그인이 이전 백엔드를 알아보고 "백엔드 업데이트 필요"라고 알려 줘요. `data` 폴더를 먼저 복사해 둔 다음, 홈이나 설정 → 관리에서 「업데이트 확인」 → 「지금 업데이트」를 누르고, 끝나면 AC2를 끄고 시작 파일로 한 번 더 켜세요.
+  - **ZIP으로 올릴 때**: AC2를 끄고 `data` 폴더를 복사해 둔 뒤, 2.0.2 ZIP을 새 폴더에 풀어 그 안의 시작 파일을 켜요. 공용 위치의 `data`를 그대로 이어받으니 옮기지 않아도 돼요(`-data` 옵션이나 `AC2_DATA_DIR`로 위치를 정해 쓰던 분은 똑같이 정해 주세요).
 - 새 설치의 기본 일반 기억 예산은 `3,000자`(비밀 `4,000자`)이며, 기존에 저장해 둔 사용자 예산 설정은 그대로 존중돼요(자동 변경하지 않아요).
 - API 키는 가려진 채 암호화해 저장해요. data 폴더와 토큰 파일은 다른 사람에게 보내지 마세요.
 - 설정 → 관리의 '프로그램 업데이트'에서 「업데이트 확인」을 누르면 GitHub 저장소(`Flazer31/archive-center-2`)의 최신 릴리스를 확인해요. 새 버전이 있으면 「지금 업데이트」로 내려받아 적용한 뒤 다시 시작해요. 실패하면 이전 프로그램으로 되돌려요.
@@ -109,7 +110,7 @@ Windows 패키지를 받아 SHA-256을 확인하고 `%USERPROFILE%\archive-cente
 
 2.0.x는 DB 스키마를 2.0 구조(`v20`)로 변환하므로, 1.11.0으로 돌아가려면 **올리기 전에 직접 복사해 둔 `data` 폴더**가 있어야 해요. 자동 백업은 변환이 성공하면 지워져서 남아 있지 않아요.
 
-1. 실행 중인 2.0.1을 꺼요(Windows는 `02_AC2_종료.cmd`).
+1. 실행 중인 2.0.2를 꺼요(Windows는 `02_AC2_종료.cmd`).
 2. 지금 있는 `data` 폴더는 이름을 바꿔 두고, 복사해 둔 `data` 폴더를 그 자리에 놓아요.
 3. [1.11.0 릴리스](https://github.com/Flazer31/archive-center-2/releases/tag/v1.11.0)의 ZIP을 새 폴더에 풀고 그 안의 시작 파일을 켜요.
 4. RisuAI 플러그인 화면의 **+** 버튼으로 1.11.0의 `archive-center-2.js`를 다시 가져와요.

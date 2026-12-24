@@ -1,20 +1,28 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/body"
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
+	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/store"
 	"archivecenter2/goservice/internal/updateapi"
 )
@@ -601,6 +609,213 @@ func TestV2AllDomainMethodsAndAuth(t *testing.T) {
 		if w.Code != 405 || json.Unmarshal(w.Body.Bytes(), &e) != nil || e["status"] != "error" || e["code"] != "method_not_allowed" || e["detail"] == "" {
 			t.Fatalf("%s wrong method: %d %s", path, w.Code, w.Body.String())
 		}
+	}
+}
+
+// v2UpdateFixture is a backend whose v2 recovery routes are wired as in main,
+// with a release server offering latest to an installed 1.0.0.
+func v2UpdateFixture(t *testing.T, latest string, shutdown func(int)) *observe.Server {
+	t.Helper()
+	pack := func(root, version string) {
+		t.Helper()
+		paths := updateapi.RequiredPackageFiles(runtime.GOOS)
+		for _, rel := range paths {
+			data := []byte(version + ":" + rel)
+			if rel == packageupdate.PackageReleaseStatusName {
+				data, _ = json.Marshal(map[string]any{"contract_version": packageupdate.PackageReleaseStatusContract, "target_version": version, "release_ready": true, "automatic_update_apply": true})
+			}
+			path := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := packageupdate.WritePackageManifest(root, version, paths); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, candidate := t.TempDir(), t.TempDir()
+	pack(root, "1.0.0")
+	pack(filepath.Join(candidate, "candidate"), latest)
+	var asset bytes.Buffer
+	zw := zip.NewWriter(&asset)
+	if err := errors.Join(zw.AddFS(os.DirFS(candidate)), zw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var release *httptest.Server
+	release = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/package.zip" {
+			_, _ = w.Write(asset.Bytes())
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v" + latest, "assets": []map[string]any{
+			{"name": "ac2-" + latest + "-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip", "browser_download_url": release.URL + "/package.zip"},
+		}})
+	}))
+	t.Cleanup(release.Close)
+	server := observe.NewServer(nil)
+	server.Token = observe.FixedToken("test-token")
+	server.Routes = updateapi.New(updateapi.Config{Root: root, Repository: "fixture/project", APIBase: release.URL, CurrentVersion: "1.0.0", RequestShutdown: shutdown}).Routes()
+	registerV2System(server, root, nil)
+	return server
+}
+
+func v2ApplyRequest(method, body string) *http.Request {
+	req := httptest.NewRequest(method, "/v2/recovery/apply", strings.NewReader(body))
+	req.Header.Set(observe.TokenHeader, "test-token")
+	return req
+}
+
+func checkV2ApplyAccepted(t *testing.T, code int, header http.Header, body []byte) {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Errorf("acknowledgement JSON: %v %q", err, body)
+		return
+	}
+	if code != http.StatusOK || !strings.HasPrefix(header.Get("Content-Type"), "application/json") || header.Get("Access-Control-Allow-Origin") != "*" ||
+		out["status"] != "accepted" || out["shutdown_requested"] != true || out["exit_code"] != float64(updateapi.ApplyExitCode) {
+		t.Errorf("acknowledgement: %d %v %s", code, header, body)
+	}
+}
+
+// v2FlushSpy records what reached the transport, and how much of it was
+// flushed.
+type v2FlushSpy struct {
+	header                    http.Header
+	codes                     []int
+	body                      bytes.Buffer
+	flushedCount, flushedSize int
+}
+
+func (s *v2FlushSpy) Header() http.Header         { return s.header }
+func (s *v2FlushSpy) WriteHeader(code int)        { s.codes = append(s.codes, code) }
+func (s *v2FlushSpy) Write(p []byte) (int, error) { return s.body.Write(p) }
+func (s *v2FlushSpy) Flush()                      { s.flushedCount++; s.flushedSize = s.body.Len() }
+
+func TestV2RecoveryApplyFlushesBeforeShutdown(t *testing.T) {
+	spy := &v2FlushSpy{header: http.Header{}}
+	shutdowns := 0
+	server := v2UpdateFixture(t, "1.1.0", func(code int) {
+		shutdowns++
+		if code != updateapi.ApplyExitCode || spy.flushedCount < 1 || !slices.Equal(spy.codes, []int{http.StatusOK}) {
+			t.Errorf("shutdown before the flushed acknowledgement: code=%d flushes=%d statuses=%v", code, spy.flushedCount, spy.codes)
+			return
+		}
+		checkV2ApplyAccepted(t, spy.codes[0], spy.header, spy.body.Bytes()[:spy.flushedSize])
+	})
+	server.Public().ServeHTTP(spy, v2ApplyRequest("POST", "{}"))
+	if shutdowns != 1 || len(spy.codes) != 1 || spy.body.Len() != spy.flushedSize {
+		t.Fatalf("shutdowns=%d statuses=%v body=%d flushed=%d: %s", shutdowns, spy.codes, spy.body.Len(), spy.flushedSize, spy.body.String())
+	}
+}
+
+func TestV2RecoveryApplyOverHTTP(t *testing.T) {
+	// the shutdown waits until the client holds the whole acknowledgement
+	received := make(chan struct{})
+	exits := make(chan int, 1)
+	server := v2UpdateFixture(t, "1.1.0", func(code int) {
+		select {
+		case <-received:
+			exits <- code
+		case <-time.After(10 * time.Second):
+			t.Error("the client did not get the acknowledgement before the shutdown")
+			exits <- -1
+		}
+	})
+	ts := httptest.NewServer(server.Public())
+	defer ts.Close()
+	req, err := http.NewRequest("POST", ts.URL+"/v2/recovery/apply", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(observe.TokenHeader, "test-token")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var ack json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
+		t.Fatal(err)
+	}
+	checkV2ApplyAccepted(t, resp.StatusCode, resp.Header, ack)
+	if t.Failed() {
+		return // no shutdown was requested, or it reported the failure itself
+	}
+	close(received)
+	if code := <-exits; code != updateapi.ApplyExitCode {
+		t.Fatalf("exit code=%d", code)
+	}
+}
+
+func TestV2RecoveryApplyErrors(t *testing.T) {
+	for _, c := range []struct {
+		name, latest, method, body string
+		noFlush                    bool
+		status                     int
+		code                       string
+	}{
+		{"not newer", "1.0.0", "POST", "{}", false, 409, "update_not_newer"},
+		{"invalid json", "1.1.0", "POST", "{", false, 400, "bad_request"},
+		{"wrong current version", "1.1.0", "POST", `{"current_version":"9.9.9"}`, false, 400, "bad_request"},
+		{"transport without flush", "1.1.0", "POST", "{}", true, 500, "update_ack_flush_unsupported"},
+		{"wrong method", "1.1.0", "GET", "", false, 405, "method_not_allowed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			server := v2UpdateFixture(t, c.latest, func(int) { t.Error("shutdown requested") })
+			rec := httptest.NewRecorder()
+			var w http.ResponseWriter = rec
+			if c.noFlush {
+				w = struct{ http.ResponseWriter }{rec} // hides Flush
+			}
+			server.Public().ServeHTTP(w, v2ApplyRequest(c.method, c.body))
+			var e map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil || rec.Code != c.status || len(e) != 3 || e["status"] != "error" || e["code"] != c.code || e["detail"] == "" {
+				t.Fatalf("%d %s (%v)", rec.Code, rec.Body.String(), err)
+			}
+		})
+	}
+}
+
+func TestV2ForwardFlush(t *testing.T) {
+	forward := func(handler http.HandlerFunc) *v2FlushSpy {
+		spy := &v2FlushSpy{header: http.Header{"X-Outer": {"kept"}}}
+		v2Forward(spy, httptest.NewRequest("GET", "/", nil), handler)
+		return spy
+	}
+	// http.ResponseController must flush the buffer too, and a second status
+	// must not reach the transport
+	spy := forward(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Inner", "sent")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("one "))
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("two"))
+		w.(http.Flusher).Flush()
+	})
+	if !slices.Equal(spy.codes, []int{http.StatusAccepted}) || spy.body.String() != "one two" || spy.flushedCount != 2 || spy.flushedSize != len("one two") ||
+		spy.header.Get("X-Outer") != "kept" || spy.header.Get("X-Inner") != "sent" {
+		t.Fatalf("stream: statuses=%v flushes=%d header=%v body=%q", spy.codes, spy.flushedCount, spy.header, spy.body.String())
+	}
+	// a flushed error is normalized, once
+	spy = forward(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"busy","message":"wait"}`))
+		w.(http.Flusher).Flush()
+	})
+	if !slices.Equal(spy.codes, []int{http.StatusConflict}) || strings.TrimSpace(spy.body.String()) != `{"code":"busy","detail":"wait","status":"error"}` || spy.flushedCount != 1 {
+		t.Fatalf("error: statuses=%v flushes=%d body=%q", spy.codes, spy.flushedCount, spy.body.String())
+	}
+	// without a Flush the answer is sent once, at the end
+	spy = forward(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("plain")) })
+	if !slices.Equal(spy.codes, []int{http.StatusOK}) || spy.body.String() != "plain" || spy.flushedCount != 0 {
+		t.Fatalf("buffered: statuses=%v flushes=%d body=%q", spy.codes, spy.flushedCount, spy.body.String())
 	}
 }
 
