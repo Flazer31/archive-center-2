@@ -2,8 +2,18 @@ package provider
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -296,6 +306,359 @@ func TestLLMGateCancelHandoff(t *testing.T) {
 			t.Fatal("slot leaked", err)
 		}
 		r()
+	}
+}
+
+func gateState(g *LLMGate) (inUse, waiting int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inUse, len(g.waiters)
+}
+
+func TestLLMGateBoundedPeak(t *testing.T) {
+	for _, limit := range []int{-1, 0, 1} {
+		if got := NewBoundedLLMGate(limit).effectiveLimit(); got != 1 {
+			t.Fatalf("limit %d gives %d slots", limit, got)
+		}
+	}
+	g := NewBoundedLLMGate(4)
+	hold := make(chan struct{})
+	entered := make(chan struct{}, 12)
+	var wg sync.WaitGroup
+	var active, peak, completed atomic.Int32
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			release, err := g.Acquire(context.Background(), p)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer release()
+			n := active.Add(1)
+			for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+			}
+			entered <- struct{}{}
+			<-hold
+			active.Add(-1)
+			completed.Add(1)
+		}(i % 2)
+	}
+	for i := 0; i < 4; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the gate did not fill its slots")
+		}
+	}
+	waitQueued(t, g, 8)
+	close(hold)
+	wg.Wait()
+	if peak.Load() != 4 || completed.Load() != 12 {
+		t.Fatalf("peak=%d completed=%d", peak.Load(), completed.Load())
+	}
+	if inUse, waiting := gateState(g); inUse != 0 || waiting != 0 {
+		t.Fatalf("leaked: in use %d, waiting %d", inUse, waiting)
+	}
+}
+
+func TestLLMGateSetLimit(t *testing.T) {
+	g := NewLLMGate()
+	first, err := g.Acquire(context.Background(), PriorityBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type grant struct {
+		i       int
+		release func()
+	}
+	granted := make(chan grant, 5)
+	for i, p := range []int{PriorityBackground, PriorityBackground, PriorityInteractive, PriorityInteractive, PriorityBackground} {
+		go func(i, p int) {
+			r, err := g.Acquire(context.Background(), p)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			granted <- grant{i, r}
+		}(i, p)
+		waitQueued(t, g, i+1)
+	}
+	take := func(n int) map[int]func() {
+		t.Helper()
+		got := map[int]func(){}
+		for len(got) < n {
+			select {
+			case x := <-granted:
+				got[x.i] = x.release
+			case <-time.After(2 * time.Second):
+				t.Fatalf("granted %d of %d", len(got), n)
+			}
+		}
+		return got
+	}
+	// two more slots go to the interactive waiters, ahead of older background ones
+	g.SetLimit(3)
+	up := take(2)
+	if up[2] == nil || up[3] == nil {
+		t.Fatal("a background waiter went before an interactive one")
+	}
+	if inUse, waiting := gateState(g); inUse != 3 || waiting != 3 {
+		t.Fatalf("after scale-up: in use %d, waiting %d", inUse, waiting)
+	}
+	// with fewer slots the calls under way drain before a waiter starts
+	g.SetLimit(0)
+	first()
+	up[2]()
+	if inUse, waiting := gateState(g); inUse != 1 || waiting != 3 {
+		t.Fatalf("while draining: in use %d, waiting %d", inUse, waiting)
+	}
+	up[3]()
+	for _, want := range []int{0, 1, 4} {
+		next := take(1)
+		if next[want] == nil {
+			t.Fatalf("waiter %d was not next", want)
+		}
+		if inUse, _ := gateState(g); inUse != 1 {
+			t.Fatalf("one slot, in use %d", inUse)
+		}
+		next[want]()
+	}
+	if inUse, waiting := gateState(g); inUse != 0 || waiting != 0 {
+		t.Fatalf("leaked: in use %d, waiting %d", inUse, waiting)
+	}
+}
+
+func TestEmbedderGateBoundsRequests(t *testing.T) {
+	var none *Embedder
+	if none.WithGate(NewLLMGate(), PriorityInteractive) != nil {
+		t.Fatal("no connection became one")
+	}
+	var p gateProbe
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.call()
+		if strings.HasSuffix(r.URL.Path, "/contextualizedembeddings") {
+			io.WriteString(w, `{"data":[{"index":0,"data":[{"index":0,"embedding":[1,0]}]}]}`)
+			return
+		}
+		io.WriteString(w, `{"data":[{"index":0,"embedding":[1,0]}]}`)
+	}))
+	defer s.Close()
+	for _, tc := range []struct {
+		provider, model string
+		texts           []string
+	}{
+		{"neuralwatt", "nw-embed", []string{"a", "b", "c"}},
+		{"voyageai", "voyage-4-large", []string{"a"}},
+		{"voyageai", "voyage-context-4", []string{"a"}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			p.peak.Store(0)
+			base, err := NewEmbedder(EmbedConfig{Provider: tc.provider, Model: tc.model, URL: s.URL + "/v1", Key: "synthetic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := NewBoundedLLMGate(2)
+			e := base.WithGate(g, PriorityBackground)
+			if base.gate != nil || e.SpaceKey() != base.SpaceKey() {
+				t.Fatal("the gate changed the connection it was made from")
+			}
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var err error
+					if e.Contextual() {
+						_, err = e.EmbedGroups(context.Background(), [][]string{tc.texts}, "document")
+					} else {
+						_, err = e.Embed(context.Background(), tc.texts, "document")
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			wg.Wait()
+			if peak := p.peak.Load(); peak < 1 || peak > 2 {
+				t.Fatalf("peak %d, want at most 2", peak)
+			}
+			if inUse, waiting := gateState(g); inUse != 0 || waiting != 0 {
+				t.Fatalf("leaked: in use %d, waiting %d", inUse, waiting)
+			}
+		})
+	}
+}
+
+// A query's request goes before the next text of a batch under way.
+func TestEmbedderGateQueryPreemptsIndexing(t *testing.T) {
+	arrived, answer := make(chan string), make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case arrived <- body.Input:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			return
+		}
+		io.WriteString(w, `{"data":[{"embedding":[1,0]}]}`)
+	}))
+	defer s.Close()
+	base, err := NewEmbedder(EmbedConfig{Provider: "neuralwatt", Model: "nw-embed", URL: s.URL + "/v1", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g := NewLLMGate()
+	done := make(chan error, 2)
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-arrived:
+			if got != want {
+				t.Fatalf("request %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("no request for %q", want)
+		}
+	}
+	go func() {
+		_, err := base.WithGate(g, PriorityBackground).Embed(ctx, []string{"doc1", "doc2", "doc3"}, "document")
+		done <- err
+	}()
+	next("doc1")
+	go func() {
+		_, err := base.WithGate(g, PriorityInteractive).Embed(ctx, []string{"query"}, "query")
+		done <- err
+	}()
+	waitQueued(t, g, 1)
+	answer <- struct{}{}
+	for _, want := range []string{"query", "doc2", "doc3"} {
+		next(want)
+		answer <- struct{}{}
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inUse, waiting := gateState(g); inUse != 0 || waiting != 0 {
+		t.Fatalf("leaked: in use %d, waiting %d", inUse, waiting)
+	}
+}
+
+// A Vertex 401 gives its slot back: a queued query is answered before the new
+// token is bought and before the refused document is sent again.
+func TestVertexRetryLetsQueryGoFirst(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, _ := json.Marshal(serviceAccount{ClientEmail: "test@local", PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
+	queryDone := make(chan struct{})
+	var tokens atomic.Int32
+	token := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		n := tokens.Add(1)
+		if n > 1 { // the renewal lasts until the query is answered
+			select {
+			case <-queryDone:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		fmt.Fprintf(w, `{"access_token":"token-%d","expires_in":3600}`, n)
+	}))
+	defer token.Close()
+	old := vertexTokenURL
+	vertexTokenURL = token.URL
+	defer func() { vertexTokenURL = old }()
+
+	var mu sync.Mutex
+	var order []string
+	firstArrived, refuse := make(chan struct{}), make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Content.Parts) != 1 {
+			t.Errorf("unexpected request: %+v %v", body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		order = append(order, body.Content.Parts[0].Text+" "+r.Header.Get("Authorization"))
+		first := len(order) == 1
+		mu.Unlock()
+		if first {
+			close(firstArrived)
+			select {
+			case <-refuse:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":{"status":"ACCESS_TOKEN_EXPIRED"}}`)
+			return
+		}
+		io.WriteString(w, `{"embedding":{"values":[1,2]}}`)
+	}))
+	defer model.Close()
+
+	base, err := NewEmbedder(EmbedConfig{Provider: "vertex", Model: "model", URL: model.URL, Key: string(sa)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g := NewBoundedLLMGate(1)
+	indexed, answered := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := base.WithGate(g, PriorityBackground).Embed(ctx, []string{"doc"}, "document")
+		indexed <- err
+	}()
+	select {
+	case <-firstArrived:
+	case err := <-indexed:
+		t.Fatalf("indexing ended before its request: %v", err)
+	}
+	go func() {
+		_, err := base.WithGate(g, PriorityInteractive).Embed(ctx, []string{"query"}, "query")
+		answered <- err
+	}()
+	waitQueued(t, g, 1)
+	close(refuse)
+	if err := <-answered; err != nil {
+		t.Fatalf("the query waited for the retry: %v", err)
+	}
+	close(queryDone)
+	if err := <-indexed; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(order, ", "); got != "doc Bearer token-1, query Bearer token-1, doc Bearer token-2" {
+		t.Fatalf("request order: %s", got)
+	}
+	if inUse, waiting := gateState(g); inUse != 0 || waiting != 0 {
+		t.Fatalf("leaked: in use %d, waiting %d", inUse, waiting)
 	}
 }
 

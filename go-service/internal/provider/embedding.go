@@ -13,6 +13,14 @@ import (
 	"strings"
 )
 
+// How many requests to a cloud service may be in flight at once. A service
+// refuses requests over its own slot limit, so a start with many chats must
+// not send one per chat.
+const (
+	DefaultCloudEmbedConcurrency = 4
+	DefaultCloudChatConcurrency  = 4
+)
+
 // EmbedConfig is the embedding connection (memory vectors), as the settings
 // screen sets it. The providers and their addresses follow AC1
 // (source/go-service/internal/httpapi/turn_extraction_vector.go).
@@ -66,9 +74,30 @@ func (c EmbedConfig) Check() error {
 
 // Embedder is one embedding connection.
 type Embedder struct {
-	c      EmbedConfig
-	base   string
-	vertex *vertexChat // the Vertex access token, kept between calls
+	c        EmbedConfig
+	base     string
+	vertex   *vertexChat // the Vertex access token, kept between calls
+	gate     *LLMGate    // bounds the requests in flight (nil: no bound)
+	priority int         // this connection's place in the gate's queue
+}
+
+// WithGate returns the same connection (sharing its access token) whose
+// every request waits for a slot of the gate at the given priority.
+func (e *Embedder) WithGate(gate *LLMGate, priority int) *Embedder {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	cp.gate, cp.priority = gate, priority
+	return &cp
+}
+
+// acquire takes a slot for one request; the caller calls the release.
+func (e *Embedder) acquire(ctx context.Context) (func(), error) {
+	if e.gate == nil {
+		return func() {}, nil
+	}
+	return e.gate.Acquire(ctx, e.priority)
 }
 
 // NewEmbedder makes the connection the configuration describes.
@@ -130,6 +159,8 @@ func CanonicalLegacyConfigEligible(providerName, rawURL, deploymentID string) bo
 		return base == "https://api.openai.com/v1" || base == "https://api.openai.com/v1/embeddings"
 	case "gemini":
 		return base == "https://generativelanguage.googleapis.com/v1beta"
+	case "neuralwatt":
+		return base == "https://api.neuralwatt.com/v1" || base == "https://api.neuralwatt.com/v1/embeddings"
 	default:
 		return false
 	}
@@ -141,7 +172,9 @@ func (e *Embedder) SpaceKey() string {
 	deployment := strings.TrimSpace(e.c.DeploymentID)
 	if deployment == "" {
 		deployment = e.base
-		if e.CanonicalLegacyEligible() {
+		// 2.0.0 keyed Neuralwatt vectors by the address as typed; folding its
+		// two official forms now would orphan the ones already stored.
+		if e.c.Provider != "neuralwatt" && e.CanonicalLegacyEligible() {
 			p, _ := FindEmbed(e.c.Provider)
 			deployment = p.DefaultURL
 		}
@@ -175,19 +208,35 @@ func (e *Embedder) EmbedGroups(ctx context.Context, groups [][]string, inputType
 	if !e.Contextual() {
 		return GroupEmbedding{}, errors.New("embedding: grouped embedding needs a voyage-context model")
 	}
+	release, err := e.acquire(ctx)
+	if err != nil {
+		return GroupEmbedding{}, err
+	}
+	defer release()
 	return e.voyage().EmbedGroups(ctx, groups, inputType)
 }
 
 // Embed embeds documents (inputType "document") or queries ("query"). Voyage
 // takes the texts in one request with their input type; the others take one
-// request per text, as AC1 sends them.
+// request per text, as AC1 sends them. A gate slot is held for one request
+// only, so a query never waits for a whole batch of documents. Vertex takes
+// its slot per attempt itself (see one).
 func (e *Embedder) Embed(ctx context.Context, texts []string, inputType string) (Embedding, error) {
 	if e.c.Provider == "voyageai" {
+		release, err := e.acquire(ctx)
+		if err != nil {
+			return Embedding{}, err
+		}
+		defer release()
 		return e.voyage().Embed(ctx, texts, inputType)
+	}
+	embed := e.oneGated
+	if e.c.Provider == "vertex" {
+		embed = e.one
 	}
 	var out Embedding
 	for _, t := range texts {
-		v, tokens, err := e.one(ctx, t)
+		v, tokens, err := embed(ctx, t)
 		if err != nil {
 			return Embedding{}, err
 		}
@@ -198,6 +247,16 @@ func (e *Embedder) Embed(ctx context.Context, texts []string, inputType string) 
 		out.Tokens += tokens
 	}
 	return out, nil
+}
+
+// oneGated is one text's request within a gate slot of its own.
+func (e *Embedder) oneGated(ctx context.Context, text string) ([]float32, int, error) {
+	release, err := e.acquire(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
+	return e.one(ctx, text)
 }
 
 // one embeds a text through the provider's own request (AC1 callSingleEmbedding).
@@ -226,8 +285,23 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 			if err != nil {
 				return embedded{}, err
 			}
-			v, n, err := e.gemini(ctx, vertexEmbedEndpoint(base, e.c.Model), map[string]string{"Authorization": "Bearer " + tok}, text)
-			return embedded{v, n}, err
+			got, err := func() (embedded, error) {
+				// the slot covers this attempt only: buying a token, or
+				// waiting for its lock, holds none, and a queued query goes
+				// before the retry
+				release, err := e.acquire(ctx)
+				if err != nil {
+					return embedded{}, err
+				}
+				defer release()
+				v, n, err := e.gemini(ctx, vertexEmbedEndpoint(base, e.c.Model), map[string]string{"Authorization": "Bearer " + tok}, text)
+				return embedded{v, n}, err
+			}()
+			var refused vertexUnauthorized
+			if errors.As(err, &refused) {
+				e.vertex.forgetToken(tok)
+			}
+			return got, err
 		})
 		return got.v, got.tokens, err
 	case "ollama":
@@ -287,11 +361,8 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 // gemini posts Gemini's embedContent request (Gemini and Vertex).
 func (e *Embedder) gemini(ctx context.Context, endpoint string, headers map[string]string, text string) ([]float32, int, error) {
 	status, raw, err := embeddingJSON(ctx, endpoint, headers, map[string]any{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}, e.c.Key)
-	if status == http.StatusUnauthorized && e.vertex != nil {
-		e.vertex.forgetToken(strings.TrimPrefix(headers["Authorization"], "Bearer "))
-		if err != nil {
-			return nil, 0, vertexUnauthorized{err} // the vertex case retries once
-		}
+	if status == http.StatusUnauthorized && e.vertex != nil && err != nil {
+		return nil, 0, vertexUnauthorized{err} // the vertex case forgets the token and retries once
 	}
 	if err != nil {
 		return nil, 0, err

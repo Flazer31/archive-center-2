@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 2.0.0
+//@display-name Archive Center 2 2.0.1
 //@api 3.0
-//@version 2.0.0
+//@version 2.0.1
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "2.0.0";
+  const PLUGIN_VERSION = "2.0.1";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -4383,6 +4383,30 @@
   // the same three on a 1.x backend
   const LEGACY_UPDATE_PATHS = { status: "/update/status", check: "/update/check", apply: "/update/apply" };
   const LEGACY_BACKUP_TEXT = "2.0.0은 DB를 한 번 변환하고, 성공하면 자동 백업이 지워져요. 이전 버전으로 돌아갈 방법은 직접 만든 복사본뿐이에요.";
+  // a file size as a person reads it (decimal units, as a disk is sold)
+  function formatBytes(n) {
+    if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "크기 미확인";
+    if (n < 1000) return n + " B";
+    if (n < 999500) return Math.round(n / 1000) + " KB";
+    if (n < 999950000) return (n / 1000000).toFixed(1) + " MB";
+    return (n / 1000000000).toFixed(1) + " GB";
+  }
+  // Go's owner code of a leftover update file (packageupdate.InspectArtifacts)
+  function artifactOwnerText(artifact) {
+    const owner = artifact.owner || "", at = owner.indexOf(":");
+    const kind = at < 0 ? owner : owner.slice(0, at), rest = at < 0 ? "" : owner.slice(at + 1);
+    const text = owner === "abandoned:archive" ? "이전 업데이트 압축 파일"
+      : owner === "abandoned:backups" ? "이전 업데이트 때 만든 백업"
+      : owner === "abandoned:extracted" ? "압축을 푼 임시 파일"
+      : owner === "download_cache" ? "내려받기 임시 파일"
+      : kind === "abandoned" && rest ? "이전 버전(" + rest + ") 임시 파일"
+      : kind === "journal" && rest ? "적용 기록(" + rest + ")"
+      : kind === "pending" && rest ? "적용 대기(" + rest + ")"
+      : kind === "version" && rest ? "이전 프로그램(" + rest + ")"
+      : kind === "current" && rest ? "현재 프로그램(" + rest + ")"
+      : owner || "임시 파일";
+    return text + (artifact.active ? " (사용 중)" : "");
+  }
   // o.legacy: the 1.x backend already found (probeLegacyBackend); o.inCard:
   // drawn in the home's upgrade card, which tells the backup itself
   async function updateTab(body, o) {
@@ -4417,6 +4441,45 @@
         sbtn("상태 새로고침", () => run("status")),
         configured && !started && ready ? sbtn("지금 업데이트", () => run("apply"), "ac2-primary") : null));
     };
+    // what earlier updates left on the disk (Go's list); stays open over a
+    // redraw once opened
+    let artifactFold = null;
+    const cleanArtifact = (artifact) => bridge("/v2/recovery/cleanup", { method: "POST", body: JSON.stringify({ path: artifact.path }) });
+    const artifactPanel = (artifacts, open) => {
+      const bytes = (list) => formatBytes(list.reduce((sum, a) => sum + (Number(a.bytes) || 0), 0));
+      // a backup (it can hold a copy of the DB) and an earlier program are no
+      // temporary files: each is removed by its own press only
+      const kept = (a) => /^(?:\.updates\/backups|versions)\//.test(a.path || "");
+      const cleanable = artifacts.filter((a) => !a.active && !kept(a));
+      const fold = el("details", { class: "ac2-fold" }, el("summary", {}, "예전 업데이트 임시 파일 " + artifacts.length + "개 (" + bytes(artifacts) + ")"),
+        el("div", { class: "ac2-help" }, "예전 업데이트 때 내려받은 설치 ZIP 임시 파일이에요. 대화, 기억, 설정이 저장된 data 폴더와는 별개라서 정리해도 안전해요. 사용 중이거나 되돌리기에 필요한 파일은 지워지지 않아요."));
+      if (artifacts.some((a) => !a.active && kept(a))) fold.append(el("div", { class: "ac2-help" }, "백업과 이전 프로그램 폴더는 임시 파일이 아니라서 한꺼번에 정리하지 않아요. 더 필요 없을 때만 하나씩 지워 주세요."));
+      if (cleanable.length >= 2) {
+        const bulkSlot = el("div");
+        fold.append(sbtn("임시 파일 모두 정리", () => askHere(bulkSlot, "정리 가능한 임시 파일 " + cleanable.length + "개(" + bytes(cleanable) + ")를 한꺼번에 지울까요? 기억과 설정은 유지돼요.", "모두 정리", async () => {
+          let r;
+          for (const artifact of cleanable) {
+            r = await cleanArtifact(artifact);
+            if (!r.ok) break;
+          }
+          await run("status"); // the ones removed before a failure are gone too
+          return r;
+        })), bulkSlot);
+      }
+      for (const artifact of artifacts) {
+        const slot = el("div");
+        fold.append(line(artifact.path, artifactOwnerText(artifact) + ", " + formatBytes(artifact.bytes)), slot);
+        if (!artifact.active) fold.append(sbtn("파일 정리", () => askHere(slot, kept(artifact)
+          ? artifact.path + " 폴더를 지울까요? 지우면 이 폴더로는 되돌릴 수 없어요. 지금 쓰는 기억과 설정은 유지돼요."
+          : artifact.path + " 파일을 지울까요? 기억과 설정은 유지돼요.", "정리", async () => {
+          const r = await cleanArtifact(artifact);
+          if (r.ok) await run("status");
+          return r;
+        }), kept(artifact) ? "ac2-danger" : ""));
+      }
+      fold.open = open;
+      return fold;
+    };
     const draw = (v) => {
       if (legacy) return drawLegacy(v);
       box.replaceChildren(el("h2", { class: "ac2-h2" }, "프로그램 업데이트"));
@@ -4439,14 +4502,9 @@
       if (missing) box.append(line("받을 파일이 없는 이유", missing));
       if (recovery?.rollback_eligible != null) box.append(line("롤백 가능", recovery.rollback_eligible ? "예" : "아니요"));
       if (!configured) return;
-      for (const artifact of v.artifacts || []) {
-        const slot = el("div");
-        box.append(line(artifact.path, artifact.owner + " / " + artifact.bytes + " bytes"), slot);
-        if (!artifact.active) box.append(sbtn("파일 정리", () => askHere(slot, artifact.path + " 파일을 지울까요?", "정리", async () => {
-          const r = await bridge("/v2/recovery/cleanup", { method: "POST", body: JSON.stringify({ path: artifact.path }) });
-          if (r.ok) await run("status");
-          return r;
-        }), "ac2-danger"));
+      if (v.artifacts && v.artifacts.length) {
+        artifactFold = artifactPanel(v.artifacts, !!(artifactFold && artifactFold.open));
+        box.append(artifactFold);
       }
       actions.append(sbtn("업데이트 확인", () => run("check")), sbtn("상태 새로고침", () => run("status")));
       if (v.update_available && v.apply_supported) actions.append(sbtn("지금 업데이트", () => run("apply"), "ac2-primary"));
@@ -4477,7 +4535,10 @@
         if (kind === "status") recovery = res.json;
         else if (kind === "check" && recovery) recovery = { ...recovery, missing_asset_reason: null };
       }
-      draw((kind === "status" && !legacy ? res.json.update : res.json) || {});
+      let view = (kind === "status" && !legacy ? res.json.update : res.json) || {};
+      // the release check does not list the files: the last status' list stays
+      if (!legacy && kind === "check" && view.artifacts == null && recovery && recovery.update && Array.isArray(recovery.update.artifacts)) view = { ...view, artifacts: recovery.update.artifacts };
+      draw(view);
       note.clear();
     };
     draw({});
@@ -11800,8 +11861,9 @@
     pane.append(sb1("밝기", "이 기기에만 저장해요. 채팅 화면의 작은 표시도 같은 밝기를 따라요.", themeSeg), hudSettingsBox({ preview: true }));
   }
   // 설정 > 관리 > 지금 하는 일: what the backend is doing now, as /v2/runtime
-  // and /v2/system tell it (read when drawn, on 새로고침 and after a write)
-  function careNowV3(current) {
+  // and /v2/system tell it (read when drawn, on 새로고침 and after a write).
+  // toSection("chats") opens 채팅 관리, where a turn given up is made again
+  function careNowV3(current, toSection) {
     const rows = el("div", { class: "ac2-v3-kvs" }, el("div", { class: "ac2-help" }, "읽는 중..."));
     const acts = el("div", { class: "ac2-acts" });
     const note = msgBox();
@@ -11826,9 +11888,20 @@
       }
       const v = reply.json.status, g = v.generation, e = v.embedding, mem = reply.json.memory, obs = observeFailureView(v.observation);
       const waiting = dashboardWaiting(reply.json.hud), failed = reply.json.hud.failures.length;
+      const givenUp = g.chat.given_up > 0;
+      const givenUpText = "만들지 못한 턴 " + g.chat.given_up + "개" + (chat ? "" : " (전체 채팅 합계)");
+      // another state said first (no model, making, waiting to retry) leaves the turns given up a line of their own
+      const busy = !g.critic.provider ? "모델 없음" : g.chat.running || g.chat.waiting ? "만드는 중" : g.chat.retry_waiting ? "다시 시도 대기" : "";
+      // where they are: this chat's turns, else the chats that hold them
+      const stoppedTurns = reply.json.hud.failures.filter((f) => !f.state || f.state === "failed").map((f) => f.display_turn || f.turn).filter(Boolean);
+      const stoppedChats = Array.isArray(g.given_up_chats) ? g.given_up_chats.filter(Boolean) : [];
+      const where = !givenUp ? "" : stoppedTurns.length ? "실패한 턴: " + stoppedTurns.join(", ")
+        : stoppedChats.length ? "남은 채팅: " + stoppedChats.slice(0, 5).map((x) => x.chat_id + " (" + x.count + "개)").join(", ") + (stoppedChats.length > 5 ? " 외 " + (stoppedChats.length - 5) + "개" : "") : "";
       rows.replaceChildren(...nodes(
-        line("기억 만들기", !g.critic.provider ? "모델 없음" : g.chat.running || g.chat.waiting ? "만드는 중" : g.chat.retry_waiting ? "다시 시도 대기"
-          : g.chat.given_up ? "만들지 못한 턴 " + g.chat.given_up + "개" : "쉬는 중"),
+        line("기억 만들기", busy || (givenUp ? givenUpText : "쉬는 중")),
+        givenUp && busy ? el("div", { class: "ac2-help" }, givenUpText) : null,
+        givenUp ? el("div", { class: "ac2-help" }, "다시 시도 횟수를 다 써서 멈춘 턴이에요. 해당 채팅을 연 뒤 ‘채팅 관리 → 지난 대화로 기억 만들기’에서 확인하고 다시 만들 수 있어요.") : null,
+        where ? el("div", { class: "ac2-help" }, where) : null,
         line("기다리는 턴", waiting + "개" + (failed ? ", 실패 " + failed + "개" : "")),
         line("임베딩", VECTOR_TEXT[e.state] || e.state || "미확인"),
         line("대화 원문 저장", obs ? "실패 " + obs.count + "회" + (obs.queued > 0 ? ", 대기 " + obs.queued + "건" : "") : "정상"),
@@ -11846,6 +11919,7 @@
         s ? null : el("div", { class: "ac2-help" }, "시스템 정보를 읽지 못했어요: " + errText(sys))));
       fold.hidden = false;
       acts.replaceChildren(...nodes(sbtn("새로고침", () => read()),
+        toSection && (givenUp || failed > 0) ? sbtn("채팅 관리 열기", () => toSection("chats")) : null,
         obs && obs.queued > 0 ? sbtn("대화 원문 다시 보내기", async () => { note.clear(); await resendObservations(); refreshChip(); await read(); }) : null));
     };
     read().catch(recordPluginError);
@@ -12209,7 +12283,8 @@
         }
         if (key === "care") {
           const upd = part(current);
-          holder.append(upd, careNowV3(current), maintenanceBox(null, { hud: false, between: diagnosticsBox() }));
+          // 채팅 관리 is a screen of its own, not one of 설정's parts
+          holder.append(upd, careNowV3(current, (k) => (k === "chats" ? pick("chats") : toSection(k))), maintenanceBox(null, { hud: false, between: diagnosticsBox() }));
           return updateTab(upd);
         }
         return settingsOftenV3(holder, current, { toSection, drawTheme });

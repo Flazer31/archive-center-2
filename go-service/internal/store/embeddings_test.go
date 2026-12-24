@@ -215,6 +215,8 @@ func TestLegacyEmbeddingProvenance(t *testing.T) {
 		{name: "OpenAI default model", sourceProvider: "openai", currentProvider: "openai", currentModel: "text-embedding-3-small", adopt: true},
 		{name: "OpenAI non-default model", sourceProvider: "openai", currentProvider: "openai", currentModel: "text-embedding-3-large"},
 		{name: "official Gemini", sourceProvider: "gemini", sourceModel: "gemini-embedding-001", currentProvider: "gemini", currentModel: "gemini-embedding-001", adopt: true},
+		{name: "official Neuralwatt", sourceProvider: "neuralwatt", sourceURL: "https://api.neuralwatt.com/v1", sourceModel: "nw-embed", currentProvider: "neuralwatt", currentModel: "nw-embed", adopt: true},
+		{name: "Neuralwatt proxy", sourceProvider: "neuralwatt", sourceURL: "https://proxy.example/v1", sourceModel: "nw-embed", currentProvider: "neuralwatt", currentModel: "nw-embed"},
 		{name: "1.11 default Voyage key only", sourceKey: true, currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
 		{name: "1.11 default Voyage model only", sourceModel: "voyage-context-4", currentProvider: "voyageai", currentModel: "voyage-context-4", adopt: true},
 		{name: "1.11 default Voyage proxy", sourceURL: "https://proxy.example/v1", currentProvider: "voyageai", currentModel: "voyage-context-4"},
@@ -325,6 +327,171 @@ func TestLegacyEmbeddingProvenance(t *testing.T) {
 				t.Fatalf("links=%d want=%d", links, wantLinks)
 			}
 		})
+	}
+}
+
+// partialReembed is a migrated 1.11 Neuralwatt database whose vectors
+// ({1,2,3}) are all in the legacy cache, with the document hash of each
+// memory.
+func partialReembed(t *testing.T) (*DB, *provider.Embedder, map[string]string, []string) {
+	t.Helper()
+	db, _, ids := deliverChat(t)
+	e, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "neuralwatt", Model: "nw-embed", URL: "https://api.neuralwatt.com/v1", Key: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := map[string]string{}
+	var hashes []string
+	var vectors [][]float32
+	for name, id := range ids {
+		h := TextHash("doc " + name)
+		docs[id] = h
+		hashes = append(hashes, h)
+		vectors = append(vectors, []float32{1, 2, 3})
+	}
+	if err := db.SaveEmbeddings(e.VectorModel(), hashes, vectors); err != nil {
+		t.Fatal(err)
+	}
+	v20Exec(t, db, `DELETE FROM settings`,
+		`INSERT INTO settings(name,value) VALUES ('embed_provider','neuralwatt'),('embed_url','https://api.neuralwatt.com/v1'),('embed_model','nw-embed')`)
+	legacyV20Fixture(t, db)
+	migrated, err := Open(dbDSNForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { migrated.Close() })
+	return migrated, e, docs, hashes
+}
+
+// 2.0.0 had begun embedding everything again: the vectors it made stay, the
+// rest come from the legacy cache.
+func TestAdoptLegacyIntoPartlyReembeddedSpace(t *testing.T) {
+	db, e, docs, hashes := partialReembed(t)
+	space := e.SpaceKey()
+	remade := []float32{7, 8, 9}
+	if err := db.SaveEmbeddings(space, hashes[:1], [][]float32{remade}); err != nil {
+		t.Fatal(err)
+	}
+	for id, h := range docs {
+		if h != hashes[0] {
+			continue
+		}
+		var revision int64
+		if err := db.sql.QueryRow(`SELECT doc_revision FROM memories WHERE id=?`, strings.TrimPrefix(id, "M")).Scan(&revision); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetSpaceDocHashes(space, map[string]string{id: h}, map[string]int64{id: revision}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := db.VectorsWaiting(space); err != nil || n != len(hashes)-1 {
+		t.Fatalf("waiting before adoption: %d %v", n, err)
+	}
+	if adopted, err := db.AdoptCanonicalLegacySpace(e, false); err != nil || !adopted {
+		t.Fatalf("adoption: %t %v", adopted, err)
+	}
+	for i, h := range hashes {
+		want := []float32{1, 2, 3}
+		if i == 0 {
+			want = remade
+		}
+		if got, ok, err := db.Embedding(space, h); err != nil || !ok || !reflect.DeepEqual(got, want) {
+			t.Fatalf("vector %d: %v %t %v, want %v", i, got, ok, err, want)
+		}
+	}
+	if n, err := db.VectorsWaiting(space); err != nil || n != 0 {
+		t.Fatalf("waiting after adoption: %d %v", n, err)
+	}
+	if links := count(t, db, "memory_embedding_links"); links != len(hashes) {
+		t.Fatalf("links=%d want=%d", links, len(hashes))
+	}
+	if key, dim, err := db.EmbeddingSpace(e.VectorModel()); err != nil || key != "" || dim != 0 {
+		t.Fatalf("legacy model remaining: %q %d %v", key, dim, err)
+	}
+	var left int
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM embedding_vectors_3 WHERE space_key=?`, embeddingSpaceKey(e.VectorModel(), 3)).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("legacy vectors remaining: %d %v", left, err)
+	}
+	if adopted, err := db.AdoptCanonicalLegacySpace(e, false); err != nil || adopted {
+		t.Fatalf("repeated adoption: %t %v", adopted, err)
+	}
+}
+
+// A link left at an older document revision advances with the adoption; one at
+// the current or a newer revision stays as it is.
+func TestAdoptLegacyAdvancesOnlyStaleLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		offset   int64 // the link's revision from the memory's
+		advanced bool
+	}{{"stale", -1, true}, {"current", 0, false}, {"newer", 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, e, docs, hashes := partialReembed(t)
+			space, linked := e.SpaceKey(), TextHash("linked earlier")
+			if err := db.SaveEmbeddings(space, []string{linked}, [][]float32{{7, 8, 9}}); err != nil {
+				t.Fatal(err)
+			}
+			var id, current string
+			for id, current = range docs {
+				break
+			}
+			row := strings.TrimPrefix(id, "M")
+			if _, err := db.sql.Exec(`UPDATE memories SET doc_revision=5 WHERE id=?`, row); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.sql.Exec(`INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision) VALUES (?,?,?,?)`, row, space, linked, 5+tc.offset); err != nil {
+				t.Fatal(err)
+			}
+			if adopted, err := db.AdoptCanonicalLegacySpace(e, false); err != nil || !adopted {
+				t.Fatalf("adoption: %t %v", adopted, err)
+			}
+			wantHash, wantRevision := linked, 5+tc.offset
+			if tc.advanced {
+				wantHash, wantRevision = current, 5
+			}
+			var hash string
+			var revision int64
+			if err := db.sql.QueryRow(`SELECT doc_hash,doc_revision FROM memory_embedding_links WHERE memory_id=? AND space_key=?`, row, space).Scan(&hash, &revision); err != nil || hash != wantHash || revision != wantRevision {
+				t.Fatalf("link %s at %d, want %s at %d: %v", hash, revision, wantHash, wantRevision, err)
+			}
+			if links := count(t, db, "memory_embedding_links"); links != len(hashes) {
+				t.Fatalf("links=%d want=%d", links, len(hashes))
+			}
+			if tc.advanced {
+				if n, err := db.VectorsWaiting(space); err != nil || n != 0 {
+					t.Fatalf("waiting after adoption: %d %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestAdoptLegacyRefusesAnotherDimension(t *testing.T) {
+	db, e, _, hashes := partialReembed(t)
+	space := e.SpaceKey()
+	remade := []float32{6, 7, 8, 9}
+	if err := db.SaveEmbeddings(space, hashes[:1], [][]float32{remade}); err != nil {
+		t.Fatal(err)
+	}
+	if adopted, err := db.AdoptCanonicalLegacySpace(e, false); err != nil || adopted {
+		t.Fatalf("adopted across dimensions: %t %v", adopted, err)
+	}
+	if key, dim, err := db.EmbeddingSpace(space); err != nil || key != embeddingSpaceKey(space, 4) || dim != 4 {
+		t.Fatalf("canonical space changed: %q %d %v", key, dim, err)
+	}
+	if got, ok, err := db.Embedding(space, hashes[0]); err != nil || !ok || !reflect.DeepEqual(got, remade) {
+		t.Fatalf("canonical vector changed: %v %t %v", got, ok, err)
+	}
+	if have, err := db.HaveEmbeddings(space, hashes); err != nil || len(have) != 1 {
+		t.Fatalf("canonical vectors: %v %v", have, err)
+	}
+	for _, h := range hashes {
+		if got, ok, err := db.Embedding(e.VectorModel(), h); err != nil || !ok || !reflect.DeepEqual(got, []float32{1, 2, 3}) {
+			t.Fatalf("legacy vector changed: %v %t %v", got, ok, err)
+		}
+	}
+	if links := count(t, db, "memory_embedding_links"); links != 0 {
+		t.Fatalf("links=%d", links)
 	}
 }
 

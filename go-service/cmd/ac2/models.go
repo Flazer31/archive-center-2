@@ -43,14 +43,18 @@ type models struct {
 	flagEmbed   string          // -embed-model (a Voyage model)
 	envKey      string          // VOYAGE_API_KEY (Voyage only)
 
-	gate     *provider.LLMGate
-	save     sync.Mutex // one change at a time: read, store, put to use
-	mu       sync.RWMutex
-	saved    store.ModelSettings
-	embedder *provider.Embedder
-	problem  string // why the critic cannot run ("" = it can, or none is set)
-	running  string // the critic connection in use (signature; "" = none yet)
-	vectors  string // the embedding connection in use (signature; "" = none)
+	// The gates are made once and kept over every settings change, so calls
+	// of the last connection still under way count with the new one's.
+	gate      *provider.LLMGate // one slot: local or serialized chat models
+	embedGate *provider.LLMGate // queries and indexing together
+	cloudGate *provider.LLMGate // the critic on a cloud service
+	save      sync.Mutex        // one change at a time: read, store, put to use
+	mu        sync.RWMutex
+	saved     store.ModelSettings
+	embedder  *provider.Embedder
+	problem   string // why the critic cannot run ("" = it can, or none is set)
+	running   string // the critic connection in use (signature; "" = none yet)
+	vectors   string // the embedding connection in use (signature; "" = none)
 }
 
 // signature names a connection by its provider, model and key (the key by a
@@ -128,6 +132,8 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 			chat = c
 			if serializeChat(s.RequestConcurrency, cfg) {
 				chat = provider.WrapChat(chat, gate, provider.PriorityBackground)
+			} else if cfg.Provider != provider.HostProviderID {
+				chat = provider.WrapChat(chat, m.cloudChatGate(), provider.PriorityBackground)
 			}
 		}
 	}
@@ -135,6 +141,21 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	v, err := provider.NewEmbedder(ec) // nil (no vectors) while it lacks something, e.g. a key
 	if err != nil {
 		v = nil
+	}
+	embedLimit := provider.DefaultCloudEmbedConcurrency
+	if serializeEmbed(s.RequestConcurrency, ec) {
+		embedLimit = 1
+	}
+	m.embeddingGate().SetLimit(embedLimit)
+	if m.worker != nil {
+		m.worker.SetMaxIndexRunners(embedLimit)
+		// a cloud critic starts no more chats than its gate lets call, so no
+		// call spends its own timeout waiting for a slot
+		chatLimit := 0
+		if chat != nil && !serializeChat(s.RequestConcurrency, cfg) && cfg.Provider != provider.HostProviderID {
+			chatLimit = provider.DefaultCloudChatConcurrency
+		}
+		m.worker.SetMaxChatRunners(chatLimit)
 	}
 	if m.db != nil && v.CanonicalLegacyEligible() {
 		adopted, err := m.db.AdoptCanonicalLegacySpace(v, saved)
@@ -183,9 +204,18 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	}
 }
 
-// query is the embedding connection now, for delivery's query vector and
-// indexing (nil = none).
+// query is the embedding connection now, for delivery's query vector (nil =
+// none). Its requests go before the indexer's waiting ones.
 func (m *models) query() *provider.Embedder {
+	return m.connection().WithGate(m.embeddingGate(), provider.PriorityInteractive)
+}
+
+// indexer is the same connection for indexing (nil = none).
+func (m *models) indexer() *provider.Embedder {
+	return m.connection().WithGate(m.embeddingGate(), provider.PriorityBackground)
+}
+
+func (m *models) connection() *provider.Embedder {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.embedder
@@ -431,6 +461,26 @@ func (m *models) llmGate() *provider.LLMGate {
 	}
 	return m.gate
 }
+
+// embeddingGate bounds the embedding requests in flight; apply sets its limit.
+func (m *models) embeddingGate() *provider.LLMGate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.embedGate == nil {
+		m.embedGate = provider.NewBoundedLLMGate(provider.DefaultCloudEmbedConcurrency)
+	}
+	return m.embedGate
+}
+
+// cloudChatGate bounds the critic's calls to a cloud service.
+func (m *models) cloudChatGate() *provider.LLMGate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cloudGate == nil {
+		m.cloudGate = provider.NewBoundedLLMGate(provider.DefaultCloudChatConcurrency)
+	}
+	return m.cloudGate
+}
 func endpointOrigin(endpoint, fallback string) string {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
@@ -492,6 +542,18 @@ func serializeChat(mode string, cfg provider.Config) bool {
 	}
 	return provider.ShouldSerialize(mode, endpoint, cfg.Model)
 }
+
+// serializeEmbed is serializeChat for the embedding connection.
+func serializeEmbed(mode string, ec provider.EmbedConfig) bool {
+	endpoint := strings.TrimSpace(ec.URL)
+	if endpoint == "" {
+		if p, ok := provider.FindEmbed(ec.Provider); ok {
+			endpoint = p.DefaultURL
+		}
+	}
+	return provider.ShouldSerialize(mode, endpoint, ec.Model)
+}
+
 func (m *models) interactiveChat(base provider.Chatter, cfg provider.Config) provider.Chatter {
 	m.mu.RLock()
 	mode := m.saved.RequestConcurrency

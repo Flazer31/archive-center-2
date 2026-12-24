@@ -62,7 +62,7 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
-	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "2.0.0" {
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "2.0.1" {
 		t.Fatalf("status build metadata: %v", v)
 	}
 	if obs := v["observation"].(map[string]any); db.MaxAllowedPacket() <= 0 || obs["db_max_allowed_packet"] != float64(db.MaxAllowedPacket()) {
@@ -201,6 +201,103 @@ func TestStatusIsTheChats(t *testing.T) {
 	if a, b := getStatus(t, st, "A"), getStatus(t, st, "B"); a["chip"] != "done" || b["chip"] != "generating" {
 		t.Fatalf("A %v B %v", a["chip"], b["chip"])
 	}
+}
+
+// The turns given up over the whole backend are told by chat, in one order,
+// and as an empty list when there are none.
+func TestStatusGivenUpChats(t *testing.T) {
+	db := modelsDB(t)
+	pipe := pipeline.New(db)
+	b := []string{memRow(0, "user", "u1", "", "하나"), memRow(1, "char", "b1", "g1", "첫째"), memRow(2, "user", "u2", "", "둘")}
+	if _, err := pipe.Process([]observe.Record{
+		memEvent(1, "beforeRequest", "B", b...),
+		memEvent(2, "beforeRequest", "B", append(append([]string{}, b...), memRow(3, "char", "b2", "g2", "둘째"), memRow(4, "user", "u3", "", "셋"))...),
+		memEvent(3, "beforeRequest", "A", memRow(0, "user", "u1", "", "하나"), memRow(1, "char", "a1", "g3", "첫째"), memRow(2, "user", "u2", "", "다음")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"message":{"content":"no records here"}}`))
+	}))
+	defer model.Close()
+	box, _ := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	w := generate.NewWorker(db, nil, "", time.Minute)
+	m := &models{db: db, box: box, worker: w, flagCritic: provider.Config{Provider: "ollama", Model: "m", URL: model.URL}}
+	m.apply(store.ModelSettings{Retries: 0}, false)
+	st := newStatus(db, m, w)
+	generation := func() map[string]any { return getStatus(t, st)["generation"].(map[string]any) }
+	if chats, ok := generation()["given_up_chats"].([]any); !ok || len(chats) != 0 {
+		t.Fatalf("none given up: %v", generation()["given_up_chats"])
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, key := range []string{"chat:B", "chat:A"} {
+		pipe.WithSession(key, func(s *lifecycle.Session) { w.Notify(s.Key, memory.Own(s)) })
+	}
+	go w.Run(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for g := generation(); g["given_up_turns"] != float64(3) || g["running"] != false; g = generation() {
+		if time.Now().After(deadline) {
+			t.Fatalf("not given up: %v", g)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for i := 0; i < 5; i++ {
+		if raw, _ := json.Marshal(generation()["given_up_chats"]); string(raw) != `[{"chat_id":"A","count":1},{"chat_id":"B","count":2}]` {
+			t.Fatalf("given up chats %s", raw)
+		}
+	}
+}
+
+// A critic whose calls are not serialized starts at most as many chats as
+// its gate has slots; a serialized one keeps no such bound.
+func TestCloudCriticBoundsRunningChats(t *testing.T) {
+	db := modelsDB(t)
+	pipe := pipeline.New(db)
+	const chats = provider.DefaultCloudChatConcurrency + 2
+	for i := 0; i < chats; i++ {
+		if _, err := pipe.Process([]observe.Record{memEvent(i+1, "beforeRequest", fmt.Sprintf("C%d", i),
+			memRow(0, "user", "u1", "", "하나"), memRow(1, "char", "a1", fmt.Sprintf("g%d", i), "첫째"), memRow(2, "user", "u2", "", "다음"))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Write([]byte(`{"message":{"content":"{\"memories\":[]}"}}`))
+	}))
+	defer model.Close()
+	defer close(release)
+	box, _ := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	w := generate.NewWorker(db, nil, "", time.Minute)
+	m := &models{db: db, box: box, worker: w, flagCritic: provider.Config{Provider: "ollama", Model: "m", URL: model.URL}}
+	m.apply(store.ModelSettings{Retries: 0, RequestConcurrency: "parallel"}, false)
+	st := newStatus(db, m, w)
+	for i := 0; i < chats; i++ {
+		pipe.WithSession(fmt.Sprintf("chat:C%d", i), func(s *lifecycle.Session) { w.Notify(s.Key, memory.Own(s)) })
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	expect := func(running, waiting int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			g := getStatus(t, st)["generation"].(map[string]any)
+			if g["running_chats"] == float64(running) && g["waiting_chats"] == float64(waiting) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("running %v waiting %v, want %d and %d", g["running_chats"], g["waiting_chats"], running, waiting)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	expect(provider.DefaultCloudChatConcurrency, 2)
+	time.Sleep(50 * time.Millisecond)
+	expect(provider.DefaultCloudChatConcurrency, 2)
+	m.apply(store.ModelSettings{Retries: 0, RequestConcurrency: "serial"}, false)
+	expect(chats, 0)
 }
 
 // A chat whose turn is being called is generating: the real worker reaches

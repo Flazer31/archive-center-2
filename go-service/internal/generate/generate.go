@@ -673,6 +673,8 @@ type Worker struct {
 
 	running    map[string]context.CancelFunc // active generation only, w.mu held
 	indexing   map[string]context.CancelFunc // active index runs, w.mu held
+	maxIndex   int                           // chats indexed at once (0 = no bound), set by SetMaxIndexRunners
+	maxRunners int                           // chats generated at once (0 = no bound), set by SetMaxChatRunners
 	indexQueue map[string][][]int64          // per-chat FIFO, no idle goroutines
 	indexRetry map[string]time.Time          // indexing waits independently of generation
 	indexJobs  map[int64]chan struct{}       // shared parent jobs cannot index concurrently
@@ -1048,6 +1050,10 @@ func (w *Worker) next(generating bool) (string, notice, bool) {
 				return s, t, true
 			}
 		}
+		return "", notice{}, false
+	}
+	// at the bound the chats stay queued; an ending run wakes the dispatcher
+	if w.maxRunners > 0 && len(w.running) >= w.maxRunners {
 		return "", notice{}, false
 	}
 	// noticed chats first, then the ones queued by Resume
@@ -1456,9 +1462,17 @@ func (w *Worker) Diagnostics() map[string]any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	givenUp := 0
-	for _, keys := range w.gaveUp {
+	givenUpChats := []map[string]any{}
+	for session, keys := range w.gaveUp {
+		if len(keys) == 0 {
+			continue
+		}
 		givenUp += len(keys)
+		givenUpChats = append(givenUpChats, map[string]any{"chat_id": strings.TrimPrefix(session, "chat:"), "count": len(keys)})
 	}
+	sort.Slice(givenUpChats, func(i, j int) bool {
+		return givenUpChats[i]["chat_id"].(string) < givenUpChats[j]["chat_id"].(string)
+	})
 	running, indexing := []string{}, []string{}
 	for s := range w.running {
 		running = append(running, s)
@@ -1468,7 +1482,7 @@ func (w *Worker) Diagnostics() map[string]any {
 	}
 	sort.Strings(running)
 	sort.Strings(indexing)
-	return map[string]any{"generation_runs": w.done, "generation_failures": w.failed, "generation_last_error": w.lastError, "generation_waiting_chats": len(w.pending), "index_failures": w.indexFailed, "index_backlog_chats": len(w.backlog), "generation_retry_waiting_chats": len(w.retryAt), "generation_given_up_turns": givenUp, "generation_retries": w.Retries, "generation_known_max": w.knownMax, "generation_running": len(w.running) != 0,
+	return map[string]any{"generation_runs": w.done, "generation_failures": w.failed, "generation_last_error": w.lastError, "generation_waiting_chats": len(w.pending), "index_failures": w.indexFailed, "index_backlog_chats": len(w.backlog), "generation_retry_waiting_chats": len(w.retryAt), "generation_given_up_turns": givenUp, "generation_given_up_chats": givenUpChats, "generation_retries": w.Retries, "generation_known_max": w.knownMax, "generation_running": len(w.running) != 0,
 		"generation_running_chats": len(running), "generation_running_sessions": running, "index_running_chats": len(indexing), "index_running_sessions": indexing, "index_retry_waiting_chats": len(w.indexRetry)}
 }
 

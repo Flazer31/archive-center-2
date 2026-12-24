@@ -8887,6 +8887,88 @@ test("2.0 W3B-2b: recovery cleanup sends the Go artifact path only on confirmati
   assert.doesNotMatch(uiText(s.body), /stale.zip/);
 });
 
+test("updates: leftover files stay listed over a release check, and are cleaned together without the ones in use, the backups and the earlier programs", async () => {
+  const zip = (v, bytes) => ({ path: ".updates/" + v + "/ac2.zip", owner: "abandoned:" + v, bytes, active: false });
+  let left = [zip("1.1.0", 18126189), zip("1.2.0", 512000), { path: ".updates/old.zip", owner: "abandoned:archive", bytes: 120, active: false },
+    { path: ".updates/2.0.0/ac2.zip", owner: "pending:2.0.0", bytes: 1000000, active: true },
+    { path: ".updates/backups/1.9.0-x", owner: "abandoned:backups", bytes: 2000000, active: false },
+    { path: "versions/1.9.0", owner: "version:1.9.0", bytes: 3000000, active: false }];
+  const kept = left.slice(3).map((a) => a.path);
+  let refuse = ".updates/1.2.0/ac2.zip";
+  const s = uiSim([["/v2/recovery", () => OK({ update: { status: "idle", artifacts: left } })],
+    ["/v2/recovery/check", OK({ status: "ok", update_available: false })],
+    ["/v2/recovery/cleanup", (body) => {
+      if (body.path === refuse) return { ok: false, status: 409, code: "cleanup_failed" };
+      left = left.filter((a) => a.path !== body.path);
+      return OK({ status: "cleaned", path: body.path });
+    }]]);
+  await s.ctx.updateTab(s.body);
+  const fold = () => uiAll(s.body).find((e) => e.tag === "details" && e.className === "ac2-fold");
+  assert.ok(!fold().open, "folded at first");
+  assert.strictEqual(uiText(fold().children[0]), "예전 업데이트 임시 파일 6개 (24.6 MB)");
+  const before = uiText(fold());
+  for (const said of ["이전 버전(1.1.0) 임시 파일, 18.1 MB", "이전 버전(1.2.0) 임시 파일, 512 KB", "이전 업데이트 압축 파일, 120 B", "적용 대기(2.0.0) (사용 중), 1.0 MB",
+    "이전 업데이트 때 만든 백업, 2.0 MB", "이전 프로그램(1.9.0), 3.0 MB", "정리해도 안전해요", "한꺼번에 정리하지 않아요"]) assert.ok(before.includes(said), said);
+  assert.doesNotMatch(before, /abandoned:|bytes/);
+  // three leftover ZIPs in the calm style, then the backup and the earlier program marked
+  assert.deepStrictEqual(s.btns("파일 정리").map((b) => b.className.includes("ac2-danger")), [false, false, false, true, true]);
+  fold().open = true;
+  await s.btn("업데이트 확인").listeners.click();
+  assert.strictEqual(uiText(fold()), before, "the check keeps the last status' list");
+  assert.ok(fold().open, "and leaves it open");
+  // the first failure stops the rest, and what was removed before it is gone from the list
+  const all = async () => {
+    await s.btn("임시 파일 모두 정리").listeners.click();
+    await s.btn("모두 정리", s.confirm()).listeners.click();
+  };
+  await s.btn("임시 파일 모두 정리").listeners.click();
+  assert.ok(uiText(s.confirm()).includes("정리 가능한 임시 파일 3개(18.6 MB)를 한꺼번에 지울까요?"));
+  assert.strictEqual(s.posts("/v2/recovery/cleanup").length, 0, "asked first");
+  await s.btn("취소", s.confirm()).listeners.click();
+  await all();
+  assert.deepStrictEqual(s.posts("/v2/recovery/cleanup").map((b) => b.path), [".updates/1.1.0/ac2.zip", ".updates/1.2.0/ac2.zip"]);
+  assert.ok(!uiText(s.body).includes(".updates/1.1.0/ac2.zip") && uiText(s.body).includes(".updates/1.2.0/ac2.zip"));
+  refuse = "";
+  await all();
+  assert.deepStrictEqual(s.posts("/v2/recovery/cleanup").slice(2).map((b) => b.path), [".updates/1.2.0/ac2.zip", ".updates/old.zip"]);
+  assert.deepStrictEqual(left.map((a) => a.path), kept);
+  assert.ok(!s.btn("임시 파일 모두 정리"), "nothing left to clean together");
+  // a backup is removed by its own press, told as what it is
+  await s.btns("파일 정리")[0].listeners.click();
+  assert.ok(uiText(s.confirm()).includes(".updates/backups/1.9.0-x 폴더를 지울까요? 지우면 이 폴더로는 되돌릴 수 없어요."));
+  uiNoNull(s.body);
+});
+
+test("지금 하는 일: turns given up are told with where they are and a button that opens 채팅 관리", async () => {
+  const given = Array.from({ length: 6 }, (_, i) => ({ chat_id: "chat-" + i, count: 1 }));
+  let hud = {}, chatState = { given_up: 6 };
+  const s = uiSim([["/v2/recovery", OK({ status: "not_configured", message: "update screen" })],
+    ["/v2/system", OK({ db_ready: true })], COLD_IDLE, ["/v2/chats/attach", OK({ chats: [] })], ["/v2/chats", OK({ chats: [] })],
+    ["/v2/runtime", () => OK({ status: { chip: "given_up", generation: { critic: { provider: "openai", model: "m" }, chat: chatState, given_up_chats: given }, embedding: { waiting_vectors: 0 } }, hud })]]);
+  s.view.open = "";
+  s.ctx.setTab("update"); await s.ctx.openSettings(); await tick(10);
+  const root = s.ctx.document.body;
+  const box = () => uiAll(root).find((e) => e.className === "ac2-box" && uiText(e.children[0]) === "지금 하는 일");
+  const text = () => uiText(box());
+  assert.ok(text().includes("만들지 못한 턴 6개 (전체 채팅 합계)"), text());
+  assert.ok(text().includes("다시 시도 횟수를 다 써서 멈춘 턴이에요."));
+  assert.ok(text().includes("남은 채팅: chat-0 (1개), chat-1 (1개), chat-2 (1개), chat-3 (1개), chat-4 (1개) 외 1개"), text());
+  // the open chat: its own turns, by the numbers the chat shows
+  s.view.open = "A"; chatState = { given_up: 2, running: true };
+  hud = { failures: [{ turn: 9, display_turn: 7, state: "failed" }, { turn: 12, state: "failed" }, { turn: 13, state: "running" }] };
+  await s.btn("새로고침", box()).listeners.click();
+  assert.ok(text().includes("만드는 중") && text().includes("만들지 못한 턴 2개") && !text().includes("전체 채팅 합계"), text());
+  assert.ok(text().includes("실패한 턴: 7, 12") && !text().includes("남은 채팅"), text());
+  // nothing given up and nothing failed: no help and no button
+  chatState = { given_up: 0 }; hud = {};
+  await s.btn("새로고침", box()).listeners.click();
+  assert.ok(text().includes("쉬는 중") && !text().includes("멈춘 턴") && !text().includes("남은 채팅") && !s.btn("채팅 관리 열기", box()), text());
+  chatState = { given_up: 1 };
+  await s.btn("새로고침", box()).listeners.click();
+  await s.btn("채팅 관리 열기", box()).listeners.click(); await tick(10);
+  assert.strictEqual(uiScreenTitle(root), "채팅 관리");
+});
+
 // UI v2.2 regression coverage exercises the production screen router and
 // runtime poll, plus Go-shaped projections through the screen slice.
 test("2.0 UI-V22: shell, mobile group nav, collapsed HUD and static bans", async (t) => {

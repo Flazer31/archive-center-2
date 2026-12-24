@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -43,7 +45,11 @@ func TestCanonicalLegacyEligible(t *testing.T) {
 		{"custom provider", "custom", "text-embedding-3-small", "https://api.openai.com/v1", "", false},
 		{"ollama", "ollama", "nomic-embed-text", "", "", false},
 		{"vertex", "vertex", "gemini-embedding-001", "", "", false},
-		{"neuralwatt", "neuralwatt", "nw-embed", "", "", false},
+		{"Neuralwatt default", "neuralwatt", "nw-embed", "", "", true},
+		{"Neuralwatt base", "neuralwatt", "nw-embed", "https://api.neuralwatt.com/v1", "", true},
+		{"Neuralwatt endpoint", "neuralwatt", "nw-embed", "https://api.neuralwatt.com/v1/embeddings", "", true},
+		{"Neuralwatt proxy", "neuralwatt", "nw-embed", "https://proxy.example/v1", "", false},
+		{"Neuralwatt deployment ID", "neuralwatt", "nw-embed", "", "deployment", false},
 		{"deployment ID", "voyageai", "voyage-context-4", "", " deployment ", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,6 +96,27 @@ func TestSpaceKeyCanonicalEndpoints(t *testing.T) {
 				t.Errorf("custom URL %s shares the official SpaceKey", tc.custom)
 			}
 		})
+	}
+}
+
+// Neuralwatt's space keys stay the ones 2.0.0 stored its vectors under, for
+// either form of the official address.
+func TestNeuralwattSpaceKeyStaysAsStored(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"", "https://api.neuralwatt.com/v1"},
+		{"https://api.neuralwatt.com/v1", "https://api.neuralwatt.com/v1"},
+		{"https://api.neuralwatt.com/v1/embeddings", "https://api.neuralwatt.com/v1/embeddings"},
+	} {
+		address, deployment := tc[0], tc[1]
+		e, err := NewEmbedder(EmbedConfig{Provider: "neuralwatt", Model: "nw-embed", URL: address, Key: "synthetic"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal([]string{"neuralwatt", "nw-embed", deployment, "flat", "doc-v1"})
+		h := sha256.Sum256(b)
+		if want := "space:flat:" + hex.EncodeToString(h[:]); e.SpaceKey() != want {
+			t.Errorf("%q: SpaceKey=%s, want %s", address, e.SpaceKey(), want)
+		}
 	}
 }
 

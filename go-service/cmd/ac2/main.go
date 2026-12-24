@@ -238,7 +238,7 @@ func runBackend() int {
 		}
 		mods.apply(saved, false)
 		worker.Index = func(ctx context.Context, jobs []int64) error {
-			v := mods.query()
+			v := mods.indexer()
 			if v == nil {
 				return nil // no vectors without a key; filled once one is set
 			}

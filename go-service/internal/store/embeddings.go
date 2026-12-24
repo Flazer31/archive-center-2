@@ -127,7 +127,9 @@ func legacyAdoptionRefusal(p legacyEmbedProvenance, captured, saved bool, e *pro
 }
 
 // AdoptCanonicalLegacySpace moves a compatible, unambiguous legacy cache
-// into a canonical space and reconnects its current document revisions.
+// into a canonical space and reconnects its current document revisions. A
+// space already begun in the same dimension keeps its own vectors and takes
+// the legacy ones it lacks; dimensions are never mixed.
 func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, error) {
 	if !e.CanonicalLegacyEligible() {
 		return false, nil
@@ -138,14 +140,20 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 		return false, err
 	}
 	defer tx.Rollback()
-	var count int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM embedding_models WHERE model=? AND space_key LIKE 'space:%' FOR UPDATE`, spaceNamespace).Scan(&count); err != nil || count != 0 {
+	var spaceCount, spaceDim int
+	var spaceKey string
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(dim),0), COALESCE(MAX(space_key),'') FROM embedding_models WHERE model=? AND space_key LIKE 'space:%' FOR UPDATE`, spaceNamespace).Scan(&spaceCount, &spaceDim, &spaceKey); err != nil || spaceCount > 1 {
 		return false, err
 	}
-	var dim int
+	var legacyCount, dim int
 	var legacyKey string
-	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(dim),0), COALESCE(MAX(space_key),'') FROM embedding_models WHERE model=? AND space_key LIKE 'legacy:%' FOR UPDATE`, legacyVectorModel).Scan(&count, &dim, &legacyKey); err != nil || count != 1 {
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(dim),0), COALESCE(MAX(space_key),'') FROM embedding_models WHERE model=? AND space_key LIKE 'legacy:%' FOR UPDATE`, legacyVectorModel).Scan(&legacyCount, &dim, &legacyKey); err != nil || legacyCount != 1 {
 		return false, err
+	}
+	newKey := embeddingSpaceKey(spaceNamespace, dim)
+	if spaceCount == 1 && (spaceDim != dim || spaceKey != newKey) {
+		log.Printf("embedding: legacy vectors not auto-adopted: existing canonical space does not match legacy vectors")
+		return false, nil
 	}
 	var raw string
 	var p legacyEmbedProvenance
@@ -167,10 +175,10 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 		return false, nil
 	}
 	table := fmt.Sprintf("embedding_vectors_%d", dim)
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?`, table).Scan(&count); err != nil || count != 1 {
+	var tables int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?`, table).Scan(&tables); err != nil || tables != 1 {
 		return false, err
 	}
-	newKey := embeddingSpaceKey(spaceNamespace, dim)
 	if _, err := tx.Exec(`INSERT IGNORE INTO embedding_models (model, dim, space_key) VALUES (?,?,?)`, spaceNamespace, dim, newKey); err != nil {
 		return false, err
 	}
@@ -183,8 +191,13 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 	if _, err := tx.Exec(`DELETE FROM embedding_models WHERE space_key=?`, legacyKey); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT IGNORE INTO memory_embedding_links (memory_id, space_key, doc_hash, doc_revision)
-		SELECT m.id, ?, m.doc_hash, m.doc_revision FROM memories m JOIN `+table+` e ON e.space_key=? AND e.text_hash=m.doc_hash WHERE m.doc_hash<>''`, spaceNamespace, newKey); err != nil {
+	// A link left at an older revision advances. doc_hash is set first: the
+	// assignments run in order, and both compare the stored revision.
+	if _, err := tx.Exec(`INSERT INTO memory_embedding_links (memory_id, space_key, doc_hash, doc_revision)
+		SELECT m.id, ?, m.doc_hash, m.doc_revision FROM memories m JOIN `+table+` e ON e.space_key=? AND e.text_hash=m.doc_hash WHERE m.doc_hash<>''
+		ON DUPLICATE KEY UPDATE
+			doc_hash=IF(memory_embedding_links.doc_revision<VALUES(doc_revision), VALUES(doc_hash), memory_embedding_links.doc_hash),
+			doc_revision=IF(memory_embedding_links.doc_revision<VALUES(doc_revision), VALUES(doc_revision), memory_embedding_links.doc_revision)`, spaceNamespace, newKey); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

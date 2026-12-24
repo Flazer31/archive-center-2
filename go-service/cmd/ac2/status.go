@@ -338,6 +338,7 @@ func (s *status) view(chat string) map[string]any {
 			"running_sessions":    d["generation_running_sessions"],
 			"retry_waiting_chats": diagInt(d, "generation_retry_waiting_chats"),
 			"given_up_turns":      diagInt(d, "generation_given_up_turns"),
+			"given_up_chats":      d["generation_given_up_chats"], // which chats they are in: chat_id, count
 			"made":                diagInt(d, "generation_runs"),
 			"failures":            diagInt(d, "generation_failures"),
 			"last_error":          diagnostics.ErrorSummary(lastErr),

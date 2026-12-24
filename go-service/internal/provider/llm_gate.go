@@ -66,15 +66,33 @@ type gateWaiter struct {
 	granted  bool
 }
 
-// LLMGate is a one-slot gate. Each priority's waiters are served FIFO.
-// Its zero value is ready for use.
+// LLMGate bounds the calls in flight. Interactive waiters go before
+// background ones; each priority's waiters are served FIFO. Its zero value is
+// a one-slot gate ready for use.
 type LLMGate struct {
 	mu      sync.Mutex
-	held    bool
+	limit   int // below 1: one slot
+	inUse   int
 	waiters []*gateWaiter
 }
 
+// NewLLMGate makes a one-slot gate.
 func NewLLMGate() *LLMGate { return &LLMGate{} }
+
+// NewBoundedLLMGate makes a gate of limit slots (at least one).
+func NewBoundedLLMGate(limit int) *LLMGate { return &LLMGate{limit: max(limit, 1)} }
+
+// SetLimit changes the number of slots (at least one). More slots wake
+// waiters at once; with fewer, the calls under way finish and no waiter
+// starts until the count is below the new limit.
+func (g *LLMGate) SetLimit(limit int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.limit = max(limit, 1)
+	g.dispatchLocked()
+}
+
+func (g *LLMGate) effectiveLimit() int { return max(g.limit, 1) }
 
 func (g *LLMGate) Acquire(ctx context.Context, priority int) (func(), error) {
 	g.mu.Lock()
@@ -82,8 +100,8 @@ func (g *LLMGate) Acquire(ctx context.Context, priority int) (func(), error) {
 		g.mu.Unlock()
 		return nil, err
 	}
-	if !g.held {
-		g.held = true
+	if g.inUse < g.effectiveLimit() && len(g.waiters) == 0 {
+		g.inUse++
 		g.mu.Unlock()
 		return g.releaseFunc(), nil
 	}
@@ -124,21 +142,28 @@ func (g *LLMGate) releaseFunc() func() {
 func (g *LLMGate) release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.waiters) == 0 {
-		g.held = false
-		return
+	if g.inUse > 0 {
+		g.inUse--
 	}
-	next := 0
-	for i, w := range g.waiters {
-		if w.priority == PriorityInteractive {
-			next = i
-			break
+	g.dispatchLocked()
+}
+
+// dispatchLocked hands the free slots to waiters; g.mu is held.
+func (g *LLMGate) dispatchLocked() {
+	for g.inUse < g.effectiveLimit() && len(g.waiters) > 0 {
+		next := 0
+		for i, w := range g.waiters {
+			if w.priority == PriorityInteractive {
+				next = i
+				break
+			}
 		}
+		w := g.waiters[next]
+		g.waiters = append(g.waiters[:next], g.waiters[next+1:]...)
+		g.inUse++
+		w.granted = true
+		close(w.ready)
 	}
-	w := g.waiters[next]
-	g.waiters = append(g.waiters[:next], g.waiters[next+1:]...)
-	w.granted = true
-	close(w.ready)
 }
 
 type gatedChat struct {

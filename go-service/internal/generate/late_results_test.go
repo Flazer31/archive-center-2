@@ -36,6 +36,17 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+// runsEnded reports whether no chat waits, is being started or runs. A run is
+// handed from its notice to the running set under startMu, so holding it
+// leaves no gap between the two.
+func runsEnded(w *Worker) bool {
+	w.startMu.Lock()
+	defer w.startMu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.order) == 0 && len(w.pending) == 0 && len(w.running) == 0
+}
+
 func notify(w *Worker, s *lifecycle.Session) {
 	save(w, s)
 	w.Notify(s.Key, memory.Own(s))
@@ -61,11 +72,7 @@ func TestStaleNoticeDoesNotMakeADeletedTurn(t *testing.T) {
 	s.Apply(a28Snap(s.Key, lifecycle.SourceBeforeRequest, rows[0], rows[1], rows[4])) // T2 deleted
 	notify(w, s)
 	close(m.hold)
-	waitUntil(t, "the runs to end", func() bool {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return len(w.order) == 0 && len(w.pending) == 0
-	})
+	waitUntil(t, "the runs to end", func() bool { return runsEnded(w) })
 	time.Sleep(50 * time.Millisecond)
 	if m.calls() != 1 {
 		t.Fatalf("calls %d: the deleted T2 was made from the older notice", m.calls())
@@ -97,11 +104,7 @@ func TestLateResultOfARerolledReplyStaysHistory(t *testing.T) {
 	notify(w, s)
 	close(m.hold)
 	waitUntil(t, "the reroll to be made", func() bool { return m.calls() == 2 })
-	waitUntil(t, "the runs to end", func() bool {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return len(w.order) == 0 && len(w.pending) == 0
-	})
+	waitUntil(t, "the runs to end", func() bool { return runsEnded(w) })
 	time.Sleep(50 * time.Millisecond)
 	if j, _ := db.JobFor(first); j.State != "done" {
 		t.Fatalf("the late result was not kept as the first reply's history: %+v", j)
@@ -141,7 +144,15 @@ func TestOtherChatsNoticeDuringACall(t *testing.T) {
 	close(m.hold)
 	waitUntil(t, "B's call", func() bool { return m.calls() == 2 })
 	waitUntil(t, "B's memory", func() bool { return a28Bodies(t, db, b) == "B 답 기록" })
+	waitUntil(t, "A's memory", func() bool { return a28Bodies(t, db, a) == "A 답 기록" })
+	waitUntil(t, "the runs to end", func() bool { return runsEnded(w) })
 	if got := a28Bodies(t, db, a); got != "A 답 기록" {
 		t.Fatalf("A %q", got)
+	}
+	if got := a28Bodies(t, db, b); got != "B 답 기록" {
+		t.Fatalf("B %q", got)
+	}
+	if m.calls() != 2 {
+		t.Fatalf("calls %d, want one per chat", m.calls())
 	}
 }

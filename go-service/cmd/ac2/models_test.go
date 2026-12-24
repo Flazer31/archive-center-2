@@ -649,6 +649,121 @@ func TestModelSettingsRequestConcurrencyRoundTrip(t *testing.T) {
 	}
 }
 
+// gateSlots counts the free slots of an idle gate by taking them all.
+func gateSlots(t *testing.T, g *provider.LLMGate) int {
+	t.Helper()
+	var releases []func()
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	for len(releases) < 32 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		release, err := g.Acquire(ctx, provider.PriorityBackground)
+		cancel()
+		if err != nil {
+			break
+		}
+		releases = append(releases, release)
+	}
+	return len(releases)
+}
+
+func TestEmbeddingGateFollowsSettings(t *testing.T) {
+	m := &models{worker: generate.NewWorker(nil, nil, "", time.Minute)}
+	gate, cloud := m.embeddingGate(), m.cloudChatGate()
+	for _, tc := range []struct {
+		mode, provider, url, model string
+		want                       int
+	}{
+		{"auto", "neuralwatt", "", "nw-embed", provider.DefaultCloudEmbedConcurrency},
+		{"auto", "ollama", "", "nomic-embed-text", 1},
+		{"parallel", "neuralwatt", "", "nw-embed", provider.DefaultCloudEmbedConcurrency},
+		{"serial", "neuralwatt", "", "nw-embed", 1},
+		{"parallel", "ollama", "", "nomic-embed-text", provider.DefaultCloudEmbedConcurrency},
+		{"auto", "custom", "http://192.168.1.2/v1", "embed", 1},
+		{"auto", "custom", "https://embed.example/v1", "embed", provider.DefaultCloudEmbedConcurrency},
+	} {
+		m.apply(store.ModelSettings{RequestConcurrency: tc.mode, EmbedProvider: tc.provider, EmbedURL: tc.url, EmbedModel: tc.model, EmbedKey: "synthetic"}, false)
+		if m.query() == nil || m.indexer() == nil {
+			t.Fatalf("%+v: no embedding connection", tc)
+		}
+		if m.embeddingGate() != gate || m.cloudChatGate() != cloud {
+			t.Fatalf("%+v: a gate was replaced on apply", tc)
+		}
+		if got := gateSlots(t, gate); got != tc.want {
+			t.Fatalf("%+v: %d slots", tc, got)
+		}
+		if got := gateSlots(t, cloud); got != provider.DefaultCloudChatConcurrency {
+			t.Fatalf("%+v: %d cloud critic slots", tc, got)
+		}
+	}
+	m.apply(store.ModelSettings{EmbedProvider: "openai"}, false)
+	if m.query() != nil || m.indexer() != nil {
+		t.Fatal("an embedding connection without a key")
+	}
+}
+
+// Delivery's query goes before the next text the indexer has waiting.
+func TestQueryPreemptsIndexer(t *testing.T) {
+	arrived, answer := make(chan string), make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case arrived <- body.Input:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"embedding":[1,0]}]}`)
+	}))
+	defer s.Close()
+	m := &models{}
+	m.apply(store.ModelSettings{RequestConcurrency: "serial", EmbedProvider: "neuralwatt", EmbedURL: s.URL + "/v1", EmbedModel: "nw-embed", EmbedKey: "synthetic"}, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-arrived:
+			if got != want {
+				t.Fatalf("request %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("no request for %q", want)
+		}
+	}
+	done := make(chan error, 2)
+	go func() {
+		_, err := m.indexer().Embed(ctx, []string{"doc1", "doc2", "doc3"}, "document")
+		done <- err
+	}()
+	next("doc1")
+	go func() {
+		_, err := m.query().Embed(ctx, []string{"query"}, "query")
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the query waits for the slot in use
+	answer <- struct{}{}
+	for _, want := range []string{"query", "doc2", "doc3"} {
+		next(want)
+		answer <- struct{}{}
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestModelSettingsConcurrencyWrapping(t *testing.T) {
 	for _, tc := range []struct {
 		mode, url, model             string

@@ -127,11 +127,34 @@ func (w *Worker) queueIndex(session string, jobs []int64) {
 	w.signal()
 }
 
+// SetMaxIndexRunners bounds how many chats are indexed at once (0 = no
+// bound). Runs under way go on when it is lowered.
+func (w *Worker) SetMaxIndexRunners(n int) {
+	w.mu.Lock()
+	w.maxIndex = max(n, 0)
+	w.mu.Unlock()
+	w.signal()
+}
+
+// SetMaxChatRunners bounds how many chats are generated at once (0 = no
+// bound), so a chat waits here and not inside a call whose timeout runs.
+// Runs under way go on when it is lowered.
+func (w *Worker) SetMaxChatRunners(n int) {
+	w.mu.Lock()
+	w.maxRunners = max(n, 0)
+	w.mu.Unlock()
+	w.signal()
+}
+
 // nextIndex takes a backlog request exactly once. A newer request made
 // during its execution stays set and is processed after the current index.
+// At the bound the requests stay queued; an ending run wakes the dispatcher.
 func (w *Worker) nextIndex() (string, notice, []int64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.maxIndex > 0 && len(w.indexing) >= w.maxIndex {
+		return "", notice{}, nil, false
+	}
 	for session, queue := range w.indexQueue {
 		if w.indexing[session] != nil || w.turnRearmPending(session) {
 			continue

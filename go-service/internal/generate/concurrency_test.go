@@ -635,6 +635,122 @@ func TestConcurrentIndexRetryIsIndependent(t *testing.T) {
 	}
 }
 
+// A start with many chats lacking vectors indexes a bounded number at once,
+// and every chat gets its turn.
+func TestIndexRunnersBounded(t *testing.T) {
+	db := testDB(t)
+	w := NewWorker(db, nil, "", time.Minute)
+	chatOf := map[int64]string{}
+	for i := 0; i < 6; i++ {
+		s := concurrencySession(fmt.Sprintf("bound-%d", i), fmt.Sprintf("reply-%d", i))
+		save(w, s)
+		j, err := db.JobFor(concurrencySource(s, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := memory.Parse(fmt.Sprintf(`{"memories":[{"id":"m1","kind":"fact","body":"bounded memory %d"}]}`, i))
+		if _, err := db.SaveGeneration(j, store.Generation{Output: out}); err != nil {
+			t.Fatal(err)
+		}
+		chatOf[j.ID] = s.Key
+	}
+	var mu sync.Mutex
+	active, peak := 0, 0
+	indexed := map[string]int{}
+	gate := make(chan struct{})
+	w.Index = func(ctx context.Context, jobs []int64) error {
+		mu.Lock()
+		active++
+		peak = max(peak, active)
+		mu.Unlock()
+		defer func() { mu.Lock(); active--; mu.Unlock() }()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range jobs {
+			indexed[chatOf[id]]++
+		}
+		return nil
+	}
+	w.SetMaxIndexRunners(2)
+	if err := w.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	runFor(t, w)
+	waitUntil(t, "two index runs", func() bool { mu.Lock(); defer mu.Unlock(); return active == 2 })
+	time.Sleep(30 * time.Millisecond)
+	if d := w.Diagnostics(); d["index_running_chats"] != 2 || d["index_backlog_chats"] != 4 {
+		t.Fatalf("at the bound: running %v backlog %v", d["index_running_chats"], d["index_backlog_chats"])
+	}
+	close(gate)
+	waitUntil(t, "every chat indexed", func() bool {
+		d := w.Diagnostics()
+		if n := d["index_running_chats"].(int); n > 2 {
+			t.Fatalf("%d chats indexed at once", n)
+		}
+		return d["index_running_chats"] == 0 && d["index_backlog_chats"] == 0
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != 2 || len(indexed) != 6 {
+		t.Fatalf("peak=%d indexed=%v", peak, indexed)
+	}
+	for chat, n := range indexed {
+		if chat == "" || n != 1 {
+			t.Fatalf("indexed=%v", indexed)
+		}
+	}
+}
+
+// With a bound, the chats beyond it wait in the queue and every chat is made.
+func TestChatRunnersBounded(t *testing.T) {
+	db := testDB(t)
+	want := map[string]string{}
+	gate := make(chan struct{})
+	var sessions []*lifecycle.Session
+	for i := 0; i < 5; i++ {
+		key, reply := fmt.Sprintf("run-%d", i), fmt.Sprintf("reply-%d", i)
+		want[reply] = key
+		sessions = append(sessions, concurrencySession(key, reply))
+	}
+	m := concurrencyModel(want)
+	for reply := range want {
+		m.gates[reply] = gate
+	}
+	w := NewWorker(db, m, "synthetic", time.Minute)
+	w.SetMaxChatRunners(2)
+	runFor(t, w)
+	for _, s := range sessions {
+		notify(w, s)
+	}
+	waitUntil(t, "two calls", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.active == 2 })
+	time.Sleep(30 * time.Millisecond)
+	if d := w.Diagnostics(); d["generation_running_chats"] != 2 || d["generation_waiting_chats"] != 3 {
+		t.Fatalf("at the bound: running %v waiting %v", d["generation_running_chats"], d["generation_waiting_chats"])
+	}
+	close(gate)
+	waitUntil(t, "every chat made", func() bool {
+		if n := w.Diagnostics()["generation_running_chats"].(int); n > 2 {
+			t.Fatalf("%d chats generated at once", n)
+		}
+		return runsEnded(w)
+	})
+	for i, s := range sessions {
+		if !a57Done(db, concurrencySource(s, 0)) || m.count(fmt.Sprintf("reply-%d", i)) != 1 {
+			t.Fatalf("%s not made with one call: %v", s.Key, w.Diagnostics())
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.peak != 2 {
+		t.Fatalf("peak=%d", m.peak)
+	}
+}
+
 func TestConcurrentGlobalRearmWaits(t *testing.T) {
 	db := testDB(t)
 	old := concurrencyModel(map[string]string{"A": "A", "B": "B"})
