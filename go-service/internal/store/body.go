@@ -140,23 +140,24 @@ func (d *DB) bodyProfiles(jobs []int64) ([]profileRow, error) {
 		p   bodyProfile
 	}
 	var rows []row
-	in, args := inJobs(jobs)
-	err := d.each(`SELECT job_id, who, detail FROM body_events WHERE kind='profile' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
-		var x row
-		var detail string
-		if err := r.Scan(&x.job, &x.who, &detail); err != nil {
-			return err
-		}
-		var e memory.BodyEvent
-		if err := json.Unmarshal([]byte(detail), &e); err != nil {
-			return err
-		}
-		if !profileNow(e) {
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT job_id, who, detail FROM body_events WHERE kind='profile' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
+			var x row
+			var detail string
+			if err := r.Scan(&x.job, &x.who, &detail); err != nil {
+				return err
+			}
+			var e memory.BodyEvent
+			if err := json.Unmarshal([]byte(detail), &e); err != nil {
+				return err
+			}
+			if !profileNow(e) {
+				return nil
+			}
+			x.p = readProfile(e)
+			rows = append(rows, x)
 			return nil
-		}
-		x.p = readProfile(e)
-		rows = append(rows, x)
-		return nil
+		})
 	})
 	place := map[int64]int{}
 	for i, j := range jobs {
@@ -240,22 +241,39 @@ func (d *DB) LatestReplyMade(scope []memory.ScopedTurn) (bool, error) {
 // request's own input has none yet), whether its memory is made, and its
 // source. With no reply in the scope it counts as made.
 func (d *DB) latestReply(scope []memory.ScopedTurn) (bool, memory.Source, error) {
-	for i := len(scope) - 1; i >= 0; i-- {
-		t := scope[i]
-		if t.Off || !t.Source.Readable() {
-			continue
-		}
-		// the made job's ids only (CurrentJobs reads made memory)
-		js, src, err := d.turnJobs(t)
-		return len(js) > 0, src, err
+	i := latestReplyPlace(scope)
+	if i < 0 {
+		return true, memory.Source{}, nil
 	}
-	return true, memory.Source{}, nil
+	// the made job's ids only (CurrentJobs reads made memory)
+	js, src, err := d.turnJobs(scope[i])
+	return len(js) > 0, src, err
+}
+
+// latestReplyPlace is the place in a read scope of its last turn with a
+// reply, or -1.
+func latestReplyPlace(scope []memory.ScopedTurn) int {
+	for i := len(scope) - 1; i >= 0; i-- {
+		if !scope[i].Off && scope[i].Source.Readable() {
+			return i
+		}
+	}
+	return -1
+}
+
+// HasGrant reports whether one history turn of a chat is still asked for:
+// Grants for a single turn, read by the primary key.
+func (d *DB) HasGrant(session string, turn int) (bool, error) {
+	var asked bool
+	err := d.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM gen_grants WHERE session_key=? AND turn_id=?)`, session, turn).Scan(&asked)
+	return asked, err
 }
 
 // SetBodyTracking keeps the two global switches for every chat.
 func (d *DB) SetBodyTracking(t body.Toggles) error {
 	b, _ := json.Marshal(t)
 	_, err := d.sql.Exec(`INSERT INTO settings (name,value) VALUES ('body_tracking',?) ON DUPLICATE KEY UPDATE value=VALUES(value)`, string(b))
+	d.invalidateKnown() // a read memory shows the profiles only while it is on (knownProfiles)
 	return err
 }
 
@@ -369,6 +387,11 @@ func (d *DB) BodyPerson(chatKey, who string) (body.Person, error) {
 	if err != nil {
 		return p, err
 	}
+	return readBodyPerson(p, raw)
+}
+
+// readBodyPerson is p, the defaults, with the settings a stored row keeps.
+func readBodyPerson(p body.Person, raw string) (body.Person, error) {
 	v := bodyPerson{Spec: p.Spec}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return p, err
@@ -426,6 +449,51 @@ func (d *DB) bodyPersonAs(chatKey, who string, canon map[string]string) (body.Pe
 	return p, owner, err
 }
 
+// bodySettingRows are the settings a chat keeps, read at once: the names in
+// their stored order and each row as kept (”, the chat's seed, included, as
+// a lookup of one name finds it). A name is looked up without trailing
+// spaces, as the database compares it.
+type bodySettingRows struct {
+	whos []string
+	spec map[string]string
+}
+
+func (d *DB) keptBodySettings(chatKey string) (bodySettingRows, error) {
+	s := bodySettingRows{spec: map[string]string{}}
+	err := d.each(`SELECT who, spec FROM body_settings WHERE session_key=? ORDER BY who`, []any{chatKey}, func(r *sql.Rows) error {
+		var who, raw string
+		if err := r.Scan(&who, &raw); err != nil {
+			return err
+		}
+		s.whos = append(s.whos, who)
+		s.spec[strings.TrimRight(who, " ")] = raw
+		return nil
+	})
+	return s, err
+}
+
+// personAs is bodyPersonAs from the rows already read.
+func (s bodySettingRows) personAs(who string, canon map[string]string) (body.Person, string, error) {
+	owner := who
+	raw, kept := s.spec[strings.TrimRight(who, " ")]
+	if !kept {
+		for _, a := range s.whos {
+			if a != "" && a != who && canon[a] == who {
+				owner = a
+				raw, kept = s.spec[strings.TrimRight(a, " ")]
+				break
+			}
+		}
+	}
+	p := body.Person{Who: owner, Spec: body.DefaultSpec()}
+	var err error
+	if kept {
+		p, err = readBodyPerson(p, raw)
+	}
+	p.Who = who
+	return p, owner, err
+}
+
 // BodyOwner is the name a person's settings are kept under in a chat's
 // read scope: their own, or a name merged into or linked to them (as
 // BodyStates reads them), without reading or keeping a state.
@@ -449,16 +517,15 @@ func (d *DB) BodyOwner(chatKey string, scope []memory.ScopedTurn, who string) (s
 // scopeJobs are the current jobs of a read scope's turns (a turn set off
 // left out, an attached past included), in story order.
 func (d *DB) scopeJobs(scope []memory.ScopedTurn) ([]int64, error) {
+	turns, _, err := d.turnJobsBatch(scope)
+	if err != nil {
+		return nil, err
+	}
 	var jobs []int64
-	for _, t := range scope {
-		if t.Off {
-			continue
+	for i, t := range scope {
+		if !t.Off {
+			jobs = append(jobs, turns[i]...)
 		}
-		js, _, err := d.turnJobs(t)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, js...)
 	}
 	return jobs, nil
 }
@@ -474,16 +541,24 @@ func (d *DB) scopePersonIDs(jobs []int64, merged map[string]string) ([]string, m
 	if len(jobs) == 0 {
 		return ids, set, nil
 	}
-	in, args := inJobs(jobs)
-	err := d.each(`SELECT id,type FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(r *sql.Rows) error {
-		var id int64
-		var kind string
-		if err := r.Scan(&id, &kind); err != nil {
-			return err
-		}
-		if !memory.PersonType(kind) {
+	var people []int64
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT id,type FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(r *sql.Rows) error {
+			var id int64
+			var kind string
+			if err := r.Scan(&id, &kind); err != nil {
+				return err
+			}
+			if memory.PersonType(kind) {
+				people = append(people, id)
+			}
 			return nil
-		}
+		})
+	}); err != nil {
+		return ids, set, err
+	}
+	slices.Sort(people) // ORDER BY id over every batch
+	for _, id := range people {
 		who := "N" + strconv.FormatInt(id, 10)
 		if k, ok := merged[who]; ok {
 			who = k
@@ -492,9 +567,8 @@ func (d *DB) scopePersonIDs(jobs []int64, merged map[string]string) ([]string, m
 			set[who] = true
 			ids = append(ids, who)
 		}
-		return nil
-	})
-	return ids, set, err
+	}
+	return ids, set, nil
 }
 
 func canonicalBodyID(id string, merged map[string]string) string {
@@ -531,24 +605,25 @@ func (d *DB) bodyPeopleInScope(jobs []int64, merged map[string]string) (map[stri
 	if err != nil || len(jobs) == 0 {
 		return people, err
 	}
-	in, args := inJobs(jobs)
-	err = d.each(`SELECT who, kind, detail FROM body_events WHERE job_id IN `+in, args, func(r *sql.Rows) error {
-		var who, kind, detail string
-		if err := r.Scan(&who, &kind, &detail); err != nil {
-			return err
-		}
-		if who = canonicalBodyID(who, merged); who != "" {
-			people[who] = true
-		}
-		if kind == "pregnancy_ended" || kind == "child_named" {
-			var e memory.BodyEvent
-			if json.Unmarshal([]byte(detail), &e) == nil {
-				if child := canonicalBodyID(e.Child, merged); child != "" {
-					people[child] = true
+	err = inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT who, kind, detail FROM body_events WHERE job_id IN `+in, args, func(r *sql.Rows) error {
+			var who, kind, detail string
+			if err := r.Scan(&who, &kind, &detail); err != nil {
+				return err
+			}
+			if who = canonicalBodyID(who, merged); who != "" {
+				people[who] = true
+			}
+			if kind == "pregnancy_ended" || kind == "child_named" {
+				var e memory.BodyEvent
+				if json.Unmarshal([]byte(detail), &e) == nil {
+					if child := canonicalBodyID(e.Child, merged); child != "" {
+						people[child] = true
+					}
 				}
 			}
-		}
-		return nil
+			return nil
+		})
 	})
 	return people, err
 }
@@ -769,15 +844,16 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 	// dates by place, as delivery does (1.11)
 	jobPlace := map[int64]int{}
 	turnNow := 0
+	turnJobs, turnSources, err := d.turnJobsBatch(scope)
+	if err != nil {
+		return nil, err
+	}
 	for i, t := range scope {
 		if t.Off {
 			continue
 		}
 		turnNow++
-		js, src, err := d.turnJobs(t)
-		if err != nil {
-			return nil, err
-		}
+		js, src := turnJobs[i], turnSources[i]
 		if !started && len(js) > 0 {
 			first = js[0]
 		}
@@ -789,9 +865,10 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 			jobPlace[j] = i
 		}
 	}
-	made, latest, err := d.latestReply(scope)
-	if err != nil {
-		return nil, err
+	// the latest reply, as latestReply reads it, from the same lookup
+	made, latest := true, memory.Source{}
+	if i := latestReplyPlace(scope); i >= 0 {
+		made, latest = len(turnJobs[i]) > 0, turnSources[i]
 	}
 	pending := !made
 	var dates map[int64]string
@@ -907,9 +984,12 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		})
 	}
 	if len(jobs) > 0 {
-		in, args := inJobs(jobs)
-		if err := read(`SELECT id, session_key, job_id, detail, day_text, result FROM body_events WHERE job_id IN `+in+` ORDER BY job_id, pos`, args,
-			func(job int64, _ string) body.Day { return turnSceneDay(dates[job]) }); err != nil {
+		// a job's rows are read by one statement, in pos order; the story
+		// order of the jobs is restored below
+		if err := inJobChunks(jobs, func(in string, args []any) error {
+			return read(`SELECT id, session_key, job_id, detail, day_text, result FROM body_events WHERE job_id IN `+in+` ORDER BY job_id, pos`, args,
+				func(job int64, _ string) body.Day { return turnSceneDay(dates[job]) })
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -973,6 +1053,12 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		return nil, nil
 	}
 	seed, err := d.bodySeed(chatKey)
+	if err != nil {
+		return nil, err
+	}
+	// everyone's settings, read once: nothing of this read is kept before
+	// the last of them is resolved (SetBodyAutomatic reads the row again)
+	settings, err := d.keptBodySettings(chatKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,7 +1222,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		}
 		// settings kept under a merged-away name serve the name kept when it
 		// has none of its own; a model start chosen is kept with them
-		p, owner, err := d.bodyPersonAs(chatKey, who, merged)
+		p, owner, err := settings.personAs(who, merged)
 		if err != nil {
 			return nil, err
 		}
@@ -1205,7 +1291,7 @@ func (d *DB) bodyStates(chatKey string, scope []memory.ScopedTurn, includeExclud
 		}
 		sort.Strings(kids)
 		for _, who := range kids {
-			p, owner, err := d.bodyPersonAs(chatKey, who, merged)
+			p, owner, err := settings.personAs(who, merged)
 			if err != nil {
 				return nil, err
 			}
@@ -1406,15 +1492,22 @@ func bodyBirthSpans(evs []bodyTurnEvent) []bodyBirthSpan {
 		}
 	}
 	sort.SliceStable(births, func(i, j int) bool { return births[i].turn < births[j].turn })
+	unnamed := map[string][]int{} // a mother's births without a child, in births' order
+	for i, b := range births {
+		if b.child == "" {
+			unnamed[b.who] = append(unnamed[b.who], i)
+		}
+	}
 	for _, e := range evs {
 		k := key{e.who, e.child}
 		if e.kind != "child_named" || e.child == "" || e.child == e.who || named[k] {
 			continue
 		}
 		target := -1
-		for i, b := range births {
-			if b.who != e.who || b.child != "" || (e.turn > 0 && (b.turn == 0 || b.turn > e.turn)) {
-				continue
+		for _, i := range unnamed[e.who] {
+			b := births[i]
+			if b.child != "" || (e.turn > 0 && (b.turn == 0 || b.turn > e.turn)) {
+				continue // named by an earlier child_named, or a birth after it
 			}
 			if e.day.Known() && b.day == e.day {
 				target = i
@@ -1429,6 +1522,34 @@ func bodyBirthSpans(evs []bodyTurnEvent) []bodyBirthSpan {
 			named[k] = true
 		}
 	}
+	// the known turns, ascending, of what each mother's spans are read from;
+	// an event with no turn is in no interval
+	type motherTurns struct{ ends, confirms, exposures []int }
+	history := map[string]*motherTurns{}
+	for _, b := range births {
+		if history[b.who] == nil {
+			history[b.who] = &motherTurns{}
+		}
+	}
+	for _, e := range evs {
+		h := history[e.who]
+		if h == nil || e.turn <= 0 {
+			continue
+		}
+		switch e.kind {
+		case "pregnancy_ended":
+			h.ends = append(h.ends, e.turn)
+		case "pregnancy_confirmed":
+			h.confirms = append(h.confirms, e.turn)
+		case "conception_exposure":
+			h.exposures = append(h.exposures, e.turn)
+		}
+	}
+	for _, h := range history {
+		slices.Sort(h.ends)
+		slices.Sort(h.confirms)
+		slices.Sort(h.exposures)
+	}
 	var out []bodyBirthSpan
 	emitted := map[key]bool{}
 	for _, b := range births {
@@ -1438,28 +1559,18 @@ func bodyBirthSpans(evs []bodyTurnEvent) []bodyBirthSpan {
 			continue
 		}
 		emitted[k] = true
-		prevEnd := 0
-		for _, e := range evs {
-			if e.who == k.mother && e.kind == "pregnancy_ended" && e.turn > 0 && e.turn < birth && e.turn > prevEnd {
-				prevEnd = e.turn
-			}
+		h := history[k.mother]
+		prevEnd := 0 // the last pregnancy ended before the birth's turn
+		if i, _ := slices.BinarySearch(h.ends, birth); i > 0 {
+			prevEnd = h.ends[i-1]
 		}
-		pregnancy, exposure := 0, 0
-		for _, e := range evs {
-			if e.who != k.mother || e.turn <= prevEnd || e.turn > birth {
-				continue
-			}
-			switch e.kind {
-			case "pregnancy_confirmed":
-				if pregnancy == 0 || e.turn < pregnancy {
-					pregnancy = e.turn
-				}
-			case "conception_exposure":
-				exposure = max(exposure, e.turn)
-			}
-		}
-		if pregnancy == 0 {
-			pregnancy = exposure
+		// in (prevEnd, birth]: the earliest confirmation, else the latest
+		// exposure, else none (0)
+		pregnancy := 0
+		if i, _ := slices.BinarySearch(h.confirms, prevEnd+1); i < len(h.confirms) && h.confirms[i] <= birth {
+			pregnancy = h.confirms[i]
+		} else if i, _ := slices.BinarySearch(h.exposures, birth+1); i > 0 && h.exposures[i-1] > prevEnd {
+			pregnancy = h.exposures[i-1]
 		}
 		out = append(out, bodyBirthSpan{child: k.child, mother: k.mother, birthTurn: birth, pregnancyTurn: pregnancy})
 	}
@@ -1550,21 +1661,24 @@ func (d *DB) bodyNewbornNamesakes(jobs []int64, jobTurn map[int64]int, canon fun
 	}
 	named := map[string]bool{}
 	if len(jobs) > 0 {
-		in, args := inJobs(jobs)
-		err := d.each(`SELECT id, job_id, name FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
-			var id, job int64
-			var name string
-			if err := rows.Scan(&id, &job, &name); err != nil {
-				return err
-			}
-			raw := "N" + strconv.FormatInt(id, 10)
-			who := canon(raw)
-			named[who] = true
-			if who == raw {
-				names[who] = name
-			}
-			earlier(who, jobTurn[job])
-			return nil
+		// each row stands for itself (a name's own label, the earliest turn),
+		// so the order of the batches changes nothing
+		err := inJobChunks(jobs, func(in string, args []any) error {
+			return d.each(`SELECT id, job_id, name FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+				var id, job int64
+				var name string
+				if err := rows.Scan(&id, &job, &name); err != nil {
+					return err
+				}
+				raw := "N" + strconv.FormatInt(id, 10)
+				who := canon(raw)
+				named[who] = true
+				if who == raw {
+					names[who] = name
+				}
+				earlier(who, jobTurn[job])
+				return nil
+			})
 		})
 		if err != nil {
 			return nil, err
@@ -1658,56 +1772,68 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, canon func
 	if len(jobs) == 0 {
 		return nil
 	}
-	in, args := inJobs(jobs)
 	var confirming []int64
 	whos := map[int64][]string{} // a confirming job -> the persons it confirms
-	if err := d.each(`SELECT job_id, who FROM body_events WHERE kind='pregnancy_confirmed' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
-		var j int64
-		var who string
-		if err := r.Scan(&j, &who); err != nil {
-			return err
-		}
-		if _, ok := whos[j]; !ok {
-			confirming = append(confirming, j)
-			whos[j] = nil
-		}
-		if who = canon(who); who != "" && !slices.Contains(whos[j], who) {
-			whos[j] = append(whos[j], who)
-		}
-		return nil
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT job_id, who FROM body_events WHERE kind='pregnancy_confirmed' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
+			var j int64
+			var who string
+			if err := r.Scan(&j, &who); err != nil {
+				return err
+			}
+			if _, ok := whos[j]; !ok {
+				confirming = append(confirming, j)
+				whos[j] = nil
+			}
+			if who = canon(who); who != "" && !slices.Contains(whos[j], who) {
+				whos[j] = append(whos[j], who)
+			}
+			return nil
+		})
 	}); err != nil || len(confirming) == 0 {
 		return err
 	}
+	slices.Sort(confirming) // ORDER BY job_id over every batch
 	// the stored names of the persons the jobs confirm
-	named := map[string]string{}
+	stored := map[string]string{} // a person -> her name's id as NamesByID gives it
+	var ask []string
 	for _, j := range confirming {
 		for _, who := range whos[j] {
-			if _, ok := named[who]; ok || !strings.HasPrefix(who, "N") {
+			if _, ok := stored[who]; ok || !strings.HasPrefix(who, "N") {
 				continue
 			}
 			id, err := strconv.ParseInt(who[1:], 10, 64)
 			if err != nil {
 				continue
 			}
-			var n string
-			if err := d.sql.QueryRow(`SELECT name FROM names WHERE id=?`, id).Scan(&n); err != nil && err != sql.ErrNoRows {
-				return err
-			}
-			named[who] = strings.ToLower(strings.TrimSpace(n))
+			stored[who] = "N" + strconv.FormatInt(id, 10)
+			ask = append(ask, stored[who])
 		}
+	}
+	names, err := d.NamesByID(ask)
+	if err != nil {
+		return err
+	}
+	named := map[string]string{}
+	for who, id := range stored {
+		named[who] = strings.ToLower(strings.TrimSpace(names[id]))
 	}
 	// every name the read jobs introduce: a longer name starting where a
 	// woman's name is found is that other name, not hers
 	var allNames []string
-	if err := d.each(`SELECT name FROM names WHERE job_id IN `+in, args, func(r *sql.Rows) error {
-		var n string
-		if err := r.Scan(&n); err != nil {
-			return err
-		}
-		if n = strings.ToLower(strings.TrimSpace(n)); n != "" && !slices.Contains(allNames, n) {
-			allNames = append(allNames, n)
-		}
-		return nil
+	listed := map[string]bool{}
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT name FROM names WHERE job_id IN `+in, args, func(r *sql.Rows) error {
+			var n string
+			if err := r.Scan(&n); err != nil {
+				return err
+			}
+			if n = strings.ToLower(strings.TrimSpace(n)); n != "" && !listed[n] {
+				listed[n] = true
+				allNames = append(allNames, n)
+			}
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
@@ -1739,7 +1865,6 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, canon func
 		job int64  // the confirming job
 		who string // the person, when the job confirms more than one
 	}
-	cin, cargs := inJobs(confirming)
 	owner := map[string][]key{} // a memory (or the event it is at) -> its pregnancies
 	addOwner := func(target string, keys []key) {
 		for _, k := range keys {
@@ -1748,79 +1873,116 @@ func (d *DB) pregnancyAwareness(jobs []int64, turnOf func(int64) int, canon func
 			}
 		}
 	}
-	if err := d.each(`SELECT id, job_id, about, body, detail FROM memories WHERE job_id IN `+cin+` ORDER BY id`, cargs, func(r *sql.Rows) error {
-		var id, job int64
-		var about, text, detail string
-		if err := r.Scan(&id, &job, &about, &text, &detail); err != nil {
-			return err
-		}
-		low := strings.ToLower(text)
-		if !slices.ContainsFunc(pregnancyTerms, func(t string) bool { return strings.Contains(low, t) }) {
-			return nil
-		}
-		var keys []key
-		switch len(whos[job]) {
-		case 0:
-			keys = []key{{job, ""}} // no person read: the job's pregnancy, as before
-		case 1:
-			// the one confirmed woman owns it only by about or by her name
-			if !hers(about, text, whos[job][0]) {
+	type ownRow struct {
+		keys []key
+		at   string // the event the memory is at
+	}
+	var memoryIDs []int64
+	var own []ownRow
+	if err := inJobChunks(confirming, func(in string, args []any) error {
+		return d.each(`SELECT id, job_id, about, body, detail FROM memories WHERE job_id IN `+in+` ORDER BY id`, args, func(r *sql.Rows) error {
+			var id, job int64
+			var about, text, detail string
+			if err := r.Scan(&id, &job, &about, &text, &detail); err != nil {
+				return err
+			}
+			low := strings.ToLower(text)
+			if !slices.ContainsFunc(pregnancyTerms, func(t string) bool { return strings.Contains(low, t) }) {
 				return nil
 			}
-			keys = []key{{job, ""}}
-		default:
-			for _, who := range whos[job] {
-				if hers(about, text, who) {
-					keys = append(keys, key{job, who})
+			var keys []key
+			switch len(whos[job]) {
+			case 0:
+				keys = []key{{job, ""}} // no person read: the job's pregnancy, as before
+			case 1:
+				// the one confirmed woman owns it only by about or by her name
+				if !hers(about, text, whos[job][0]) {
+					return nil
+				}
+				keys = []key{{job, ""}}
+			default:
+				for _, who := range whos[job] {
+					if hers(about, text, who) {
+						keys = append(keys, key{job, who})
+					}
 				}
 			}
+			if len(keys) == 0 {
+				return nil // about none of them by name: given to no one
+			}
+			row := ownRow{keys: keys}
+			var m struct {
+				At string `json:"at"`
+			}
+			if json.Unmarshal([]byte(detail), &m) == nil {
+				// an effect's event is the event itself; an event shared by two
+				// confirmations gives each of them its rows
+				row.at, _, _ = strings.Cut(strings.TrimSpace(m.At), ".")
+			}
+			memoryIDs, own = append(memoryIDs, id), append(own, row)
+			return nil
+		})
+	}); err != nil || len(own) == 0 {
+		return err
+	}
+	sortByID(memoryIDs, own)
+	for i, row := range own {
+		addOwner("M"+strconv.FormatInt(memoryIDs[i], 10), row.keys)
+		if row.at != "" {
+			addOwner(row.at, row.keys)
 		}
-		if len(keys) == 0 {
-			return nil // about none of them by name: given to no one
-		}
-		addOwner("M"+strconv.FormatInt(id, 10), keys)
-		var m struct {
-			At string `json:"at"`
-		}
-		if json.Unmarshal([]byte(detail), &m) == nil {
-			// an effect's event is the event itself; an event shared by two
-			// confirmations gives each of them its rows
-			if at, _, _ := strings.Cut(strings.TrimSpace(m.At), "."); at != "" {
-				addOwner(at, keys)
+	}
+	targets := make([]string, 0, len(owner))
+	for t := range owner {
+		targets = append(targets, t)
+	}
+	type awareRow struct {
+		job               int64
+		target, kind, who string
+	}
+	var awareIDs []int64
+	var awareRows []awareRow
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		for part := range slices.Chunk(targets, inBatch) {
+			with := append([]any(nil), args...)
+			for _, t := range part {
+				with = append(with, t)
+			}
+			q := `SELECT id, job_id, target, kind, who, via, extent FROM awareness WHERE kind IN ('knows','unaware','hide_from') AND job_id IN ` + in +
+				` AND target IN (` + placeholders(len(part)) + `) ORDER BY id`
+			if err := d.each(q, with, func(r *sql.Rows) error {
+				var id int64
+				var x awareRow
+				var via, extent string
+				if err := r.Scan(&id, &x.job, &x.target, &x.kind, &x.who, &via, &extent); err != nil {
+					return err
+				}
+				if x.kind == "knows" && !IsFullKnowledge(memory.KnownAwareness{Kind: x.kind, Knows: memory.Knows{Via: via, Extent: extent}}) {
+					return nil
+				}
+				awareIDs, awareRows = append(awareIDs, id), append(awareRows, x)
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 		return nil
-	}); err != nil || len(owner) == 0 {
+	}); err != nil {
 		return err
 	}
-	targets := make([]any, 0, len(owner))
-	marks := make([]string, 0, len(owner))
-	for t := range owner {
-		targets = append(targets, t)
-		marks = append(marks, "?")
-	}
+	sortByID(awareIDs, awareRows)
 	type found struct {
 		k key
 		a body.Aware
 	}
 	var all []found
-	q := `SELECT job_id, target, kind, who, via, extent FROM awareness WHERE kind IN ('knows','unaware','hide_from') AND job_id IN ` + in +
-		` AND target IN (` + strings.Join(marks, ",") + `) ORDER BY id`
-	if err := d.each(q, append(append([]any(nil), args...), targets...), func(r *sql.Rows) error {
-		var job int64
-		var target, kind, who, via, extent string
-		if err := r.Scan(&job, &target, &kind, &who, &via, &extent); err != nil {
-			return err
+	for i, x := range awareRows {
+		if i > 0 && awareIDs[i] == awareIDs[i-1] {
+			continue // one row two batches' targets matched
 		}
-		if kind == "knows" && !IsFullKnowledge(memory.KnownAwareness{Kind: kind, Knows: memory.Knows{Via: via, Extent: extent}}) {
-			return nil
+		for _, k := range owner[x.target] {
+			all = append(all, found{k, body.Aware{Kind: x.kind, Who: strings.TrimSpace(x.who), Turn: turnOf(x.job)}})
 		}
-		for _, k := range owner[target] {
-			all = append(all, found{k, body.Aware{Kind: kind, Who: strings.TrimSpace(who), Turn: turnOf(job)}})
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	sort.SliceStable(all, func(a, b int) bool { return all[a].a.Turn < all[b].a.Turn })
 	byKey := map[key][]body.Aware{}
@@ -1952,26 +2114,79 @@ func (d *DB) bodyIdentities(jobs []int64) ([]bodyLink, error) {
 	if len(jobs) == 0 {
 		return out, nil
 	}
-	in, args := inJobs(jobs)
-	all := append(append([]any(nil), args...), args...)
+	type batch struct {
+		in   string
+		args []any
+	}
+	var batches []batch
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		batches = append(batches, batch{in, args})
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	// the names as the relation recorded them: a user merge rewrites both
 	// to the name kept (the merge itself joins them, bodySets), which would
 	// lose which name was the disguise
 	origin := func(path string) string {
 		return `COALESCE((SELECT c.origin_ref FROM name_ref_changes c WHERE c.row_table='name_relations' AND c.row_id=r.id AND c.path='` + path + `' ORDER BY c.id DESC LIMIT 1),r.` + path + `)`
 	}
-	err := d.each(`SELECT `+origin("name_ref")+`, `+origin("same_as")+`, LOWER(TRIM(r.how)) FROM name_relations r WHERE LOWER(TRIM(r.how)) IN ('alias','true_name','disguise') AND r.job_id IN `+in+
-		` AND NOT EXISTS (SELECT 1 FROM awareness a WHERE a.target=CONCAT('R',r.id) AND a.kind IN ('hide_from','unaware') AND a.job_id IN `+in+`) ORDER BY r.id`, all, func(r *sql.Rows) error {
-		var l bodyLink
-		if err := r.Scan(&l.name, &l.same, &l.how); err != nil {
-			return err
+	var ids []int64
+	for _, b := range batches {
+		all := append(append([]any(nil), b.args...), b.args...)
+		if err := d.each(`SELECT r.id, `+origin("name_ref")+`, `+origin("same_as")+`, LOWER(TRIM(r.how)) FROM name_relations r WHERE LOWER(TRIM(r.how)) IN ('alias','true_name','disguise') AND r.job_id IN `+b.in+
+			` AND NOT EXISTS (SELECT 1 FROM awareness a WHERE a.target=CONCAT('R',r.id) AND a.kind IN ('hide_from','unaware') AND a.job_id IN `+b.in+`) ORDER BY r.id`, all, func(r *sql.Rows) error {
+			var id int64
+			var l bodyLink
+			if err := r.Scan(&id, &l.name, &l.same, &l.how); err != nil {
+				return err
+			}
+			if strings.HasPrefix(l.same, "N") && l.name != l.same {
+				ids, out = append(ids, id), append(out, l) // else not resolved to a stored name
+			}
+			return nil
+		}); err != nil {
+			return out, err
 		}
-		if strings.HasPrefix(l.same, "N") && l.name != l.same {
-			out = append(out, l) // else not resolved to a stored name
+	}
+	if len(batches) < 2 || len(out) == 0 {
+		return out, nil
+	}
+	// a batch saw only its own jobs' awareness: a relation another batch's
+	// job keeps from someone joins nothing either
+	targets := make([]string, len(ids))
+	for i, id := range ids {
+		targets[i] = "R" + strconv.FormatInt(id, 10)
+	}
+	hidden := map[string]bool{}
+	for _, b := range batches {
+		for part := range slices.Chunk(targets, inBatch) {
+			all := append([]any(nil), b.args...)
+			for _, t := range part {
+				all = append(all, t)
+			}
+			if err := d.each(`SELECT target FROM awareness WHERE kind IN ('hide_from','unaware') AND job_id IN `+b.in+
+				` AND target IN (`+placeholders(len(part))+`)`, all, func(r *sql.Rows) error {
+				var t string
+				if err := r.Scan(&t); err != nil {
+					return err
+				}
+				hidden[strings.TrimRight(t, " ")] = true // SQL compares without the trailing spaces
+				return nil
+			}); err != nil {
+				return nil, err
+			}
 		}
-		return nil
-	})
-	return out, err
+	}
+	var keptIDs []int64
+	var kept []bodyLink
+	for i, l := range out {
+		if !hidden[targets[i]] {
+			keptIDs, kept = append(keptIDs, ids[i]), append(kept, l)
+		}
+	}
+	sortByID(keptIDs, kept)
+	return kept, nil
 }
 
 // bodySets joins names into people: every name a merge or a relation
@@ -2075,7 +2290,9 @@ func (d *DB) RecordBodyFact(chatKey, who, kind, day string) (int64, error) {
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	err = tx.Commit()
+	d.invalidateKnown() // also when the commit's outcome is not known
+	return id, err
 }
 
 // bodyFactChats are the chats whose people a chat sees: itself, the chats its
@@ -2192,6 +2409,7 @@ func (d *DB) bodyFactPersonVisible(chatKey, who string) (bool, error) {
 // from a turn is not one of them (it changes with its turn).
 func (d *DB) DeleteBodyFact(chatKey string, id int64) (int64, error) {
 	res, err := d.sql.Exec(`DELETE FROM body_events WHERE id=? AND session_key=? AND job_id=0`, id, chatKey)
+	d.invalidateKnown() // also when the outcome is not known
 	if err != nil {
 		return 0, err
 	}

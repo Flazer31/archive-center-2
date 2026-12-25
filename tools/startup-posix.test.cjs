@@ -234,6 +234,40 @@ while :; do sleep 1; done`});
     assert.equal(logs(path.join(temp, 'ac2-start-logs')).length, 1);
     assert.match(result.stdout, /ac2-start-logs/);
   });
+  check('data path is read as the backend reads its flags', () => {
+    const dir = fixture('boundary');
+    const result = run(dir, ['-data', 'real', '--', '-data', 'ignored']);
+    assert.equal(result.status, 0, result.output);
+    assert.equal(logs(path.join(dir, 'real/logs')).length, 1);
+    assert.ok(!fs.existsSync(path.join(dir, 'ignored')));
+    assert.ok(!fs.existsSync(path.join(dir, 'shared-data')));
+    assert.ok(fs.readFileSync(path.join(dir, 'runner-args'), 'utf8').endsWith('\n--\n-managed\n-data\nreal\n--\n-data\nignored\n'));
+    const value = fixture('flag-value');
+    const second = run(value, ['-gen-model', '-data', '-managed', '-data=real']);
+    assert.equal(second.status, 0, second.output);
+    assert.equal(logs(path.join(value, 'real/logs')).length, 1);
+  });
+  check('explicit data path needs no HOME', () => {
+    const dir = fixture('no-home', {platform: 'Linux'});
+    fs.writeFileSync(path.join(dir, 'unset-home'), 'unset HOME XDG_DATA_HOME AC2_DATA_DIR\n');
+    const result = run(dir, ['-data', 'real'], {BASH_ENV: './unset-home'}, '', false);
+    assert.equal(result.status, 0, result.output);
+    assert.equal(logs(path.join(dir, 'real/logs')).length, 1);
+    assert.ok(!result.stdout.includes('임시 폴더'));
+  });
+  check('no data path at all still starts and tells the temporary log', () => {
+    const dir = fixture('no-data-path', {platform: 'Linux'});
+    fs.writeFileSync(path.join(dir, 'unset-home'), 'unset HOME XDG_DATA_HOME AC2_DATA_DIR\n');
+    const result = run(dir, [], {BASH_ENV: './unset-home'}, '', false);
+    assert.equal(result.status, 0, result.output);
+    const temp = path.join(dir, 'shell-tmp/ac2-start-logs');
+    assert.equal(logs(temp).length, 1);
+    const log = fs.readFileSync(path.join(temp, logs(temp)[0]), 'utf8');
+    for (const text of [result.stdout, log]) {
+      assert.match(text, /임시 폴더에 남깁니다: .*ac2-start-logs/);
+      assert.match(text, /진단 보고서에는 이 로그가 들어가지 않습니다/);
+    }
+  });
   console.log(`${count} isolated POSIX shell checks passed (${os.platform()}; ${bash}).`);
 } finally {
   // All fixture children have completed through spawnSync before this cleanup.

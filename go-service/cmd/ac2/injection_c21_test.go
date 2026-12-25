@@ -288,7 +288,8 @@ func TestC21TraceAuthAndPrivacy(t *testing.T) {
 	id := int64(delivered.V["delivery_id"].(float64))
 	srv.ReportSettings = h.st.mods.diagnosticSettings
 	srv.ReportFailures = h.st.diagnosticFailures
-	srv.Routes = map[string]http.HandlerFunc{"/injection/trace": h.st.traceHandler(), "/status": h.st.handler(), "/hud": h.handler()}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/injection/trace": h.st.traceHandler()}, h, h.st, &maintenance{})
 	var err error
 	// Only newly generated synthetic credentials, never user token/key files.
 	srv.Token, _, err = observe.LoadToken(filepath.Join(t.TempDir(), "synthetic-token"))
@@ -299,7 +300,7 @@ func TestC21TraceAuthAndPrivacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	url := fmt.Sprintf("/injection/trace?chat_id=A&delivery_id=%d", id)
+	url := fmt.Sprintf("/v2/deliveries/candidates?chat_id=A&delivery_id=%d", id)
 	for _, value := range []string{"", "wrong"} {
 		r := httptest.NewRequest("GET", url, nil)
 		r.Header.Set(observe.TokenHeader, value)
@@ -309,15 +310,22 @@ func TestC21TraceAuthAndPrivacy(t *testing.T) {
 			t.Fatalf("unauthorized detail: %d", w.Code)
 		}
 	}
-	for _, url := range []string{url, "/status?chat_id=A", "/hud?chat_id=A", "/diagnostics/report"} {
+	// The status and HUD views have no public path of their own.
+	for url, handler := range map[string]http.HandlerFunc{
+		url:                     srv.Public().ServeHTTP,
+		"/v2/runtime?chat_id=A": srv.Public().ServeHTTP,
+		"/diagnostics/report":   srv.Public().ServeHTTP,
+		"/status?chat_id=A":     h.st.handler(),
+		"/hud?chat_id=A":        h.handler(),
+	} {
 		r := httptest.NewRequest("GET", url, nil)
 		r.Header.Set(observe.TokenHeader, token)
 		w := httptest.NewRecorder()
-		srv.Public().ServeHTTP(w, r)
+		handler(w, r)
 		if w.Code != 200 {
 			t.Fatalf("route %s: %d %s", url, w.Code, w.Body)
 		}
-		if strings.HasPrefix(url, "/injection/trace") {
+		if strings.HasPrefix(url, "/v2/deliveries/candidates") {
 			if !strings.Contains(w.Body.String(), privateBody) {
 				t.Fatal("authorized detail lost snapshot")
 			}

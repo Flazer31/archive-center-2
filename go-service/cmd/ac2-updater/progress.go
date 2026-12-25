@@ -56,7 +56,11 @@ type progressStream struct {
 	progress *readinessProgress
 	dst      io.Writer
 	pending  []byte
+	long     bool // the current line is longer than progressLineLimit
 }
+
+// progressLineLimit is the longest line read as a progress record.
+const progressLineLimit = 4 << 10
 
 func (p *readinessProgress) observe(dst io.Writer) io.Writer {
 	return &progressStream{progress: p, dst: dst}
@@ -64,14 +68,26 @@ func (p *readinessProgress) observe(dst io.Writer) io.Writer {
 
 func (s *progressStream) Write(b []byte) (int, error) {
 	n, err := s.dst.Write(b)
-	s.pending = append(s.pending, b...)
-	for {
-		i := bytes.IndexByte(s.pending, '\n')
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		part := b
+		if i >= 0 {
+			part = b[:i]
+		}
+		// a line longer than any progress record is not one: not buffered
+		if s.long = s.long || len(s.pending)+len(part) > progressLineLimit; s.long {
+			s.pending = nil
+		} else {
+			s.pending = append(s.pending, part...)
+		}
 		if i < 0 {
 			break
 		}
-		s.progress.record(s.pending[:i])
-		s.pending = s.pending[i+1:]
+		if !s.long {
+			s.progress.record(s.pending)
+		}
+		s.long, s.pending = false, s.pending[:0]
+		b = b[i+1:]
 	}
 	return n, err
 }

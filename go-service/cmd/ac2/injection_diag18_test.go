@@ -30,12 +30,13 @@ func TestInjectionTraceChangesHTTP(t *testing.T) {
 	st := &status{db: db}
 	srv := observe.NewServer(store.RawSink{DB: db})
 	srv.Token = observe.FixedToken("trace-test-token")
-	srv.Routes = map[string]http.HandlerFunc{"/injection/trace": st.traceHandler()}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/injection/trace": st.traceHandler()}, &hud{}, st, &maintenance{})
 	server := httptest.NewServer(srv.Public())
 	defer server.Close()
 	get := func(query, token string, wantStatus int) json.RawMessage {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodGet, server.URL+"/injection/trace?"+query, nil)
+		req, err := http.NewRequest(http.MethodGet, server.URL+"/v2/memories/trace?"+query, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,9 +55,8 @@ func TestInjectionTraceChangesHTTP(t *testing.T) {
 	token := srv.Token.Value()
 	get("chat_id=A&view=changes&limit=50", "", http.StatusUnauthorized)
 	get("view=changes&limit=50", token, http.StatusBadRequest)
-	read := func(chat, limit string) store.DeliveryChanges {
+	check := func(chat string, raw json.RawMessage) store.DeliveryChanges {
 		t.Helper()
-		raw := get("chat_id="+chat+"&view=changes"+limit, token, http.StatusOK)
 		for _, forbidden := range []string{"only-B", "private-input-sentinel", "private-block-sentinel", `"summary"`, `"trace"`} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Fatalf("unexpected content %q: %s", forbidden, raw)
@@ -71,12 +71,21 @@ func TestInjectionTraceChangesHTTP(t *testing.T) {
 		}
 		return out.Changes
 	}
+	read := func(chat, limit string) store.DeliveryChanges {
+		t.Helper()
+		return check(chat, get("chat_id="+chat+"&view=changes"+limit, token, http.StatusOK))
+	}
 	full := read("A", "&limit=50")
 	if full.WindowLimit != 50 || full.RawDeliveries != 2 || full.CollapsedTurns != 2 || full.Turns[0].DeliveryID != a ||
 		full.Turns[1].DeliveryID != latest || len(full.Steps) != 1 || len(full.Steps[0].Entered) != 1 || full.Steps[0].Entered[0] != "latest-A" {
 		t.Fatalf("chat A: %+v", full)
 	}
-	one := read("A", "&limit=1")
+	// The screen always reads 50; the operation itself takes a limit.
+	single := callMem(t, st.traceHandler(), "GET", "/injection/trace?chat_id=A&view=changes&limit=1", "")
+	if single.Code != http.StatusOK {
+		t.Fatalf("limit=1: %d %s", single.Code, single.Raw)
+	}
+	one := check("A", json.RawMessage(single.Raw))
 	if one.RawDeliveries != 1 || one.Turns[0].DeliveryID != latest || len(one.Steps) != 0 {
 		t.Fatalf("limit=1: %+v", one)
 	}

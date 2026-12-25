@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -15,6 +16,7 @@ type Session struct {
 	Events []Event
 
 	nextTurnID int
+	turnByID   map[int]*Turn           // turn ID -> turn (Turn)
 	memberTurn map[string]*Turn        // member row key -> turn
 	respTurn   map[string]*Turn        // response row key -> turn
 	respRow    map[string]*ResponseRow // response row key -> row
@@ -52,6 +54,28 @@ type Session struct {
 	// when attached, read before this chat's own turns. It is not a host
 	// observation: Apply never sees, deletes or replaces it.
 	Past []PastTurn
+
+	stored any // what the store last wrote or read for this session (Stored)
+}
+
+// Stored is the store's own note of what the database holds for this
+// session (nil: unknown, the next save writes everything). It is opaque here.
+func (s *Session) Stored() any { return s.stored }
+
+// SetStored sets or, with nil, drops the store's note.
+func (s *Session) SetStored(v any) { s.stored = v }
+
+// Turn is the turn with this ID (the greeting is 0), or nil.
+func (s *Session) Turn(id int) *Turn {
+	if t := s.turnByID[id]; t != nil && t.ID == id {
+		return t
+	}
+	// not indexed: turns set from outside; index them all again
+	s.turnByID = make(map[int]*Turn, len(s.Turns))
+	for _, t := range s.Turns {
+		s.turnByID[t.ID] = t
+	}
+	return s.turnByID[id]
 }
 
 // PastTurn is one turn of an attached past: the source it reads and, for a
@@ -84,7 +108,7 @@ type Rename struct{ Old, New string }
 
 func NewSession(key string) *Session {
 	return &Session{
-		Key: key, nextTurnID: 1,
+		Key: key, nextTurnID: 1, turnByID: map[int]*Turn{},
 		memberTurn: map[string]*Turn{}, respTurn: map[string]*Turn{},
 		respRow: map[string]*ResponseRow{}, member: map[string]*Member{},
 		noted: map[string]bool{}, requested: map[*Turn]bool{}, Progress: map[string]int64{},
@@ -178,6 +202,7 @@ func (s *Session) newTurn() *Turn {
 	t := &Turn{ID: s.nextTurnID}
 	s.nextTurnID++
 	s.Turns = append(s.Turns, t)
+	s.turnByID[t.ID] = t
 	return t
 }
 
@@ -413,6 +438,10 @@ func (s *Session) TakePruned() Pruned {
 	return p
 }
 
+// PutPruned gives back what TakePruned took, when it was not stored after
+// all (the save failed), so a repeated save stores it.
+func (s *Session) PutPruned(p Pruned) { s.pruned = p }
+
 // TakeRenames returns key changes since the last call (for storage).
 func (s *Session) TakeRenames() []Rename {
 	r := s.renames
@@ -527,6 +556,13 @@ func (s *Session) Apply(snap Snapshot) {
 	added := map[*Turn]bool{}  // turns that got a new response row in this snapshot
 	grew := map[*Turn]bool{}   // turns that got any new row (an edit, a reroll): not a front cut
 	offOf := map[string]bool{} // disabled marks of rows that stand for a known row
+	// the place in this snapshot of every row on a turn, by the key it has there
+	placed := make(map[string]int, len(rows))
+	place := func(key string) {
+		if _, ok := placed[key]; !ok {
+			placed[key] = len(placed)
+		}
+	}
 
 	for _, g := range groups(rows) {
 		var t *Turn
@@ -573,12 +609,14 @@ func (s *Session) Apply(snap Snapshot) {
 				if r.Unreadable && !r.stable {
 					if m := nthActiveMember(cur, users); m != nil {
 						seen[m.Key] = true
+						place(m.Key)
 						offOf[m.Key] = r.Disabled == "true"
 						users++
 						continue
 					}
 				}
 				users++
+				place(r.key)
 				if owner, ok := s.memberTurn[r.key]; ok {
 					m := s.member[r.key]
 					if !r.Unreadable && m.Data != r.Data {
@@ -627,9 +665,12 @@ func (s *Session) Apply(snap Snapshot) {
 				if r.Unreadable && !r.stable {
 					if row := nthActive(cur, parts); row != nil {
 						seen[row.Key] = true
+						place(row.Key)
 						offOf[row.Key] = r.Disabled == "true"
-						s.observeGeneration(cur, row, r.GenerationID)
-						s.unresolvedResponse(cur, row, r.Row, snap.Source)
+						newGen := s.observeGeneration(cur, row, r.GenerationID)
+						if newGen || !r.ChangeUnknown {
+							s.unresolvedResponse(cur, row, r.Row, snap.Source)
+						}
 						parts++
 						continue
 					}
@@ -644,6 +685,7 @@ func (s *Session) Apply(snap Snapshot) {
 						}
 					}
 				}
+				place(r.key)
 				prev := cur
 				var isNew bool
 				cur, isNew = s.applyResponse(cur, r, snap.Source)
@@ -658,6 +700,7 @@ func (s *Session) Apply(snap Snapshot) {
 			}
 		}
 	}
+	s.orderAsObserved(placed)
 	// rows at the front of the chat in this snapshot are never emptied by
 	// the newest-value rule, also when the turn's new row below counts them
 	// as replaced (an older misreading of a cut with a new part, also
@@ -687,6 +730,50 @@ func (s *Session) Apply(snap Snapshot) {
 	s.noteOff(rows, offOf)
 	s.finalize(snap.Source, newInput, hadResponse)
 	s.noteDates(snap.Dates)
+}
+
+// orderAsObserved puts the rows of each turn in the order the snapshot shows
+// them: a row the user inserted between two known rows was linked last. Only
+// the rows of the snapshot trade places; a row it does not show (deleted,
+// replaced, cut away) keeps its own.
+func (s *Session) orderAsObserved(placed map[string]int) {
+	for _, t := range s.Turns {
+		members := orderPlaced(t.Members, func(m *Member) string { return m.Key }, placed)
+		responses := orderPlaced(t.Responses, func(r *ResponseRow) string { return r.Key }, placed)
+		if members || responses {
+			s.emit("rows_reordered", t.ID, "")
+		}
+	}
+}
+
+// orderPlaced sorts the placed rows by their place, in the slots placed rows
+// take, and reports whether any moved.
+func orderPlaced[T any](rows []T, key func(T) string, placed map[string]int) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	last, sorted := -1, true
+	for _, r := range rows {
+		if p, ok := placed[key(r)]; ok {
+			sorted = sorted && p > last
+			last = p
+		}
+	}
+	if sorted {
+		return false
+	}
+	var slots []int
+	var moving []T
+	for i, r := range rows {
+		if _, ok := placed[key(r)]; ok {
+			slots, moving = append(slots, i), append(moving, r)
+		}
+	}
+	sort.SliceStable(moving, func(i, j int) bool { return placed[key(moving[i])] < placed[key(moving[j])] })
+	for i, slot := range slots {
+		rows[slot] = moving[i]
+	}
+	return true
 }
 
 // noteDates gives the newest active turn the date variables seen now.
@@ -751,6 +838,7 @@ func (s *Session) greetingTurn() *Turn {
 	}
 	t := &Turn{ID: 0, Greeting: true}
 	s.Turns = append([]*Turn{t}, s.Turns...)
+	s.turnByID[0] = t
 	return t
 }
 
@@ -836,8 +924,20 @@ func (s *Session) applyResponse(t *Turn, r obsRow, src Source) (*Turn, bool) {
 	return t, true
 }
 
+// GenerationOf is the last known generation id of a reply row ("" when none
+// was seen); false when the chat has no such row.
+func (s *Session) GenerationOf(key string) (string, bool) {
+	row, ok := s.respRow[key]
+	if !ok {
+		return "", false
+	}
+	return row.Gen, true
+}
+
 // An unresolved fingerprint supersedes the old body even for the same generation.
-// Keep a placeholder on the same row so the eventual body can fill it.
+// Keep a placeholder on the same row so the eventual body can fill it. A
+// fingerprint that is only unread, not known to be of another body, comes
+// here empty (ingest.Shown) and changes nothing.
 func (s *Session) unresolvedResponse(owner *Turn, row *ResponseRow, observed Row, src Source) {
 	if observed.Data == "" || len(row.Revisions) == 0 {
 		return

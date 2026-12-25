@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"slices"
 	"sync"
+
+	"archivecenter2/goservice/internal/provider"
 )
 
 // About 330 questions per scene in the recorded workload. Bound both
@@ -55,7 +57,12 @@ func (c *decisionCache) lookup(scene, question decisionDigest) (float64, bool) {
 	return p, ok
 }
 
+// remember keeps an answer and returns the one in use. A number that is no
+// probability is never kept: the question is asked again next time.
 func (c *decisionCache) remember(scene, question decisionDigest, p float64) float64 {
+	if !provider.ValidProbability(p) {
+		return p
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	scores := c.scene(scene)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +57,10 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 			alias[r.Name] = r.SameAs
 		}
 	}
-	canonical := func(id string) string { return canonicalAlias(alias, id) }
+	read := map[string]string{} // each id's canonical name, walked once
+	canonical := func(id string) string {
+		return canonicalAliasMemo(alias, read, id)
+	}
 	uses := map[string]map[string]bool{}
 	memoryIDs := map[string]bool{}
 	addUse := func(id, item string) {
@@ -91,17 +95,22 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 			addUse(a.From, target)
 		}
 	}
+	// the names read as another one, by that one, in the order of the names
+	aliasesOf := map[string][]memory.KnownName{}
+	for _, a := range k.Names {
+		if c := canonical(a.ID); c != a.ID {
+			aliasesOf[c] = append(aliasesOf[c], a)
+		}
+	}
 	out := []ListedName{}
 	for _, n := range k.Names {
 		if canonical(n.ID) != n.ID {
 			continue
 		}
 		v := ListedName{ID: n.ID, PersonUID: n.PersonUID, Name: n.Name, Type: n.Type, Memories: len(uses[n.ID]), Aliases: []string{}, AliasIDs: []string{}, Inherited: !owned[n.ID]}
-		for _, a := range k.Names {
-			if a.ID != n.ID && canonical(a.ID) == n.ID {
-				v.Aliases = append(v.Aliases, a.Name)
-				v.AliasIDs = append(v.AliasIDs, a.ID)
-			}
+		for _, a := range aliasesOf[n.ID] {
+			v.Aliases = append(v.Aliases, a.Name)
+			v.AliasIDs = append(v.AliasIDs, a.ID)
 		}
 		out = append(out, v)
 	}
@@ -130,6 +139,8 @@ func (d *DB) EditName(chat, id, name string) ([]string, error) {
 	if name == "" {
 		return nil, ErrEmptyName
 	}
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, err
@@ -170,6 +181,8 @@ func (d *DB) EditName(chat, id, name string) ([]string, error) {
 // child-owned jobs. Each name id is global, so unrelated chats are untouched.
 // The merged name is retained as an alias, with its provenance and quote.
 func (d *DB) MergeNames(chat, keep, merge string) ([]string, error) {
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, err
@@ -279,23 +292,21 @@ func resolveUserAliases(tx *sql.Tx, r *resolver, out memory.Output) error {
 			break
 		}
 		refs = nil
-		rows, err := tx.Query(`SELECT name_ref,same_as FROM name_relations WHERE how='user_alias' AND name_ref IN (`+strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+`) ORDER BY id`, args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var from, to string
-			if err = rows.Scan(&from, &to); err != nil {
-				rows.Close()
+		// each name is asked once, so its last relation comes last however the
+		// names are split
+		for part := range slices.Chunk(args, inBatch) {
+			err := eachOn(tx, `SELECT name_ref,same_as FROM name_relations WHERE how='user_alias' AND name_ref IN (`+strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")+`) ORDER BY id`, part, func(rows *sql.Rows) error {
+				var from, to string
+				if err := rows.Scan(&from, &to); err != nil {
+					return err
+				}
+				aliases[from] = to
+				refs = append(refs, to)
+				return nil
+			})
+			if err != nil {
 				return err
 			}
-			aliases[from] = to
-			refs = append(refs, to)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
 		}
 	}
 	for from := range aliases {
@@ -306,27 +317,41 @@ func resolveUserAliases(tx *sql.Tx, r *resolver, out memory.Output) error {
 
 // Pick a stable representative if a damaged alias chain contains a cycle.
 func canonicalAlias(aliases map[string]string, id string) string {
+	return canonicalAliasMemo(aliases, map[string]string{}, id)
+}
+
+func canonicalAliasMemo(aliases, memo map[string]string, id string) string {
 	seen := map[string]int{}
 	var chain []string
+	var canonical string
 	for {
+		if c, ok := memo[id]; ok {
+			canonical = c
+			break
+		}
 		if i, ok := seen[id]; ok {
-			canonical := id
+			canonical = id
 			for _, member := range chain[i:] {
 				if member < canonical {
 					canonical = member
 				}
 			}
-			return canonical
+			break
 		}
 		seen[id] = len(chain)
 		chain = append(chain, id)
 		next, ok := aliases[id]
 		if !ok {
-			return id
+			canonical = id
+			break
 		}
 
 		id = next
 	}
+	for _, member := range chain {
+		memo[member] = canonical
+	}
+	return canonical
 }
 
 // A user-managed alias is name metadata, not a story event. A branch can
@@ -337,8 +362,28 @@ func (d *DB) hydrateUserAliases(k *memory.Known, jobs []int64) error {
 	if len(jobs) == 0 {
 		return nil
 	}
+	// Both names of an alias are of the chats whose jobs are read. A list of
+	// jobs too long for one statement cannot be repeated beside the names: its
+	// chats are read first and compared here.
 	in, jobArgs := inJobs(jobs)
-	allowedIn := "(SELECT session_key FROM gen_jobs WHERE job_id IN " + in + ")"
+	columns, inChats := "", " AND a.session_key IN (SELECT session_key FROM gen_jobs WHERE job_id IN "+in+") AND b.session_key IN (SELECT session_key FROM gen_jobs WHERE job_id IN "+in+")"
+	var chats map[string]bool
+	if len(jobs) > inBatch {
+		columns, inChats, jobArgs = ",a.session_key,b.session_key", "", nil
+		chats = map[string]bool{}
+		if err := inJobChunks(jobs, func(in string, args []any) error {
+			return d.each(`SELECT DISTINCT session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+				var s string
+				if err := rows.Scan(&s); err != nil {
+					return err
+				}
+				chats[s] = true
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+	}
 	refs := []string{}
 	names, relations := map[string]bool{}, map[string]bool{}
 	for _, n := range k.Names {
@@ -369,11 +414,18 @@ func (d *DB) hydrateUserAliases(k *memory.Known, jobs []int64) error {
 			in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
 			both := append(append([]any{}, part...), part...)
 			both = append(append(both, jobArgs...), jobArgs...)
-			err := d.each(`SELECT r.id,r.name_ref,r.same_as FROM name_relations r JOIN names a ON r.name_ref=CONCAT('N',a.id) JOIN names b ON r.same_as=CONCAT('N',b.id) WHERE r.how='user_alias' AND (r.name_ref IN `+in+` OR r.same_as IN `+in+`) AND a.session_key IN `+allowedIn+` AND b.session_key IN `+allowedIn+` ORDER BY r.id`, both, func(rows *sql.Rows) error {
+			err := d.each(`SELECT r.id,r.name_ref,r.same_as`+columns+` FROM name_relations r JOIN names a ON r.name_ref=CONCAT('N',a.id) JOIN names b ON r.same_as=CONCAT('N',b.id) WHERE r.how='user_alias' AND (r.name_ref IN `+in+` OR r.same_as IN `+in+`)`+inChats+` ORDER BY r.id`, both, func(rows *sql.Rows) error {
 				var n int64
-				var from, to string
-				if err := rows.Scan(&n, &from, &to); err != nil {
+				var from, to, fromChat, toChat string
+				dest := []any{&n, &from, &to}
+				if chats != nil {
+					dest = append(dest, &fromChat, &toChat)
+				}
+				if err := rows.Scan(dest...); err != nil {
 					return err
+				}
+				if chats != nil && (!chats[fromChat] || !chats[toChat]) {
+					return nil
 				}
 				id := fmt.Sprintf("R%d", n)
 				if !relations[id] {

@@ -27,15 +27,16 @@ func (d *DB) holdsOf(jobs []int64) (map[string]string, error) {
 	if len(jobs) == 0 {
 		return out, nil
 	}
-	in, args := inJobs(jobs)
-	err := d.each(`SELECT id, hold FROM memories WHERE hold<>'' AND job_id IN `+in, args, func(rows *sql.Rows) error {
-		var n int64
-		var h string
-		if err := rows.Scan(&n, &h); err != nil {
-			return err
-		}
-		out["M"+strconv.FormatInt(n, 10)] = h
-		return nil
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT id, hold FROM memories WHERE hold<>'' AND job_id IN `+in, args, func(rows *sql.Rows) error {
+			var n int64
+			var h string
+			if err := rows.Scan(&n, &h); err != nil {
+				return err
+			}
+			out["M"+strconv.FormatInt(n, 10)] = h
+			return nil
+		})
 	})
 	return out, err
 }
@@ -50,6 +51,7 @@ func (d *DB) SetMemoryHold(chatKey, id, hold string) (bool, error) {
 }
 
 func (d *DB) setMemoryHold(chatKey, id, hold string) (bool, error) {
+	defer d.invalidateKnown() // after the commit
 	hint, err := d.memoryJobHint(chatKey, id)
 	if err != nil {
 		return false, err

@@ -35,6 +35,8 @@ func (d *DB) UnmergeNames(chat string, mergeID int64) ([]string, error) {
 }
 
 func (d *DB) unmergeNames(chat string, mergeID int64) ([]string, error) {
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, err

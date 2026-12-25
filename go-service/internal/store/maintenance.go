@@ -13,6 +13,8 @@ func (d *DB) ForgetVectors(model string, hashes []string) error {
 	if err != nil || dim == 0 {
 		return err
 	}
+	end := d.beginVectorWrite()
+	defer end()
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
@@ -29,6 +31,9 @@ func (d *DB) ForgetVectors(model string, hashes []string) error {
 // ResetData deletes application data in one transaction. Settings and the
 // schema remain; access tokens and the sealing key are files, never touched.
 func (d *DB) ResetData(ctx context.Context) error {
+	end := d.beginVectorWrite()
+	defer end()
+	defer d.invalidateKnown() // after the commit
 	tables := []string{"memory_user_marks", "memory_revisions", "raw_observations", "pending_observation_scrubs", "logical_turns", "turn_members", "response_rows", "revisions", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events",
 		"name_merges", "name_ref_changes", "gen_jobs", "names", "name_relations", "memories", "memory_was", "mentions", "awareness", "scenes", "scene_marks", "links", "embedding_models", "gen_grants", "gen_items", "search_words", "search_refs", "chat_labels", "delivery_traces", "body_events", "body_settings"}
 	// Dimension tables are created on first use, rather than in the schema.

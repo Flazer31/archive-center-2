@@ -543,6 +543,8 @@ func (d *DB) ApplyDedupNames(chat string, names []ListedName, token string) (Ded
 }
 
 func (d *DB) applyDedupNames(chat string, names []ListedName, token string) (DedupResult, error) {
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	res := DedupResult{MergeIDs: []int64{}, Sessions: []string{}}
 	tx, err := d.sql.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {

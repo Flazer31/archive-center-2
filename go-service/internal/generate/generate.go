@@ -77,6 +77,32 @@ func Turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 // next run goes on from it.
 var errNewer = errors.New("a newer notice of the chat is waiting")
 
+// errAskCancelled: the cold start that asked for the turn was cancelled
+// before the turn's first call began; nothing was called or recorded.
+var errAskCancelled = errors.New("the cold start that asked for this turn was cancelled")
+
+// errStopped is the cause the worker's runs are cancelled with by Stop.
+var errStopped = errors.New("the generation worker is stopping")
+
+// stopped reports whether ctx ended because the worker stops (not a call's
+// time limit, a preempted call or a reset).
+func stopped(ctx context.Context) bool { return errors.Is(context.Cause(ctx), errStopped) }
+
+type startCheckKey struct{}
+
+// withStartCheck gives a turn a check asked right before a model call
+// begins; an error leaves the call unmade.
+func withStartCheck(ctx context.Context, check func() error) context.Context {
+	return context.WithValue(ctx, startCheckKey{}, check)
+}
+
+func startCheck(ctx context.Context) func() error {
+	if check, ok := ctx.Value(startCheckKey{}).(func() error); ok {
+		return check
+	}
+	return func() error { return nil }
+}
+
 // ErrUnreadable is returned for an answer in which no response object could
 // be read; it is kept and read or made again after a wait.
 var ErrUnreadable = errors.New("no response object could be read in the answer")
@@ -284,6 +310,18 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				r.CallFailed = false
 				return r, err
 			}
+			if stopped(ctx) {
+				// the backend stops (Worker.Stop) and cut this call off: the
+				// turn did not fail. A call already counted is recorded as
+				// interrupted, so the turn is not left with its calls used up.
+				r.CallFailed = false
+				if !deferredAttempt {
+					if ferr := st.FailJob(job, model, prompt, shown, interruptedParts, time.Now()); ferr != nil {
+						return r, ferr
+					}
+				}
+				return r, errStopped
+			}
 			if deferredAttempt {
 				if err := st.StartAttempt(job); err != nil {
 					return r, err
@@ -313,12 +351,16 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		// after its one more try would make this job unreadable again
 		// without a call), recorded under the model that made it.
 		reused := false
+		begin := startCheck(ctx)
 		if len(parts) == 1 {
 			if sr, ok := st.(interface {
 				SameRequestAnswer(string, int, string, int64) (string, string, bool, error)
 			}); ok {
 				if madeBy, resp, found, err := sr.SameRequestAnswer(src.Session, src.Turn, r.Prompt, job.ID); err == nil && found {
 					if out, notes := memory.Parse(memory.FinalOutput(resp)); !needsCall(out, notes, false) {
+						if err := begin(); err != nil {
+							return r, err
+						}
 						model = madeBy
 						r.Result = provider.Result{Content: resp}
 						r.Reused, reused = true, true
@@ -335,6 +377,11 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		call := func(prompt string) (provider.Result, error) {
 			actualStart = false
 			return provider.ChatWithStart(callCtx, p, prompt, func() error {
+				// the last point before the call: a turn whose cold start was
+				// cancelled while it waited for the slot is not begun
+				if err := begin(); err != nil {
+					return err
+				}
 				if !deferredAttempt {
 					if err := st.StartAttempt(job); err != nil {
 						return err
@@ -449,7 +496,10 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 					got, err := call(prompt)
 					addUsage(&job, got)
 					if err != nil {
-						if !actualStart || errors.Is(err, provider.ErrHostRelayPreempted) || newer != nil && newer() {
+						if errors.Is(err, errAskCancelled) {
+							return r, err // nothing begun, nothing recorded
+						}
+						if !actualStart || stopped(ctx) || errors.Is(err, provider.ErrHostRelayPreempted) || newer != nil && newer() {
 							return checkpoint(err)
 						}
 						r.CallFailed = true
@@ -680,7 +730,13 @@ type Worker struct {
 	indexJobs  map[int64]chan struct{}       // shared parent jobs cannot index concurrently
 	rearm      bool                          // a rearm waits for the end of the turn under way
 	rearmAt    time.Time                     // a failed rearm is tried again then
-	turnRearms map[string]turnRearm          // explicit HUD retries, handled at the same rearm point
+	turnRearms map[string]*turnRearm         // explicit HUD retries until their reset is stored, handled at the same rearm point
+	making     map[string]string             // chat -> source key of the turn its run is making now
+	reading    map[*jobsRead]struct{}        // chats whose jobs are being read, to see that a turn was begun meanwhile
+	backfills  map[string]*backfillAsks      // per chat: the order of the cold start's starts and cancels
+
+	stopping bool                  // Stop was called: no run is admitted any more
+	loops    map[*runLoop]struct{} // Run calls going on, for Stop
 
 	done, failed int
 	lastError    string
@@ -704,6 +760,7 @@ type notice struct {
 func NewWorker(st Store, p Provider, model string, timeout time.Duration) *Worker {
 	return &Worker{st: st, p: p, model: model, timeout: timeout, pending: map[string]notice{}, inOrder: map[string]bool{}, backlog: map[string]bool{}, held: map[string]map[int64]*Answer{}, storeFails: map[string]int{}, wake: make(chan struct{}, 1),
 		running: map[string]context.CancelFunc{}, hostCalls: map[string]context.CancelCauseFunc{}, indexing: map[string]context.CancelFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
+		making: map[string]string{}, reading: map[*jobsRead]struct{}{}, backfills: map[string]*backfillAsks{}, loops: map[*runLoop]struct{}{},
 		Retries: 3, now: time.Now, retryAt: map[string]time.Time{}, last: map[string]notice{}, gaveUp: map[string]map[string]bool{}}
 }
 
@@ -930,10 +987,9 @@ func (w *Worker) retryDue() {
 			delete(w.indexRetry, s)
 		}
 	}
-	for key, ask := range w.turnRearms {
+	for _, ask := range w.turnRearms {
 		if !ask.at.IsZero() && !w.now().Before(ask.at) {
 			ask.at = time.Time{}
-			w.turnRearms[key] = ask
 		}
 	}
 	w.mu.Unlock()
@@ -984,6 +1040,50 @@ func brokenAnswer(notes string) bool {
 	return strings.HasPrefix(list[len(list)-1], ErrUnreadable.Error())
 }
 
+// The rules of a turn and its job, shared by a run (chat, callable), the
+// cold start's choice (Backfill, BackfillPreview) and its progress
+// (TurnStates), so the three never tell different things of one turn.
+
+// readyTurn: a turn is made when the chat went on past it (the next input),
+// or when it is asked for (a turn of earlier history, a remake).
+func readyTurn(t memory.ScopedTurn, granted map[int]bool) bool {
+	return t.Confirmed || (!t.Inherited && granted[t.Source.Turn])
+}
+
+// answered: the job's answer is in the store, so it needs no model call: one
+// received but not stored yet, or an unreadable one that reads now.
+func answered(j store.Job) bool {
+	if j.State != "unreadable" {
+		return j.State == "received"
+	}
+	out, notes := memory.Parse(memory.FinalOutput(j.Response))
+	return !needsCall(out, notes, false)
+}
+
+// spent: the job's calls are used up (not when its last one was interrupted
+// from this side).
+func spent(j store.Job, retries int) bool {
+	return j.Attempts >= 1+retries && !strings.Contains(j.Notes, interruptedParts)
+}
+
+// holdOf is until when a failed call (not an answer that came broken) holds
+// the chat's calls: until the job's next call, or, given up, as after a
+// first failed call (not the longer wait its next call would have had).
+// Zero when nothing is held.
+func holdOf(j store.Job, retries int, now time.Time) time.Time {
+	if j.State != "failed" || !now.Before(j.NextAt) || brokenAnswer(j.Notes) {
+		return time.Time{}
+	}
+	if !spent(j, retries) {
+		return j.NextAt
+	}
+	hold := j.NextAt.Add(RetryDelay(1) - RetryDelay(j.Attempts))
+	if !now.Before(hold) {
+		return time.Time{}
+	}
+	return hold
+}
+
 // callable reports whether a job may go on now (ok): its calls are not
 // used up and its wait after a failed call is over. noCall: what it does
 // needs no model call (a received answer, or one read again). hold: until
@@ -993,27 +1093,13 @@ func brokenAnswer(notes string) bool {
 // stored job, so a newer notice or a restart keeps it (bug report 11-12).
 func (w *Worker) callable(session string, n notice, src memory.Source) (ok, noCall bool, hold time.Time) {
 	j, err := w.st.JobFor(src)
-	if err != nil || j.State == "received" || j.State == "done" {
+	if err != nil || j.State == "done" || answered(j) {
 		return true, err == nil, time.Time{}
 	}
-	if j.State == "unreadable" {
-		if out, notes := memory.Parse(memory.FinalOutput(j.Response)); !needsCall(out, notes, false) {
-			return true, true, time.Time{} // read again now, without a call
-		}
-	}
-	if j.State == "failed" && w.now().Before(j.NextAt) && !brokenAnswer(j.Notes) {
-		hold = j.NextAt
-	}
-	if j.Attempts >= 1+w.retries() && !strings.Contains(j.Notes, interruptedParts) {
+	retries := w.retries()
+	hold = holdOf(j, retries, w.now())
+	if spent(j, retries) {
 		w.giveUp(session, src.Key())
-		// given up: the next turn waits as after the first failed call,
-		// not the longer wait this job's next call would have had
-		if !hold.IsZero() {
-			hold = hold.Add(RetryDelay(1) - RetryDelay(j.Attempts))
-			if !w.now().Before(hold) {
-				hold = time.Time{}
-			}
-		}
 		return false, false, hold
 	}
 	if j.Attempts > 0 && w.now().Before(j.NextAt) {
@@ -1164,19 +1250,22 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 		}
 		// ready: confirmed by the chat going on (the next input), or a turn
 		// of earlier history the user asked to make (Backfill)
-		ready := t.Confirmed || (!t.Inherited && grants[src.Turn])
+		ready := readyTurn(t, grants)
 		key := src.Key()
 		if ready && !t.Confirmed && !done[key] && src.Readable() {
-			// a turn ready only by a grant reads the grants again first: a
-			// backfill cancelled while this run went on stops here
-			fresh, gerr := w.st.Grants(session)
+			// a turn ready only by a grant reads its grant again first: a
+			// backfill cancelled while this run went on stops here. A turn
+			// asked for meanwhile is made on its own notice's run.
+			asked, gerr := w.asked(session, src.Turn)
 			if gerr != nil {
 				w.record(false, gerr)
 				w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
 				return
 			}
-			grants = fresh
-			ready = grants[src.Turn]
+			if !asked {
+				delete(grants, src.Turn)
+				ready = false
+			}
 		}
 		var held *Answer
 		if ready && src.Readable() && (!done[key] || grants[src.Turn]) {
@@ -1241,13 +1330,37 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 				w.keep(session, n)
 				return
 			}
+			if stopped(ctx) {
+				// the backend stops: no turn is begun any more
+				w.keep(session, n)
+				return
+			}
 			// The cancellation spans all parts of the turn. Each call gets
 			// its own timeout inside timedProvider.
 			tctx, cancel := w.criticContext(ctx, session, p)
+			callCtx := provider.WithSession(tctx, strings.TrimPrefix(session, "chat:"))
+			if !t.Confirmed {
+				// made only because it is asked for: asked once more right
+				// before its first call
+				callCtx = withStartCheck(callCtx, w.stillAsked(session, src.Turn))
+			}
+			w.beginMaking(session, key)
 			w.progress("generating", session, src.Turn, src.Key(), nil, nil)
-			r, err := turn(provider.WithSession(tctx, strings.TrimPrefix(session, "chat:")), w.st, timedProvider{p, timeout}, model, earlier, past, src, held, newer, w.readMax())
+			r, err := turn(callCtx, w.st, timedProvider{p, timeout}, model, earlier, past, src, held, newer, w.readMax())
 			cancel()
-			if errors.Is(err, provider.ErrHostRelayPreempted) {
+			w.endMaking(session)
+			if errors.Is(err, errAskCancelled) {
+				// its cold start was cancelled before the call began; the
+				// chat's later turns (confirmed, or asked for by the user)
+				// go on
+				w.progress("generation_finished", session, src.Turn, src.Key(), nil, nil)
+				delete(grants, src.Turn)
+				earlier = append(earlier, src)
+				continue
+			}
+			if errors.Is(err, provider.ErrHostRelayPreempted) || (err != nil && stopped(ctx)) {
+				// interrupted from this side, not failed: the turn goes on
+				// from its stored job (after a stop, at the next start)
 				w.progress("generation_finished", session, src.Turn, src.Key(), nil, nil)
 				w.keep(session, n)
 				return
@@ -1317,6 +1430,25 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 	}
 }
 
+// beginMaking and endMaking mark the turn a chat's run is making now, from
+// before its first call until its result is recorded.
+func (w *Worker) beginMaking(session, key string) {
+	w.mu.Lock()
+	w.making[session] = key
+	for read := range w.reading {
+		if read.session == session {
+			read.begun = true
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *Worker) endMaking(session string) {
+	w.mu.Lock()
+	delete(w.making, session)
+	w.mu.Unlock()
+}
+
 // scopeSources are the sources a read scope's memory can come from: each
 // turn's, and for a copy the branch's own (made as the branch's when the
 // parent has not made it).
@@ -1359,7 +1491,7 @@ func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Rep
 		w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
 		return
 	}
-	if j.Attempts >= 1+w.retries() && !strings.Contains(j.Notes, interruptedParts) {
+	if spent(j, w.retries()) {
 		w.giveUp(session, src.Key())
 		// heard here only, where its last call failed; later runs find it
 		// given up again
@@ -1486,88 +1618,273 @@ func (w *Worker) Diagnostics() map[string]any {
 		"generation_running_chats": len(running), "generation_running_sessions": running, "index_running_chats": len(indexing), "index_running_sessions": indexing, "index_retry_waiting_chats": len(w.indexRetry)}
 }
 
-// remaker is the store's remake of one turn (store.DB.RemakeGeneration):
-// the used-up job is retired as history and the turn gets a new job and
-// grant, through the usual generation path.
-type remaker interface {
-	RemakeGeneration(src memory.Source) error
-	SourceJobState(src memory.Source) (string, error)
+// coldStartStore is the store's record of what the cold start asked for
+// (store.DB), apart from what the user asked for by itself: a grant the user
+// has is not taken over, and DropColdStartGrants drops none of them.
+// RemakeColdStart retires the used-up job of a turn as history and gives it
+// a new job and grant, through the usual generation path. A store without it
+// (a test double) keeps plain grants.
+type coldStartStore interface {
+	GrantColdStart(session string, srcs []memory.Source) error
+	RemakeColdStart(src memory.Source) error
+	DropColdStartGrants(session string, keep func(turn int) bool) (int, error)
 }
 
-// jobReader reads a source's active job without creating one (store.DB.
-// ActiveJob: SELECT only), so the cold start's choice and its preview write
-// nothing (1.7 라 review BLOCK #2: JobFor's INSERT IGNORE).
-type jobReader interface {
-	ActiveJob(src memory.Source) (store.Job, bool, error)
+// jobLister reads a chat's jobs by the source each reads, without creating
+// one (store.DB.SourceJobs: SELECT only), so the cold start's choice, its
+// preview and its progress write nothing (1.7 라 review BLOCK #2: JobFor's
+// INSERT IGNORE). For a store without it (a test double) no turn was called.
+type jobLister interface {
+	SourceJobs(session string) (map[string]store.Job, error)
 }
 
-// readJob is the job the cold start's choice reads for a source known to
-// have one (SourceJobState answered a state). A store without ActiveJob (a
-// test double) is read through JobFor, which finds the job already there.
-func (w *Worker) readJob(src memory.Source) (store.Job, error) {
-	if r, ok := w.st.(jobReader); ok {
-		j, _, err := r.ActiveJob(src)
-		return j, err
-	}
-	return w.st.JobFor(src)
+// TurnState is how a turn stands with the worker.
+type TurnState string
+
+const (
+	TurnDone    TurnState = "done"     // its memory is made
+	TurnRunning TurnState = "running"  // being made now
+	TurnWaiting TurnState = "waiting"  // to be made: its turn, or its next call, comes
+	TurnGivenUp TurnState = "given_up" // its calls are used up
+	// TurnCancelled: neither confirmed nor asked for (any more): not made
+	// until the chat goes on past it or it is asked for
+	TurnCancelled TurnState = "cancelled"
+	// TurnNotEligible: turned off, another chat's, or not readable yet
+	TurnNotEligible TurnState = "not_eligible"
+)
+
+// TurnStatus is a turn's state with, for a turn given up, why its last call
+// failed.
+type TurnStatus struct {
+	State  TurnState
+	Reason string
 }
 
-// exhausted reports whether src's job failed (or came unreadable) with its
-// calls used up and may be called again now. A job whose last call is in
-// flight (StartAttempt cleared its next_at) is not, nor one still waiting
-// to retry or held after a failed call; a turn without a job is read
-// without making one.
-func (w *Worker) exhausted(src memory.Source, retries int) (bool, error) {
-	r, ok := w.st.(remaker)
-	if !ok {
-		return false, nil
+// chatJobs is what a chat's turns are judged by, read at one point.
+type chatJobs struct {
+	done    map[string]bool // source keys
+	granted map[int]bool
+	jobs    map[string]store.Job // by source key
+	making  map[string]bool      // source keys being made while this was read
+	gaveUp  map[string]bool
+	moved   bool // a turn of the chat was begun while this was read
+	retries int
+	now     time.Time
+}
+
+// jobsRead is a chat's jobs being read now: begun is set when a turn of that
+// chat is begun meanwhile (beginMaking). It is kept only while it is read.
+type jobsRead struct {
+	session string
+	begun   bool
+}
+
+func (w *Worker) chatJobs(session string) (chatJobs, error) {
+	c := chatJobs{making: map[string]bool{}, gaveUp: map[string]bool{}, retries: w.retries(), now: w.now()}
+	look := func() { // w.mu held
+		if key := w.making[session]; key != "" {
+			c.making[key] = true
+		}
+		for key := range w.gaveUp[session] {
+			c.gaveUp[key] = true
+		}
 	}
-	state, err := r.SourceJobState(src)
-	if err != nil || (state != "failed" && state != "unreadable") {
-		return false, err
+	read := &jobsRead{session: session}
+	w.mu.Lock()
+	w.reading[read] = struct{}{}
+	look()
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.reading, read)
+		w.mu.Unlock()
+	}()
+	var err error
+	if c.done, err = w.st.DoneKeys(session); err != nil {
+		return c, err
 	}
-	j, err := w.readJob(src)
+	if c.granted, err = w.st.Grants(session); err != nil {
+		return c, err
+	}
+	// last: a turn made meanwhile lost its grant, and its job says done
+	if l, ok := w.st.(jobLister); ok {
+		if c.jobs, err = l.SourceJobs(session); err != nil {
+			return c, err
+		}
+	}
+	w.mu.Lock()
+	look()
+	c.moved = read.begun
+	w.mu.Unlock()
+	return c, nil
+}
+
+// turnStanding is a turn's state with what the cold start needs of it.
+type turnStanding struct {
+	TurnStatus
+	called bool // its job was called, or holds an answer still to be stored
+	remake bool // given up, and it may be made again from the start now
+}
+
+// standing is the one judgement of a turn: by the text it has now (its
+// current source), so an earlier text's job says nothing of it.
+func (c chatJobs) standing(t memory.ScopedTurn) turnStanding {
+	if t.Off || t.Inherited || !t.Source.Readable() {
+		return turnStanding{TurnStatus: TurnStatus{State: TurnNotEligible}}
+	}
+	key := t.Source.Key()
+	j := c.jobs[key] // the zero job when it has none
+	s := turnStanding{called: j.State == "received" || j.Attempts > 0}
+	// a job with its last call begun and no result (StartAttempt cleared its
+	// next_at) that no run is making was cut off by a crash; when a turn of
+	// the chat was begun meanwhile it may be that call, so it is read again
+	// later
+	cut := j.NextAt.IsZero()
+	switch {
+	case c.done[key] || j.State == "done":
+		s.State = TurnDone
+	case c.making[key]:
+		s.State, s.called = TurnRunning, true
+	case j.State == "received" && c.gaveUp[key]:
+		// its answer could not be stored; a new notice tries once more
+		s.State = TurnGivenUp
+	case !answered(j) && spent(j, c.retries) && !(cut && c.moved):
+		s.State, s.Reason = TurnGivenUp, lastNote(j.Notes)
+		// a failed call (a 429, the provider down) still holds the chat's
+		// calls: the turn is not called again before the hold is over
+		s.remake = holdOf(j, c.retries, c.now).IsZero()
+	case readyTurn(t, c.granted):
+		s.State = TurnWaiting
+	default:
+		s.State = TurnCancelled
+	}
+	return s
+}
+
+// lastNote is the last note kept with a job, e.g. why its last call failed.
+func lastNote(notes string) string {
+	var list []string
+	if json.Unmarshal([]byte(notes), &list) != nil || len(list) == 0 {
+		return ""
+	}
+	return list[len(list)-1]
+}
+
+// TurnStates tells how the chat's own turns stand, by turn, with the same
+// judgement as Backfill and BackfillPreview; it only reads. A turn not in it
+// is no longer the chat's own. turns is a snapshot of the chat
+// (memory.WithPast taken under the observation lock).
+func (w *Worker) TurnStates(session string, turns []memory.ScopedTurn) (map[int]TurnStatus, error) {
+	c, err := w.chatJobs(session)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if j.Attempts < 1+retries || j.NextAt.IsZero() || strings.Contains(j.Notes, interruptedParts) {
-		return false, nil
+	out := map[int]TurnStatus{}
+	for _, t := range turns {
+		if !t.Inherited { // another chat's turn has that chat's number
+			out[t.Source.Turn] = c.standing(t).TurnStatus
+		}
 	}
-	// a failed call (a 429, the provider down) still holds the chat's calls
-	// as callable reads it: the turn waits like one retrying, and is not
-	// called again before the hold is over
-	if j.State == "failed" && !brokenAnswer(j.Notes) && w.now().Before(j.NextAt.Add(RetryDelay(1)-RetryDelay(j.Attempts))) {
-		return false, nil
-	}
-	return true, nil
+	return out, nil
 }
 
-// underway reports whether src, granted and not used up, is already on its
-// way: its job was called (being made, waiting to retry, held after a failed
-// call) or holds an answer still to be stored. A turn never called, or one
-// whose grant was taken back (a cancelled run), is not: the cold start asks
-// it. A job is read without making one. A confirmed turn is made without a
-// grant: it is on its way whenever its job was called.
-func (w *Worker) underway(src memory.Source, granted map[int]bool, confirmed bool) (bool, error) {
-	if !confirmed && !granted[src.Turn] {
-		return false, nil
+// backfillAsks orders what the cold start asks of one chat. Its lock makes a
+// start, a cancel and the beginning of an asked turn take turns: a start is
+// asked whole or not at all, and after a cancel nothing asked before begins.
+// It is taken inside the observation lock (Backfill) and never holds while
+// waiting for that lock or for a run. Which turns are the cold start's is
+// kept in the store (coldStartStore).
+type backfillAsks struct {
+	mu      sync.Mutex
+	cancels uint64
+}
+
+func (w *Worker) asksOf(session string) *backfillAsks {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.backfills == nil {
+		w.backfills = map[string]*backfillAsks{}
 	}
-	r, ok := w.st.(remaker)
+	a := w.backfills[session]
+	if a == nil {
+		a = &backfillAsks{}
+		w.backfills[session] = a
+	}
+	return a
+}
+
+// stillAsked is the check of a turn made only because it is asked for,
+// right before its first call: its grant is still there. Once begun, the
+// turn finishes.
+func (w *Worker) stillAsked(session string, turn int) func() error {
+	begun := false
+	return func() error {
+		if begun {
+			return nil
+		}
+		a := w.asksOf(session)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		asked, err := w.asked(session, turn)
+		if err != nil {
+			return err
+		}
+		if !asked {
+			return errAskCancelled
+		}
+		begun = true
+		return nil
+	}
+}
+
+// asked reports whether a turn's grant is there now: that one turn is read
+// (store.DB.HasGrant), not every grant of the chat for each turn made (M-75).
+// For a store without it (a test double) all the grants are read.
+func (w *Worker) asked(session string, turn int) (bool, error) {
+	if st, ok := w.st.(interface {
+		HasGrant(session string, turn int) (bool, error)
+	}); ok {
+		return st.HasGrant(session, turn)
+	}
+	grants, err := w.st.Grants(session)
+	return grants[turn], err
+}
+
+// BackfillMark is the chat's point in the order of its cancels. A start
+// takes it when its request comes and gives it to BackfillSince, so a cancel
+// answered in between (while the request's observation is stored) stops it.
+func (w *Worker) BackfillMark(session string) uint64 {
+	a := w.asksOf(session)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cancels
+}
+
+// CancelBackfill drops the turns the cold start asked of a chat and answers
+// how many. After it returns none of them begins (a turn being made now
+// finishes) and no start that came before it asks one. Turns made for
+// another reason stay: a turn the chat went on past, and one the user asked
+// to make again or to retry by itself. The store keeps who asked, so this
+// holds after a restart too.
+func (w *Worker) CancelBackfill(session string) (int, error) {
+	st, ok := w.st.(coldStartStore)
 	if !ok {
-		return false, nil
+		return 0, errors.New("backfill: the store cannot drop the asked turns")
 	}
-	state, err := r.SourceJobState(src)
-	if err != nil || state == "" || state == "done" {
-		return state == "done" && err == nil, err
+	a := w.asksOf(session)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cancels++
+	// a retry not stored as the user's yet; it is here until it is
+	retried := map[int]bool{}
+	w.mu.Lock()
+	for _, ask := range w.turnRearms {
+		if ask.session == session {
+			retried[ask.turn] = true
+		}
 	}
-	if state == "received" {
-		return true, nil
-	}
-	j, err := w.readJob(src)
-	if err != nil {
-		return false, err
-	}
-	return j.Attempts > 0, nil
+	w.mu.Unlock()
+	return st.DropColdStartGrants(session, func(turn int) bool { return retried[turn] })
 }
 
 // Backfill makes turns of a chat's earlier history (loaded, never confirmed
@@ -1589,6 +1906,18 @@ func (w *Worker) underway(src memory.Source, granted map[int]bool, confirmed boo
 // confirmed turn without memories whose job was never called (an edited
 // reply) is asked like a turn of history.
 func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, recentFirst bool) ([]int, error) {
+	return w.BackfillSince(session, turns, max, recentFirst, w.BackfillMark(session))
+}
+
+// BackfillSince is Backfill for a request that came at mark (BackfillMark):
+// when the chat's cold start was cancelled since, it asks nothing.
+func (w *Worker) BackfillSince(session string, turns []memory.ScopedTurn, max int, recentFirst bool, mark uint64) ([]int, error) {
+	a := w.asksOf(session)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cancels != mark {
+		return []int{}, nil
+	}
 	sel, err := w.backfillSelect(session, turns)
 	if err != nil {
 		return nil, err
@@ -1600,11 +1929,17 @@ func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, re
 			grant = append(grant, src)
 		}
 	}
-	if err := w.st.Grant(session, grant); err != nil {
+	// a turn the user asked for by itself and not begun yet stays the user's:
+	// a cancel of this start leaves it
+	st, ok := w.st.(coldStartStore)
+	ask := w.st.Grant
+	if ok {
+		ask = st.GrantColdStart
+	}
+	if err := ask(session, grant); err != nil {
 		return nil, err
 	}
 	if len(remake) > 0 {
-		r, ok := w.st.(remaker)
 		if !ok {
 			return nil, errors.New("backfill: the store cannot make a turn again")
 		}
@@ -1612,7 +1947,7 @@ func (w *Worker) Backfill(session string, turns []memory.ScopedTurn, max int, re
 			if !remake[src.Key()] {
 				continue
 			}
-			if err := r.RemakeGeneration(src); err != nil {
+			if err := st.RemakeColdStart(src); err != nil {
 				return nil, err
 			}
 			w.mu.Lock()
@@ -1676,7 +2011,7 @@ func backfillOrder(eligible []memory.Source, max int, recentFirst bool) []memory
 // makes no write and no call.
 func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (backfillSelection, error) {
 	var out backfillSelection
-	done, err := w.st.DoneKeys(session)
+	jobs, err := w.chatJobs(session)
 	if err != nil {
 		return out, err
 	}
@@ -1688,15 +2023,9 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 			out.off++
 		}
 	}
-	scope := memory.On(turns)
-	granted, err := w.st.Grants(session)
-	if err != nil {
-		return out, err
-	}
 	var asks []memory.Source
 	remake := map[string]bool{} // source keys whose calls are used up: made anew
-	retries := w.retries()
-	for _, t := range scope {
+	for _, t := range memory.On(turns) {
 		if t.Inherited {
 			out.inherited++
 			if t.Past {
@@ -1710,23 +2039,18 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 			out.unreadable++
 			continue
 		}
-		if done[t.Source.Key()] {
+		st := jobs.standing(t)
+		switch {
+		case st.State == TurnDone:
 			out.made++
 			out.doneSrc = append(out.doneSrc, t.Source)
-			continue
-		}
-		used, err := w.exhausted(t.Source, retries)
-		if err != nil {
-			return out, err
-		}
-		switch {
-		case used:
+		case st.remake:
 			// a turn whose calls are used up (confirmed or not) is made
 			// again from the start: the cold start is the one way back
 			// for failed turns (1.6: no separate remake button)
 			remake[t.Source.Key()] = true
 			asks = append(asks, t.Source)
-		default:
+		case st.called && readyTurn(t, jobs.granted):
 			// a turn already granted whose job is being made, waits to
 			// retry or is held after a failed call is left out before the
 			// order and the limit: it is on its way and must not take the
@@ -1736,15 +2060,10 @@ func (w *Worker) backfillSelect(session string, turns []memory.ScopedTurn) (back
 			// was never called (its reply edited after it was made: the
 			// edit gives it a new source, still confirmed) is asked like a
 			// turn of history (bug report 12-07: turn 39 left out).
-			busy, err := w.underway(t.Source, granted, t.Confirmed)
-			if err != nil {
-				return out, err
-			}
-			if busy {
-				out.busy++
-			} else {
-				asks = append(asks, t.Source)
-			}
+			out.busy++
+		default:
+			// never called, or its grant taken back (a cancelled run)
+			asks = append(asks, t.Source)
 		}
 	}
 	out.eligible, out.remake = asks, remake

@@ -207,6 +207,8 @@ func (d *DB) editMemoryPatch(chat, id string, body *string, imp *float64, patch 
 // editMemoryPatchOps is editMemoryPatch with checked awareness ops (1.10),
 // applied in the same ownership-checked transaction on the memory's own job.
 func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, patch MemoryPatch, ops []AwarenessOp) (bool, error) {
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	// Legacy callers keep their empty-body and nil-importance contract.
 	if body != nil && strings.TrimSpace(*body) == "" {
 		return false, ErrEmptyBody

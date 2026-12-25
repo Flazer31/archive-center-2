@@ -163,6 +163,25 @@ func askUnrelated(ctx context.Context, dec provider.DecisionClient, state string
 }
 
 func askUnrelatedBy(ctx context.Context, dec provider.DecisionClient, state string, ids []string, line func(string) string, rec *store.PreprocessRecord) (map[string]float64, error) {
+	return askUnrelatedIn(ctx, newPrepSlots(), dec, state, ids, line, rec)
+}
+
+// prepSlots are the model requests one preprocessing sends at once. Every
+// group of questions of a request takes from the same prepParallel slots: the
+// Host relay answers four jobs at a time and refuses a fifth.
+type prepSlots chan struct{}
+
+func newPrepSlots() prepSlots { return make(prepSlots, prepParallel) }
+
+func decidesOnHost(dec provider.DecisionClient) bool {
+	if dec == nil {
+		return false
+	}
+	service, _, _ := dec.Connection()
+	return service == provider.HostProviderID
+}
+
+func askUnrelatedIn(ctx context.Context, slots prepSlots, dec provider.DecisionClient, state string, ids []string, line func(string) string, rec *store.PreprocessRecord) (map[string]float64, error) {
 	service, endpoint, model := dec.Connection()
 	scene := decisionHash(service, endpoint, model, state)
 	// Read the warm answers once. Later batches must not become cache hits
@@ -175,7 +194,6 @@ func askUnrelatedBy(ctx context.Context, dec provider.DecisionClient, state stri
 	var mu sync.Mutex
 	var first error
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, prepParallel)
 	for b := 0; b < len(ids); {
 		slots <- struct{}{}
 		part := make([]provider.Question, 0, 64)
@@ -372,12 +390,35 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	started := time.Now()
 	rec := &store.PreprocessRecord{Mode: p.mode, Ran: "go"}
 	defer func() { rec.MS = time.Since(started).Milliseconds() }()
-	if len(basic.IDs) == 0 && p.mode != store.PreprocessJev {
-		rec.Fallback = "nothing_to_choose"
-		return basic, rec
-	}
 	ctx, cancel := context.WithTimeout(ctx, prepTimeout)
 	defer cancel()
+	// The wide list and the final renders share one read of the memory with
+	// the basic delivery (or, for a caller that kept none, with each other).
+	knownEpoch, vectorEpoch := db.KnownEpoch(), db.VectorEpoch()
+	var original *store.DeliverySnapshot
+	if dr.Snapshot != nil {
+		snapshot := *dr.Snapshot
+		original = &snapshot
+	}
+	if dr.Snapshot == nil {
+		dr.Snapshot = &store.DeliverySnapshot{}
+	}
+	refreshBasic := func() store.Delivery {
+		if knownEpoch == db.KnownEpoch() && vectorEpoch == db.VectorEpoch() && (original == nil || original.Fresh()) {
+			return basic
+		}
+		fresh, err := db.Deliver(scope, dr)
+		if err != nil {
+			rec.Fallback, rec.Ran = "fresh_delivery_failed", "go"
+			rec.Error = err.Error()
+			return store.Delivery{}
+		}
+		return fresh
+	}
+	if len(basic.IDs) == 0 && p.mode != store.PreprocessJev {
+		rec.Fallback = "nothing_to_choose"
+		return refreshBasic(), rec
+	}
 	state := prepState(input, scope, basic.Window)
 	// the decision model reads the input and the last decisionTurns turns
 	// of the window (1.1 C1); the AI reads the window
@@ -387,7 +428,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		if err != nil {
 			rec.Error = err.Error() // the provider package masks keys
 		}
-		return basic, rec
+		return refreshBasic(), rec
 	}
 	var p0 map[string]float64
 	var ai map[string]bool
@@ -431,9 +472,16 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		var eb, er error
 		var rb, rr store.PreprocessRecord
 		var wg sync.WaitGroup
+		slots := newPrepSlots() // one limit for both groups
 		wg.Add(2)
-		go func() { defer wg.Done(); pb, eb = askUnrelatedBy(ctx, p.decider, decState, basic.IDs, basicLine, &rb) }()
-		go func() { defer wg.Done(); pr, er = askUnrelatedBy(ctx, p.decider, decState, rest, restLine, &rr) }()
+		go func() {
+			defer wg.Done()
+			pb, eb = askUnrelatedIn(ctx, slots, p.decider, decState, basic.IDs, basicLine, &rb)
+		}()
+		go func() {
+			defer wg.Done()
+			pr, er = askUnrelatedIn(ctx, slots, p.decider, decState, rest, restLine, &rr)
+		}()
 		wg.Wait()
 		rec.Reused = rb.Reused + rr.Reused
 		rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = rb.Asked+rr.Asked, rb.DecisionCalls+rr.DecisionCalls, rb.DecisionRejected+rr.DecisionRejected, rb.InputTokens+rr.InputTokens
@@ -476,9 +524,22 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		lines := wholeLines(basic)
 		var aiErr, decErr error
 		var wg sync.WaitGroup
+		slots := newPrepSlots()
 		if p.ai != nil {
+			// with both on the Host, the AI is answered by the same four relay
+			// slots as the decision requests and takes one of them (free: none
+			// is taken yet)
+			release := func() {}
+			if provider.IsHostRelay(p.ai) && decidesOnHost(p.decider) {
+				slots <- struct{}{}
+				release = func() { <-slots }
+			}
 			wg.Add(1)
-			go func() { defer wg.Done(); ai, aiErr = askAI(ctx, p.ai, state, basic.IDs, lines, rec) }()
+			go func() {
+				defer wg.Done()
+				defer release()
+				ai, aiErr = askAI(ctx, p.ai, state, basic.IDs, lines, rec)
+			}()
 		} else {
 			aiErr = errors.New(p.aiProblem)
 		}
@@ -487,7 +548,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			go func() {
 				defer wg.Done()
 				var r store.PreprocessRecord
-				p0, decErr = askUnrelated(ctx, p.decider, decState, basic.IDs, wholeLines(basic), &r)
+				p0, decErr = askUnrelatedIn(ctx, slots, p.decider, decState, basic.IDs, func(id string) string { return lines[id] }, &r)
 				rec.Reused = r.Reused
 				rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = r.Asked, r.DecisionCalls, r.DecisionRejected, r.InputTokens
 			}()
@@ -555,6 +616,8 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 				break
 			}
 		}
+	} else {
+		d = refreshBasic()
 	}
 	// what was left out and added, from the delivery sent
 	sent := map[string]bool{}

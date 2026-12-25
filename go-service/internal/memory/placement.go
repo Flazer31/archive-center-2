@@ -80,15 +80,21 @@ type CachePlacement struct {
 	LeadingSystemMerge bool
 }
 
+// LastCacheIndex is the last message holding an explicit cache point, or -1.
+func LastCacheIndex(messages []PayloadMessage) int {
+	last := -1
+	for i, m := range messages {
+		if cacheFlag(m.CachePoint) || cacheFlag(m.CacheControl) || cacheFlag(m.IsCache) {
+			last = i
+		}
+	}
+	return last
+}
+
 // ResolveCachePlacement estimates placement against provider transformations
 // that coalesce mid-conversation system messages with users.
 func ResolveCachePlacement(messages []PayloadMessage, mode, marker string) (Placement, CachePlacement) {
-	lastCache := -1
-	for i, m := range messages {
-		if cacheFlag(m.CachePoint) || cacheFlag(m.CacheControl) || cacheFlag(m.IsCache) {
-			lastCache = i
-		}
-	}
+	lastCache := LastCacheIndex(messages)
 	p, anchor := resolvePlacement(messages, mode, marker, lastCache+1)
 	check := CachePlacement{LastCacheIndex: lastCache, AnchorBeforeCache: anchor >= 0 && anchor <= lastCache}
 	if lastCache < 0 {

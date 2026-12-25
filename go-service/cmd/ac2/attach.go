@@ -250,20 +250,28 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 					}
 					keys = append(keys, "chat:"+c)
 				}
-				pastOf := func() ([]lifecycle.PastTurn, error) {
+				// pastOf reads the past the chats give now; false when it
+				// cannot be read (opErr), or when one of them is not stored
+				// (missing): the attached past is then left as it is, never
+				// replaced by what the others give, or by nothing
+				pastOf := func() ([]lifecycle.PastTurn, bool) {
 					var past []lifecycle.PastTurn
 					for _, key := range keys {
-						src, _, err := l.Session(key)
+						src, ok, err := l.Session(key)
 						if err != nil {
-							return nil, err
+							opErr = err
+							return nil, false
+						}
+						if !ok {
+							missing = true
+							return nil, false
 						}
 						past = append(past, memory.PastOf(src)...)
 					}
-					return memory.UniquePast(past), nil
+					return memory.UniquePast(past), true
 				}
-				past, err := pastOf()
-				if err != nil {
-					opErr = err
+				past, ok := pastOf()
+				if !ok {
 					return nil
 				}
 				// a past reading this chat itself, directly or through another
@@ -304,7 +312,7 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 					}
 					// the past frozen as the chats are now, their latest
 					// turns confirmed (a confirmation keeps every source)
-					if past, opErr = pastOf(); opErr != nil {
+					if past, ok = pastOf(); !ok {
 						return nil
 					}
 					if opErr = db.CheckPastCycle(s.Key, past); opErr != nil {

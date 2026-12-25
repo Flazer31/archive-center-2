@@ -94,20 +94,24 @@ func NewDecider(c DecisionConfig) (*Decider, error) {
 	if strings.TrimSpace(c.Key) == "" && !p.KeyOptional {
 		return nil, ErrDecisionNoKey
 	}
-	base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
-	endpoint := base
-	switch {
-	case c.Provider == "gemini" || c.Provider == "openrouter":
-		if !strings.HasSuffix(base, "/decisions") {
-			endpoint = base + "/decisions"
-		}
-	case !strings.HasSuffix(base, "/v1/systemone"):
-		endpoint = strings.TrimSuffix(base, "/v1") + "/v1/systemone"
-	}
+	endpoint := decisionEndpoint(trimAddress(c.URL), c.Provider)
 	// a redirect is not followed: the key and the story text go only to
 	// the address set; a 3xx is reported as a failure
 	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &Decider{cfg: c, endpoint: endpoint, HTTP: client, Batch: 64}, nil
+}
+
+// decisionEndpoint completes an address with the service's own path.
+func decisionEndpoint(base, service string) string {
+	return editPath(base, func(p string) string {
+		if service == "gemini" || service == "openrouter" {
+			return strings.TrimSuffix(p, "/decisions") + "/decisions"
+		}
+		if strings.HasSuffix(p, "/v1/systemone") {
+			return p
+		}
+		return strings.TrimSuffix(p, "/v1") + "/v1/systemone"
+	})
 }
 
 // Model is the model asked.
@@ -136,6 +140,9 @@ type Answers struct {
 	InputTokens int64
 	Model       string
 }
+
+// ValidProbability reports a number from 0 to 1, both included (not NaN).
+func ValidProbability(p float64) bool { return p >= 0 && p <= 1 }
 
 // tooLong is the System One answer to a request over the input limit
 // ("Request requires 66310 tokens; the maximum is 65536").
@@ -222,14 +229,9 @@ func (d *Decider) request(ctx context.Context, state string, part []Question) (m
 		return nil, 0, "", status, err
 	}
 	var res struct {
-		Model   string `json:"model"`
-		Answers map[string]struct {
-			Type          string             `json:"type"`
-			Noul          *float64           `json:"noul"`
-			Choice        string             `json:"choice"`
-			Probabilities map[string]float64 `json:"probabilities"`
-		} `json:"answers"`
-		Usage struct {
+		Model   string                     `json:"model"`
+		Answers map[string]json.RawMessage `json:"answers"`
+		Usage   struct {
 			InputTokens      int64 `json:"input_tokens"`
 			TotalInputTokens int64 `json:"total_input_tokens"` // Gemini
 		} `json:"usage"`
@@ -239,17 +241,21 @@ func (d *Decider) request(ctx context.Context, state string, part []Question) (m
 	}
 	yes := map[string]float64{}
 	for _, q := range part {
-		a, ok := res.Answers[q.ID]
-		if !ok {
+		// each answer is read by itself: one that is no probability leaves
+		// only its own question undecided (a null is none, 0 is one)
+		var a struct {
+			Noul          *float64            `json:"noul"`
+			Probabilities map[string]*float64 `json:"probabilities"`
+		}
+		if raw, ok := res.Answers[q.ID]; !ok || json.Unmarshal(raw, &a) != nil {
 			continue
 		}
-		switch {
-		case a.Noul != nil:
-			yes[q.ID] = *a.Noul
-		case a.Probabilities != nil:
-			if p, ok := a.Probabilities["yes"]; ok {
-				yes[q.ID] = p
-			}
+		p := a.Noul
+		if p == nil {
+			p = a.Probabilities["yes"]
+		}
+		if p != nil && ValidProbability(*p) {
+			yes[q.ID] = *p
 		}
 	}
 	tokens := res.Usage.InputTokens

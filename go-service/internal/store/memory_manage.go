@@ -121,15 +121,15 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	localOf := map[int64]int{}
 	sourceOf := map[int64]int{}
 	var jobs []int64
+	found, _, err := d.turnJobsBatch(turns) // as delivery reads them
+	if err != nil {
+		return nil, err
+	}
 	for i, t := range turns {
 		if t.Off {
 			continue
 		}
-		js, _, err := d.turnJobs(t) // as delivery reads it
-		if err != nil {
-			return nil, err
-		}
-		for _, j := range js {
+		for _, j := range found[i] {
 			turnOf[j] = i + 1
 			localOf[j] = t.OwnSource().Turn
 			jobs = append(jobs, j)
@@ -144,31 +144,31 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	var storyJobs []int64
 	var first int64
 	started := false
-	for _, t := range story {
+	told, sources, err := d.turnJobsBatch(story)
+	if err != nil {
+		return nil, err
+	}
+	for i, t := range story {
 		if t.Off {
 			continue
 		}
-		js, src, err := d.turnJobs(t)
-		if err != nil {
-			return nil, err
-		}
+		js := told[i]
 		if !started && len(js) > 0 {
 			first = js[0]
 		}
 		started = true
 		for _, j := range js {
-			scopeDates[j] = memory.DateText(src.Dates)
+			scopeDates[j] = memory.DateText(sources[i].Dates)
 			storyJobs = append(storyJobs, j)
 		}
 	}
 	dates := map[int64]string{}
 	if len(storyJobs) > 0 {
-		var err error
 		if _, dates, err = d.jobDates(storyJobs, nil, scopeDates, first); err != nil {
 			return nil, err
 		}
 	}
-	every, err := d.ItemsOf(storyJobs)
+	every, err := d.itemsOf(storyJobs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -179,22 +179,38 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	when := memory.WhenOf(dated)
 	replaced := memory.Superseded(memory.Known{Memories: dated})
 	partly := memory.PartlyChanged(memory.Known{Memories: dated})
-	it, err := d.ItemsOf(jobs)
-	if err != nil {
-		return nil, err
-	}
-	in, args := inJobs(jobs)
-	own := map[int64]bool{}
-	err = d.each(`SELECT job_id, session_key, turn_id FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
-		var j int64
-		var s string
-		var sourceTurn int
-		if err := rows.Scan(&j, &s, &sourceTurn); err != nil {
-			return err
+	// The listed turns are nearly always the story's own: their items are
+	// taken from the story read, in the same (row id) order.
+	it := Items{}
+	if slices.ContainsFunc(jobs, func(j int64) bool { _, ok := scopeDates[j]; return !ok }) {
+		if it, err = d.itemsOf(jobs, false); err != nil {
+			return nil, err
 		}
-		own[j] = s == chatKey
-		sourceOf[j] = sourceTurn
-		return nil
+	} else {
+		for _, m := range every.Memories {
+			if _, ok := turnOf[m.Job]; ok {
+				it.Memories = append(it.Memories, m)
+			}
+		}
+		for _, a := range every.Awareness {
+			if _, ok := turnOf[a.Job]; ok {
+				it.Awareness = append(it.Awareness, a)
+			}
+		}
+	}
+	own := map[int64]bool{}
+	err = inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT job_id, session_key, turn_id FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var j int64
+			var s string
+			var sourceTurn int
+			if err := rows.Scan(&j, &s, &sourceTurn); err != nil {
+				return err
+			}
+			own[j] = s == chatKey
+			sourceOf[j] = sourceTurn
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -320,7 +336,8 @@ func ownMemory(tx *sql.Tx, chatKey, id string) (int64, int64, memory.Memory, err
 // next index of the chat: a memory's text changed or a memory left, and a
 // contextualized vector is made from the turn's memories together (embed
 // indexGroups), so none of them holds its vector any more. A text whose
-// vector is stored already is not sent again.
+// vector is stored already is not sent again. The writer whose transaction it
+// is brackets it with beginVectorWrite, from before the commit.
 func unlinkVectors(tx *sql.Tx, job int64) error {
 	_, err := tx.Exec(`UPDATE memories SET doc_hash='',doc_revision=doc_revision+1 WHERE job_id=?`, job)
 	return err
@@ -353,6 +370,8 @@ func (d *DB) DeleteMemories(chatKey string, ids []string) error {
 }
 
 func (d *DB) deleteMemories(chatKey string, ids []string) error {
+	defer d.beginVectorWrite()()
+	defer d.invalidateKnown() // after the commit
 	ordered := memoryLockOrder(ids)
 	hints := make(map[string]int64, len(ordered))
 	var jobs []int64
@@ -648,6 +667,50 @@ func memoryRefs(id string, m memory.Memory) []string {
 	return refs
 }
 
+type awarenessEditRow struct {
+	job               int64
+	target, kind, who string
+}
+
+// awarenessEditRows bounds the combined parameters and restores the order of
+// one query, including when equivalent targets occur in different chunks.
+func (d *DB) awarenessEditRows(jobs []int64, refs []string) ([]awarenessEditRow, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	var rows []awarenessEditRow
+	var rowIDs []int64
+	seen := map[int64]bool{}
+	jobSize := min(inBatch, sqlInBatch-min(len(refs), sqlInBatch/2))
+	err := inJobChunksOf(jobs, jobSize, func(in string, args []any) error {
+		for part := range slices.Chunk(refs, sqlInBatch-len(args)) {
+			q := `SELECT id, job_id, target, kind, who FROM awareness WHERE job_id IN ` + in + ` AND kind IN ('knows','unaware','hide_from','allow_to') AND target IN (` + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ") ORDER BY id"
+			params := slices.Clone(args)
+			for _, ref := range part {
+				params = append(params, ref)
+			}
+			if err := d.each(q, params, func(r *sql.Rows) error {
+				var x awarenessEditRow
+				var id int64
+				if err := r.Scan(&id, &x.job, &x.target, &x.kind, &x.who); err != nil {
+					return err
+				}
+				if !seen[id] {
+					seen[id] = true
+					rowIDs = append(rowIDs, id)
+					rows = append(rows, x)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	sortByID(rowIDs, rows)
+	return rows, err
+}
+
 // MemoryAwarenessEdit reads a memory's awareness for the memory screen in
 // the chat's read scope (memory.ScopeOf); it writes nothing.
 func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (AwarenessEdit, error) {
@@ -678,15 +741,15 @@ func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (Aw
 	turnOf := map[int64]int{}
 	ownOf := map[int64]memory.Source{} // the chat's own source of each job's turn
 	var jobs []int64
+	found, _, err := d.turnJobsBatch(scope)
+	if err != nil {
+		return out, err
+	}
 	for i, t := range scope {
 		if t.Off {
 			continue
 		}
-		js, _, err := d.turnJobs(t)
-		if err != nil {
-			return out, err
-		}
-		for _, j := range js {
+		for _, j := range found[i] {
 			turnOf[j] = i + 1
 			if !t.Past { // an attached past's turn is not one of this chat's
 				ownOf[j] = t.OwnSource()
@@ -716,24 +779,8 @@ func (d *DB) MemoryAwarenessEdit(chat, id string, scope []memory.ScopedTurn) (Aw
 			manual[[3]string{id + op.Target, op.Kind, canonicalBodyID(op.Who, aliases)}] = op.Op == "add"
 		}
 	}
-	in, args := inJobs(jobs)
-	type row struct {
-		job               int64
-		target, kind, who string
-	}
-	var rows []row
-	q := `SELECT job_id, target, kind, who FROM awareness WHERE job_id IN ` + in + ` AND kind IN ('knows','unaware','hide_from','allow_to') AND (target=?` + strings.Repeat(` OR target=?`, len(refs)-1) + `) ORDER BY id`
-	for _, ref := range refs {
-		args = append(args, ref)
-	}
-	if err := d.each(q, args, func(r *sql.Rows) error {
-		var x row
-		if err := r.Scan(&x.job, &x.target, &x.kind, &x.who); err != nil {
-			return err
-		}
-		rows = append(rows, x)
-		return nil
-	}); err != nil {
+	rows, err := d.awarenessEditRows(jobs, refs)
+	if err != nil {
 		return out, err
 	}
 	// names: of the rows, and the people of the read scope
@@ -1081,24 +1128,26 @@ func (d *DB) MemoryCounts(turns []memory.ScopedTurn) (map[int]int, error) {
 	for s := range sessions {
 		args = append(args, s)
 	}
-	in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(args)), ",") + ")"
 	type key struct {
 		session string
 		turn    int
 		source  string
 	}
 	done := map[key]int64{}
-	err := d.each(`SELECT job_id, session_key, turn_id, source_key FROM gen_jobs WHERE state='done' AND session_key IN `+in, args, func(rows *sql.Rows) error {
-		var j int64
-		var k key
-		if err := rows.Scan(&j, &k.session, &k.turn, &k.source); err != nil {
-			return err
+	for part := range slices.Chunk(args, inBatch) {
+		in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
+		err := d.each(`SELECT job_id, session_key, turn_id, source_key FROM gen_jobs WHERE state='done' AND session_key IN `+in, part, func(rows *sql.Rows) error {
+			var j int64
+			var k key
+			if err := rows.Scan(&j, &k.session, &k.turn, &k.source); err != nil {
+				return err
+			}
+			done[k] = j
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		done[k] = j
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	turnOf := map[int64]int{}
 	var jobs []int64
@@ -1120,15 +1169,16 @@ func (d *DB) MemoryCounts(turns []memory.ScopedTurn) (map[int]int, error) {
 	if len(jobs) == 0 {
 		return out, nil
 	}
-	jin, jargs := inJobs(jobs)
-	err = d.each(`SELECT job_id, COUNT(*) FROM memories WHERE job_id IN `+jin+` GROUP BY job_id`, jargs, func(rows *sql.Rows) error {
-		var j int64
-		var n int
-		if err := rows.Scan(&j, &n); err != nil {
-			return err
-		}
-		out[turnOf[j]] += n
-		return nil
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT job_id, COUNT(*) FROM memories WHERE job_id IN `+in+` GROUP BY job_id`, args, func(rows *sql.Rows) error {
+			var j int64
+			var n int
+			if err := rows.Scan(&j, &n); err != nil {
+				return err
+			}
+			out[turnOf[j]] += n
+			return nil
+		})
 	})
 	return out, err
 }

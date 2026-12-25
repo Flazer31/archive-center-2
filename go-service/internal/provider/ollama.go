@@ -6,9 +6,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 )
@@ -39,6 +39,9 @@ type Result struct {
 	Seconds              float64
 }
 
+// endpoint is the native address called.
+func (o Ollama) endpoint() string { return appendPath(o.URL, "/api/chat") }
+
 func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	body := map[string]any{"model": o.Model, "stream": false, "messages": []map[string]string{{"role": "user", "content": prompt}}}
 	if o.Think != nil {
@@ -52,15 +55,16 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 		return Result{}, err
 	}
 	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, "POST", o.URL+"/api/chat", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", o.endpoint(), bytes.NewReader(b))
 	if err != nil {
-		return Result{}, errors.New(scrub(err.Error(), o.Key)) // the address can hold a key
+		return Result{}, requestError(err, append(urlSecrets(o.URL), o.Key)...) // the address can hold a key
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	secrets := append(credentials(headers), o.Key)
+	secrets := append(append(credentials(headers), urlSecrets(o.URL)...), o.Key)
+	secrets = append(secrets, extraHeaderSecrets(o.ExtraHeadersJSON)...)
 	client := o.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}
@@ -73,10 +77,11 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	started := time.Now()
 	res, err := client.Do(req)
 	if err != nil {
-		return Result{}, errors.New(scrub(err.Error(), secrets...))
+		return Result{}, requestError(err, secrets...)
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(res.Body)
+	raw, readErr := io.ReadAll(res.Body)
+	cut := readNote(readErr, secrets...)
 	var out struct {
 		Error   string `json:"error"`
 		Message struct {
@@ -87,13 +92,16 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 		EvalCount       *int `json:"eval_count"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Result{}, fmt.Errorf("ollama %d: %s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000))
+		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
 	}
 	if out.Error != "" {
-		return Result{}, fmt.Errorf("ollama %d: %s", res.StatusCode, truncate(scrub(out.Error, secrets...), 8000))
+		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(out.Error, secrets...), 8000), cut)
 	}
 	if res.StatusCode >= 300 {
-		return Result{}, fmt.Errorf("ollama %d: %s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000))
+		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
+	}
+	if cut != "" { // the answer itself had arrived whole: it is kept
+		log.Printf("ollama %d: answer kept%s", res.StatusCode, cut)
 	}
 	return Result{Content: out.Message.Content, Thinking: out.Message.Thinking, PromptTokens: tokenValue(out.PromptEvalCount), OutputTokens: tokenValue(out.EvalCount), PromptTokenCount: out.PromptEvalCount, OutputTokenCount: out.EvalCount, Seconds: time.Since(started).Seconds()}, nil
 }

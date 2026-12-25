@@ -50,6 +50,14 @@ type hypaSummary struct {
 // hypaChat is the stored chat that holds a chat's imported summaries.
 func hypaChat(chat string) string { return "hypa:" + chat }
 
+// hypaBootID is the boot id of a chat's imports: the same for every import
+// of the chat, and of one length whatever the chat's id is (44 characters;
+// the store's boot_id columns hold 64).
+func hypaBootID(chat string) string {
+	h := sha256.Sum256([]byte(chat))
+	return "hypa-import:" + hex.EncodeToString(h[:16])
+}
+
 // hypaRows are the summaries as the rows of their chat (observation.v1
 // stored_chat rows): per summary a user row with its marks and a reply row
 // with its text, their ids from the text.
@@ -150,7 +158,9 @@ func hypaHandler(pipe *pipeline.Pipeline, worker *generate.Worker, db *store.DB,
 				fresh++
 			}
 		}
-		answer := map[string]any{"chat": req.ChatID, "hypa_chat": hypaChat(req.ChatID), "summaries": len(sums), "to_make": fresh, "dry_run": req.Dry}
+		// the preview tells the id the import stores under
+		bootID := hypaBootID(req.ChatID)
+		answer := map[string]any{"chat": req.ChatID, "hypa_chat": hypaChat(req.ChatID), "boot_id": bootID, "summaries": len(sums), "to_make": fresh, "dry_run": req.Dry}
 		if req.Dry {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(answer)
@@ -162,7 +172,7 @@ func hypaHandler(pipe *pipeline.Pipeline, worker *generate.Worker, db *store.DB,
 		if n := strings.TrimSpace(req.ChatName); n != "" {
 			name += " · " + n
 		}
-		ev, _ := json.Marshal(map[string]any{"boot_id": "hypa-import:" + req.ChatID, "seq": time.Now().UnixNano(), "hook": "load",
+		ev, _ := json.Marshal(map[string]any{"boot_id": bootID, "seq": time.Now().UnixNano(), "hook": "load",
 			"stored_chat": map[string]any{"chat_id": hypaChat(req.ChatID), "name": name, "rows": rows}})
 		if _, _, _, err := server.Apply(observe.Batch{Contract: observe.ContractVersion, PluginVersion: "hypa-import", Events: []json.RawMessage{ev}}); err != nil {
 			storeFailed(w, http.StatusInternalServerError, err)

@@ -60,6 +60,37 @@ func ShouldSerialize(mode, rawURL, model string) bool {
 	}
 }
 
+// How many requests to a cloud service may be in flight at once until the
+// user sets a number. A service refuses requests over its own slot limit, so
+// a start with many chats must not send one per chat.
+const (
+	DefaultCloudEmbedConcurrency = 4
+	DefaultCloudChatConcurrency  = 4
+	// MaxRequestLanes is the most the user may set for one model.
+	MaxRequestLanes = 64
+)
+
+// NormalizeLanes checks a user's lane count: 0 (automatic) to MaxRequestLanes.
+func NormalizeLanes(n int) (int, bool) {
+	if n < 0 || n > MaxRequestLanes {
+		return 0, false
+	}
+	return n, true
+}
+
+// ResolveLanes is how many requests a connection may have in flight: the
+// user's own number for it, else one where requests are serialized, else the
+// cloud default.
+func ResolveLanes(explicit int, mode, rawURL, model string, cloudDefault int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if ShouldSerialize(mode, rawURL, model) {
+		return 1
+	}
+	return max(cloudDefault, 1)
+}
+
 type gateWaiter struct {
 	ready    chan struct{}
 	priority int

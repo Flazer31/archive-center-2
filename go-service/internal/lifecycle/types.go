@@ -19,6 +19,10 @@ type Row struct {
 	// Unreadable: the row exists but its text could not be read (translation
 	// source missing, text not captured). It is present, not deleted.
 	Unreadable bool `json:"unreadable,omitempty"`
+	// ChangeUnknown: nothing known shows that this unreadable row's body is
+	// another one than before; only a new generation id tells a change
+	// (ingest.Shown, for a row without chatId).
+	ChangeUnknown bool `json:"change_unknown,omitempty"`
 }
 
 // Source says where a snapshot came from; sources are never merged.

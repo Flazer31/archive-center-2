@@ -2,14 +2,17 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"archivecenter2/goservice/internal/ingest"
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
@@ -75,9 +78,10 @@ func scrubDropped(tx *sql.Tx, s *lifecycle.Session, dropped map[string][]string,
 	// a chat without id shares its observations' chat id ("") with other
 	// such chats: only its job sources are cleared
 	chat, ok := strings.CutPrefix(s.Key, "chat:")
+	queued := heldSnapshot{held: held} // written out once for all the texts
 	for t, turns := range gone {
 		if ok && queue {
-			if err := enqueueObservationScrub(tx, chat, t, held); err != nil {
+			if err := queued.enqueue(tx, chat, t); err != nil {
 				return err
 			}
 		} else if ok {
@@ -258,7 +262,108 @@ func findRows(tx *sql.Tx, q string, args ...any) ([]foundRow, error) {
 	return all, rows.Err()
 }
 
+// scrubObservations removes a dropped body from the raw observations: as one
+// run (scrubObservationText), and, when it was put together from several
+// translation blocks or restored from a Yumi record, the displays and
+// records it was restored from (ingest.BlockScan), each by its exact stored
+// text (copyOfDisplay).
 func scrubObservations(tx *sql.Tx, chat, text string, current map[string]bool) error {
+	scan := ingest.NewBlockScan(text, current)
+	if scan == nil {
+		return scrubObservationText(tx, chat, text, copyOfBody(text, current))
+	}
+	ctx := context.Background()
+	for cursor := int64(0); ; {
+		ids, err := chatWindow(ctx, tx, chat, cursor, 0, DefaultScrubChunk)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		if err := scanBlocks(ctx, tx, ids, 0, chat, text, scan); err != nil {
+			return err
+		}
+		cursor = ids[len(ids)-1]
+	}
+	gone, needed := scan.Result()
+	if err := scrubObservationText(tx, chat, text, copyOfBody(text, withNeeded(current, needed))); err != nil {
+		return err
+	}
+	for _, stored := range gone {
+		if err := scrubObservationText(tx, chat, stored, copyOfDisplay(stored, current)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storedCopy says whether a whole stored text value is one a scrub clears.
+type storedCopy func(stored string) bool
+
+// copyOfBody are the copies of a dropped body: the body itself and what
+// shows it with none of the held texts (lifecycle.ShowsDropped).
+func copyOfBody(text string, held map[string]bool) storedCopy {
+	return func(stored string) bool { return lifecycle.ShowsDropped(stored, text, held) }
+}
+
+// copyOfDisplay are the copies of a display or record a dropped body was
+// restored from: that text alone, never one containing it. A longer display
+// can start with the same blocks and show a reply the chat still holds.
+func copyOfDisplay(text string, held map[string]bool) storedCopy {
+	return func(stored string) bool { return stored == text && !held[stored] }
+}
+
+// blockEventMatch is the condition an observation meets that can hold a
+// display or record of a text of several blocks. A record is often encoded
+// ("z:"), so no text of it can be searched: any event with a Yumi marker or
+// record counts. GigaTrans blocks hold their originals as they are, and the
+// text's longest plain run (storedTextMatch) lies within one of them.
+func blockEventMatch(text string) (string, string) {
+	match, needle := storedTextMatch("event", text)
+	return `(INSTR(event, 'yumi-tr:v1:')>0 OR INSTR(event, '` + ingest.YumiRecordPrefix + `')>0 OR (` + match + ` AND INSTR(LOWER(event), 'gigatrans')>0))`, needle
+}
+
+// scanBlocks reads the displays and records of a chat's observations among
+// ids, one event at a time.
+func scanBlocks(ctx context.Context, tx *sql.Tx, ids []int64, maxID int64, chat, text string, scan *ingest.BlockScan) error {
+	match, needle := blockEventMatch(text)
+	hit, err := matchingIDs(ctx, tx, ids, maxID, match, needle, "")
+	if err != nil {
+		return err
+	}
+	for _, id := range hit {
+		var body string
+		if err := tx.QueryRowContext(ctx, `SELECT event FROM raw_observations WHERE id=?`, id).Scan(&body); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		scan.Event(json.RawMessage(body), chat)
+	}
+	return nil
+}
+
+// withNeeded is held with the records a held display uses, so these count
+// as held texts and stay.
+func withNeeded(held map[string]bool, needed []string) map[string]bool {
+	if len(needed) == 0 {
+		return held
+	}
+	out := make(map[string]bool, len(held)+len(needed))
+	for t := range held {
+		out[t] = true
+	}
+	for _, t := range needed {
+		out[t] = true
+	}
+	return out
+}
+
+// scrubObservationText clears the copies of one text from the chat's
+// observations and from the ones without a chat.
+func scrubObservationText(tx *sql.Tx, chat, text string, isCopy storedCopy) error {
 	match, needle := storedTextMatch("event", text)
 	all, err := findRows(tx, `SELECT id, event FROM raw_observations WHERE (chat_id=? OR chat_id2=?) AND `+match, chat, chat, needle)
 	if err != nil {
@@ -282,7 +387,7 @@ func scrubObservations(tx *sql.Tx, chat, text string, current map[string]bool) e
 		}
 	}
 	for _, f := range bare {
-		b, did, err := scrubBareEvent(f.body, text, current)
+		b, did, err := scrubBareEvent(f.body, isCopy)
 		if err != nil {
 			return err
 		}
@@ -294,7 +399,7 @@ func scrubObservations(tx *sql.Tx, chat, text string, current map[string]bool) e
 		}
 	}
 	for _, f := range all {
-		b, did, err := scrubChatEvent(f.body, chat, text, current)
+		b, did, err := scrubChatEvent(f.body, chat, isCopy)
 		if err != nil {
 			return err
 		}
@@ -308,14 +413,14 @@ func scrubObservations(tx *sql.Tx, chat, text string, current map[string]bool) e
 	return nil
 }
 
-// scrubBareEvent clears the dropped body from the text field of an
+// scrubBareEvent clears a dropped text's copy from the text field of an
 // observation without chat (input, afterRequest); it says whether it did.
-func scrubBareEvent(body, text string, current map[string]bool) (string, bool, error) {
+func scrubBareEvent(body string, isCopy storedCopy) (string, bool, error) {
 	var ev map[string]json.RawMessage
 	if json.Unmarshal([]byte(body), &ev) != nil {
 		return body, false, nil
 	}
-	out, did, err := dropText(ev["content"], text, current)
+	out, did, err := dropText(ev["content"], isCopy)
 	if err != nil || !did {
 		return body, false, err
 	}
@@ -327,9 +432,9 @@ func scrubBareEvent(body, text string, current map[string]bool) (string, bool, e
 	return string(b), true, nil
 }
 
-// scrubChatEvent clears the dropped body from the chat's own parts of an
-// observation (stored, event and re-read chat); it says whether it did.
-func scrubChatEvent(body, chat, text string, current map[string]bool) (string, bool, error) {
+// scrubChatEvent clears a dropped text's copies from the chat's own parts of
+// an observation (stored, event and re-read chat); it says whether it did.
+func scrubChatEvent(body, chat string, isCopy storedCopy) (string, bool, error) {
 	var ev map[string]json.RawMessage
 	if json.Unmarshal([]byte(body), &ev) != nil {
 		return body, false, nil
@@ -340,7 +445,7 @@ func scrubChatEvent(body, chat, text string, current map[string]bool) (string, b
 		if !ok {
 			continue
 		}
-		out, did, err := scrubChat(raw, chat, text, current)
+		out, did, err := scrubChat(raw, chat, isCopy)
 		if err != nil {
 			return body, false, err
 		}
@@ -358,16 +463,16 @@ func scrubChatEvent(body, chat, text string, current map[string]bool) (string, b
 	return string(b), true, nil
 }
 
-// dropText removes the text of one stored text field when it holds the
-// dropped body; the field's other entries (length, fingerprint) stay.
-func dropText(raw json.RawMessage, text string, current map[string]bool) (json.RawMessage, bool, error) {
+// dropText removes the text of one stored text field when it is a copy of
+// the dropped text; the field's other entries (length, fingerprint) stay.
+func dropText(raw json.RawMessage, isCopy storedCopy) (json.RawMessage, bool, error) {
 	var field map[string]json.RawMessage
 	if json.Unmarshal(raw, &field) != nil {
 		return raw, false, nil
 	}
 	var stored *string
 	json.Unmarshal(field["text"], &stored)
-	if stored == nil || !lifecycle.ShowsDropped(*stored, text, current) {
+	if stored == nil || !isCopy(*stored) {
 		return raw, false, nil
 	}
 	delete(field, "text")
@@ -375,9 +480,9 @@ func dropText(raw json.RawMessage, text string, current map[string]bool) (json.R
 	return b, err == nil, err
 }
 
-// scrubChat removes the dropped body from one chat of an event: the rows'
-// texts and the script state records (translations kept beside the rows).
-func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) (json.RawMessage, bool, error) {
+// scrubChat removes a dropped text's copies from one chat of an event: the
+// rows' texts and the script state records (translations kept beside the rows).
+func scrubChat(raw json.RawMessage, chat string, isCopy storedCopy) (json.RawMessage, bool, error) {
 	var c map[string]json.RawMessage
 	if json.Unmarshal(raw, &c) != nil {
 		return raw, false, nil
@@ -396,7 +501,7 @@ func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) 
 	if json.Unmarshal(c["rows"], &rows) == nil {
 		rowsChanged := false
 		for _, r := range rows {
-			out, did, err := dropText(r["data"], text, current)
+			out, did, err := dropText(r["data"], isCopy)
 			if err != nil {
 				return raw, false, err
 			}
@@ -416,7 +521,7 @@ func scrubChat(raw json.RawMessage, chat, text string, current map[string]bool) 
 	if json.Unmarshal(c["scriptstate"], &vars) == nil {
 		varsChanged := false
 		for k, v := range vars {
-			out, did, err := dropText(v, text, current)
+			out, did, err := dropText(v, isCopy)
 			if err != nil {
 				return raw, false, err
 			}
@@ -835,9 +940,10 @@ func (d *DB) scrubLateJob(tx *sql.Tx, job Job) error {
 			}
 		}
 	}
+	queued := heldSnapshot{held: held} // written out once for all the texts
 	for text := range dropped {
 		if d.asyncObservationScrub {
-			if err := enqueueObservationScrub(tx, chat, text, held); err != nil {
+			if err := queued.enqueue(tx, chat, text); err != nil {
 				return err
 			}
 		} else if err := scrubObservations(tx, chat, text, held); err != nil {

@@ -121,6 +121,7 @@ func sourceWithBodyDate(src memory.Source) memory.Source {
 // answers never overwrite), and the job waits until retryAt to be read again
 // or made again. A job already done is not touched.
 func (d *DB) KeepUnreadable(j Job, model, request, readItems, response string, notes []string, retryAt time.Time) error {
+	defer d.invalidateKnown() // a late answer's dropped text may be cleared with it
 	n, _ := json.Marshal(notes)
 	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='unreadable', model=?, request=?, read_items=?, response=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?),
 		unread_answers=JSON_ARRAY_APPEND(COALESCE(unread_answers,'[]'), '$', ?) WHERE j.job_id=? AND state<>'done'`,
@@ -151,6 +152,7 @@ func (d *DB) RearmFailedJobs() (int64, error) {
 // store is retried from it without calling the model again. A job already
 // done is not touched.
 func (d *DB) KeepResponse(j Job, model, request, readItems, response string) error {
+	defer d.invalidateKnown() // as KeepUnreadable
 	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='received', model=?, request=?, read_items=?, response=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state<>'done'`,
 		model, request, readItems, response, request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
 	return err
@@ -204,6 +206,7 @@ type Generation struct {
 // reuses it. A job already done, or one whose answer was received, is not
 // touched.
 func (d *DB) FailJob(j Job, model, request, readItems, reason string, retryAt time.Time) error {
+	defer d.invalidateKnown() // as KeepUnreadable
 	notes, _ := json.Marshal([]string{reason})
 	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='failed', model=?, request=?, read_items=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state NOT IN ('done','received')`,
 		model, request, readItems, string(notes), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
@@ -231,6 +234,8 @@ func (d *DB) SaveGeneration(j Job, g Generation) ([]string, error) {
 }
 
 func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
+	defer d.beginVectorWrite()() // a remake and renamed references unlink vectors
+	defer d.invalidateKnown()    // after the commit
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, err
@@ -333,10 +338,11 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	if err != nil {
 		return nil, err
 	}
-	// each new item's issued id, by array and place (gen_items)
-	issued := func(arr string, pos int, temp, item string) error {
-		_, err := tx.Exec(`INSERT INTO gen_items (job_id, arr, pos, temp_id, item_id) VALUES (?,?,?,?,?)`, j.ID, arr, pos, temp, item)
-		return err
+	// each new item's issued id, by array and place (gen_items); nothing of
+	// the save reads them, so they are written together once all are issued
+	var issuedItems []any
+	issued := func(arr string, pos int, temp, item string) {
+		issuedItems = append(issuedItems, j.ID, arr, pos, temp, item)
 	}
 
 	// 1. names, identity relations, scenes, links and new memories get ids first
@@ -387,9 +393,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		nameIDs = append(nameIDs, fmt.Sprintf("N%d", id))
 		setID(e.ID, fmt.Sprintf("N%d", id))
-		if err := issued("entities", i, e.ID, nameIDs[i]); err != nil {
-			return nil, err
-		}
+		issued("entities", i, e.ID, nameIDs[i])
 	}
 	for i, sc := range out.Scenes {
 		if sc.Change != "" {
@@ -412,9 +416,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 				return nil, fmt.Errorf("scene: %w", err)
 			}
 			setID(sc.ID, fmt.Sprintf("S%d", id))
-			if err := issued("scenes", i, sc.ID, fmt.Sprintf("S%d", id)); err != nil {
-				return nil, err
-			}
+			issued("scenes", i, sc.ID, fmt.Sprintf("S%d", id))
 		}
 	}
 	originCounts := map[string]int{}
@@ -466,9 +468,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			if seen[m.ID] == 1 {
 				effects[m.ID] = len(m.Effects)
 			}
-			if err := issued("memories", i, m.ID, pid); err != nil {
-				return nil, err
-			}
+			issued("memories", i, m.ID, pid)
 			continue
 		}
 		id, err := insert(`INSERT INTO memories (session_key, job_id, kind, body, q, detail) VALUES (?,?,?,?,?,?)`, j.Session, j.ID, m.Kind, m.Body, m.Q, "{}")
@@ -480,9 +480,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		memIDs[i] = id
 		setID(m.ID, fmt.Sprintf("M%d", id))
-		if err := issued("memories", i, m.ID, fmt.Sprintf("M%d", id)); err != nil {
-			return nil, err
-		}
+		issued("memories", i, m.ID, fmt.Sprintf("M%d", id))
 		if seen[m.ID] == 1 {
 			effects[m.ID] = len(m.Effects)
 		}
@@ -515,9 +513,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		linkIDs[i] = id
 		setID(l.ID, fmt.Sprintf("L%d", id))
-		if err := issued("links", i, l.ID, fmt.Sprintf("L%d", id)); err != nil {
-			return nil, err
-		}
+		issued("links", i, l.ID, fmt.Sprintf("L%d", id))
 	}
 	relIDs := make([]string, len(out.Entities)) // the relation each entity states
 	relRows := make([]int64, len(out.Entities))
@@ -537,9 +533,10 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		relIDs[i], relRows[i] = fmt.Sprintf("R%d", id), id
 		setID(e.Relation, relIDs[i])
-		if err := issued("relations", i, e.Relation, relIDs[i]); err != nil {
-			return nil, err
-		}
+		issued("relations", i, e.Relation, relIDs[i])
+	}
+	if err := insertRows(tx, "gen_items (job_id, arr, pos, temp_id, item_id)", 5, issuedItems); err != nil {
+		return nil, err
 	}
 
 	// 2. resolve references now that every new item has its id
@@ -655,10 +652,12 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		if err := indexMemory(tx, j.Session, j.ID, pid, m); err != nil {
 			return nil, err
 		}
+		var was []any
 		for k, w := range m.Was {
-			if _, err := tx.Exec(`INSERT INTO memory_was (memory_id, ord, target) VALUES (?,?,?)`, memIDs[i], k, w); err != nil {
-				return nil, err
-			}
+			was = append(was, memIDs[i], k, w)
+		}
+		if err := insertRows(tx, "memory_was (memory_id, ord, target)", 3, was); err != nil {
+			return nil, err
 		}
 		if err := d.saveAwareness(tx, j, pid, m.Awareness); err != nil {
 			return nil, err
@@ -896,24 +895,19 @@ func isEmpty(a memory.Awareness) bool {
 func (d *DB) saveAwareness(tx *sql.Tx, j Job, target string, a memory.Awareness) error {
 	// one target, one way of writing it: M01 is saved as M1 (M-54)
 	target = canonicalRecordID(target)
-	add := func(kind, who string, k memory.Knows) error {
-		_, err := tx.Exec(`INSERT INTO awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			j.Session, j.ID, target, kind, who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q)
-		return err
+	var rows []any
+	add := func(kind, who string, k memory.Knows) {
+		rows = append(rows, j.Session, j.ID, target, kind, who, k.Via, k.From, k.Extent, k.Part, k.Ref, k.Q)
 	}
 	for _, k := range a.Knows {
-		if err := add("knows", k.Who, k); err != nil {
-			return err
-		}
+		add("knows", k.Who, k)
 	}
 	for kind, list := range map[string][]string{"unaware": a.Unaware, "hide_from": a.HideFrom, "allow_to": a.AllowTo} {
 		for _, who := range list {
-			if err := add(kind, who, memory.Knows{}); err != nil {
-				return err
-			}
+			add(kind, who, memory.Knows{})
 		}
 	}
-	return nil
+	return insertRows(tx, "awareness (session_key, job_id, target, kind, who, via, from_who, extent, part, ref, q)", 11, rows)
 }
 
 // resolver replaces temporary ids written in this output with persistent

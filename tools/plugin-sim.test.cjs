@@ -72,7 +72,10 @@ function makeHost(state, recordRequest = () => {}) {
       if (url.endsWith("/memory/inject")) {
         (state.injects = state.injects || []).push(JSON.parse(init.body));
         if (!state.backendUp) throw new Error("connect refused");
-        return { ok: true, status: 200, text: async () => JSON.stringify(state.injectReply || { block: "" }) };
+        const answer = typeof state.injectReply === "function" ? await state.injectReply(JSON.parse(init.body)) : state.injectReply;
+        // injectStatus: another HTTP status; injectBody: how the body is read
+        const status = state.injectStatus || 200, body = JSON.stringify(answer || { block: "" });
+        return { ok: status < 300, status, text: async () => (state.injectBody ? state.injectBody(body) : body) };
       }
       if (url.includes("/v2/runtime")) {
         (state.statusAsks = state.statusAsks || []).push(url);
@@ -91,6 +94,11 @@ function makeHost(state, recordRequest = () => {}) {
         if (failure) return { ok: false, status: failure.status, text: async () => JSON.stringify(failure) };
       }
       if (state.observeFail && url.endsWith("/observe")) return { ok: false, status: 500, text: async () => JSON.stringify(state.observeFail) };
+      // a backend that reads the observations it is sent (deltaBackend)
+      if (state.observeReply && url.endsWith("/observe")) {
+        const answer = state.observeReply(JSON.parse(init.body));
+        return { ok: true, status: 200, text: async () => JSON.stringify(answer) };
+      }
       const reply = state.resendNext ? '{"status":"ok","resend_text":true}' : '{"status":"ok"}';
       state.resendNext = false;
       return { ok: true, status: 200, text: async () => reply };
@@ -216,7 +224,7 @@ function memoryFixture(json, path) {
   return { ...json, group_by_id, group_counts, groups: Object.keys(group_counts) };
 }
 
-const settingsGlobals = () => ({ api: {}, unloaded: false, lastCacheGuard: null, recordPluginError: (e) => { throw e; }, URL });
+const settingsGlobals = () => ({ PLUGIN_VERSION: SRC.match(/const PLUGIN_VERSION = "([^"]+)"/)[1], api: {}, unloaded: false, lastCacheGuard: null, recordPluginError: (e) => { throw e; }, URL });
 const obsGlobals = () => ({ FETCH_TIMEOUT_MS: 8000, BATCH_BYTES: 8 << 20, RETRY_MS: 10000, queue: [], observeFailCount: 0, observeLastError: "", observePacketTooLarge: false, observeFailBytes: 0, observeBackoffStep: 0,
   retryTimer: null, utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), ...(() => { const flushed = []; return { flushed, flush: async () => { flushed.push(1); } }; })() });
 
@@ -1861,7 +1869,7 @@ async function firstConnectionUI({ closed, checked = true, savedToken = "", shar
     + SRC.slice(SRC.indexOf("  async function bridge("), SRC.indexOf("  // Sending never blocks"))
     + SRC.slice(SRC.indexOf("  const ERR_TEXT"), SRC.indexOf("  // Status (9-3)"));
   const ctx = vm.createContext({ URL, api, store, arg: async (k, fallback) => (await api.getArgument(k)) || fallback,
-    FETCH_TIMEOUT_MS: 8000, AbortController, setTimeout, clearTimeout,
+    FETCH_TIMEOUT_MS: 8000, AbortController, setTimeout, clearTimeout, relay: { runningAware: false, conns: 0 },
     document: { createElement: (t) => new E(t), body: new E("body") } });
   vm.runInContext(code + "\nthis.run = connTab; this.readConn = conn; this.call = bridge;", ctx);
   const body = new E("div");
@@ -2186,7 +2194,8 @@ test("cold start: turns off in the host (disabled / OOC) are counted in the prev
 // U1: run the real chatsTab with only the host, transport and U2 boundaries replaced.
 async function u5Screen(answers = {}) {
   const all = uiAll, text = uiText;
-  const view = { critic: { provider: "openai", model: "test", retries: 3 }, embedding: { provider: "voyageai", model: "fake" },
+  // effective_concurrency: every 2.1 backend tells it, a 2.0 one never does
+  const view = { critic: { provider: "openai", model: "test", retries: 3, effective_concurrency: 4 }, embedding: { provider: "voyageai", model: "fake", effective_concurrency: 4 },
     providers: ["openai", "claude", "gemini", "custom"].map((id) => ({ id, label: id })), embed_providers: [], service_tier_providers: ["openai", "custom"] };
   let prompt = "Default instructions including JSON shape", promptStored = false;
   let pubPrompt = "Default guide rules", pubStored = false;
@@ -2370,6 +2379,279 @@ test("preprocessing tab (review 20): a service chosen back brings its own addres
   await ui.click("저장");
   assert.ok(ui.text(ui.body).includes("판정 모델 설정은 저장했고, 기억 고르기 설정을 저장하지 못했어요"), ui.text(ui.body));
   ui.failPost("");
+});
+
+// 2.1: the connection tests of the critic, the embedding, the preprocessing AI
+// and the publisher
+const MODEL_TEST = "/v2/settings/models/test";
+const MODEL_TEST_UNSAVED = "바꾼 값이 아직 저장되지 않았어요. 먼저 저장한 뒤 연결 시험을 눌러 주세요.";
+async function modelTestScreen(answer, more = {}) {
+  const ui = await u5Screen({ [MODEL_TEST]: answer, ...more });
+  const within = (root) => ui.all(root).filter((e) => e.tag === "button" && ui.text(e) === "연결 시험 (저장된 설정으로 1회 호출)");
+  const part = (b) => ({ b, press: () => b.click(), said: () => { const n = b.parent.parent.children[1]; return n.hidden ? "" : ui.text(n); }, good: () => / ac2-ok$/.test(b.parent.parent.children[1].className) });
+  return { ui, sent: () => ui.posts.filter((p) => p.url === MODEL_TEST).map((p) => p.body),
+    models: async () => { ui.body.replaceChildren(); await ui.models(); const all = within(ui.body); assert.strictEqual(all.length, 3); return { critic: part(all[0]), embedding: part(all[1]), narrative: part(all[2]) }; },
+    prep: async () => { ui.body.replaceChildren(); await ui.prep(); const all = within(ui.f("ac2-prep-ai-box")); assert.strictEqual(all.length, 1); return part(all[0]); } };
+}
+
+test("connection tests (2.1): each of the four boxes asks for its own model and tells the answer, the vector size or the failure", async () => {
+  let reply = (b) => OK(b.target === "embedding" ? { ok: true, target: b.target, ms: 41, dims: 1024, model: "voyage-context-3" } : { ok: true, target: b.target, ms: 580, model: "m", borrowed_critic: b.target === "preprocess" });
+  const s = await modelTestScreen((b) => reply(b));
+  const m = await s.models();
+  // each button sits in its own model's box
+  const boxOf = (e) => { while (e && !["ac2-box", "ac2-v3-sb1"].includes(e.className)) e = e.parent; return s.ui.text(e); };
+  assert.ok(boxOf(m.critic.b).startsWith("기억을 만드는 모델: 평론가") && boxOf(m.embedding.b).startsWith("임베딩 모델") && boxOf(m.narrative.b).startsWith("출판사 AI"));
+  for (const p of Object.values(m)) { assert.strictEqual(p.said(), ""); await p.press(); }
+  assert.deepStrictEqual(s.sent(), [{ target: "critic" }, { target: "embedding" }, { target: "narrative" }]);
+  assert.deepStrictEqual([m.critic.said(), m.embedding.said(), m.narrative.said()], ["답을 받았어요, 580ms", "답을 받았어요, 41ms (1024차원, voyage-context-3)", "답을 받았어요, 580ms"]);
+  assert.ok(m.critic.good() && m.embedding.good() && m.narrative.good());
+  const p = await s.prep();
+  await p.press();
+  assert.deepStrictEqual(s.sent().at(-1), { target: "preprocess" });
+  assert.strictEqual(p.said(), "답을 받았어요, 580ms (평론가 설정 사용)");
+
+  reply = () => OK({ ok: false, ms: 3, error: "no_answer" });
+  await p.press();
+  assert.strictEqual(p.said(), "답을 받지 못했어요, no_answer"); assert.ok(!p.good());
+  reply = () => OK({ ok: false, ms: 3, error: "host_relay_offline" });
+  await p.press();
+  assert.ok(p.said().startsWith("답을 받지 못했어요, RisuAI 모델 릴레이가 연결되어 있지 않아요."), p.said());
+  for (const [code, told] of [["ai_off", "연결할 AI 모델이 설정되어 있지 않아요."], ["critic_off", "평론가 모델이 설정되어 있지 않아요."], ["embed_off", "임베딩 모델이 설정되어 있지 않아요."], ["bad_target", "시험할 모델 대상을 알 수 없어요."]]) {
+    reply = () => ({ ok: false, status: 400, code, json: { status: "error", code, detail: code } });
+    await p.press();
+    assert.strictEqual(p.said(), told); assert.ok(!p.good() && !p.b.disabled);
+  }
+});
+
+test("connection tests (2.1): a 2.0.x backend without the route is said to need an update", async () => {
+  const s = await modelTestScreen(() => ({ ok: false, status: 404, code: "not_found", json: { status: "error", code: "not_found", detail: "unknown ViewModel" } }));
+  const check = async (p) => {
+    await p.press();
+    assert.strictEqual(p.said(), "지금 백엔드에서는 연결 시험을 지원하지 않아요. 설정 → 관리에서 백엔드를 " + SRC.match(/const PLUGIN_VERSION = "([^"]+)"/)[1] + " 이상으로 업데이트해 주세요.");
+    assert.ok(!p.good() && !p.b.disabled);
+  };
+  for (const p of Object.values(await s.models())) await check(p);
+  await check(await s.prep());
+});
+
+test("connection tests (2.1): only a 404 of a missing route asks for an update, another code is told as itself", async () => {
+  let reply;
+  const s = await modelTestScreen(() => reply);
+  const { critic } = await s.models();
+  for (const [answer, update] of [[{ ok: false, status: 404 }, true], [{ ok: false, status: 404, json: { code: "not_found" } }, true],
+    [{ ok: false, status: 404, code: "preset_gone", json: { code: "preset_gone" } }, false], [{ ok: false, status: 404, json: { code: "preset_gone" } }, false]]) {
+    reply = answer;
+    await critic.press();
+    assert.strictEqual(critic.said().includes("연결 시험을 지원하지 않아요"), update, critic.said());
+    assert.strictEqual(critic.said().includes("preset_gone"), !update, critic.said());
+  }
+});
+
+test("connection tests (2.1): values not saved yet in the same box stop the test, another box's do not", async () => {
+  const s = await modelTestScreen((b) => OK({ ok: true, target: b.target, ms: 5, dims: 4 }));
+  const targets = () => s.sent().map((b) => b.target);
+  let m = await s.models();
+  s.ui.f("ac2-model").value = "typed";
+  for (const p of Object.values(m)) await p.press();
+  assert.strictEqual(m.critic.said(), MODEL_TEST_UNSAVED);
+  assert.deepStrictEqual(targets(), ["embedding", "narrative"]);
+  s.ui.f("ac2-model").value = "test"; // the saved one again
+  s.ui.f("ac2-emodel").value = "typed";
+  for (const p of Object.values(m)) await p.press();
+  assert.strictEqual(m.embedding.said(), MODEL_TEST_UNSAVED);
+  assert.deepStrictEqual(targets().slice(2), ["critic", "narrative"]);
+  s.ui.f("ac2-emodel").value = "fake";
+  s.ui.f("ac2-pub-ai-model").value = "typed";
+  s.ui.f("ac2-guide-chars").value = "1500";
+  for (const p of Object.values(m)) await p.press();
+  assert.strictEqual(m.narrative.said(), MODEL_TEST_UNSAVED);
+  assert.deepStrictEqual(targets().slice(4), ["critic", "embedding"]);
+  // the publisher's level and budget are no part of its connection
+  s.ui.f("ac2-pub-ai-model").value = "pub";
+  await m.narrative.press();
+  assert.strictEqual(targets().at(-1), "narrative");
+
+  const p = await s.prep();
+  const before = targets().length;
+  s.ui.f("ac2-prep-ai-own").checked = true; await s.ui.f("ac2-prep-ai-own").listeners.change();
+  await p.press();
+  assert.strictEqual(p.said(), MODEL_TEST_UNSAVED);
+  assert.strictEqual(targets().length, before);
+  s.ui.f("ac2-prep-ai-own").checked = false; await s.ui.f("ac2-prep-ai-own").listeners.change();
+  s.ui.f("ac2-prep-mode").value = "ai_jev"; s.ui.f("ac2-prep-mode").listeners.change(); // the mode is no part of it either
+  s.ui.f("ac2-dec-model").value = "typed";
+  await p.press();
+  assert.deepStrictEqual(targets().slice(before), ["preprocess"]);
+});
+
+test("connection tests (2.1): the button is off until the answer, and what was saved while more was typed is what counts as saved", async () => {
+  let release;
+  const s = await modelTestScreen(async (b) => { await new Promise((r) => { release = r; }); return OK({ ok: true, target: b.target, ms: 5, dims: 4 }); });
+  const once = async (p) => {
+    const before = s.sent().length;
+    const first = p.press(); await tick(1);
+    assert.ok(p.b.disabled); assert.strictEqual(p.said(), "연결 시험 중...");
+    p.press(); await p.b.listeners.click(); // a second click, also one that reaches the handler
+    assert.strictEqual(s.sent().length, before + 1);
+    release(); await first;
+    assert.ok(!p.b.disabled && p.said().startsWith("답을 받았어요"));
+  };
+  await once(await s.prep());
+  const m = await s.models();
+  for (const p of Object.values(m)) await once(p);
+  // an answer that comes after the screen was drawn again tells nothing
+  const left = m.critic.press(); await tick(1);
+  const next = await s.models();
+  release(); await left;
+  assert.strictEqual(m.critic.said(), "연결 시험 중...");
+  assert.ok(next.critic.said() === "" && !next.critic.b.disabled);
+
+  // typed while the publisher's save is on its way: the connection sent is the saved one
+  let saved;
+  const late = await modelTestScreen((b) => OK({ ok: true, target: b.target, ms: 5 }), {
+    "/v2/settings/narrative": async (b) => { if (b) await new Promise((r) => { saved = r; }); return OK(JSON.parse(JSON.stringify(late.ui.prepView["/v2/settings/narrative"]))); } });
+  const n = (await late.models()).narrative;
+  late.ui.f("ac2-pub-ai-model").value = "second";
+  const saving = late.ui.click("출판사 설정 저장"); await tick(1);
+  await n.press();
+  assert.strictEqual(n.said(), "다른 작업을 처리하는 중이에요. 끝난 뒤 다시 눌러 주세요.");
+  late.ui.f("ac2-guide-chars").value = "1500";
+  saved(); await saving;
+  await n.press();
+  assert.deepStrictEqual(late.sent(), [{ target: "narrative" }]);
+  late.ui.f("ac2-pub-ai-model").value = "third";
+  await n.press();
+  assert.strictEqual(n.said(), MODEL_TEST_UNSAVED);
+  assert.strictEqual(late.sent().length, 1);
+});
+
+test("connection tests (2.1): an answer to an earlier connection is dropped, and an edit takes the last answer away", async () => {
+  let release;
+  const s = await modelTestScreen(async (b) => { await new Promise((r) => { release = r; }); return OK({ ok: true, target: b.target, ms: 5, dims: 4 }); });
+  // as the DOM: the event goes up from the field to every box around it
+  const fire = async (e, ev) => { for (let n = e; n; n = n.parent) if (n.listeners[ev]) n.listeners[ev]({ type: ev, target: e }); await tick(5); };
+  const type = async (id, value) => { const e = s.ui.f(id); e.value = value; await fire(e, "input"); };
+  const own = async (on) => { const e = s.ui.f("ac2-prep-ai-own"); e.checked = on; await fire(e, "change"); };
+  const round = async (p, change, back) => {
+    const before = s.sent().length;
+    const stale = p.press(); await tick(1);
+    assert.strictEqual(p.said(), "연결 시험 중...");
+    await change();
+    assert.strictEqual(p.said(), "", "the edit takes the running note away");
+    release(); await stale;
+    assert.strictEqual(p.said(), "", "the earlier connection's answer is not told beside the new values");
+    assert.ok(!p.b.disabled);
+    await back();
+    const good = p.press(); await tick(1); release(); await good;
+    assert.ok(p.said().startsWith("답을 받았어요"), p.said());
+    await back(); // an event that changes nothing
+    assert.ok(p.said().startsWith("답을 받았어요"), "the same values keep their answer");
+    await change();
+    assert.strictEqual(p.said(), "", "an edit takes the answer away");
+    await back();
+    assert.strictEqual(s.sent().length, before + 2);
+  };
+  const m = await s.models();
+  for (const [p, id, saved] of [[m.critic, "ac2-model", "test"], [m.embedding, "ac2-emodel", "fake"], [m.narrative, "ac2-pub-ai-model", "pub"]]) {
+    await round(p, () => type(id, "typed"), () => type(id, saved));
+  }
+  await round(await s.prep(), () => own(true), () => own(false));
+});
+
+test("connection tests (2.1): after a preset is applied under an edit, the values from before it no longer count as saved", async () => {
+  const s = await typedPresetScreen([
+    { id: "a", kind: "chat", name: "Day", provider: "openai", model: "preset-model", url: "", origin: "", has_key: true, supported_targets: TYPED_TARGETS.chat },
+    { id: "e", kind: "embedding", name: "Vec", provider: "voyageai", model: "preset-embed", url: "", origin: "", has_key: true, supported_targets: TYPED_TARGETS.embedding }]);
+  s.view.embed_providers = [{ id: "voyageai", label: "Voyage" }];
+  await s.models();
+  for (const [at, preset, role, id, saved] of [[0, "a", "평론가", "ac2-model", "test"], [1, "e", "임베딩", "ac2-emodel", "fake"], [2, "a", "출판사", "ac2-pub-ai-model", "pub"]]) {
+    await s.choose("ac2-pre-select", preset);
+    s.duringApply = () => { s.f(id).value = "typed"; };
+    await s.click(role);
+    await s.click("적용");
+    assert.strictEqual(s.posts.at(-1).url, "/v2/models/presets/apply", role);
+    assert.strictEqual(s.f(id).value, "typed", role + ": the edit stays");
+    s.f(id).value = saved; // the value from before the preset
+    const button = s.all(s.body).filter((e) => e.tag === "button" && s.text(e) === "연결 시험 (저장된 설정으로 1회 호출)")[at];
+    await button.click();
+    assert.strictEqual(s.text(button.parent.parent.children[1]), MODEL_TEST_UNSAVED, role);
+  }
+  assert.ok(!s.posts.some((p) => p.url === MODEL_TEST), "no paid call");
+});
+
+test("connection tests (2.1): a critic preset applied under an edit takes away the answer of a publisher that borrows the critic, not of one with its own", async () => {
+  for (const own of [false, true]) {
+    const s = await typedPresetScreen([{ id: "a", kind: "chat", name: "Day", provider: "openai", model: "preset-model", url: "", origin: "", has_key: true, supported_targets: TYPED_TARGETS.chat }]);
+    s.prepView["/v2/settings/narrative"].ai_own = own;
+    s.testAnswer = { ok: true, target: "narrative", ms: 5, borrowed_critic: !own };
+    await s.models();
+    const button = s.all(s.body).filter((e) => e.tag === "button" && s.text(e) === "연결 시험 (저장된 설정으로 1회 호출)")[2];
+    const note = button.parent.parent.children[1], said = () => (note.hidden ? "" : s.text(note));
+    await button.click();
+    const told = "답을 받았어요, 5ms" + (own ? "" : " (평론가 설정 사용)");
+    assert.strictEqual(said(), told);
+    await s.choose("ac2-pre-select", "a");
+    s.duringApply = () => { s.f("ac2-model").value = "typed"; };
+    await s.click("평론가");
+    await s.click("적용");
+    assert.strictEqual(s.f("ac2-model").value, "typed");
+    assert.match(s.text(s.body), /새로 바꾼 값은 아직 저장하지 않았어요/);
+    assert.strictEqual(said(), own ? told : "");
+  }
+});
+
+test("connection tests (2.1): a critic saved while more is typed takes away the answer of a publisher that borrows the critic, not of one with its own", async () => {
+  for (const own of [false, true]) {
+    let saved;
+    const s = await modelTestScreen((b) => OK({ ok: true, target: b.target, ms: 5, borrowed_critic: !own }), {
+      "/v2/settings/models": async (b) => { if (b) await new Promise((r) => { saved = r; }); return OK(JSON.parse(JSON.stringify(s.ui.view))); } });
+    s.ui.prepView["/v2/settings/narrative"].ai_own = own;
+    const n = (await s.models()).narrative;
+    await n.press();
+    const told = "답을 받았어요, 5ms" + (own ? "" : " (평론가 설정 사용)");
+    assert.strictEqual(n.said(), told);
+    s.ui.f("ac2-model").value = "second";
+    const saving = s.ui.click("평론가/임베딩 저장"); await tick(1);
+    s.ui.f("ac2-model").value = "third";
+    saved(); await saving;
+    assert.strictEqual(s.ui.posts.filter((p) => p.url === "/v2/settings/models").at(-1).body.critic.model, "second");
+    assert.strictEqual(s.ui.f("ac2-model").value, "third", "the edit stays");
+    assert.match(s.ui.text(s.ui.body), /새로 바꾼 값은 아직 저장하지 않았어요/);
+    assert.strictEqual(n.said(), own ? told : "");
+  }
+});
+
+test("connection tests (2.1): a refusal (HTTP 400) names the borrowed critic too", async () => {
+  let borrowed = true;
+  const s = await modelTestScreen(() => ({ ok: false, status: 400, code: "ai_off", json: { status: "error", code: "ai_off", detail: "ai_off", ...(borrowed ? { borrowed_critic: true } : {}) } }));
+  const p = await s.prep();
+  await p.press();
+  assert.strictEqual(p.said(), "연결할 AI 모델이 설정되어 있지 않아요. (평론가 설정 사용)"); assert.ok(!p.good());
+  borrowed = false;
+  await p.press();
+  assert.strictEqual(p.said(), "연결할 AI 모델이 설정되어 있지 않아요.");
+});
+
+test("connection tests (2.1): a failure names the borrowed critic too, and a form drawn again sends no second call while one is under way", async () => {
+  const failed = await modelTestScreen((b) => OK({ ok: false, target: b.target, ms: 3, error: "no_answer", borrowed_critic: true }));
+  const p = await failed.prep();
+  await p.press();
+  assert.strictEqual(p.said(), "답을 받지 못했어요, no_answer (평론가 설정 사용)"); assert.ok(!p.good());
+
+  let release;
+  const s = await modelTestScreen(async (b) => { await new Promise((r) => { release = r; }); return OK({ ok: true, target: b.target, ms: 5, dims: 4 }); });
+  for (const role of ["critic", "embedding", "narrative"]) {
+    const before = s.sent().length;
+    const first = (await s.models())[role].press(); await tick(1);
+    const next = (await s.models())[role];
+    await next.press();
+    assert.strictEqual(next.said(), "이미 연결 시험이 진행 중이에요.");
+    assert.strictEqual(s.sent().length, before + 1, role);
+    release(); await first;
+    const again = next.press(); await tick(1); release(); await again; // the first one ended: free again
+    assert.ok(next.said().startsWith("답을 받았어요"), next.said());
+    assert.strictEqual(s.sent().length, before + 2, role);
+  }
 });
 
 test("models tab: the publisher box (AC1's publisher and input improvement) shows the backend's levels and inputs, keeps options it does not show and the reasoning chosen, saves on its own and tells a failed reload", async () => {
@@ -2718,7 +3000,7 @@ test("U5 backend placement integration", { skip: !process.env.AC2_U5_BACKEND }, 
 // U6: full production plugin with asynchronous SafeElement boundaries.
 // No HUD renderer, polling policy or retry eligibility is replaced here.
 class U6Element {
-  constructor(tag, hostDOM = true) { U6Element.made++; this.tag = tag; this.hostDOM = hostDOM; this.children = []; this.listeners = {}; this.style = ""; this.text = ""; this.parent = null; this.checked = false; }
+  constructor(tag, hostDOM = true) { U6Element.made++; this.tag = tag; this.hostDOM = hostDOM; this.scrollTop = 0; this.appendCount = 0; this.children = []; this.listeners = {}; this.style = ""; this.text = ""; this.parent = null; this.checked = false; }
   setAttribute(k, v) {
     if (this.hostDOM && !k.startsWith("x-")) throw new Error("Can only set attributes starting with 'x-' for security reasons. for other attributes, use dedicated methods.");
     this[k] = String(v);
@@ -2727,7 +3009,9 @@ class U6Element {
   async removeEventListener(type, id) { assert.ok(this.listeners[id], "listener removed from wrong SafeElement"); delete this.listeners[id]; }
   async setTextContent(text) { this.text = text; }
   async setStyleAttribute(style) { this.style = style; }
-  async appendChild(child) { if (child.parent) child.parent.children = child.parent.children.filter((e) => e !== child); child.parent = this; this.children.push(child); }
+  async getParent() { return this.parent; }
+  // moving a mounted element resets the scroll of everything inside it, as mobile browsers do
+  async appendChild(child) { this.appendCount++; if (child.parent) { for (const e of u6All(child)) e.scrollTop = 0; child.parent.children = child.parent.children.filter((e) => e !== child); } child.parent = this; this.children.push(child); }
   async remove() { if (this.parent) this.parent.children = this.parent.children.filter((e) => e !== this); this.parent = null; }
   append(...kids) { this.children.push(...kids); }
   replaceChildren(...kids) { this.children = kids; }
@@ -2785,7 +3069,8 @@ async function u6Host(options = {}) {
     }
     if (new URL(url).pathname === "/v2/deliveries/latest") return httpReply({ delivery: { none: true } });
     if (url.endsWith("/v2/settings/hud")) {
-      if (init.method === "POST") { state.hud.settings = JSON.parse(init.body); posts.push({ url, body: state.hud.settings }); }
+      // as Go: a field the body does not name keeps its value
+      if (init.method === "POST") { const body = JSON.parse(init.body); state.hud.settings = { ...state.hud.settings, ...body }; posts.push({ url, body }); }
       return { ok: true, status: 200, text: async () => JSON.stringify(state.hud.settings) };
     }
     if (url.endsWith("/v2/runtime/retry")) {
@@ -2888,6 +3173,7 @@ class UiEl {
   constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this._value = ""; this.textContent = ""; this.className = ""; this.hidden = false; this.disabled = false; this.checked = false; this.parent = null; this.dataset = {}; }
   setAttribute(k, v) { if (k === "value") this.value = v; else if (k === "class") this.className = v; else this[k] = String(v); }
   getAttribute(k) { return this[k] === undefined ? null : this[k]; }
+  hasAttribute(k) { return this[k] !== undefined; }
   removeAttribute(k) { delete this[k]; }
   addEventListener(k, fn) {
     const previous = this.listeners[k];
@@ -3149,6 +3435,258 @@ test("1.10 cache guard shows backend verdicts, placement evidence, and optional 
   await hudButton(h, "왜요?").click();
   assert.match(u6Text(h.root), /캐시 만료가 가까워요/);
   assert.ok(hudButton(h, "자리 바꾸기"));
+});
+
+const cacheGuarded = async (h, verdict) => {
+  h.state.injectReply = { block: "", cache_guard: { verdict, prefix_match_pct: 64, reasons: ["ttl_near_expiry"] } };
+  await h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], "model");
+  await tick(20);
+};
+const CACHE_WARNED = /캐시가 깨질 수 있어요|요금이 더 나올 수 있어요/;
+const hudSettingsPane = async (h) => {
+  await h.settings.find((x) => x.id === "ac2-settings").fn(); await tick(30);
+  await uiToSection(h.frame, "화면"); await tick(30);
+  return (id) => uiAll(h.frame).find((e) => e.id === id);
+};
+
+test("2.1 HUD cache warnings: the settings switch turns only the warning off, and the steps still show the estimate", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false; // a backend row without cache_warnings: on
+  const h = await u6Host({ hud: view, settingsDOM: true });
+  t.after(h.close);
+  await cacheGuarded(h, "warn");
+  assert.match(u6Text(h.root), CACHE_WARNED);
+  let sw = await hudSettingsPane(h);
+  assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "true");
+  await sw("ac2-hud-cache-warn").click(); await tick(20);
+  assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "false");
+  // the other switches do not name it, so they cannot undo it
+  await sw("ac2-hud-compact").click(); await tick(20);
+  await sw("ac2-hud-compact").click(); await tick(20);
+  assert.deepStrictEqual(h.posts.map((p) => p.body), [{ enabled: true, compact: false, cache_warnings: false }, { enabled: true, compact: true }, { enabled: true, compact: false }]);
+  assert.strictEqual(h.state.hud.settings.cache_warnings, false);
+  await uiCloseSettings(h.frame);
+  for (const verdict of ["warn", "risk"]) {
+    await cacheGuarded(h, verdict);
+    assert.doesNotMatch(u6Text(h.root), CACHE_WARNED, verdict);
+    assert.match(u6Text(h.root), /기억 정리 완료/);
+    assert.ok(!u6Text(h.root).includes("최근 AC2 배치 추정"), "no estimate unasked");
+  }
+  await hudSteps(h);
+  assert.match(u6Text(h.root), /최근 AC2 배치 추정.*캐시 위험/);
+  // back on: the same estimate warns again
+  sw = await hudSettingsPane(h);
+  assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "false");
+  await sw("ac2-hud-cache-warn").click(); await tick(20);
+  await uiCloseSettings(h.frame);
+  assert.match(u6Text(h.root), CACHE_WARNED);
+});
+
+test("2.1 HUD cache warnings: 경고 끄기 on the card saves once, keeps the warning when it fails, and goes back to the usual state when saved", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  let answer = null, asked = 0, release;
+  const h = await u6Host({ hud: view, settingsDOM: true, route: (url, init) => {
+    if (url.pathname !== "/v2/settings/hud" || init.method !== "POST") return undefined;
+    asked++;
+    return answer ? new Promise((resolve) => { release = () => resolve(answer); }) : undefined;
+  } });
+  t.after(h.close);
+  await cacheGuarded(h, "risk");
+  assert.ok(hudButton(h, "자리 바꾸기") && hudButton(h, "자세한 기록"), "the card's other ways stay");
+  // a failed save, then a backend that answers well but does not know the field
+  for (const [reply, told] of [[httpReply({ code: "synthetic_failure" }, 500), /경고를 끄지 못했어요/], [httpReply({ enabled: true, compact: false }), /경고를 끄지 못했어요.*백엔드를 업데이트해 주세요/]]) {
+    answer = reply; asked = 0;
+    const first = hudButton(h, "경고 끄기").click();
+    await tick(20);
+    assert.ok(!hudButton(h, "경고 끄기"));
+    assert.match(u6Text(h.root), CACHE_WARNED, "not off before it is saved");
+    await hudButton(h, "끄는 중…").click();
+    release(); await first; await tick(20);
+    assert.strictEqual(asked, 1, "a second press meanwhile sends nothing");
+    assert.match(u6Text(h.root), told);
+    assert.match(u6Text(h.root), CACHE_WARNED, "the warning stays");
+  }
+  answer = null;
+  await hudButton(h, "경고 끄기").click(); await tick(20);
+  assert.deepStrictEqual(h.posts.map((p) => p.body), [{ cache_warnings: false }]);
+  assert.deepStrictEqual(h.state.hud.settings, { enabled: true, compact: false, cache_warnings: false });
+  assert.doesNotMatch(u6Text(h.root), CACHE_WARNED);
+  assert.doesNotMatch(u6Text(h.root), /경고를 끄지 못했어요/);
+  assert.match(u6Text(h.root), /기억 정리 완료/);
+  assert.ok(hudButton(h, "접기"), "the card stays open");
+  assert.deepStrictEqual(h.warnings, []);
+  const sw = await hudSettingsPane(h);
+  assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "false", "the settings show it off");
+  assert.strictEqual(sw("ac2-hud-on").getAttribute("aria-checked"), "true");
+});
+
+for (const on of [true, false]) test("2.1 HUD cache warnings: a hidden HUD " + (on ? "comes back for a new cache verdict" : "stays hidden when the warnings are off"), async (t) => {
+  const view = u6View(false);
+  Object.assign(view.settings, { compact: false, cache_warnings: on });
+  const h = await u6Host({ hud: view });
+  t.after(h.close);
+  await cacheGuarded(h, "warn");
+  await hudButton(h, "숨기기").click(); await tick(20);
+  assert.strictEqual(h.root.children.length, 0);
+  await cacheGuarded(h, "risk");
+  assert.strictEqual(h.root.children.length, on ? 1 : 0);
+});
+
+for (const on of [true, false]) test("2.1 HUD cache warnings: in a chat with no turn a cache warning " + (on ? "brings the HUD up" : "switched off leaves the HUD away"), async (t) => {
+  const view = { ...u6View(false), turns: [], failures: [], notices: [] };
+  Object.assign(view.settings, { compact: false, cache_warnings: on });
+  const h = await u6Host({ hud: view });
+  t.after(h.close);
+  await cacheGuarded(h, "warn");
+  assert.strictEqual(h.root.children.length, on ? 1 : 0);
+});
+
+test("2.1 HUD cache warnings: switched off, a new estimate that is not drawn keeps the open card's elements", async (t) => {
+  const view = u6View(false);
+  Object.assign(view.settings, { compact: false, cache_warnings: false });
+  const h = await u6Host({ hud: view });
+  t.after(h.close);
+  await cacheGuarded(h, "warn");
+  const root = h.root.children[0], panel = u6All(root).find((e) => e.style.includes("overflow:auto"));
+  assert.ok(panel, "the card is open");
+  panel.scrollTop = 40;
+  const asks = h.asks.length;
+  h.state.injectReply = { block: "", cache_guard: { verdict: "risk", prefix_match_pct: 12, reasons: ["prefix_diverged_in_cached_range"] } };
+  await h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], "model");
+  await tick(20);
+  assert.ok(h.asks.length > asks, "the view was read again");
+  assert.strictEqual(h.root.children.length, 1);
+  assert.strictEqual(h.root.children[0], root);
+  assert.strictEqual(u6All(h.root).find((e) => e.style.includes("overflow:auto")), panel);
+  assert.strictEqual(panel.scrollTop, 40);
+  // the steps draw the estimate: the newest one, and a change of it redraws
+  await hudSteps(h);
+  assert.match(u6Text(h.root), /캐시 위험.*프리픽스 일치 12%/);
+  await cacheGuarded(h, "warn");
+  assert.match(u6Text(h.root), /캐시 주의.*프리픽스 일치 64%/);
+});
+
+for (const [name, reply] of [["fails", () => httpReply({ code: "synthetic_failure" }, 500)], ["meets a backend without the field", () => httpReply({ enabled: true, compact: false })]]) {
+  test("2.1 HUD cache warnings: after the switch's write " + name + ", the other switches do not undo another device's mute", async (t) => {
+    const view = u6View(false);
+    view.settings.compact = false;
+    let answer = reply;
+    const refused = [];
+    const h = await u6Host({ hud: view, settingsDOM: true, route: (url, init) => {
+      if (!answer || url.pathname !== "/v2/settings/hud" || init.method !== "POST") return undefined;
+      refused.push(JSON.parse(init.body));
+      return answer();
+    } });
+    t.after(h.close);
+    const sw = await hudSettingsPane(h);
+    const checked = () => sw("ac2-hud-cache-warn").getAttribute("aria-checked");
+    await sw("ac2-hud-cache-warn").click(); await tick(20);
+    assert.deepStrictEqual(refused, [{ enabled: true, compact: false, cache_warnings: false }]);
+    assert.strictEqual(checked(), "true", "back to what is saved");
+    answer = null;
+    h.state.hud.settings = { ...h.state.hud.settings, cache_warnings: false }; // another device
+    await sw("ac2-hud-compact").click(); await tick(20);
+    assert.deepStrictEqual(h.posts.map((p) => p.body), [{ enabled: true, compact: true }]);
+    assert.strictEqual(h.state.hud.settings.cache_warnings, false);
+    assert.strictEqual(checked(), "false", "the switch follows the backend's answer");
+  });
+}
+
+test("2.1 HUD cache warnings: a write waiting behind a failed one still carries the cache switch", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  let fail, asked = 0;
+  const h = await u6Host({ hud: view, settingsDOM: true, route: (url, init) => {
+    if (url.pathname !== "/v2/settings/hud" || init.method !== "POST" || asked++) return undefined;
+    return new Promise((resolve) => { fail = () => resolve(httpReply({ code: "synthetic_failure" }, 500)); });
+  } });
+  t.after(h.close);
+  const sw = await hudSettingsPane(h);
+  const first = sw("ac2-hud-cache-warn").click(); await tick(20);
+  const second = sw("ac2-hud-compact").click(); await tick(20);
+  assert.strictEqual(asked, 1);
+  fail(); await first; await second; await tick(20);
+  await sw("ac2-hud-compact").click(); await tick(20);
+  assert.deepStrictEqual(h.posts.map((p) => p.body), [{ enabled: true, compact: true, cache_warnings: false }, { enabled: true, compact: false }]);
+  assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "false");
+});
+
+// chat A's 경고 끄기 is on its way (answer() ends it) while the open chat changes
+const cacheMuteHost = async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  let answer;
+  const h = await u6Host({ hud: view, route: (url, init) => url.pathname !== "/v2/settings/hud" || init.method !== "POST" ? undefined
+    : new Promise((resolve) => { answer = (reply) => resolve(reply); }) });
+  t.after(h.close);
+  const chatA = h.state.rereadChat;
+  const see = async (id) => {
+    h.state.rereadChat = { ...chatA, id };
+    h.state.hud = { ...h.state.hud, chat: id };
+    await cacheGuarded(h, "risk");
+    assert.strictEqual(new URL(h.asks.at(-1)).searchParams.get("chat_id"), id);
+  };
+  await see(chatA.id);
+  return { h, chatA, see, answer: (reply) => answer(reply) };
+};
+const MUTE_FAILED = /경고를 끄지 못했어요/;
+
+for (const back of [false, true]) test("2.1 HUD cache warnings: a mute that fails after the chat was left is not told in " + (back ? "a later visit to it" : "the next chat"), async (t) => {
+  const { h, chatA, see, answer } = await cacheMuteHost(t);
+  const muting = hudButton(h, "경고 끄기").click(); await tick(20);
+  await see("chat-B");
+  if (back) await see(chatA.id);
+  answer(httpReply({ code: "synthetic_failure" }, 500)); await muting; await tick(20);
+  assert.match(u6Text(h.root), CACHE_WARNED, "its own warning stays");
+  assert.doesNotMatch(u6Text(h.root), MUTE_FAILED);
+  assert.ok(hudButton(h, "경고 끄기"), "it can be pressed again");
+});
+
+test("2.1 HUD cache warnings: a mute's failure goes with its chat, and a mute saved after a switch holds in every chat", async (t) => {
+  const { h, see, answer } = await cacheMuteHost(t);
+  let muting = hudButton(h, "경고 끄기").click(); await tick(20);
+  answer(httpReply({ code: "synthetic_failure" }, 500)); await muting; await tick(20);
+  assert.match(u6Text(h.root), MUTE_FAILED);
+  await see("chat-B");
+  assert.match(u6Text(h.root), CACHE_WARNED);
+  assert.doesNotMatch(u6Text(h.root), MUTE_FAILED);
+  muting = hudButton(h, "경고 끄기").click(); await tick(20);
+  await see("chat-C");
+  assert.match(u6Text(h.root), CACHE_WARNED);
+  h.state.hud.settings = { ...h.state.hud.settings, cache_warnings: false };
+  answer(httpReply(h.state.hud.settings)); await muting; await tick(20);
+  assert.doesNotMatch(u6Text(h.root), CACHE_WARNED);
+  assert.match(u6Text(h.root), /기억 정리 완료/);
+});
+
+test("2.1 HUD cache warnings: a view asked for before the mute and answered after it does not bring the warning back", async (t) => {
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view });
+  t.after(h.close);
+  await cacheGuarded(h, "risk");
+  let release;
+  h.state.hudGate = new Promise((resolve) => { release = resolve; });
+  const before = h.asks.length;
+  await cacheGuarded(h, "risk");
+  assert.strictEqual(h.asks.length, before + 1, "a view with the warnings on is on its way");
+  await hudButton(h, "경고 끄기").click(); await tick(20);
+  assert.doesNotMatch(u6Text(h.root), CACHE_WARNED);
+  let releaseNext;
+  h.state.hudGate = new Promise((resolve) => { releaseNext = resolve; });
+  release(); await tick(30);
+  assert.strictEqual(h.asks.length, before + 2, "asked once more after the late answer, and still waiting");
+  assert.doesNotMatch(u6Text(h.root), CACHE_WARNED, "the late answer alone does not bring it back");
+  assert.match(u6Text(h.root), /기억 정리 완료/);
+  h.state.hudGate = null;
+  releaseNext(); await tick(30);
+  assert.strictEqual(h.asks.length, before + 2);
+  assert.doesNotMatch(u6Text(h.root), CACHE_WARNED);
+  // with no save in between, another device's change is taken as it comes
+  h.state.hud.settings = { ...h.state.hud.settings, cache_warnings: true };
+  await cacheGuarded(h, "risk");
+  assert.match(u6Text(h.root), CACHE_WARNED);
 });
 
 test("1.10 TTL budget reloads and saves both values with placement, transport and budgets", async () => {
@@ -3920,11 +4458,12 @@ async function typedPresetScreen(presets = []) {
       const p = store.find((x) => x.id === b.id);
       if (!p || !TYPED_TARGETS[p.kind].includes(b.target)) return { ok: false, code: "unsupported_target_provider" };
       if (s.duringApply) { const edit = s.duringApply; s.duringApply = null; edit(); } // typing while the apply runs
-      if (b.target === "critic") Object.assign(s.view.critic, { provider: p.provider, model: p.model });
-      if (b.target === "embedding") Object.assign(s.view.embedding, { provider: p.provider, model: p.model, url: p.url });
+      if (b.target === "critic") Object.assign(s.view.critic, { provider: p.provider, model: p.model, concurrency: p.concurrency || 0 });
+      if (b.target === "embedding") Object.assign(s.view.embedding, { provider: p.provider, model: p.model, url: p.url, concurrency: p.concurrency || 0 });
       if (b.target === "decision") Object.assign(s.prepView["/v2/settings/decision"], { provider: p.provider, model: p.model });
       return OK({});
     },
+    [MODEL_TEST]: () => OK(copy(s.testAnswer)),
     "/v2/models/presets/delete": (b) => { store.splice(store.findIndex((x) => x.id === b.id), 1); return OK({}); },
   });
   const box = () => s.f("ac2-presets");
@@ -4067,7 +4606,7 @@ test("2.0 typed presets: an embedding preset uses suggestions and a JSON key, ap
   s.f("ac2-pre-keyjson").value = "{\"type\":\"service_account\",\"private_key\":\"vertex-private\"}";
   s.f("ac2-pre-name").value = "Vec";
   await s.click("프리셋 저장");
-  assert.deepStrictEqual(s.posts.at(-1), { url: "/v2/models/presets", body: { kind: "embedding", name: "Vec", provider: "vertex", model: "text-embedding-005", url: "", reasoning: "", options: {},
+  assert.deepStrictEqual(s.posts.at(-1), { url: "/v2/models/presets", body: { kind: "embedding", name: "Vec", provider: "vertex", model: "text-embedding-005", url: "", reasoning: "", options: {}, concurrency: 0,
     key: "{\"type\":\"service_account\",\"private_key\":\"vertex-private\"}" } });
   assert.ok(!s.calls.some((c) => c.url.startsWith("/v2/settings/capabilities?")), "an embedding preset reads no chat capabilities");
   assert.match(s.text(s.cards()[0]), /Vec.*임베딩 모델.*키 저장됨/);
@@ -4230,7 +4769,7 @@ test("2.0 R2 P1 #2: a preset save waiting on its capability read blocks 삭제 a
   assert.strictEqual(deletePosts().length, 0, "nothing was deleted");
   assert.strictEqual(presetPosts().length, 1);
   assert.deepStrictEqual(presetPosts()[0].body, { id: "a", kind: "chat", name: "Dusk", provider: "openai", model: "gpt-y", url: "", reasoning: "",
-    options: { service_tier: "", flex_fallback_standard: true, allow_plugins: false } });
+    options: { service_tier: "", flex_fallback_standard: true, allow_plugins: false }, concurrency: 0 });
   assert.deepStrictEqual(s.store.map((p) => [p.id, p.name, p.provider, p.model]), [["a", "Dusk", "openai", "gpt-y"]]);
   // after the save the provider can be changed again
   await s.click("수정");
@@ -4314,7 +4853,7 @@ test("2.0 R1 P2-07: a preset save waiting on its capability read cannot be close
   releaseCaps(); await saving;
   assert.strictEqual(presetPosts().length, 1);
   assert.deepStrictEqual(presetPosts()[0].body, { id: "a", kind: "chat", name: "Dusk", provider: "openai", model: "gpt-y", url: "", reasoning: "",
-    options: { service_tier: "", flex_fallback_standard: true, allow_plugins: false } });
+    options: { service_tier: "", flex_fallback_standard: true, allow_plugins: false }, concurrency: 0 });
 });
 
 test("2.0 R1 P2-08: the picker closes an editor of another preset, holds during a save, and a deletion leaves no stale choice", async () => {
@@ -4408,7 +4947,157 @@ test("1.10 embedding draft key stays on its effective origin", async () => {
   url.listeners.input();
   assert.strictEqual(key.value, "");
   await s.click("평론가/임베딩 저장");
-  assert.deepStrictEqual(s.posts.at(-1).body.embedding, { provider: "voyageai", model: "fake", url: "https://other.test/v1" });
+  assert.deepStrictEqual(s.posts.at(-1).body.embedding, { provider: "voyageai", model: "fake", url: "https://other.test/v1", concurrency: 0 });
+});
+
+test("2.1 lanes: the critic and the embedding each save a number of their own, empty is automatic, and any other value is refused before a save", async () => {
+  const s = await u5Screen();
+  Object.assign(s.view.critic, { concurrency: 0, effective_concurrency: 1 });
+  Object.assign(s.view.embedding, { concurrency: 6, effective_concurrency: 6 });
+  s.view.host_provider = { id: "risuai_host", label: "Host" };
+  await s.models();
+  const critic = () => s.f("ac2-critic-lanes"), embed = () => s.f("ac2-embed-lanes");
+  assert.deepStrictEqual([critic().value, critic().placeholder], ["", "자동 (현재 1개)"]);
+  assert.deepStrictEqual([embed().value, embed().placeholder], ["6", "자동 (현재 6개)"]);
+  for (const input of [critic(), embed()]) assert.deepStrictEqual([input.type, input.min, input.max, input.step], ["number", "1", "64", "1"]);
+  const shown = s.text(s.body);
+  assert.ok(shown.includes("동시 요청 수 (비우면 자동)") && shown.includes("Ollama 병렬 수에 맞춰 직접 정할 수 있어요 (1~64).") && shown.includes("실시간 기억 검색은 항상 백그라운드 인덱싱보다 먼저 처리돼요."));
+  const refused = async (why) => {
+    const before = s.posts.length;
+    await s.click("평론가/임베딩 저장");
+    assert.strictEqual(s.posts.length, before, why + " is not sent");
+    assert.match(s.text(s.body), /동시 요청 수는 비워 두거나 1에서 64 사이 정수로 넣어 주세요/, why);
+  };
+  for (const bad of ["0", "99", "65", "-1", "2.5", "abc"]) {
+    critic().value = bad;
+    await refused("critic " + bad);
+    critic().value = "";
+    embed().value = bad;
+    await refused("embedding " + bad);
+    embed().value = "6";
+  }
+  // a browser's number field shows text it cannot read as empty
+  critic().validity = { badInput: true };
+  await refused("unreadable text");
+  critic().validity = { badInput: false };
+  critic().value = "2"; embed().value = "64";
+  await s.click("평론가/임베딩 저장");
+  assert.strictEqual(s.posts.at(-1).body.critic.concurrency, 2);
+  assert.strictEqual(s.posts.at(-1).body.embedding.concurrency, 64);
+  assert.strictEqual(critic().value, "2", "the saved number is shown again");
+  critic().value = ""; embed().value = "";
+  await s.click("평론가/임베딩 저장");
+  assert.strictEqual(s.posts.at(-1).body.critic.concurrency, 0);
+  assert.strictEqual(s.posts.at(-1).body.embedding.concurrency, 0);
+  // the host relay has no lanes: the field goes, its value neither blocks nor is sent
+  critic().value = "99";
+  s.f("ac2-cprov").value = "risuai_host";
+  await s.f("ac2-cprov").listeners.change();
+  assert.ok(!uiShown(critic()));
+  critic().value = "99";
+  await s.click("평론가/임베딩 저장");
+  assert.strictEqual(s.posts.at(-1).body.critic.provider, "risuai_host");
+  assert.ok(!Object.hasOwn(s.posts.at(-1).body.critic, "concurrency"), "the saved number is left as it is");
+});
+
+test("2.1 lanes: another provider starts automatic, and going back shows the saved number", async () => {
+  const s = await u5Screen();
+  s.view.critic.concurrency = 8;
+  await s.models();
+  const prov = s.f("ac2-cprov"), lanes = s.f("ac2-critic-lanes");
+  assert.strictEqual(lanes.value, "8");
+  prov.value = "custom"; await prov.listeners.change();
+  assert.strictEqual(lanes.value, "");
+  prov.value = "openai"; await prov.listeners.change();
+  assert.strictEqual(lanes.value, "8");
+});
+
+test("2.1 lanes: a preset carries its number to the role it is applied to, and an unsaved number of the other role stays", async () => {
+  const s = await typedPresetScreen();
+  s.view.embed_providers = [{ id: "voyageai", label: "Voyage", default_url: "https://api.voyageai.com/v1", default_model: "voyage-3" }];
+  await s.models();
+  await s.click("+ 새 프리셋");
+  assert.ok(!uiShown(s.f("ac2-pre-lanes")), "no field before a provider is chosen");
+  s.f("ac2-pre-name").value = "Fast";
+  await s.choose("ac2-pre-prov", "openai");
+  s.f("ac2-pre-model").value = "gpt-x";
+  assert.ok(uiShown(s.f("ac2-pre-lanes")));
+  for (const bad of ["0", "99", "abc"]) {
+    s.f("ac2-pre-lanes").value = bad;
+    const before = s.posts.length;
+    await s.click("프리셋 저장");
+    assert.strictEqual(s.posts.length, before, bad + " is not sent");
+    assert.match(s.text(s.box()), /동시 요청 수는 비워 두거나 1에서 64 사이 정수로 넣어 주세요/);
+  }
+  s.f("ac2-pre-lanes").value = "6";
+  await s.click("프리셋 저장");
+  assert.strictEqual(s.posts.at(-1).body.concurrency, 6);
+  assert.match(s.text(s.cards()[0]), /동시 6개/);
+  // the saved number returns with its own kind; a decision model has none
+  await s.click("수정");
+  assert.strictEqual(s.f("ac2-pre-lanes").value, "6");
+  await s.kindButton("decision").listeners.click();
+  await s.choose("ac2-pre-prov", "typesafe");
+  assert.ok(!uiShown(s.f("ac2-pre-lanes")));
+  await s.kindButton("chat").listeners.click();
+  assert.strictEqual(s.f("ac2-pre-lanes").value, "6");
+  await s.click("취소");
+  s.f("ac2-embed-lanes").value = "3"; // not saved yet
+  await s.click("평론가");
+  assert.match(s.text(s.box()), /동시 요청 수도 6개로 바뀌어요/);
+  await s.click("적용");
+  assert.deepStrictEqual(s.posts.at(-1), { url: "/v2/models/presets/apply", body: { id: "n1", target: "critic" } });
+  assert.strictEqual(s.f("ac2-critic-lanes").value, "6");
+  assert.strictEqual(s.f("ac2-embed-lanes").value, "3", "the unsaved embedding number stays");
+  // an embedding preset without a number makes the embedding automatic
+  await s.click("+ 새 프리셋");
+  await s.kindButton("embedding").listeners.click();
+  s.f("ac2-pre-name").value = "Vec";
+  await s.choose("ac2-pre-prov", "voyageai");
+  await s.click("프리셋 저장");
+  assert.strictEqual(s.posts.at(-1).body.concurrency, 0);
+  assert.doesNotMatch(s.text(s.cards()[0]), /동시 \d/);
+  s.f("ac2-critic-lanes").value = "5"; // not saved yet
+  await s.click("임베딩");
+  assert.match(s.text(s.box()), /동시 요청 수도 자동으로 바뀌어요/);
+  await s.click("적용");
+  assert.strictEqual(s.f("ac2-embed-lanes").value, "");
+  assert.strictEqual(s.f("ac2-critic-lanes").value, "5", "the unsaved critic number stays");
+});
+
+test("2.0.x backend: no lane number is asked for or sent, the screen says why, and everything else is saved", async () => {
+  const s = await typedPresetScreen([{ id: "a", kind: "chat", name: "Day", provider: "openai", model: "gpt-x", supported_targets: TYPED_TARGETS.chat }]);
+  delete s.view.critic.effective_concurrency; delete s.view.embedding.effective_concurrency;
+  await s.models();
+  const notes = (root) => s.all(root).filter((e) => uiShown(e) && e.children.includes("동시 요청 수 지정은 백엔드를 " + SRC.match(/const PLUGIN_VERSION = "([^"]+)"/)[1] + " 이상으로 업데이트하면 쓸 수 있어요."));
+  assert.ok(!uiShown(s.f("ac2-critic-lanes")) && !uiShown(s.f("ac2-embed-lanes")));
+  assert.strictEqual(notes(s.body).length, 1, "said once");
+  // a hidden value neither blocks the save nor is sent
+  s.f("ac2-critic-lanes").value = "99"; s.f("ac2-embed-lanes").value = "abc";
+  s.f("ac2-model").value = "changed"; s.f("ac2-retries").value = "5";
+  await s.click("평론가/임베딩 저장");
+  const saved = s.posts.at(-1);
+  assert.strictEqual(saved.url, "/v2/settings/models");
+  assert.deepStrictEqual([saved.body.critic.model, saved.body.critic.retries, saved.body.embedding.model], ["changed", 5, "fake"]);
+  assert.ok(!Object.hasOwn(saved.body.critic, "concurrency") && !Object.hasOwn(saved.body.embedding, "concurrency"));
+  assert.match(s.text(s.body), /평론가\/임베딩 설정을 저장했어요/);
+  // the preset editor
+  await s.click("+ 새 프리셋");
+  assert.strictEqual(notes(s.box()).length, 0, "nothing said before a provider is chosen");
+  s.f("ac2-pre-name").value = "Fast";
+  await s.choose("ac2-pre-prov", "openai");
+  s.f("ac2-pre-model").value = "gpt-x";
+  assert.ok(!uiShown(s.f("ac2-pre-lanes")));
+  assert.strictEqual(notes(s.box()).length, 1);
+  s.f("ac2-pre-lanes").value = "99";
+  await s.click("프리셋 저장");
+  assert.strictEqual(s.posts.at(-1).url, "/v2/models/presets");
+  assert.strictEqual(s.posts.at(-1).body.name, "Fast");
+  assert.ok(!Object.hasOwn(s.posts.at(-1).body, "concurrency"));
+  // applying a preset does not claim to change the number
+  await s.click("평론가");
+  assert.match(s.text(s.box()), /연결에 적용할까요/);
+  assert.doesNotMatch(s.text(s.box()), /동시 요청 수도/);
 });
 
 test("1.10 Flex follows backend capability across critic, publisher, preprocess and preset controls", async () => {
@@ -4736,7 +5425,7 @@ test("updates: check, apply and a manual status refresh use Go decisions without
   assert.ok(s.btn("지금 업데이트").disabled && s.btn("업데이트 확인").disabled && s.btn("상태 새로고침").disabled);
   finishApply(OK({ status: "accepted", latest_version: latest, shutdown_requested: true, message: "적용을 준비했어요. 백엔드가 다시 시작돼요." }));
   await pending;
-  assert.deepStrictEqual(s.posts("/v2/recovery/apply"), [{}], "Go determines current version, platform and asset");
+  assert.deepStrictEqual(s.posts("/v2/recovery/apply"), [{ target_version: latest }], "the checked release; Go determines current version, platform and asset");
   assert.ok(uiText(s.body).includes("적용을 준비했어요. 백엔드가 다시 시작돼요.") && !s.btn("지금 업데이트"));
   assert.deepStrictEqual(s.calls.map((c) => [c.path, c.method, c.timeoutMs]), [
     ["/v2/recovery", "GET", undefined], ["/v2/recovery/check", "GET", 0], ["/v2/recovery/apply", "POST", 0],
@@ -4784,7 +5473,7 @@ const applyCalls = (s) => s.calls.filter((c) => c.path.endsWith("/apply")).map((
 async function updateReadyToApply(v2Apply, directApply) {
   const s = uiSim([
     ["/v2/recovery", OK({ status: "idle" })],
-    ["/v2/recovery/check", OK({ status: "ok", update_available: true, apply_supported: true })],
+    ["/v2/recovery/check", OK({ status: "ok", latest_version: "fixture-target", update_available: true, apply_supported: true })],
     ["/v2/recovery/apply", v2Apply], ["/update/apply", directApply],
   ]);
   await s.ctx.updateTab(s.body);
@@ -4804,13 +5493,42 @@ test("updates: a 2.0.0/2.0.1 backend's flush refusal is sent once to /update/app
     assert.ok(s.btn("지금 업데이트").disabled && s.btn("업데이트 확인").disabled && s.btn("상태 새로고침").disabled, "no second press during the fallback");
     finish(OK({ status: "accepted", latest_version: "fixture-target", shutdown_requested: true }));
     await pending;
-    assert.deepStrictEqual(s.posts("/update/apply"), [{}]);
+    assert.deepStrictEqual([s.posts("/v2/recovery/apply"), s.posts("/update/apply")], [[{ target_version: "fixture-target" }], [{ target_version: "fixture-target" }]], "both ask for the checked release");
     assert.strictEqual(applyCalls(s).length, 2);
     assert.ok(uiText(s.body).includes("재시작 요청됨") && uiText(s.body).includes("fixture-target") && !s.btn("지금 업데이트"));
     assert.ok(!uiText(s.body).includes("flush"), "the refusal is not shown");
     assert.strictEqual(s.timers.length, 0);
     uiNoNull(s.body);
   }
+});
+
+test("updates: a release published since the check is told in Korean and not installed, on either apply route", async () => {
+  const changed = { ok: false, status: 409, code: "update_target_changed", json: { status: "error", code: "update_target_changed", message: "the approved target differs from the current release" } };
+  for (const [v2Apply, direct, paths] of [
+    [changed, OK({ status: "accepted" }), ["/v2/recovery/apply"]],
+    [{ ...changed, code: undefined }, OK({ status: "accepted" }), ["/v2/recovery/apply"]], // the code known from the body only
+    [V2_FLUSH_REFUSED, changed, ["/v2/recovery/apply", "/update/apply"]],
+  ]) {
+    const s = await updateReadyToApply(v2Apply, direct);
+    await s.btn("지금 업데이트").listeners.click();
+    const note = uiAll(s.body).find((e) => e.role === "status");
+    assert.strictEqual(uiText(note), "그사이 새 버전이 올라왔어요. ‘업데이트 확인’을 다시 눌러 최신 버전을 확인해 주세요.");
+    assert.ok(uiShown(note) && !s.btn("업데이트 확인").disabled);
+    assert.deepStrictEqual(applyCalls(s).map((c) => c[0]), paths);
+  }
+});
+
+test("updates: apply asks for the release of the last check, not an earlier one, and names none when the backend told none", async () => {
+  let latest = "fixture-a";
+  const s = uiSim([["/v2/recovery", OK({ status: "idle" })], ["/v2/recovery/apply", { ok: false, status: 500, code: "x", json: { message: "stopped" } }],
+    ["/v2/recovery/check", () => OK({ status: "ok", ...(latest ? { latest_version: latest } : {}), update_available: true, apply_supported: true })]]);
+  await s.ctx.updateTab(s.body);
+  for (const next of ["fixture-a", "fixture-b", ""]) {
+    latest = next;
+    await s.btn("업데이트 확인").listeners.click();
+    await s.btn("지금 업데이트").listeners.click();
+  }
+  assert.deepStrictEqual(s.posts("/v2/recovery/apply"), [{ target_version: "fixture-a" }, { target_version: "fixture-b" }, {}]);
 });
 
 test("updates: a failed fallback shows its own error and sends nothing more", async () => {
@@ -6232,6 +6950,41 @@ test("memories: body scan locks writes, sends a long POST and refreshes with add
   assert.match(uiText(s.body), /여성 인물 1명을 자동으로 추가했어요: 미나/);
   assert.match(uiText(s.body), /아직 확인하지 못한 인물 5명이 남아 있어요\./);
   assert.ok(s.btn(label), "scan remains available when there are no manual candidates");
+});
+
+test("memories: body scan shows the past body events saved, failed and left to read", async () => {
+  const none = "새로 확인할 미등록 인물이 없어요.";
+  const saved = " 지난 대화에 나온 신체 일 6건을 기록했어요.";
+  const failed = " 신체 일 확인은 중간에 실패했어요.";
+  const left = " (신체 일을 아직 확인하지 못한 턴 12개가 남아 있어요. 다시 누르면 이어서 확인해요.)";
+  let answer;
+  const s = uiSim([["/v2/body", () => OK(bodyCard19View([]))], ["/v2/body/scan", () => OK({ status: "ok", scanned: 0, added: [], ...answer })]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  for (const [fields, message] of [
+    [{ events_saved: 6, event_turns_scanned: 5, event_turns_remaining: 12 }, none + saved + left],
+    [{ events_saved: 6, event_turns_scanned: 5 }, none + saved],
+    [{ events_failed: true, event_turns_remaining: 12 }, none + failed + left],
+    [{ scanned: 2, added: ["미나"], remaining: 5, events_saved: 6 }, "여성 인물 1명을 자동으로 추가했어요: 미나 (아직 확인하지 못한 인물 5명이 남아 있어요.)" + saved],
+    [{ events_saved: 0, event_turns_remaining: 0, events_failed: false }, none],
+    [{}, none],
+  ]) {
+    answer = fields;
+    await s.btn("대화에서 여성 인물 자동 찾기").listeners.click();
+    const shown = uiText(s.body);
+    assert.ok(shown.includes(message), shown);
+    for (const part of [saved, failed, left]) assert.strictEqual(shown.includes(part.trim()), message.includes(part), shown);
+  }
+});
+
+test("memories: a body scan the chat outran says that nothing was saved, not that nobody was found", async () => {
+  const label = "대화에서 여성 인물 자동 찾기";
+  const s = uiSim([["/v2/body", () => OK(bodyCard19View([]))], ["/v2/body/scan", () => OK({ status: "ok", stale: true, code: "body_scan_stale", scanned: 2, added: [], event_turns_remaining: 3 })]]);
+  s.ctx.setSub("body"); await s.ctx.memoriesTab(s.body); await tick(5);
+  await s.btn(label).listeners.click();
+  const shown = uiText(s.body);
+  assert.ok(shown.includes("대화가 방금 바뀌어 저장하지 않았어요. 다시 눌러 확인해 주세요."), shown);
+  for (const wrong of ["새로 확인된 여성 인물이 없어요", "새로 확인할 미등록 인물이 없어요", "남아 있어요", "실패했어요"]) assert.ok(!shown.includes(wrong), shown);
+  assert.ok(!s.btn(label).disabled, "it can be pressed again");
 });
 
 test("memories: body scan reports empty results, HTTP errors and timeout accurately", async () => {
@@ -7691,6 +8444,35 @@ test("turn HUD: an open panel whose elapsed time alone changes rewrites its line
     assert.notStrictEqual(h.root.children[0], wrap, "a changed state still draws again");
   } finally { await h.close(); }
 });
+for (const lookup of ["getParent", "tag"]) test("turn HUD: polling an open panel keeps its scroll and puts it back only when the page took it out (" + lookup + ")", async () => {
+  const h = await u6Host({ hud: u6View(true) });
+  try {
+    await hudOpen(h);
+    await hudSteps(h); await tick(5);
+    const wrap = h.root.children[0], panel = wrap.children[0];
+    assert.ok(wrap["x-ac2-hud"], "the root is tagged");
+    if (lookup === "tag") { // a host whose getParent fails is asked by the tag
+      wrap.getParent = async () => { throw new Error("synthetic: no getParent"); };
+      h.root.querySelector = async (s) => u6All(h.root).find((e) => e["x-ac2-hud"] && s === '[x-ac2-hud="' + e["x-ac2-hud"] + '"]') || null;
+    }
+    panel.scrollTop = 120;
+    const appended = h.root.appendCount;
+    for (let i = 1; i <= 4; i++) {
+      h.state.hud.turns[0].stages[1].elapsed_ms = 1400 + i * 2000;
+      await h.fire();
+      assert.ok(u6Text(wrap).includes((1.4 + i * 2).toFixed(1) + "초"), "the new time is shown");
+      assert.strictEqual(h.root.appendCount, appended, "a mounted HUD is not appended again");
+      assert.strictEqual(panel.scrollTop, 120, "the scroll stays");
+    }
+    await wrap.remove();
+    await h.fire();
+    assert.strictEqual(h.root.appendCount, appended + 1);
+    assert.strictEqual(h.root.children[0], wrap, "taken out by the page: put back");
+    await h.fire();
+    assert.strictEqual(h.root.appendCount, appended + 1, "and then left alone again");
+    assert.deepStrictEqual(h.warnings, []);
+  } finally { await h.close(); }
+});
 test("settings: a late answer of the tab left behind does not land in the tab now shown", async () => {
   const h = await u6Host({ hud: u6View(false) });
   try {
@@ -8087,10 +8869,10 @@ test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start a
   let seq = 0;
   const cur = { id: "chat-1", text: "small" };
   const ctx = vm.createContext({ queue, BATCH_BYTES: 8 << 20, BATCH_EVENTS: 200, CONTRACT: "observation.v1", PLUGIN_VERSION: "test", flushing: false, retryTimer: null,
-    utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), flush: async () => { flushed.push(1); }, lastSent: new Map([["chat-1|c:a", {}]]),
+    utf8Bytes: (s) => Buffer.byteLength(s, "utf8"), flush: async () => { flushed.push(1); }, lastSent: new Map([["chat-1", new Map([["chat-1|c:a", {}]])]]),
     coords: async () => ({ character_index: 0, chat_index: 0 }), api: { getChatFromIndex: async () => cur }, captureText: async () => true,
     // a text the backend acknowledged goes as its fingerprint, as chatText does
-    snapshotFromChat: async (c) => ({ chat_id: c.id, rows: [{ data: ctx.lastSent.has(c.id + "|c:a") && ctx.lastSent.get(c.id + "|c:a").raw === c.text ? { h: "hash", len: c.text.length } : { text: c.text } }] }),
+    snapshotFromChat: async (c) => ({ chat_id: c.id, rows: [{ data: ctx.lastSent.get(c.id)?.get(c.id + "|c:a")?.raw === c.text ? { h: "hash", len: c.text.length } : { text: c.text } }] }),
     eventId: (e) => e.boot_id + ":" + e.seq, bootOf: () => ({}),
     record: async (hook, extra) => { const ev = { boot_id: "b", seq: ++seq, hook, ...extra }; queue.push(ev); return ev; } });
   vm.runInContext(SRC.slice(SRC.indexOf("  async function coldSnapshot(chat, again) {"), SRC.indexOf("  // 1.7 라: what Start")) +
@@ -8122,7 +8904,7 @@ test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start a
   ctx.retryTimer = null;
   assert.strictEqual(await ctx.snap("chat-1", true), null);
   assert.strictEqual(queue.length, 2, "again=true queued a duplicate of an identical snapshot");
-  assert.ok(!ctx.lastSent.has("chat-1|c:a"));
+  assert.ok(!ctx.lastSent.get("chat-1").has("chat-1|c:a"));
   // the chat edited (A → B, both over 8 MiB): B is queued after A, never dropped
   const A = queue[0];
   cur.text = "z".repeat(9 << 20);
@@ -8138,11 +8920,11 @@ test("Issue 7: a cold start snapshot over 8 MiB is queued once; pressing Start a
   assert.strictEqual(queue.length, 3);
   // a hash-only queued snapshot differs from the full text again=true sends: the full text is queued
   queue.length = 0;
-  ctx.lastSent.set("chat-1|c:a", { raw: cur.text });
+  ctx.lastSent.get("chat-1").set("chat-1|c:a", { raw: cur.text });
   await ctx.snap("chat-1", false); // fingerprint only (small, carried)
   assert.strictEqual(queue.length, 1);
   queue[0].pad = "p".repeat(9 << 20); // as if too large
-  ctx.lastSent.set("chat-1|c:a", { raw: cur.text });
+  ctx.lastSent.get("chat-1").set("chat-1|c:a", { raw: cur.text });
   assert.strictEqual(await ctx.snap("chat-1", true), null);
   assert.strictEqual(queue.length, 2, "the full-text snapshot asked again was not queued");
   assert.strictEqual(queue[1].stored_chat.rows[0].data.text, cur.text);
@@ -10516,6 +11298,468 @@ test("dashboard: without the backend, 연결 설정 열기 and the first steps l
   assert.strictEqual(uiScreenTitle(h.frame), "연결");
 });
 
+// ---- 2.1 wave 3: the host relay's capacity and end, connection notes, the
+// fake providers and the ingest recording
+const relayHeld = (init) => new Promise((resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+const relayRunning = (url) => url.searchParams.get("running").split(",").filter(Boolean); // the jobs a poll says are run
+const untilTrue = async (done, why) => { for (let i = 0; i < 300 && !done(); i++) await tick(10); assert.ok(done(), why); };
+const RELAY_MODELS = { critic: { provider: "risuai_host", model: "otherAx" }, embedding: {}, providers: [{ id: "openai", label: "OpenAI" }], host_provider: { id: "risuai_host" } };
+
+test("2.1 M-107/M-108: four stalled streams stop the polling, not the next job; at their deadline each reader and slot is let go once and a late answer is not counted as done", async (t) => {
+  const polls = [], completions = [], cancelled = [], streams = [];
+  let running = 0, most = 0;
+  const h = await u6Host({ hud: u6View(false), settingsDOM: true,
+    hostMethods: { async runLLMModel() {
+      const i = streams.length;
+      if (i === 4) return { type: "success", result: "after them" };
+      most = Math.max(most, ++running);
+      const stream = new ReadableStream({ start(c) { c.enqueue({ 0: "a part" }); }, cancel() { running--; cancelled.push(i); } });
+      streams.push(stream);
+      return { type: "streaming", result: stream };
+    } },
+    route: (url, init) => {
+      switch (url.pathname) {
+        case "/v2/settings/models": return httpReply(RELAY_MODELS);
+        case "/v2/settings/decision": return httpReply({ provider: "", providers: [] });
+        case "/v2/settings/preprocess": return httpReply({ ai_own: false, ai: {}, modes: [{ id: "", label: "끔" }] });
+        case "/v2/settings/narrative": return httpReply({ ai_own: false, ai: {} });
+        case "/host-relay/poll": {
+          if (relayRunning(url).length === 4) return relayHeld(init); // tells it is there, asks for no job
+          const n = polls.push(init.signal);
+          if (n > 5) return relayHeld(init);
+          // the deadline as a device with a wrong clock would read it: the time left counts
+          return httpReply({ id: "job-" + n, boot_id: JSON.parse(init.body).boot_id, prompt: "p" + n, deadline: "2001-01-01T00:00:00Z", remaining_ms: n <= 4 ? 300 : 60000 });
+        }
+        case "/host-relay/complete": {
+          const b = JSON.parse(init.body);
+          completions.push(b);
+          return httpReply({ accepted: b.ok });
+        }
+      }
+    } });
+  t.after(h.close);
+  await untilTrue(() => streams.length === 4, "four jobs run");
+  await tick(30);
+  assert.deepStrictEqual([polls.length, completions.length], [4, 0], "no fifth job is asked for while none could run");
+  await untilTrue(() => completions.length === 5 && polls.length === 6, "the jobs end and the next one runs");
+  assert.strictEqual(most, 4);
+  assert.deepStrictEqual(cancelled.sort(), [0, 1, 2, 3], "each stream cancelled once");
+  assert.ok(streams.every((s) => !s.locked), "the readers' locks are let go");
+  assert.deepStrictEqual(completions.filter((b) => !b.ok).map((b) => [b.id, b.content, b.error]).sort(), [1, 2, 3, 4].map((n) => ["job-" + n, "", "relay_deadline"]));
+  assert.deepStrictEqual(completions.filter((b) => b.ok).map((b) => [b.id, b.content]), [["job-5", "after them"]]);
+  await h.settings.find((s) => s.id === "ac2-settings").fn();
+  await uiToSection(h.frame, "AI 모델");
+  await afterTasks();
+  assert.match(uiText(h.frame), /처리 1건, 시간이 지나 쓰지 못한 답 4건/);
+});
+
+test("2.1 F04: a full plugin goes on telling that it is there; the jobs the backend cancels are let go at once and the next job runs", async (t) => {
+  const asked = [], beats = [], completions = [], cancelled = [], streams = [];
+  let tell;
+  const h = await u6Host({ hud: u6View(false),
+    hostMethods: { async runLLMModel() {
+      const i = streams.length;
+      if (i === 4) return { type: "success", result: "after them" };
+      streams.push(new ReadableStream({ start(c) { c.enqueue({ 0: "a part" }); }, cancel() { cancelled.push(i); } }));
+      return { type: "streaming", result: streams[i] };
+    } },
+    route: (url, init) => {
+      if (url.pathname === "/v2/settings/models") return httpReply({ critic: { provider: "risuai_host" } });
+      if (url.pathname === "/host-relay/poll") {
+        const running = relayRunning(url);
+        if (running.length === 4) {
+          // held a while, then answered: it polls again; the next one is told
+          if (beats.push(running) < 3) return tick(20).then(() => httpReply(null, 204));
+          return new Promise((resolve) => { tell = (ids) => resolve(httpReply({ cancelled_ids: ids })); });
+        }
+        const n = asked.push(running);
+        return n > 5 ? relayHeld(init) : httpReply({ id: "job-" + n, prompt: "p" + n, remaining_ms: 60000 });
+      }
+      if (url.pathname === "/host-relay/complete") { completions.push(JSON.parse(init.body)); return httpReply({ accepted: true }); }
+    } });
+  t.after(h.close);
+  await untilTrue(() => tell, "a full plugin polls on");
+  const four = ["job-1", "job-2", "job-3", "job-4"];
+  assert.deepStrictEqual(beats, [four, four, four], "each poll tells the jobs it runs");
+  assert.deepStrictEqual([asked.length, cancelled.length, completions.length], [4, 0, 0]);
+  tell(four);
+  await untilTrue(() => completions.length === 1 && asked.length === 6, "the next job runs");
+  assert.deepStrictEqual(cancelled.sort(), [0, 1, 2, 3], "each stream cancelled once");
+  assert.ok(streams.every((s) => !s.locked), "the readers' locks are let go");
+  assert.deepStrictEqual(asked[4], [], "the next poll tells that the slots are free");
+  assert.deepStrictEqual(completions.map((b) => [b.id, b.ok, b.content]), [["job-5", true, "after them"]], "nothing is sent for a job nobody waits for");
+});
+
+test("2.1 F04: one of the running jobs cancelled ends alone; a slot free by itself ends the full plugin's poll at once", async (t) => {
+  const asked = [], beats = [], completions = [], cancelled = [], signals = [];
+  const answers = [];
+  const h = await u6Host({ hud: u6View(false),
+    hostMethods: { runLLMModel: () => new Promise((resolve) => answers.push(resolve)) },
+    route: (url, init) => {
+      if (url.pathname === "/v2/settings/models") return httpReply({ critic: { provider: "risuai_host" } });
+      if (url.pathname === "/host-relay/poll") {
+        const running = relayRunning(url);
+        if (running.length === 4) {
+          signals.push(init.signal);
+          return beats.push(running) === 1 ? httpReply({ cancelled_ids: ["job-2"] }) : relayHeld(init);
+        }
+        const n = asked.push(running);
+        return n > 5 ? relayHeld(init) : httpReply({ id: "job-" + n, prompt: "p" + n, remaining_ms: 60000 });
+      }
+      if (url.pathname === "/host-relay/complete") { completions.push(JSON.parse(init.body)); return httpReply({ accepted: true }); }
+    } });
+  t.after(h.close);
+  await untilTrue(() => beats.length === 2, "the slot of the cancelled job is used again");
+  assert.deepStrictEqual(asked[4], ["job-1", "job-3", "job-4"]);
+  assert.deepStrictEqual(beats[1], ["job-1", "job-3", "job-4", "job-5"]);
+  assert.strictEqual(completions.length, 0);
+  // the host answers the cancelled job after all: its stream is let go
+  answers[1]({ type: "streaming", result: new ReadableStream({ cancel() { cancelled.push("late"); } }) });
+  await untilTrue(() => cancelled.length === 1, "the late stream is cancelled");
+  assert.strictEqual(completions.length, 0);
+  answers[0]({ type: "success", result: "one" });
+  await untilTrue(() => asked.length === 6 && completions.length === 1, "a job is asked for as soon as a slot is free");
+  assert.ok(signals[1].aborted, "the poll of the full plugin is ended");
+  assert.deepStrictEqual(asked[5], ["job-3", "job-4", "job-5"]);
+  assert.deepStrictEqual(completions.map((b) => [b.id, b.ok, b.content]), [["job-1", true, "one"]]);
+});
+
+test("2.0.x relay: a full plugin sends no poll the backend would answer with a fifth job, and asks again once a slot is free", async (t) => {
+  const polls = [], signals = [], completions = [], answers = [];
+  const h = await u6Host({ hud: u6View(false),
+    hostMethods: { runLLMModel: () => new Promise((resolve) => answers.push(resolve)) },
+    route: (url, init) => {
+      if (url.pathname === "/v2/settings/models") return httpReply({ critic: { provider: "risuai_host" } });
+      if (url.pathname === "/host-relay/poll") {
+        // as 2.0: ?running= is not read, a job has no remaining_ms
+        const n = polls.push(relayRunning(url));
+        signals.push(init.signal);
+        return n > 5 ? relayHeld(init) : httpReply({ id: "job-" + n, prompt: "p" + n, deadline: new Date(Date.now() + 60000).toISOString() });
+      }
+      if (url.pathname === "/host-relay/complete") { completions.push(JSON.parse(init.body)); return httpReply({ accepted: true }); }
+    } });
+  t.after(h.close);
+  await untilTrue(() => answers.length === 4, "four jobs run");
+  await tick(80);
+  assert.strictEqual(polls.length, 4, "no poll while every slot is taken");
+  answers[1]({ type: "success", result: "two" });
+  await untilTrue(() => answers.length === 5, "the free slot takes the fifth job");
+  assert.deepStrictEqual(polls[4], ["job-1", "job-3", "job-4"]);
+  await tick(80);
+  assert.strictEqual(polls.length, 5, "full again: no poll");
+  assert.ok(signals.every((s) => !s.aborted), "no poll that may have leased a job was ended");
+  assert.deepStrictEqual(completions.map((b) => [b.id, b.ok, b.content]), [["job-2", true, "two"]]);
+});
+
+test("2.0.x relay: what is known of the backend's polls is forgotten with another address or token only", async () => {
+  const { s, A } = await updateOnRealConnection();
+  const relay = vm.runInContext("relay", s.ctx);
+  for (const [next, kept] of [[A, true], [{ ...A, url: "http://backend-b" }, false], [{ url: "http://backend-b", token: "token-b" }, false]]) {
+    relay.runningAware = true;
+    await s.ctx.saveConn(next);
+    assert.strictEqual(relay.runningAware, kept, JSON.stringify(next));
+  }
+});
+
+test("2.1 relay: what the connection used before still answers changes nothing of the new one", async () => {
+  const A = { url: "http://backend-a", token: "token-a" }, B = { url: "http://backend-b", token: "token-b" };
+  const cases = [["a job", { ok: true, status: 200, json: { id: "a-2", prompt: "late", remaining_ms: 60000 } }, [[A.url, "a-2", false, "relay_stopped"]]],
+    ["cancelled jobs", { ok: true, status: 200, json: { cancelled_ids: ["a-1"] } }, []],
+    ["a failure", { ok: false, kind: "connect_failed" }, []]];
+  for (const [why, late, stopped] of cases) {
+    const calls = [], runs = [], errors = [];
+    const ctx = vm.createContext({ AbortController, setTimeout, clearTimeout, unloaded: false, BOOT_ID: "boot", store: null,
+      arg: async (k, fallback) => fallback, offlineReset() {}, offlineSeen() {}, recordPluginError: (e) => errors.push(e), fingerprint: (s) => ({ len: s.length, h: s }),
+      api: { safeLocalStorage: { getItem: async () => JSON.stringify(A), setItem: async () => {} }, runLLMModel: () => new Promise((resolve) => runs.push(resolve)) },
+      bridgeOnce: (path, init, over) => new Promise((answer) => calls.push({ path, init, url: over && over.url, answer })) });
+    vm.runInContext(SRC.slice(SRC.indexOf("  const RELAY_SLOTS"), SRC.indexOf("  await restoreCacheMonitor();")) +
+      SRC.slice(SRC.indexOf("  const CONN_KEY"), SRC.indexOf("  // Short content fingerprint")), ctx);
+    const relay = vm.runInContext("relay", ctx);
+    const polls = () => calls.filter((c) => c.path.startsWith("/host-relay/poll"));
+    const completed = () => calls.filter((c) => c.path === "/host-relay/complete");
+    const told = () => completed().map((c) => { const b = JSON.parse(c.init.body); return [c.url, b.id, b.ok, b.error]; });
+    relay.wanted = true;
+    const loop = ctx.relayLoop();
+    await untilTrue(() => polls().length === 1, why);
+    polls()[0].answer({ ok: true, status: 200, json: { id: "a-1", prompt: "one", remaining_ms: 60000 } });
+    await untilTrue(() => polls().length === 2 && runs.length === 1, why);
+    assert.deepStrictEqual([polls()[1].url, polls()[1].path, relay.runningAware], [A.url, "/host-relay/poll?running=a-1", true], why);
+    await ctx.saveConn(B);
+    assert.ok(polls()[1].init.abort.aborted, why + ": the old poll is ended");
+    polls()[1].answer(late);
+    await untilTrue(() => polls().length === 3, why + ": the new backend is polled at once");
+    assert.deepStrictEqual([polls()[2].url, polls()[2].path], [B.url, "/host-relay/poll?running="], why);
+    assert.deepStrictEqual([relay.runningAware, relay.error, runs.length], [false, "", 1], why);
+    assert.deepStrictEqual(told(), stopped, why);
+    // A's running job was not cancelled; its answer goes to A and counts for nothing here
+    runs[0]({ type: "success", result: "done" });
+    await untilTrue(() => completed().length === stopped.length + 1, why);
+    assert.deepStrictEqual(told().at(-1), [A.url, "a-1", true, ""], why);
+    completed().at(-1).answer({ ok: false, code: "gone" });
+    await tick(10);
+    assert.deepStrictEqual([relay.error, relay.jobs, relay.late], ["", 0, 0], why);
+    ctx.relayStop();
+    polls()[2].answer({ ok: false, kind: "connect_failed" });
+    await loop;
+    assert.deepStrictEqual(errors, [], why);
+  }
+});
+
+// The relay on the real saveConn, bridge, bridgeOnce and offline circuit; only
+// the host's fetch, model and timers (waits: the relay's backoffs) are the test's.
+function relayOnRealBridge(A) {
+  const sent = [], runs = [], waits = [];
+  const ctx = vm.createContext({ AbortController, URL, clearTimeout, unloaded: false, BOOT_ID: "boot", store: null, FETCH_TIMEOUT_MS: 8000,
+    setTimeout: (fn, ms) => { if ([4000, 8000, 16000, 32000].includes(ms)) waits.push({ ms, fn }); const timer = setTimeout(fn, ms); timer.unref(); return timer; },
+    arg: async (k, fallback) => fallback, recordPluginError() {}, fingerprint: (s) => ({ len: s.length, h: s }),
+    api: { safeLocalStorage: { getItem: async () => JSON.stringify(A), setItem: async () => {} }, runLLMModel: () => new Promise((resolve) => runs.push(resolve)),
+      nativeFetch: (url, init) => new Promise((resolve, reject) => { const u = new URL(url); sent.push({ origin: u.origin, path: u.pathname, body: JSON.parse(init.body), resolve, reject }); }) } });
+  vm.runInContext(SRC.slice(SRC.indexOf("  const RELAY_SLOTS"), SRC.indexOf("  await restoreCacheMonitor();")) +
+    SRC.slice(SRC.indexOf("  const CONN_KEY"), SRC.indexOf("  // Short content fingerprint")) +
+    SRC.slice(SRC.indexOf("  async function bridge("), SRC.indexOf("  // Events the backend stored and applied")) +
+    "\nlet reached = 0; onReachable = () => { reached++; };", ctx);
+  const get = (code) => vm.runInContext(code, ctx);
+  const of = (origin, path) => sent.filter((c) => c.origin === origin && c.path === "/host-relay/" + path);
+  return { ctx, sent, runs, waits, relay: get("relay"), offline: get("offline"), reached: () => get("reached"), of };
+}
+
+test("2.1 relay: late successes of the connection used before leave the new one's offline circuit open; its own answers close it", async () => {
+  const A = { url: "http://backend-a", token: "a" }, B = { url: "http://backend-b", token: "b" };
+  const s = relayOnRealBridge(A);
+  const { ctx, relay, offline, runs, of } = s;
+  const open = () => Object.assign(offline, { open: true, fails: 2, step: 2, until: 1 });
+  const circuit = () => [offline.open, offline.fails, offline.step, offline.until];
+  relay.wanted = true;
+  const loop = ctx.relayLoop();
+  await untilTrue(() => of(A.url, "poll").length === 1, "A is polled");
+  of(A.url, "poll")[0].resolve(httpReply({ id: "a-1", prompt: "one", remaining_ms: 60000 }));
+  await untilTrue(() => of(A.url, "poll").length === 2 && runs.length === 1, "A's job runs");
+  await ctx.saveConn(B);
+  open();
+  const reached = s.reached();
+  const same = async (why) => { await tick(20); assert.deepStrictEqual([circuit(), s.reached()], [[true, 2, 2, 1], reached], why); };
+  of(A.url, "poll")[1].resolve(httpReply({ id: "a-2", prompt: "late", remaining_ms: 60000 }));
+  await untilTrue(() => of(A.url, "complete").length === 1 && of(B.url, "poll").length === 1, "A's late job is refused and B polled");
+  await same("a late poll");
+  assert.strictEqual(of(A.url, "complete")[0].body.error, "relay_stopped");
+  of(A.url, "complete")[0].resolve(httpReply({ accepted: true }));
+  await same("a late relay_stopped");
+  runs[0]({ type: "success", result: "done" });
+  await untilTrue(() => of(A.url, "complete").length === 2, "A's job is answered");
+  of(A.url, "complete")[1].resolve(httpReply({ accepted: true }));
+  await same("a late complete");
+  // B's own answers count
+  of(B.url, "poll")[0].resolve(httpReply({ id: "b-1", prompt: "b", remaining_ms: 60000 }));
+  await untilTrue(() => runs.length === 2 && of(B.url, "poll").length === 2, "B's job runs");
+  assert.deepStrictEqual([circuit(), s.reached()], [[false, 0, 0, 0], reached + 1], "B's poll");
+  open();
+  runs[1]({ type: "success", result: "done" });
+  await untilTrue(() => of(B.url, "complete").length === 1, "B's job is answered");
+  assert.ok(offline.open);
+  of(B.url, "complete")[0].resolve(httpReply({ accepted: true }));
+  await untilTrue(() => relay.jobs === 1, "B's job is done");
+  assert.deepStrictEqual([circuit(), s.reached()], [[false, 0, 0, 0], reached + 2], "B's complete");
+  // so does a job run without a named target
+  open();
+  const run = ctx.relayRun({ id: "b-2", prompt: "b two", remaining_ms: 60000 });
+  await untilTrue(() => runs.length === 3, "the job runs");
+  runs[2]({ type: "success", result: "done" });
+  await untilTrue(() => of(B.url, "complete").length === 2, "it is answered");
+  of(B.url, "complete")[1].resolve(httpReply({ accepted: true }));
+  await run;
+  assert.deepStrictEqual([circuit(), s.reached()], [[false, 0, 0, 0], reached + 3], "no named target");
+  ctx.relayStop();
+  of(B.url, "poll")[1].reject(new Error("aborted"));
+  await loop;
+});
+
+test("2.1 relay: another connection starts without the failures and error of the one before", async () => {
+  const A = { url: "http://backend-a", token: "a" }, B = { url: "http://backend-b", token: "b" };
+  const { ctx, relay, waits, of } = relayOnRealBridge(A);
+  relay.wanted = true;
+  const loop = ctx.relayLoop();
+  for (let n = 1; n <= 3; n++) {
+    await untilTrue(() => of(A.url, "poll").length === n, "A's poll " + n);
+    of(A.url, "poll")[n - 1].reject(new Error("refused"));
+    await untilTrue(() => waits.length === n, "A's wait " + n);
+    if (n < 3) waits[n - 1].fn();
+  }
+  assert.deepStrictEqual([waits.map((w) => w.ms), relay.error], [[4000, 8000, 16000], "connect_failed"]);
+  await ctx.saveConn(A);
+  assert.strictEqual(relay.error, "connect_failed", "the same connection saved again keeps it");
+  await ctx.saveConn(B);
+  assert.strictEqual(relay.error, "");
+  await untilTrue(() => of(B.url, "poll").length === 1, "B is polled at once");
+  of(B.url, "poll")[0].reject(new Error("refused"));
+  await untilTrue(() => waits.length === 4, "B's wait");
+  assert.deepStrictEqual([waits[3].ms, relay.error], [4000, "connect_failed"]);
+  ctx.relayStop();
+  await loop;
+});
+
+test("2.1 relay: a backend switched in 연결 gets no job, answer or running id of the one before, and no poll while those jobs fill the slots", async (t) => {
+  const A = "http://backend", B = "http://backend-b";
+  const polls = [], completions = [], asked = [];
+  let late;
+  const h = await u6Host({ hud: u6View(false), settingsDOM: true, local: {},
+    hostMethods: { runLLMModel: ({ messages }) => new Promise((resolve) => asked.push({ prompt: messages[0].content, resolve })) },
+    route: (url, init) => {
+      const of = (list) => list.filter(([origin]) => origin === url.origin);
+      switch (url.pathname) {
+        case "/version": return httpReply({ service: "ac2-go", version: PLUGIN_V });
+        case "/ready": return httpReply({ status: "ready" });
+        case "/v2/settings/models": return httpReply(RELAY_MODELS);
+        case "/host-relay/poll": {
+          polls.push([url.origin, relayRunning(url)]);
+          const n = of(polls).length;
+          if (url.origin === A) return n === 1 ? httpReply({ id: "a-1", prompt: "a one", remaining_ms: 60000 }) : new Promise((resolve) => { late = resolve; }); // a host that does not end it
+          return n <= 3 ? httpReply({ id: "b-" + n, prompt: "b " + n, remaining_ms: 60000 }) : relayHeld(init);
+        }
+        case "/host-relay/complete": {
+          const b = JSON.parse(init.body);
+          completions.push([url.origin, b.id, b.ok, b.error]);
+          return httpReply({ accepted: true });
+        }
+      }
+    } });
+  t.after(h.close);
+  await untilTrue(() => late, "A runs a job and holds the next poll");
+  await h.settings.find((s) => s.id === "ac2-settings").fn();
+  await uiToSection(h.frame, "연결");
+  await tick(20);
+  uiAll(h.frame).find((e) => e.id === "ac2-url").value = B;
+  await uiButton(h.frame, "연결 시험").click();
+  late(httpReply({ id: "a-2", prompt: "a two", remaining_ms: 60000 }));
+  const toB = () => polls.filter(([origin]) => origin === B).map(([, running]) => running);
+  await untilTrue(() => asked.length === 4, "B's jobs run");
+  await tick(50);
+  assert.deepStrictEqual(asked.map((a) => a.prompt), ["a one", "b 1", "b 2", "b 3"], "A's late job is not run");
+  assert.deepStrictEqual(completions, [[A, "a-2", false, "relay_stopped"]]);
+  // four slots taken, one by A's job: B would read three and lease one more
+  assert.deepStrictEqual(toB(), [[], ["b-1"], ["b-1", "b-2"]]);
+  asked[0].resolve({ type: "success", result: "one" });
+  await untilTrue(() => toB().length === 4 && completions.length === 2, "the free slot is asked for");
+  assert.deepStrictEqual(completions[1], [A, "a-1", true, ""]);
+  assert.deepStrictEqual(toB()[3], ["b-1", "b-2", "b-3"]);
+});
+
+test("2.1 M-108: a host answer after its job ended is cancelled and not sent again; unload ends the running job", async (t) => {
+  const polls = [], completions = [], cancelled = [];
+  let answer, asked = 0, closed = false;
+  const endless = (name) => ({ type: "streaming", result: new ReadableStream({ cancel() { cancelled.push(name); } }) });
+  const h = await u6Host({ hud: u6View(false),
+    hostMethods: { runLLMModel: () => (asked++ === 0 ? new Promise((r) => { answer = r; }) : Promise.resolve(endless("running"))) },
+    route: (url, init) => {
+      if (url.pathname === "/v2/settings/models") return httpReply({ critic: { provider: "risuai_host" } });
+      if (url.pathname === "/host-relay/poll") {
+        const n = polls.push(init.signal);
+        return n > 2 ? relayHeld(init) : httpReply({ id: "job-" + n, prompt: "p" + n, remaining_ms: n === 1 ? 100 : 60000 });
+      }
+      if (url.pathname === "/host-relay/complete") { completions.push(JSON.parse(init.body)); return httpReply({ accepted: false }); }
+    } });
+  const close = async () => { if (!closed) { closed = true; await h.close(); } };
+  t.after(close);
+  await untilTrue(() => completions.length === 1, "the first job ends at its deadline");
+  answer(endless("late"));
+  await untilTrue(() => cancelled.length === 1, "the late stream is cancelled");
+  await tick(30);
+  assert.deepStrictEqual(cancelled, ["late"]);
+  assert.strictEqual(completions.length, 1, "one answer a job");
+  await close();
+  await untilTrue(() => completions.length === 2, "the running job is answered as the plugin ends");
+  assert.deepStrictEqual(cancelled, ["late", "running"]);
+  assert.deepStrictEqual(completions.map((b) => [b.id, b.ok, b.error]), [["job-1", false, "relay_deadline"], ["job-2", false, "relay_stopped"]]);
+  assert.ok(polls[2].aborted);
+  await tick(30);
+  assert.deepStrictEqual([polls.length, completions.length], [3, 2]);
+});
+
+test("2.1 M-110: what a custom address leads to, the tier notes and batch support are shown as the backend says; the chosen Flex stays; no secret of the address is asked with", async (t) => {
+  const asked = [], saves = [];
+  const models = { critic: { provider: "openai", model: "m", service_tier: "flex" }, embedding: {}, providers: [{ id: "openai", label: "OpenAI", default_url: "https://api.openai.com/v1" }], service_tier_support: { openai: "openai" } };
+  const told = { transport: "chat", endpoint: "https://proxy.example/v1/chat/completions?region=", endpoint_guide: "guide from the backend",
+    tiers: [{ id: "", note: "" }, { id: "flex", note: "flex note from the backend", paid_standard: false, deprecated: true }], batch: { supported: true, format: "openai", note: "batch note from the backend" } };
+  const h = await u6Host({ hud: u6View(false), settingsDOM: true, route: (url, init) => {
+    const b = init.body && JSON.parse(init.body);
+    switch (url.pathname) {
+      case "/v2/settings/models": if (b) saves.push(b.critic); return httpReply(models);
+      case "/v2/settings/decision": return httpReply({ provider: "", providers: [] });
+      case "/v2/settings/preprocess": return httpReply({ ai_own: false, ai: {}, modes: [{ id: "", label: "끔" }] });
+      case "/v2/settings/narrative": return httpReply({ ai_own: false, ai: {} });
+      case "/v2/settings/capabilities":
+        asked.push(url.searchParams.get("url"));
+        return httpReply({ ...capabilityFixture("openai", "m", "", models.providers), provider_capability: told });
+    }
+  } });
+  t.after(h.close);
+  const field = (id) => uiAll(h.frame).find((e) => e.id === id);
+  await h.settings.find((s) => s.id === "ac2-settings").fn();
+  await uiToSection(h.frame, "AI 모델");
+  await afterTasks();
+  assert.doesNotMatch(uiText(h.frame), /요청 주소:|from the backend/, "a backend that says nothing: nothing is claimed");
+  field("ac2-curl").value = "https://me:pw@proxy.example/v1?region=a&key=SECRET";
+  await field("ac2-curl").listeners.change();
+  await afterTasks();
+  assert.deepStrictEqual(asked, ["https://proxy.example/v1?region=&key="]);
+  for (const said of ["요청 주소: " + told.endpoint, told.endpoint_guide, "flex: flex note from the backend", told.batch.note]) assert.ok(uiText(h.frame).includes(said), said);
+  assert.strictEqual(field("ac2-tier").value, "flex", "a tier said to end is not taken out of the choice");
+  await uiAll(h.frame).find((e) => e.tag === "button" && uiText(e) === "평론가/임베딩 저장").click();
+  assert.strictEqual(saves[0].service_tier, "flex");
+  assert.strictEqual(saves[0].url, "https://me:pw@proxy.example/v1?region=a&key=SECRET", "the address itself is saved as typed");
+  uiNoNull(h.frame);
+});
+
+test("2.1 M-149: the test provider numbers each call as it enters, and each load from 1", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "plugin", "ac2-test-provider.js"), "utf8");
+  for (let load = 0; load < 2; load++) {
+    let provider;
+    await vm.runInContext(source, vm.createContext({ console: { log() {} }, setTimeout, ReadableStream,
+      Risuai: { getArgument: async () => { await tick(5); return "json"; }, addProvider: async (_name, fn) => { provider = fn; } } }));
+    const replies = await Promise.all([1, 2, 3].map(() => provider({ prompt_chat: [{ role: "user", content: "same" }] })));
+    assert.deepStrictEqual(replies.map((r) => /test reply (\d+)/.exec(r.content)[1]), ["1", "2", "3"]);
+  }
+});
+
+test("2.1 M-157: the fake provider keeps a Korean character split between two chunks", async (t) => {
+  const http = require("http"), os = require("os");
+  const { spawn } = require("child_process");
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const { port } = probe.address();
+  await new Promise((r) => probe.close(r));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ac2-fake-provider-"));
+  const log = path.join(dir, "log.jsonl");
+  const child = spawn(process.execPath, [path.join(__dirname, "fake-provider.cjs"), String(port), log], { stdio: ["ignore", "pipe", "inherit"] });
+  const exited = new Promise((r) => child.once("exit", r));
+  t.after(async () => { child.kill(); await exited; fs.rmSync(dir, { recursive: true, force: true }); });
+  await new Promise((resolve, reject) => { child.stdout.once("data", resolve); child.once("error", reject); exited.then(() => reject(new Error("the fake provider ended"))); });
+  const text = JSON.stringify({ model: "fake-json", messages: [{ role: "user", content: "가나다 한글 😀" }] });
+  const bytes = Buffer.from(text), cut = bytes.indexOf(Buffer.from("가")) + 1;
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: "/v1/chat/completions", method: "POST", headers: { "Content-Type": "application/json" } }, (res) => { res.resume(); res.once("end", () => resolve(res.statusCode)); });
+    req.once("error", reject);
+    req.setNoDelay(true);
+    req.write(bytes.subarray(0, cut), () => setTimeout(() => req.end(bytes.subarray(cut)), 50));
+  });
+  assert.strictEqual(status, 200);
+  assert.strictEqual(JSON.parse(fs.readFileSync(log, "utf8").trim()).body, text);
+});
+
+test("2.1 M-158: the ingest recording holds both routes' requests of this plugin, and an error of its fake host fails it", async () => {
+  const { recordRequests, backendAnswer } = require("./make-ingest-fixture.cjs");
+  const requests = await recordRequests();
+  assert.deepStrictEqual([...new Set(requests.map((r) => r.path))].sort(), ["/memory/inject", "/observe"]);
+  for (const { path: route, body } of requests) assert.strictEqual(Array.isArray(body.events), route === "/observe");
+  const own = requests.filter((r) => r.body.current_observation);
+  assert.strictEqual(own.length, 1);
+  assert.strictEqual(own[0].body.observation.events.length, 200);
+  assert.deepStrictEqual(own[0].body.current_observation.events.map((e) => e.hook), ["beforeRequest"]);
+  const version = SRC.match(/const PLUGIN_VERSION = "([^"]+)"/)[1];
+  assert.ok(requests.flatMap((r) => [r.body, r.body.observation, r.body.current_observation]).flatMap((b) => (b && b.events) || []).every((e) => e.plugin_version === version));
+  // the earlier recorder read .events of every body: an error the plugin took for a lost connection
+  await assert.rejects(recordRequests((route, body) => { if (route === "/memory/inject") body.events.slice(); return backendAnswer(route, body); }), /the fake host failed/);
+});
+
 // ---- a 1.x backend under the 2.0 plugin: found by a 404 of /v2 and
 // /version, updated in place through its own /update routes. The answers are
 // those of the 1.11.0 source (service "ac2-go", Go's plain text 404).
@@ -10559,7 +11803,7 @@ test("legacy backend: the home shows the upgrade card, updates through /update, 
   await uiButton(h.frame, "업데이트 확인").click();
   assert.strictEqual(calledPaths(calls, "/update/check").length, 1);
   await uiButton(h.frame, "지금 업데이트").click();
-  assert.deepStrictEqual(calledPaths(calls, "/update/apply"), [["POST", "/update/apply", "{}"]]);
+  assert.deepStrictEqual(calledPaths(calls, "/update/apply"), [["POST", "/update/apply", JSON.stringify({ target_version: PLUGIN_V })]]);
   assert.match(warnText(h.frame), /한 번 끄고 시작 파일로 다시 켜 주세요/);
   assert.ok(!uiButton(h.frame, "지금 업데이트"), "an accepted update is not offered again");
   // off for its restart: the card and what it says stay
@@ -10586,7 +11830,8 @@ test("legacy backend: 설정 > 관리's updater falls back to the 1.x routes wit
     assert.match(warnText(s.body), /한 번 끄고 시작 파일로 다시 켜 주세요/);
     assert.deepStrictEqual(s.calls.map((c) => [c.path, c.method, c.timeoutMs]), [["/v2/recovery", "GET", undefined], ["/version", "GET", undefined],
       ["/update/status", "GET", undefined], ["/update/check", "GET", 0], ["/update/apply", "POST", 0]]);
-    assert.deepStrictEqual(s.posts("/update/apply"), [{}]);
+    assert.deepStrictEqual(s.posts("/update/apply"), [{ target_version: PLUGIN_V }]);
+    assert.ok(!uiText(s.body).includes("2.0.0"), "no fixed version in the backup text");
     uiNoNull(s.body);
   }
 });
@@ -10651,6 +11896,113 @@ test("legacy backend: no connection, a refused token, a server error and an unkn
     assert.ok(!u6Text(h.root).includes("백엔드 업데이트 필요"), why);
     if (versionReads !== null) assert.strictEqual(paths.filter((p) => p === "/version").length, versionReads, why + ": only the load's own read");
     assert.ok(!paths.some((p) => p.startsWith("/update/")), why);
+  }
+});
+
+test("legacy backend: a 1.x started without its database (503) gets the upgrade card, a 2.x in the same state does not", async (t) => {
+  const noDatabase = () => httpReply({ status: "not_ready", code: "database_not_ready", message: "fixture: no database" }, 503);
+  for (const [version, legacy] of [["1.11.0", true], [PLUGIN_V, false], ["2.0.2", false]]) {
+    const paths = [];
+    const h = await u6Host({ hud: u6View(false), settingsDOM: true, route: (url) => {
+      paths.push(url.pathname);
+      if (url.pathname === "/version") return httpReply({ ...V1_VERSION, version, machine_version: version });
+      if (url.pathname === "/update/status") return httpReply({ status: "idle", current_version: version, apply_supported: true });
+      return url.pathname.startsWith("/v2/") ? noDatabase() : undefined;
+    } });
+    t.after(h.close);
+    // read before 설정 opens: the HUD is hidden while it is open
+    assert.strictEqual(u6Text(h.root).includes("백엔드 업데이트 필요"), legacy, version);
+    await h.settings.find((s) => s.id === "ac2-settings").fn();
+    assert.strictEqual(uiText(h.frame).includes("백엔드를 " + PLUGIN_V + "으로 올려 주세요"), legacy, version);
+    assert.strictEqual(paths.some((p) => p.startsWith("/update/")), legacy, version);
+  }
+});
+
+test("legacy backend: the same address answering as a 2.x without its database takes the upgrade card and the HUD's note away; off, they wait", async (t) => {
+  const noDatabase = () => httpReply({ status: "not_ready", code: "database_not_ready", message: "fixture: no database" }, 503);
+  const need = "백엔드를 " + PLUGIN_V + "으로 올려 주세요";
+  for (const [why, before, off] of [["404, then 503", plain404, false], ["404, off, 503", plain404, true], ["503, off, 503", noDatabase, true]]) {
+    const paths = [];
+    let mode = "old";
+    const h = await u6Host({ hud: u6View(false), settingsDOM: true, route: (url) => {
+      paths.push(url.pathname);
+      if (mode === "down") throw new Error("connect refused");
+      const version = mode === "old" ? "1.11.0" : PLUGIN_V;
+      if (url.pathname === "/version") return httpReply({ ...V1_VERSION, version, machine_version: version });
+      if (url.pathname === "/update/status") return httpReply({ status: "idle", current_version: version, apply_supported: true });
+      return url.pathname.startsWith("/v2/") ? (mode === "old" ? before() : noDatabase()) : undefined;
+    } });
+    t.after(h.close);
+    const count = (start) => paths.filter((p) => p.startsWith(start)).length;
+    assert.ok(u6Text(h.root).includes("백엔드 업데이트 필요"), why);
+    await h.settings.find((s) => s.id === "ac2-settings").fn();
+    assert.ok(uiText(h.frame).includes(need) && uiButton(h.frame, "업데이트 확인"), why);
+    if (off) {
+      mode = "down";
+      await fireChipPoll(h);
+      assert.ok(uiText(h.frame).includes(need) && uiButton(h.frame, "업데이트 확인"), why + ": the card stays while it is off");
+    }
+    const updates = count("/update/");
+    mode = "new";
+    await fireChipPoll(h);
+    assert.ok(!uiText(h.frame).includes(need) && !uiButton(h.frame, "업데이트 확인"), why);
+    assert.ok(uiText(h.frame).includes("fixture: no database"), why + ": the 2.x's own error");
+    const versions = count("/version");
+    for (let i = 0; i < 2; i++) await fireChipPoll(h);
+    assert.strictEqual(count("/version"), versions, why + ": not asked on every poll");
+    assert.strictEqual(count("/update/"), updates, why + ": no /update call any more");
+    // the HUD is away while the settings are shown
+    await uiCloseSettings(h.frame);
+    assert.ok(!u6Text(h.root).includes("백엔드 업데이트 필요"), why);
+    uiNoNull(h.frame);
+  }
+});
+
+test("legacy backend: a 503 without a database beside a failed or unreadable /version keeps the open upgrade card; a 2.x's /version takes it away", async (t) => {
+  const need = "백엔드를 " + PLUGIN_V + "으로 올려 주세요";
+  const unread = [["HTTP 500", () => httpReply({ code: "store_failed" }, 500)], ["bad JSON", () => ({ ok: true, status: 200, text: async () => "<html>" })],
+    ["no version", () => httpReply({ service: "ac2-go" })]];
+  for (const [why, failed] of unread) {
+    let mode = "old", versions = 0;
+    const h = await u6Host({ hud: u6View(false), settingsDOM: true, route: (url) => {
+      if (mode === "down") throw new Error("connect refused");
+      if (url.pathname === "/version") { versions++; return mode === "unread" ? failed() : httpReply(mode === "old" ? V1_VERSION : { service: "ac2-go", version: PLUGIN_V }); }
+      if (url.pathname === "/update/status") return httpReply({ status: "idle", current_version: "1.11.0", apply_supported: true });
+      if (!url.pathname.startsWith("/v2/")) return undefined;
+      return mode === "old" ? plain404() : httpReply({ code: "database_not_ready", message: "fixture: no database" }, 503);
+    } });
+    t.after(h.close);
+    await h.settings.find((s) => s.id === "ac2-settings").fn();
+    const card = () => uiText(h.frame).includes(need) && !!uiButton(h.frame, "업데이트 확인");
+    assert.ok(card(), why);
+    const before = versions;
+    mode = "unread";
+    await fireChipPoll(h);
+    assert.strictEqual(versions, before + 1, why + ": /version was asked");
+    assert.ok(card(), why + ": the card stays");
+    // off, then back with a /version that answers
+    mode = "down";
+    await fireChipPoll(h);
+    assert.ok(card(), why);
+    mode = "new";
+    await fireChipPoll(h);
+    assert.ok(!uiText(h.frame).includes(need) && uiText(h.frame).includes("fixture: no database"), why + ": a 2.x now");
+    uiNoNull(h.frame);
+  }
+});
+
+test("legacy backend: the updater opened directly on a 503 without a database asks /version once; only a 1.x goes to /update", async () => {
+  const code = "database_not_ready", message = "fixture: no database";
+  for (const refusal of [{ ok: false, status: 503, code, json: { code, message } }, { ok: false, status: 503, json: { code, message } }]) {
+    for (const [version, legacy] of [["1.11.0", true], ["2.0.2", false], ["2.1.0", false]]) {
+      const s = uiSim([["/v2/recovery", refusal], ["/version", OK({ ...V1_VERSION, version, machine_version: version })],
+        ["/update/status", OK({ status: "idle", current_version: version, apply_supported: true })]]);
+      await s.ctx.updateTab(s.body);
+      assert.deepStrictEqual(s.calls.map((c) => c.path), ["/v2/recovery", "/version", ...(legacy ? ["/update/status"] : [])], version);
+      assert.strictEqual(uiText(s.body).includes(message), !legacy, version);
+      assert.strictEqual(warnText(s.body).includes("먼저 data 폴더를 다른 곳에 복사해 두세요"), legacy, version);
+      uiNoNull(s.body);
+    }
   }
 });
 
@@ -10797,6 +12149,290 @@ test("leaving with unsaved edits asks on the page first: a screen, a part of 설
   assert.ok(!uiLeaveBar(root));
   assert.ok(s.timers.filter((x) => x.ms === 200).every((x) => x.cleared));
   assert.ok(s.calls.every((c) => c.method === "GET"), "the question sends nothing");
+});
+
+// ---- 2.1 설정's menu: at the side from 900px, in a sheet under it
+const SET_LABELS = ["자주 바꾸는 것", "AI 모델", "기억 고르기", "답 도와주기", "분량과 자리", "화면", "연결", "관리", "채팅 관리"];
+const SET_ICON = { next: "m9 6 6 6-6 6", check: "m5 12 5 5L20 7" };
+const setSim = (more = []) => leaveSim([...more, ["/v2/settings/hud", OK({ enabled: true, compact: true })], ["/v2/system", OK({ db_ready: true })], COLD_IDLE,
+  ["/v2/chats", OK({ chats: [] })], ["/v2/chats/attach", OK({ chats: [] })], ["/v2/memories", OK({ total: 0, memories: [] })],
+  ["/v2/runtime", OK({ chip: "done", chat: "A", generation: { critic: {}, chat: {} }, embedding: {}, activity: [] })]]);
+// a window under 900px, as the plugin asks for it
+const setNarrow = (s) => { s.ctx.window = { innerWidth: 390, scrollTo() {}, matchMedia: (q) => ({ matches: /\(max-width:\s*899px\)/.test(q) }) }; return s; };
+const setRows = (box) => uiAll(box).filter((e) => e.className === "ac2-v3-setitem");
+const setLabel = (row) => uiText(uiAll(row).find((c) => c.tag === "b"));
+const setNote = (box, label) => uiText(uiAll(setRow(box, label)).find((c) => c.tag === "small"));
+const setRow = (box, label) => setRows(box).find((e) => setLabel(e) === label);
+const setHasIcon = (row, name) => uiAll(row).some((c) => c.tag === "path" && c.d === SET_ICON[name]);
+const setSide = (root) => uiAll(root).find((e) => e.className === "ac2-v3-setside");
+const setPick = (root) => uiAll(root).find((e) => e.className === "ac2-v3-setpick");
+const setSheet = (root) => uiAll(root).find((e) => e.className === "ac2-pop ac2-pop-sheet");
+const setTabButton = (root, label) => uiAll(uiAll(root).find((e) => e.className === "ac2-bottom")).find((e) => e.className === "ac2-v3-navbtn" && uiText(e) === label);
+const setDim = (root) => uiAll(root).find((e) => e.className.includes("ac2-sheet-bg"));
+const setDot = (root) => uiAll(setPick(root)).some((e) => e.className === "ac2-v3-setpick-dot");
+const setEscape = (box) => box.listeners.keydown({ key: "Escape", stopPropagation() {} });
+// the backend's state as the chip tells it
+const setState = (s, state) => vm.runInContext("lastChipState = " + JSON.stringify(state) + "; sideStatus(lastChipState)", s.ctx);
+// the saved settings (or the answer given), held back until release()
+const setHeld = (answer) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  return { release, answer: ["/v2/settings", async () => { await gate; return answer || OK(settingsFixture({ models: LEAVE_MODELS, memory: { memory_chars: 3000, secret_chars: 2000 }, hud: { enabled: true, compact: true } })); }] };
+};
+
+test("설정 from 900px: the side menu in four groups, 채팅 관리 alone with an arrow, and each row's whole line in its title", async () => {
+  const held = setHeld(), s = setSim([held.answer]);
+  s.ctx.setTab("settings");
+  const opened = s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  assert.deepStrictEqual(setRows(setSide(root)).map(setLabel), SET_LABELS);
+  const nav = setSide(root).children[0];
+  assert.deepStrictEqual(nav.children.map((e) => (e.className === "ac2-v3-setitem" ? setLabel(e) : e.className === "ac2-v3-setsep" ? "-" : "[" + uiText(e) + "]")),
+    ["자주 바꾸는 것", "-", "[기억과 답]", "AI 모델", "기억 고르기", "답 도와주기", "분량과 자리", "-", "[앱]", "화면", "연결", "관리", "-", "채팅 관리"]);
+  assert.deepStrictEqual(setRows(setSide(root)).filter((e) => setHasIcon(e, "next")).map(setLabel), ["채팅 관리"]);
+  assert.strictEqual(setRow(setSide(root), "AI 모델").title, "AI 모델 — 아직 정하지 않았어요");
+  held.release(); await opened; await tick(5);
+  assert.strictEqual(setRow(setSide(root), "AI 모델").title, "AI 모델 — original");
+  assert.strictEqual(setRow(setSide(root), "분량과 자리").title, "분량과 자리 — 일반 3,000자, 비밀 2,000자");
+  assert.strictEqual(setNote(setSide(root), "분량과 자리"), "일반 3,000자, 비밀 2,000자");
+  // the part shown does nothing; another one is drawn
+  const before = setSide(root);
+  await setRow(before, "자주 바꾸는 것").click(); await tick(5);
+  assert.strictEqual(setSide(root), before, "not drawn again");
+  await setRow(before, "화면").click(); await tick(5);
+  assert.strictEqual(uiScreenTitle(root), "화면");
+  assert.deepStrictEqual(setRows(setSide(root)).filter((e) => e["aria-current"] === "page").map(setLabel), ["화면"]);
+  // 설정 pressed again on a wide screen opens no sheet
+  await setTabButton(root, "설정").click();
+  assert.ok(!setSheet(root));
+  // the styles that show one of the two
+  assert.match(SRC, /\.ac2-v3-set\{display:grid;grid-template-columns:236px minmax\(0,1fr\);gap:20px;align-items:start;/);
+  assert.match(SRC, /\.ac2-v3-setpick\{display:none\}/);
+  const narrow = SRC.slice(SRC.lastIndexOf("@media (max-width:899px){"), SRC.lastIndexOf("@media (max-width:719px){"));
+  assert.match(narrow, /\.ac2-v3-set\{display:flex;flex-direction:column;align-items:stretch;gap:14px\} \.ac2-v3-setside\{display:none\}/);
+  assert.match(narrow, /\.ac2-v3-setpick\{display:flex;[^}]*width:100%;min-height:44px;/);
+  assert.match(narrow, /\.ac2-v3-set \.ac2-v3-pagehead\{position:absolute;width:1px;height:1px;/);
+  assert.match(narrow, /\.ac2-pop-sheet\{left:0!important;right:0;top:auto!important;bottom:0;/);
+  // with the bottom bar shown (under 720px, after the rule above so it wins) the sheet and its dim end above it
+  const phone = SRC.slice(SRC.lastIndexOf("@media (max-width:719px){"), SRC.indexOf("@media (prefers-reduced-motion:reduce)"));
+  const bar = "var(--ac2-bot,calc(55px + max(6px,env(safe-area-inset-bottom,0px))))";
+  assert.ok(phone.includes(".ac2-pop-sheet,.ac2-sheet-dim{bottom:" + bar + "}"));
+  // vh for a WebView without dvh, then dvh where it is known
+  const base = phone.indexOf(".ac2-pop-sheet{max-height:calc(100vh - 64px - " + bar + ");padding-bottom:14px}");
+  const upgrade = phone.indexOf("@supports (height:100dvh){.ac2-pop-sheet{max-height:calc(100dvh - 64px - " + bar + ")}}");
+  assert.ok(base >= 0 && upgrade > base);
+  assert.strictEqual(phone.split("max-height:calc(100dvh").length, 2, "no dvh outside @supports");
+});
+
+test("설정 under 900px: a button names the part shown and opens the whole menu in a sheet, with no request of its own", async () => {
+  const held = setHeld(), s = setNarrow(setSim([held.answer]));
+  s.ctx.setTab("settings");
+  const opened = s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  assert.strictEqual(uiScreenTitle(root), "자주 바꾸는 것", "the heading stays for a screen reader");
+  assert.strictEqual(uiText(setPick(root)), "자주 바꾸는 것");
+  assert.strictEqual(setPick(root)["aria-label"], "설정 항목 선택, 현재 자주 바꾸는 것");
+  assert.deepStrictEqual([setPick(root)["aria-haspopup"], setPick(root)["aria-expanded"]], ["dialog", "false"]);
+  assert.ok(!uiAll(root).some((e) => e.className === "ac2-v3-setpick-dot"));
+  assert.strictEqual(uiAll(root).filter((e) => e.className === "ac2-v3-setmenu").length, 1, "no second menu under the cards");
+  // opened while the settings are still read: the lines are written when they come
+  const calls = s.calls.length;
+  await setPick(root).click();
+  assert.strictEqual(setPick(root)["aria-expanded"], "true");
+  assert.deepStrictEqual(setRows(setSheet(root)).map(setLabel), SET_LABELS);
+  assert.strictEqual(setNote(setSheet(root), "AI 모델"), "아직 정하지 않았어요");
+  assert.strictEqual(s.calls.length, calls, "the sheet asks for nothing");
+  held.release(); await opened; await tick(5);
+  assert.strictEqual(setNote(setSheet(root), "AI 모델"), "original");
+  assert.deepStrictEqual(setRows(setSheet(root)).filter((e) => e["aria-current"] === "page").map(setLabel), ["자주 바꾸는 것"]);
+  assert.deepStrictEqual(setRows(setSheet(root)).filter((e) => setHasIcon(e, "check")).map(setLabel), ["자주 바꾸는 것"]);
+  assert.deepStrictEqual(setRows(setSheet(root)).filter((e) => setHasIcon(e, "next")).map(setLabel), ["채팅 관리"]);
+  // the part shown: the sheet goes and nothing is drawn again
+  const pick = setPick(root);
+  await setRow(setSheet(root), "자주 바꾸는 것").click();
+  assert.ok(!setSheet(root) && setPick(root) === pick && pick["aria-expanded"] === "false");
+  assert.strictEqual(root.focused, pick, "back to the button");
+  // put away by Escape, a press outside or its close button: the same
+  for (const [how, away] of [["Escape", () => setEscape(setSheet(root))], ["outside", () => setDim(root).click()], ["닫기", () => uiLabelled(setSheet(root), "닫기").click()]]) {
+    await pick.click();
+    assert.ok(root.focused === setSheet(root) && setDim(root).className === "ac2-sheet-bg ac2-sheet-dim", how);
+    await away();
+    assert.ok(!setSheet(root) && !setDim(root) && pick["aria-expanded"] === "false" && root.focused === pick, how);
+  }
+  // widened while it is open: the button is not shown any more, the side menu is
+  await pick.click();
+  s.ctx.window.matchMedia = () => ({ matches: false });
+  await setEscape(setSheet(root));
+  assert.ok(!setSheet(root) && pick["aria-expanded"] === "false");
+  assert.strictEqual(root.focused, setRow(setSide(root), "자주 바꾸는 것"));
+  setNarrow(s);
+  // opened again: the lines already read are there at once; a field being typed in lets go first
+  let blurred = 0;
+  const field = uiAll(root).find((e) => e.id === "ac2-often-mem");
+  field.blur = () => { assert.ok(!setSheet(root)); blurred++; };
+  field.focus();
+  await pick.click();
+  assert.strictEqual(blurred, 1);
+  assert.strictEqual(setNote(setSheet(root), "분량과 자리"), "일반 3,000자, 비밀 2,000자");
+  await setRow(setSheet(root), "화면").click(); await tick(5);
+  assert.ok(!setSheet(root));
+  assert.deepStrictEqual([uiText(setPick(root)), uiScreenTitle(root)], ["화면", "화면"]);
+  await setPick(root).click();
+  await setRow(setSheet(root), "채팅 관리").click(); await tick(10);
+  assert.ok(!setSheet(root));
+  assert.strictEqual(uiScreenTitle(root), "채팅 관리");
+});
+
+test("설정 under 900px: another part chosen in the sheet over an unsaved edit closes the sheet before it asks", async () => {
+  const s = setNarrow(setSim());
+  s.ctx.setTab("budget"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body, field = () => uiAll(root).find((e) => e.id === "ac2-mem");
+  assert.strictEqual(uiText(setPick(root)), "분량과 자리");
+  field().value = "1234";
+  for (const label of ["화면", "채팅 관리"]) {
+    await setPick(root).click();
+    assert.ok(setSheet(root) && !uiLeaveBar(root), "opening the sheet asks nothing");
+    await setRow(setSheet(root), label).click();
+    assert.ok(!setSheet(root) && !uiAll(root).some((e) => e.className.includes("ac2-sheet-bg")), label + ": nothing over the question");
+    assert.ok(uiText(uiLeaveBar(root)).includes(UI_LEAVE_TEXT), label);
+    assert.strictEqual(root.focused, uiButton(uiLeaveBar(root), "계속 편집"), label + ": the question keeps the focus");
+    await uiStay(root);
+    assert.ok(!uiLeaveBar(root) && uiScreenTitle(root) === "분량과 자리" && field().value === "1234", label);
+  }
+  // another screen on the bottom bar, in reach under the open sheet: the same
+  for (const label of ["홈", "기억", "인물", "타임라인"]) {
+    await setPick(root).click();
+    assert.ok(setSheet(root), label);
+    await setTabButton(root, label).click();
+    assert.ok(!setSheet(root) && !setDim(root), label + ": nothing over the question");
+    assert.ok(uiText(uiLeaveBar(root)).includes(UI_LEAVE_TEXT), label);
+    assert.strictEqual(root.focused, uiButton(uiLeaveBar(root), "계속 편집"), label);
+    assert.strictEqual(setPick(root)["aria-expanded"], "false", label);
+    await uiStay(root);
+    assert.ok(uiScreenTitle(root) === "분량과 자리" && field().value === "1234", label);
+  }
+  // the part shown asks nothing and keeps the edit
+  await setPick(root).click();
+  await setRow(setSheet(root), "분량과 자리").click();
+  assert.ok(!setSheet(root) && !uiLeaveBar(root) && field().value === "1234");
+  await setPick(root).click();
+  await setRow(setSheet(root), "화면").click();
+  await uiLeave(root); await tick(5);
+  assert.ok(!uiLeaveBar(root) && uiScreenTitle(root) === "화면" && uiText(setPick(root)) === "화면");
+});
+
+test("설정 under 900px: 설정 pressed again on the bottom bar opens and closes the sheet, and the edit stays", async () => {
+  const s = setNarrow(setSim());
+  s.ctx.setTab("budget"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body, field = uiAll(root).find((e) => e.id === "ac2-mem");
+  field.value = "1234";
+  const expanded = () => [setPick(root)["aria-expanded"], setTabButton(root, "설정")["aria-expanded"]];
+  await setTabButton(root, "설정").click();
+  assert.deepStrictEqual(setRows(setSheet(root)).map(setLabel), SET_LABELS);
+  assert.deepStrictEqual(expanded(), ["true", undefined], "told by the button that says it opens it, not by the tab");
+  await setTabButton(root, "설정").click();
+  assert.ok(!setSheet(root), "pressed again: closed");
+  assert.deepStrictEqual(expanded(), ["false", undefined]);
+  // the bar's height as drawn is kept free under the sheet and its dim; none while the bar is not shown
+  const bar = uiAll(root).find((e) => e.className === "ac2-bottom");
+  for (const [height, want] of [[71.2, true], [0, false]]) {
+    bar.getBoundingClientRect = () => ({ height });
+    await setTabButton(root, "설정").click();
+    for (const n of [setSheet(root), setDim(root)]) assert.strictEqual(/(^|;)--ac2-bot:72px$/.test(n.style || ""), want, n.className + " " + height);
+    await setEscape(setSheet(root));
+    assert.ok(!setSheet(root) && root.focused === setPick(root), "opened by the tab, Escape goes to the button");
+  }
+  // opened by the other button: closed too, not opened anew
+  await setPick(root).click();
+  await setTabButton(root, "설정").click();
+  assert.ok(!setSheet(root));
+  assert.ok(!uiLeaveBar(root) && uiAll(root).includes(field) && field.value === "1234");
+  await setTabButton(root, "설정").click();
+  await setRow(setSheet(root), "화면").click();
+  assert.ok(!setSheet(root) && uiLeaveBar(root), "asked only once another part is chosen");
+  await uiLeave(root); await tick(5);
+  assert.strictEqual(uiScreenTitle(root), "화면");
+  // on another screen the button goes to 설정 and opens no sheet
+  await setTabButton(root, "기억").click(); await tick(5);
+  await setTabButton(root, "설정").click(); await tick(5);
+  assert.ok(!setSheet(root));
+  assert.strictEqual(uiText(setPick(root)), "자주 바꾸는 것");
+});
+
+test("설정 under 900px: a part asked for by name, back from 채팅 관리, and the start at 연결 or 관리 are as before", async () => {
+  const s = setNarrow(setSim());
+  s.ctx.setTab("memories"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  await root.v3Go("settings", "view"); await tick(5);
+  assert.strictEqual(uiText(setPick(root)), "화면");
+  // 채팅 관리 goes back to the part it was opened from
+  await root.v3Go("chats"); await tick(10);
+  await uiAll(root).find((e) => e.tag === "button" && e["aria-label"] === "뒤로").click(); await tick(5);
+  assert.strictEqual(uiText(setPick(root)), "화면");
+  await setTabButton(root, "기억").click(); await tick(5);
+  await setTabButton(root, "설정").click(); await tick(5);
+  assert.strictEqual(uiText(setPick(root)), "자주 바꾸는 것");
+  // the width changes: the same part when it is read again
+  await root.v3Go("settings", "view"); await tick(5);
+  s.ctx.window.matchMedia = () => ({ matches: false });
+  await uiLabelled(root, "새로고침").click(); await tick(5);
+  assert.strictEqual(uiScreenTitle(root), "화면");
+  // offline: 연결 with the dot, which follows the state
+  const down = { ok: false, kind: "connect_failed" };
+  const off = setNarrow(setSim([["/v2/system", down], ["/version", down]]));
+  vm.runInContext('lastChipState = "offline"', off.ctx);
+  off.ctx.setTab("settings"); await off.ctx.openSettings(); await tick(5);
+  const page = off.ctx.document.body;
+  assert.strictEqual(uiText(setPick(page)), "연결");
+  // the dot, the button's name and the line of 연결 (at the side and in the open sheet) tell the same state
+  const told = (sim, name, dot, line) => {
+    const at = sim.ctx.document.body;
+    assert.strictEqual(setDot(at), dot, line);
+    assert.strictEqual(setPick(at)["aria-label"], "설정 항목 선택, 현재 " + name + (dot ? ", 연결 확인 필요" : ""));
+    for (const box of [setSide(at), setSheet(at)]) assert.strictEqual(setNote(box, "연결"), line);
+    assert.strictEqual(setRow(setSide(at), "연결").title, "연결 — " + line);
+  };
+  await setPick(page).click();
+  told(off, "연결", true, "연결되지 않았어요");
+  setState(off, "done");
+  told(off, "연결", false, "연결됨");
+  setState(off, "legacy");
+  told(off, "연결", true, "연결됨, 백엔드 업데이트 필요");
+  setState(off, "offline");
+  told(off, "연결", true, "연결되지 않았어요");
+  // settings asked for before the backend was lost and answered after: still not connected
+  const held = setHeld(), late = setNarrow(setSim([held.answer]));
+  setState(late, "done");
+  late.ctx.setTab("settings");
+  const opened = late.ctx.openSettings(); await tick(5);
+  await setPick(late.ctx.document.body).click();
+  told(late, "자주 바꾸는 것", false, "연결됨");
+  setState(late, "offline");
+  held.release(); await opened; await tick(5);
+  assert.strictEqual(setNote(setSheet(late.ctx.document.body), "AI 모델"), "original", "the late answer was read");
+  told(late, "자주 바꾸는 것", true, "연결되지 않았어요");
+  // the settings closed: a later state writes nothing on the page left behind
+  const lateSide = setSide(late.ctx.document.body), latePick = setPick(late.ctx.document.body);
+  await uiLabelled(late.ctx.document.body, "닫기").click();
+  setState(late, "done");
+  assert.strictEqual(setNote(lateSide, "연결"), "연결되지 않았어요");
+  assert.strictEqual(latePick["aria-label"], "설정 항목 선택, 현재 자주 바꾸는 것, 연결 확인 필요");
+  // the other way: asked for while offline, back since, and the old request fails last
+  const lost = setHeld(down), back = setNarrow(setSim([lost.answer]));
+  vm.runInContext('lastChipState = "offline"', back.ctx);
+  back.ctx.setTab("settings");
+  const reopened = back.ctx.openSettings(); await tick(5);
+  await setPick(back.ctx.document.body).click();
+  told(back, "연결", true, "연결되지 않았어요");
+  setState(back, "done");
+  told(back, "연결", false, "연결됨");
+  lost.release(); await reopened; await tick(5);
+  told(back, "연결", false, "연결됨");
+  // a 1.x backend: 관리, which holds the updater
+  const old = setNarrow(setSim());
+  vm.runInContext('lastChipState = "legacy"', old.ctx);
+  old.ctx.setTab("settings"); await old.ctx.openSettings(); await tick(5);
+  assert.strictEqual(uiText(setPick(old.ctx.document.body)), "관리");
 });
 
 test("leaving while a save is on its way is never held back, and a value typed after it was sent is asked about once it ends", async () => {
@@ -11823,4 +13459,501 @@ test("인물: 목록 and 이름 정리 show the ticked kinds of name (인물, �
   await s.btn("같은 것과 합치기", cards()[0]).click();
   assert.deepStrictEqual(uiAll(confirm()).find((e) => e.tag === "select").children.map((o) => o.value), ["", "N2", "P1", "T1", "T2"]);
   uiNoNull(root);
+});
+
+// ---- 2.1 delta observation, shared (boot, seq) and late acknowledgements ----
+
+// A backend that reads deltas as ingest.eventDelta describes them. views
+// holds every chat snapshot it applied, whole; texts what it was sent.
+function deltaBackend() {
+  const b = { bases: new Map(), applied: new Set(), views: [], aux: [], texts: new Map(), needFull: 0, reads: true };
+  const digest = (snap) => d6Print(snap.rows.map((r) => (r.role ?? "") + "|" + (r.chat_id ?? "") + "|" + r.data.len + "|" + r.data.h + "\n").join("") +
+    "vars:" + Object.keys(snap.scriptstate).length + "\n").h;
+  const bare = ({ text, ...field }) => field;
+  const learn = (snap) => {
+    for (const f of [...snap.rows.map((r) => r.data), ...Object.values(snap.scriptstate)]) if (f.text !== undefined) b.texts.set(f.h, f.text);
+  };
+  const whole = (boot, snap) => {
+    learn(snap);
+    if (!snap.delta) return snap;
+    const base = b.bases.get(boot + "/" + snap.chat_id), d = snap.delta;
+    if (!base || base.seq !== d.base_seq) return null;
+    const rows = [], sent = [...snap.rows];
+    for (const [start, n] of d.order) {
+      for (let k = 0; k < n; k++) rows.push(start < 0 ? sent.shift() : { ...base.snap.rows[start + k], i: rows.length });
+    }
+    const scriptstate = { ...base.snap.scriptstate };
+    for (const k of d.vars_removed) { assert.ok(k in scriptstate, "a variable the base has not is removed"); delete scriptstate[k]; }
+    Object.assign(scriptstate, snap.scriptstate);
+    const { delta, error, ...rest } = snap;
+    const out = { ...rest, rows, scriptstate };
+    assert.strictEqual(error, "delta", "a backend that reads no deltas must see no usable chat");
+    assert.ok(!sent.length && rows.length === d.count && rows.every((r, i) => r && r.i === i), "rows of the delta");
+    assert.strictEqual(digest(out), d.digest, "digest of the delta");
+    return out;
+  };
+  b.apply = (events) => {
+    if (!b.reads) return { status: "ok" };
+    for (const e of events) {
+      const names = ["stored_chat", "event_chat", "reread_chat"].filter((p) => e[p] && e[p].chat_id && (!e[p].error || e[p].delta));
+      if (e.hook === "beforeRequest" && ![null, "", "model"].includes(e.type)) { names.forEach((p) => learn(e[p])); b.aux.push(e); continue; }
+      const snaps = names.map((p) => whole(e.boot_id, e[p]));
+      if (snaps.includes(null)) {
+        if (b.applied.has(evId(e))) continue;
+        b.needFull++;
+        return { status: "need_full", need_full: true, stored: 0 };
+      }
+      if (names.length && !b.applied.has(evId(e))) { b.applied.add(evId(e)); b.views.push({ id: evId(e), hook: e.hook, snaps }); }
+      for (const snap of snaps) {
+        const key = e.boot_id + "/" + snap.chat_id, old = b.bases.get(key);
+        if (old && old.seq > e.seq) continue;
+        b.bases.set(key, { seq: e.seq, snap: { ...snap, rows: snap.rows.map((r) => ({ ...r, data: bare(r.data) })),
+          scriptstate: Object.fromEntries(Object.entries(snap.scriptstate).map(([k, v]) => [k, bare(v)])) } });
+      }
+    }
+    return { status: "ok", stored: events.length, delta: 1 };
+  };
+  // the snapshot is the host chat: rows in order, their texts, the variables
+  b.shows = (snap, host) => {
+    assert.strictEqual(snap.chat_id, host.id);
+    assert.deepStrictEqual(snap.rows.map((r) => [r.i, r.role, r.chat_id, r.generation_id, b.texts.get(r.data.h)]),
+      host.message.map((m, i) => [i, m.role, m.chatId ?? null, m.generationInfo ? m.generationInfo.generationId : null, m.data]));
+    assert.deepStrictEqual(Object.fromEntries(Object.entries(snap.scriptstate).map(([k, v]) => [k, b.texts.get(v.h)])), host.scriptstate);
+  };
+  return b;
+}
+const deltaRow = (role, id, data, gen) => ({ role, ...(id ? { chatId: id } : {}), data, ...(gen ? { generationInfo: { generationId: gen } } : {}) });
+const deltaChat = (id = "chat-1", turns = 4) => ({ id, name: "chat " + id, scriptstate: { $day: "2026-12-24", $mood: "calm" },
+  message: Array.from({ length: turns * 2 }, (_, i) => deltaRow(i % 2 ? "char" : "user", id + "-message-" + i, "text " + i + " of " + id, i % 2 ? "gen-" + i : "")) });
+async function deltaHost(over = {}, source = SRC) {
+  const backend = deltaBackend();
+  const state = { storeData: {}, calls: [], longTimers: [], backendUp: true, rereadChat: deltaChat(), observeReply: (body) => backend.apply(body.events), ...over };
+  const h = await loadPlugin(state, source);
+  await tick(30);
+  const ask = async (type = "model") => { await h.beforeRequest[0]([], type); await tick(30); };
+  // the chat snapshots sent to /observe, as they went
+  const sent = () => sentEvents(state).flatMap((e) => ["stored_chat", "event_chat", "reread_chat"].filter((p) => e[p]).map((p) => ({ seq: e.seq, hook: e.hook, part: p, snap: e[p] })));
+  // retries waiting (the first one waits 10 s)
+  const retries = () => state.longTimers.filter((t, i) => !t.cleared && state.longTimerMs[i] === 10000).length;
+  return { backend, state, h, ask, sent, retries, last: () => sent().at(-1), view: () => backend.views.at(-1).snaps.at(-1) };
+}
+
+test("2.1 delta observation: a snapshot goes as what changed, and the backend gets the whole chat back from it", async () => {
+  const s = await deltaHost();
+  const host = s.state.rereadChat;
+  assert.strictEqual(s.last().hook, "load");
+  assert.ok(!s.last().snap.delta, "the first snapshot of a chat goes whole");
+  s.backend.shows(s.view(), host);
+  const steps = {
+    "a new input": () => host.message.push(deltaRow("user", "new-input", "a new input")),
+    "nothing new": () => {},
+    "a reply without id": () => host.message.push(deltaRow("char", "", "a reply without id")),
+    "an edit in the middle": () => { host.message[2].data = "edited"; },
+    "a row put in the middle": () => host.message.splice(3, 0, deltaRow("char", "between", "put in", "gen-b")),
+    "two rows deleted": () => host.message.splice(1, 2),
+    "a variable changed, one new, one gone": () => { host.scriptstate = { $day: "2026-12-25", $place: "harbour" }; },
+    "two rows changing places": () => host.message.splice(0, 2, host.message[1], host.message[0]),
+    "a row disabled": () => { host.message[2].disabled = true; },
+    "the front cut": () => host.message.splice(0, 2),
+  };
+  for (const [name, change] of Object.entries(steps)) {
+    const base = s.last().seq;
+    change();
+    await s.ask();
+    const { snap } = s.last();
+    assert.ok(snap.delta, name + ": went whole");
+    assert.strictEqual(snap.delta.base_seq, base, name);
+    assert.ok(snap.rows.length < host.message.length, name + ": every row was sent");
+    s.backend.shows(s.view(), host);
+    if (name === "a new input") {
+      assert.deepStrictEqual(snap.delta.order, [[0, 8], [-1, 1]]);
+      assert.deepStrictEqual([snap.rows.map((r) => r.data.text), snap.scriptstate, snap.delta.vars_removed], [["a new input"], {}, []]);
+    }
+    if (name === "nothing new") assert.deepStrictEqual([snap.delta.order, snap.rows], [[[0, 9]], []]);
+    if (name.startsWith("a variable")) {
+      assert.deepStrictEqual([Object.keys(snap.scriptstate).sort(), snap.delta.vars_removed], [["$day", "$place"], ["$mood"]]);
+    }
+  }
+  assert.strictEqual(s.view().rows[0].disabled, true, "the disabled row is the first now");
+  assert.strictEqual(s.backend.needFull, 0);
+  assert.deepStrictEqual(savedOutbox(s.state.storeData).queue, []);
+  await s.state.unload();
+});
+
+test("2.1 delta observation: a backend that does not say it reads deltas gets whole snapshots; one that stops saying it gets the batch again, whole", async () => {
+  const plain = await deltaHost({ observeReply: undefined });
+  for (let i = 0; i < 3; i++) { plain.state.rereadChat.message.push(deltaRow("user", "n" + i, "new " + i)); await plain.ask(); }
+  assert.ok(plain.sent().length >= 4 && plain.sent().every((x) => !x.snap.delta && x.snap.rows.length >= 8));
+  await plain.state.unload();
+
+  const s = await deltaHost();
+  s.state.rereadChat.message.push(deltaRow("user", "n0", "new 0"));
+  await s.ask();
+  assert.ok(s.last().snap.delta);
+  s.backend.reads = false; // an older backend answers at the address now
+  s.state.rereadChat.message.push(deltaRow("char", "n1", "new 1"));
+  await s.ask();
+  const [refused, again] = s.sent().slice(-2);
+  assert.ok(refused.snap.delta && !again.snap.delta && refused.seq === again.seq, "the same event went again, whole");
+  assert.strictEqual(again.snap.rows.length, s.state.rereadChat.message.length);
+  assert.strictEqual(again.snap.rows.at(-1).data.text, "new 1");
+  await s.ask();
+  assert.ok(!s.last().snap.delta);
+  assert.deepStrictEqual(savedOutbox(s.state.storeData).queue, []);
+  assert.strictEqual(s.retries(), 0, "taken for a failure");
+  await s.state.unload();
+});
+
+test("2.1 M-105: both snapshots of an output event go as deltas of the base before it, stay two, and the re-read is the next base", async () => {
+  const s = await deltaHost();
+  const host = s.state.rereadChat;
+  host.message.push(deltaRow("user", "in", "an input"));
+  await s.ask();
+  const base = s.last().seq;
+  const atEvent = JSON.parse(JSON.stringify(host));
+  atEvent.message.push(deltaRow("char", "out", "the reply at the event", "gen-out"));
+  host.message.push(deltaRow("char", "out", "the reply edited later", "gen-out"));
+  await s.h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 9, chat: atEvent });
+  await tick(30);
+  const [event, reread] = s.sent().slice(-2);
+  assert.deepStrictEqual([event.hook, event.part, reread.part, event.seq === reread.seq], ["output", "event_chat", "reread_chat", true]);
+  assert.deepStrictEqual([event.snap.delta.base_seq, reread.snap.delta.base_seq], [base, base]);
+  const view = s.backend.views.at(-1);
+  assert.strictEqual(view.snaps.length, 2);
+  s.backend.shows(view.snaps[0], atEvent);
+  s.backend.shows(view.snaps[1], host);
+  host.message.push(deltaRow("user", "in2", "the next input"));
+  await s.ask();
+  assert.strictEqual(s.last().snap.delta.base_seq, event.seq);
+  assert.deepStrictEqual(s.last().snap.rows.map((r) => r.chat_id), ["in2"], "compared with the event's own view, not the re-read");
+  s.backend.shows(s.view(), host);
+
+  // the user moved to another chat: each snapshot has its own chat's base
+  const other = deltaChat("chat-2");
+  s.state.rereadChat = other;
+  await s.ask();
+  assert.ok(!s.last().snap.delta, "another chat starts whole");
+  const otherSeq = s.last().seq;
+  s.state.rereadChat = host;
+  await s.ask();
+  const hostSeq = s.last().seq;
+  s.state.rereadChat = other;
+  host.message.push(deltaRow("char", "out2", "a late reply", "gen-late"));
+  await s.h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 11, chat: host });
+  await tick(30);
+  const [late, moved] = s.sent().slice(-2);
+  assert.deepStrictEqual([late.snap.chat_id, late.snap.delta.base_seq, moved.snap.chat_id, moved.snap.delta.base_seq], ["chat-1", hostSeq, "chat-2", otherSeq]);
+  s.backend.shows(s.backend.views.at(-1).snaps[0], host);
+  s.backend.shows(s.backend.views.at(-1).snaps[1], other);
+  assert.strictEqual(s.backend.needFull, 0);
+  await s.state.unload();
+});
+
+test("2.1 delta observation: after 25 deltas a chat goes whole once", async () => {
+  const s = await deltaHost();
+  const before = s.sent().length;
+  for (let i = 0; i < 28; i++) { s.state.rereadChat.message.push(deltaRow("user", "n" + i, "new " + i)); await s.ask(); }
+  assert.deepStrictEqual(s.sent().slice(before).map((x) => !!x.snap.delta), Array.from({ length: 28 }, (_, i) => i !== 25));
+  s.backend.shows(s.view(), s.state.rereadChat);
+  assert.strictEqual(s.backend.needFull, 0);
+  await s.state.unload();
+});
+
+test("2.1 delta observation: a backend that lost the base asks once and gets the whole batch at once; it is no failure", async () => {
+  const s = await deltaHost();
+  s.state.rereadChat.message.push(deltaRow("user", "n0", "new 0"));
+  await s.ask();
+  s.backend.bases.clear(); // restarted
+  s.state.rereadChat.message.push(deltaRow("char", "n1", "new 1"));
+  await s.ask();
+  const [lost, again] = s.sent().slice(-2);
+  assert.ok(lost.snap.delta && !again.snap.delta && lost.seq === again.seq);
+  assert.strictEqual(s.backend.needFull, 1);
+  s.backend.shows(s.view(), s.state.rereadChat);
+  assert.strictEqual(s.retries(), 0, "taken for a failure");
+  s.state.rereadChat.message.push(deltaRow("user", "n2", "new 2"));
+  await s.ask();
+  assert.strictEqual(s.last().snap.delta.base_seq, again.seq, "deltas go on from the whole one");
+  s.backend.shows(s.view(), s.state.rereadChat);
+  // a backend that asks for the whole snapshots it was just given: a
+  // failure, tried again by the timer and not at once
+  const before = s.sent().length;
+  s.state.observeReply = () => ({ status: "need_full", need_full: true });
+  await s.ask();
+  assert.deepStrictEqual(s.sent().slice(before).map((x) => !!x.snap.delta), [true, false]);
+  assert.strictEqual(s.retries(), 1);
+  assert.strictEqual(savedOutbox(s.state.storeData).queue.length, 1, "an event not taken left the outbox");
+  await s.state.unload();
+});
+
+test("2.1 delta observation: after a failed request the chat goes whole again", async () => {
+  const s = await deltaHost();
+  s.state.observeFail = { status: "error", code: "apply_failed" };
+  s.state.rereadChat.message.push(deltaRow("user", "n0", "new 0"));
+  await s.ask();
+  assert.ok(s.last().snap.delta);
+  s.state.observeFail = null;
+  s.state.rereadChat.message.push(deltaRow("char", "n1", "new 1"));
+  await s.ask();
+  // the event that failed goes whole, the one behind it in the same request
+  // as what changed since it
+  const [first, second] = s.sent().slice(-2);
+  assert.ok(!first.snap.delta && first.snap.rows.length === 9);
+  assert.strictEqual(second.snap.delta.base_seq, first.seq);
+  s.backend.shows(s.view(), s.state.rereadChat);
+  assert.strictEqual(s.backend.needFull, 0);
+  await s.state.unload();
+});
+
+test("2.1 delta observation: after the outbox dropped events the next request carries whole snapshots; the outbox holds whole ones all along", async () => {
+  const s = await deltaHost({}, SRC.replace("const OUTBOX_MAX = 2000;", "const OUTBOX_MAX = 3;"));
+  let release;
+  s.state.gate = new Promise((r) => { release = r; });
+  for (let i = 0; i < 6; i++) { s.state.rereadChat.message.push(deltaRow("user", "n" + i, "new " + i)); await s.ask(); }
+  const waiting = savedOutbox(s.state.storeData).queue;
+  assert.strictEqual(waiting.length, 3);
+  assert.ok(waiting.every((e) => !e.stored_chat.delta && e.stored_chat.rows.length > 8));
+  s.state.gate = null;
+  release();
+  await tick(60);
+  assert.deepStrictEqual(s.sent().slice(-2).map((x) => !!x.snap.delta), [false, false]);
+  assert.strictEqual(s.state.calls.filter((c) => c.url.endsWith("/observe")).at(-1).body.dropped_before, 3);
+  s.backend.shows(s.view(), s.state.rereadChat);
+  s.state.rereadChat.message.push(deltaRow("char", "later", "later"));
+  await s.ask();
+  assert.ok(s.last().snap.delta, "deltas go on");
+  s.backend.shows(s.view(), s.state.rereadChat);
+  await s.state.unload();
+});
+
+test("2.1 delta observation: an auxiliary request teaches its texts and is never a base", async () => {
+  const s = await deltaHost();
+  await s.ask();
+  const base = s.last().seq;
+  s.state.rereadChat.message.push(deltaRow("user", "aux-row", "seen by an auxiliary request first"));
+  await s.ask("otherAx");
+  assert.strictEqual(s.backend.aux.length, 1);
+  await s.ask();
+  const { snap } = s.last();
+  assert.strictEqual(snap.delta.base_seq, base);
+  assert.deepStrictEqual(snap.rows.map((r) => [r.chat_id, r.data.text]), [["aux-row", undefined]], "its text is known already");
+  s.backend.shows(s.view(), s.state.rereadChat);
+  assert.strictEqual(s.backend.needFull, 0);
+  await s.state.unload();
+});
+
+test("2.1 M-105: a memory request carries the same (boot, seq) events whole, and what it had applied is the next base", async () => {
+  const s = await deltaHost();
+  const carried = [];
+  s.state.injectReply = (body) => {
+    carried.push(...body.observation.events);
+    return { block: "", observation_ack: s.backend.apply(body.observation.events).status === "ok" };
+  };
+  for (let i = 0; i < 4; i++) {
+    s.state.rereadChat.message.push(deltaRow("user", "n" + i, "new " + i));
+    await s.ask();
+    s.backend.shows(s.view(), s.state.rereadChat);
+  }
+  assert.strictEqual(carried.length, 4);
+  assert.ok(carried.every((e) => !e.stored_chat.error && !e.stored_chat.delta && e.stored_chat.rows.length > 8), "a memory request carried a delta");
+  for (const e of sentEvents(s.state).filter((x) => x.hook === "beforeRequest")) assert.ok(carried.some((c) => evId(c) === evId(e)), "the two ways do not share (boot, seq)");
+  assert.strictEqual(s.backend.views.length, 5, "the load and each request once");
+  s.state.injectReply = null;
+  s.state.rereadChat.message.push(deltaRow("char", "end", "the end"));
+  await s.ask();
+  assert.strictEqual(s.last().snap.delta.base_seq, carried.at(-1).seq);
+  s.backend.shows(s.view(), s.state.rereadChat);
+  assert.strictEqual(s.backend.needFull, 0);
+  await s.state.unload();
+});
+
+test("2.1 M-105: an event a memory request carries is not dropped until its answer says what became of it", async () => {
+  const s = await deltaHost({}, SRC.replace("const OUTBOX_MAX = 2000;", "const OUTBOX_MAX = 3;"));
+  let observed, answer;
+  s.state.gate = new Promise((r) => { observed = r; });
+  await s.h.input[0]("in flight");
+  s.state.injectReply = () => new Promise((r) => { answer = r; });
+  const asked = s.h.beforeRequest[0]([], "model");
+  await tick(30);
+  const saved = () => savedOutbox(s.state.storeData);
+  const event = saved().queue.find((e) => e.hook === "beforeRequest");
+  assert.ok(event && saved().attempted.includes(evId(event)), "a reload would forget that it was sent");
+  for (let i = 0; i < 5; i++) await s.h.input[0]("later " + i);
+  await tick(20);
+  assert.ok(saved().queue.some((e) => evId(e) === evId(event)), "dropped while a memory request carries it");
+  // answered as not acknowledged: not taken, an event like any other
+  answer({ block: "", observation_ack: false, current_observation_ack: false });
+  await asked;
+  await s.h.input[0]("one more");
+  await tick(20);
+  assert.ok(!saved().queue.some((e) => evId(e) === evId(event)));
+  assert.ok(!saved().attempted.includes(evId(event)));
+  s.state.gate = null;
+  observed();
+  await tick(60);
+  await s.state.unload();
+});
+
+test("2.1 M-105: a carried event stays protected when its answer cannot be read or says it was not applied, and /observe settles it; a whole answer without an acknowledgement lets it go", async () => {
+  const cases = {
+    "a body cut short": [{ injectBody: (body) => body.slice(0, -3) }, true],
+    "a body that cannot be read": [{ injectBody: () => { throw new Error("connection reset"); } }, true],
+    "an empty body": [{ injectBody: () => "" }, true],
+    "a server error after it was applied": [{ injectStatus: 500, injectBody: () => "database down\n" }, true],
+    "said not applied": [{ answer: { block: "", observation: "observation_not_applied", observation_ack: false } }, true],
+    "an answer without any field": [{ injectBody: () => "{}" }, true],
+    "an answer of another shape": [{ injectBody: () => "[]" }, true],
+    "an answer that says nothing of the observation": [{ answer: { block: "" } }, true],
+    "an acknowledgement that is neither yes nor no": [{ answer: { block: "", observation_ack: null } }, true],
+    "a refusal without a code": [{ injectStatus: 404, injectBody: () => "{}" }, true],
+    "a refusal by another program, with only an error": [{ injectStatus: 403, injectBody: () => '{"error":"proxy failure"}' }, true],
+    "a refusal with a blank code": [{ injectStatus: 403, injectBody: () => '{"code":" ","error":"proxy failure"}' }, true],
+    "no acknowledgement": [{ answer: { block: "", observation_ack: false } }, false],
+    "another contract": [{ answer: { block: "", observation: "observation_contract", observation_ack: false } }, false],
+    "refused": [{ injectStatus: 403, answer: { status: "error", code: "forbidden" } }, false],
+  };
+  for (const [name, [{ answer, ...over }, kept]] of Object.entries(cases)) {
+    const s = await deltaHost(over, SRC.replace("const OUTBOX_MAX = 2000;", "const OUTBOX_MAX = 3;"));
+    let observed;
+    s.state.gate = new Promise((r) => { observed = r; });
+    await s.h.input[0]("in flight");
+    s.state.injectReply = (body) => {
+      if (kept) s.backend.apply(body.observation.events);
+      return answer;
+    };
+    await s.ask();
+    const saved = () => savedOutbox(s.state.storeData);
+    const event = saved().queue.find((e) => e.hook === "beforeRequest");
+    assert.ok(event && s.state.injects.at(-1).observation.events.some((e) => evId(e) === evId(event)), name + ": not carried");
+    for (let i = 0; i < 5; i++) await s.h.input[0]("later " + i);
+    await tick(20);
+    assert.strictEqual(saved().queue.some((e) => evId(e) === evId(event)), kept, name);
+    assert.strictEqual(saved().attempted.includes(evId(event)), kept, name + ": the saved mark");
+    s.state.gate = null;
+    observed();
+    await tick(60);
+    assert.strictEqual(sentEvents(s.state).some((e) => evId(e) === evId(event)), kept, name + ": sent to /observe");
+    assert.deepStrictEqual(saved().queue, [], name + ": left after the backend took everything");
+    assert.deepStrictEqual(saved().attempted, [], name + ": a mark left behind");
+    await s.state.unload();
+  }
+});
+
+test("2.1 M-105: while /observe fails and memory requests leave it open too, what they carry stays within the outbox's limits, is kept, and goes once the backend recovers", async () => {
+  const limits = { count: ["const OUTBOX_MAX = 2000;", "const OUTBOX_MAX = 12;"], bytes: ["const OUTBOX_MAX_BYTES = 24 << 20;", "const OUTBOX_MAX_BYTES = 60000;"] };
+  const answers = {
+    "a server error": { injectStatus: 500, injectBody: () => JSON.stringify({ status: "error", code: "store_failed" }) },
+    "not applied": { injectReply: { block: "", observation: "observation_not_applied", observation_ack: false, current_observation_ack: false } },
+  };
+  for (const [limit, [from, to]] of Object.entries(limits)) for (const [answer, over] of Object.entries(answers)) for (const way of ["/observe", "a memory request"]) {
+    const name = [limit, answer, way].join(", ");
+    assert.ok(SRC.includes(from));
+    const s = await deltaHost({}, SRC.replace(from, to));
+    // one input is on its way to /observe the whole time: all else that is
+    // protected was carried
+    let release;
+    s.state.gate = new Promise((r) => { release = r; });
+    await s.h.input[0]("in flight");
+    Object.assign(s.state, over);
+    const saved = () => savedOutbox(s.state.storeData);
+    const carried = new Map(), sizes = [];
+    for (let i = 0; i < 30; i++) {
+      s.state.rereadChat.message.push(deltaRow("user", "n" + i, "new " + i));
+      await s.ask();
+      const { observation, current_observation: current } = s.state.injects.at(-1);
+      for (const e of [...(observation?.events || []), ...(current?.events || [])]) carried.set(evId(e), e.hook);
+      const { queue, attempted } = saved();
+      const kept = new Set(queue.map(evId));
+      for (const id of carried.keys()) assert.ok(kept.has(id) && attempted.includes(id), name + ": a carried event was let go");
+      assert.strictEqual(queue.at(-1).stored_chat.rows.length, s.state.rereadChat.message.length, name + ": the newest snapshot is gone");
+      if (limit === "count") assert.ok(queue.length <= 12, name + ": " + queue.length + " events");
+      // the newest event is kept also over the limit
+      else assert.ok(queue.slice(0, -1).reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0) <= 60000, name + ": over the byte limit");
+      sizes.push(attempted.length);
+    }
+    assert.ok(carried.size > 2, name + ": nothing was carried");
+    assert.strictEqual(sizes.at(-1), sizes[18], name + ": still growing");
+    // the backend is well again
+    Object.assign(s.state, { injectStatus: 0, injectBody: null });
+    s.state.injectReply = (body) => {
+      const ack = (b) => !!b && s.backend.apply(b.events).status === "ok";
+      return { block: "", observation_ack: ack(body.observation), current_observation_ack: ack(body.current_observation) };
+    };
+    if (way === "a memory request") {
+      // /observe still hangs: memory requests take the backlog, and new
+      // events go along again
+      for (let i = 0; i < 4; i++) await s.ask();
+      assert.deepStrictEqual(saved().queue, [], name + ": memory requests did not take the backlog");
+    }
+    s.state.gate = null;
+    release();
+    await tick(60);
+    await s.ask();
+    assert.deepStrictEqual([saved().queue, saved().attempted], [[], []], name + ": left after recovery");
+    for (const [id, hook] of carried) if (hook !== "input") assert.ok(s.backend.applied.has(id), name + ": a carried event never reached the backend");
+    s.backend.shows(s.view(), s.state.rereadChat);
+    await s.state.unload();
+  }
+});
+
+test("2.1 M-106: chats and rows whose ids hold the separator neither share nor drop each other's texts", async () => {
+  const row = (chatId, data) => [{ role: "user", chatId, data }];
+  const chats = { A: row("x|c:y", "the same text"), "A|c:x": row("y", "the same text"), "A|other": row("o", "in the other"), B: row("b", "in B") };
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: { id: "A", message: chats.A, scriptstate: {} } };
+  const h = await loadPlugin(state);
+  await tick(30);
+  // the text the chat's row went with (undefined: only its fingerprint)
+  const visit = async (id) => {
+    state.calls = [];
+    state.rereadChat = { id, message: chats[id], scriptstate: {} };
+    await h.beforeRequest[0]([], "m");
+    await tick(30);
+    return sentEvents(state).find((e) => e.hook === "beforeRequest").stored_chat.rows[0].data.text;
+  };
+  assert.strictEqual(await visit("A"), undefined, "acknowledged with the load");
+  assert.strictEqual(await visit("A|c:x"), "the same text", "taken for the row of chat A with the same joined key");
+  assert.strictEqual(await visit("A"), undefined);
+  assert.strictEqual(await visit("A|c:x"), undefined);
+  assert.strictEqual(await visit("A|other"), "in the other");
+  assert.strictEqual(await visit("A"), "the same text", "only the current and the previous chat are kept");
+  assert.strictEqual(await visit("A|other"), undefined, "chat A's snapshot dropped another chat's text");
+  assert.strictEqual(await visit("A"), undefined);
+  assert.strictEqual(await visit("B"), "in B");
+  assert.strictEqual(await visit("A"), undefined);
+  const keys = state.maps.flatMap((m) => [...m.keys()]).filter((k) => /^A\|(other|c:x)\|/.test(k));
+  assert.deepStrictEqual(keys.filter((k) => k !== "A|c:x|c:y"), [], "a chat no longer kept still holds texts");
+  await state.unload();
+});
+
+test("2.1 M-106: an acknowledgement that comes late does not bring back the text of a row changed or deleted since", async () => {
+  const s = await deltaHost();
+  const host = s.state.rereadChat;
+  const known = () => s.state.maps.find((m) => [...m.keys()].some((k) => String(k).startsWith("chat-1|c:")));
+  const raw = (id) => known().get("chat-1|c:" + id)?.raw;
+  assert.strictEqual(raw("chat-1-message-0"), "text 0 of chat-1");
+  let first, second;
+  s.state.gate = new Promise((r) => { first = r; });
+  host.message[0].data = "version 2";
+  host.message.push(deltaRow("user", "short-lived", "soon deleted"), deltaRow("char", "stays", "stays as it is"));
+  await s.ask(); // in flight
+  host.message[0].data = "version 3";
+  host.message.splice(8, 1);
+  await s.ask(); // waits behind it
+  s.state.gate = new Promise((r) => { second = r; });
+  first();
+  await tick(30);
+  assert.strictEqual(raw("short-lived"), undefined, "a deleted row's text came back");
+  assert.notStrictEqual(raw("chat-1-message-0"), "version 2", "a changed row's older text came back");
+  assert.strictEqual(raw("stays"), "stays as it is", "a text still shown is acknowledged");
+  s.state.gate = null;
+  second();
+  await tick(30);
+  assert.strictEqual(raw("chat-1-message-0"), "version 3");
+  assert.strictEqual(raw("short-lived"), undefined);
+  // the older version chosen again goes with its text
+  host.message[0].data = "version 2";
+  await s.ask();
+  assert.strictEqual(s.last().snap.rows[0].data.text, "version 2");
+  s.backend.shows(s.view(), host);
+  await s.state.unload();
 });

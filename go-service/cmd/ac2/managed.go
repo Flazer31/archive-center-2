@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"archivecenter2/goservice/internal/diagnostics"
+	"archivecenter2/goservice/internal/idlemem"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/osfile"
 	"archivecenter2/goservice/internal/packageupdate"
@@ -349,12 +350,9 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 	defer admin.Close()
 	verified := false
 	defer func() {
-		// A bootstrap error may quote an SQL statement in the server log.
 		defer func() {
 			dbLog.Close()
-			if b, e := os.ReadFile(logPath); e == nil {
-				secret.WriteFile(logPath, []byte(scrubInstallLog(string(b), c)))
-			}
+			finishInstallLog(logPath, c)
 		}()
 		select {
 		case <-dbDone:
@@ -437,16 +435,33 @@ func runManaged(dir string, port int, listen, cert, key, updateRepo, updateAPI s
 		return err
 	}
 	defer os.Remove(pidPath)
-	select {
-	case e := <-done:
+	// The database is verified and the backend started: from here this process
+	// only waits (both channels are buffered: an exit meanwhile is not missed).
+	switch ended, e := idlemem.Wait(ctx.Done(), done, dbDone); ended {
+	case idlemem.ChildEnded:
 		return e
-	case <-ctx.Done():
-		killManagedChild(child, done)
-		return nil
-	case e := <-dbDone:
+	case idlemem.DatabaseEnded:
 		dbDone <- e
 		killManagedChild(child, done)
 		return errors.New("MariaDB가 종료되었습니다. 시작 파일로 다시 실행해 주세요")
+	default:
+		stopManagedChild(child, done, managedStopGrace)
+		return nil
+	}
+}
+
+// stopManagedChild lets the backend finish what it is saving (stopBackend)
+// while the DB still runs, and ends it when it has not exited within grace.
+// A Ctrl+C in the start window reaches the backend itself; elsewhere than on
+// Windows, which has no such signal, it is asked to stop here too.
+func stopManagedChild(child *exec.Cmd, done chan error, grace time.Duration) {
+	if runtime.GOOS != "windows" {
+		_ = child.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-done:
+	case <-time.After(grace):
+		killManagedChild(child, done)
 	}
 }
 
@@ -607,11 +622,13 @@ func initializeMariaDB(ctx context.Context, dbData, initTool string, c installCo
 		cmd := exec.CommandContext(ctx, initTool, args...)
 		hideChild(cmd)
 		cmd.Cancel = func() error { return killManagedTree(cmd) }
-		out, e := cmd.CombinedOutput()
+		out := &helperOutput{}
+		cmd.Stdout, cmd.Stderr = out, out
+		e := cmd.Run()
 		// a bootstrap server left behind in the tool's group would hold staging
 		reapManagedGroup(cmd, managedStopGrace)
 		if e != nil && !helperExitedCleanly(cmd, e) {
-			message := string(out)
+			message := out.String()
 			if strings.TrimSpace(message) == "" {
 				message = e.Error()
 			}
@@ -640,8 +657,77 @@ func initializeMariaDB(ctx context.Context, dbData, initTool string, c installCo
 	return nil
 }
 
+// helperOutputLimit is the most of a helper's output kept for its error.
+const helperOutputLimit = 64 << 10
+
+// helperOutput keeps the end of a helper's combined output.
+type helperOutput struct {
+	kept []byte
+	cut  bool
+}
+
+func (o *helperOutput) Write(p []byte) (int, error) {
+	o.kept = append(o.kept, p...)
+	if len(o.kept) > 2*helperOutputLimit {
+		o.kept = o.kept[:copy(o.kept, o.kept[len(o.kept)-helperOutputLimit:])]
+		o.cut = true
+	}
+	return len(p), nil
+}
+
+// String starts at a complete line, so a credential is never shown without
+// the beginning its masking needs.
+func (o *helperOutput) String() string {
+	text := string(o.kept)
+	if o.cut {
+		_, text, _ = strings.Cut(text, "\n")
+	}
+	return text
+}
+
 func scrubInstallLog(s string, c installConfig) string {
 	return diagnostics.Redact(s, c.AppPassword, c.RootPassword)
+}
+
+// finishInstallLog masks the server log after a run (a bootstrap error may
+// quote an SQL statement) and bounds it: the end a report can show stays, as
+// much before it goes to one previous file, and a long run's whole log is
+// never read into memory. The text is masked before it is cut in two. A log
+// within the bound that has nothing to mask is left as it is.
+func finishInstallLog(logPath string, c installConfig) {
+	raw, cut, err := diagnostics.ReadTail(logPath, 2*diagnostics.TailBytes, c.AppPassword, c.RootPassword)
+	if err != nil {
+		return
+	}
+	text := scrubInstallLog(string(raw), c)
+	if !cut && len(raw) <= diagnostics.TailBytes && text == string(raw) {
+		return
+	}
+	if text == "" {
+		// never an empty log for one that had text
+		text = "[너무 긴 값이 있어 이 로그의 마지막 줄은 남기지 않습니다.]\n"
+	}
+	at := diagnostics.TailStart(text, diagnostics.TailBytes)
+	if older := text[:at]; older != "" {
+		older = older[diagnostics.TailStart(older, diagnostics.TailBytes):]
+		if err := writePreviousInstallLog(logPath+diagnostics.PreviousLogSuffix, older); err != nil {
+			log.Printf("MariaDB 로그의 앞부분을 따로 남기지 못했습니다: %v", err)
+		}
+	}
+	secret.WriteFile(logPath, []byte(text[at:]))
+}
+
+// writePreviousInstallLog replaces an earlier run's file only: a link or a
+// folder of that name stays as it is.
+func writePreviousInstallLog(name, text string) error {
+	info, err := os.Lstat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: 일반 파일이 아닙니다", name)
+	}
+	return secret.WriteFile(name, []byte(text))
 }
 
 func downloadProgressText(received, total int64) string {

@@ -571,11 +571,11 @@ func TestV2D8WireFields(t *testing.T) {
 }
 
 func TestV2Capabilities(t *testing.T) {
-	c := v2ModelCapabilities("gemini", "google/gemma-4", "high")
+	c := v2ModelCapabilities("gemini", "google/gemma-4", "high", "")
 	if c["reasoning_value"] != "on" || len(c["reasoning_choices"].([]string)) != 3 || c["tier_support"] != "gemini" {
 		t.Fatal(c)
 	}
-	c = v2ModelCapabilities("claude", "claude-model", "low")
+	c = v2ModelCapabilities("claude", "claude-model", "low", "")
 	if c["reasoning_value"] != "low" || c["claude_cache_supported"] != true {
 		t.Fatal(c)
 	}
@@ -590,7 +590,7 @@ func TestV2AllDomainMethodsAndAuth(t *testing.T) {
 	server := observe.NewServer(nil)
 	server.Token = observe.FixedToken("test-token")
 	server.Routes = map[string]http.HandlerFunc{}
-	registerV2(server, &hud{}, &status{}, &maintenance{})
+	registerV2(server, map[string]http.HandlerFunc{}, &hud{}, &status{}, &maintenance{})
 	registerV2System(server, t.TempDir(), nil)
 	public := server.Public()
 	for i, path := range []string{"runtime", "deliveries/latest", "memories", "memories/graph", "body", "names", "worldline", "chats", "settings", "system", "recovery"} {
@@ -826,27 +826,11 @@ func TestV2DomainsMariaDB(t *testing.T) {
 	s.DatabaseReady = (store.RawSink{DB: db}).Ready
 	s.Token = observe.FixedToken("v2-token")
 	h.st.observe = s
-	s.Routes = map[string]http.HandlerFunc{
-		"/memory/list":               memoriesHandler(pipe, db, worker, h.st),
-		"/body":                      bodyHandler(pipe, db),
-		"/names":                     namesHandler(pipe, db, worker),
-		"/worldline":                 worldlineHandler(pipe, db),
-		"/chats":                     chatsHandler(db),
-		"/settings/models":           m.handler(),
-		"/models/presets":            m.presetsHandler(""),
-		"/settings/decision":         decisionHandler(db, m.box, m),
-		"/settings/preprocess":       preprocessHandler(m),
-		"/settings/narrative":        narrativeHandler(m),
-		"/settings/memory":           settingsHandler(db),
-		"/settings/prompt":           promptHandler(db),
-		"/settings/publisher-prompt": publisherPromptHandler(db),
-		"/settings/hud":              h.handler(),
-	}
+	registerDatabaseRoutes(s, newRelayBroker(), h, &maintenance{db: db, pipe: pipe, mods: m, worker: worker, server: s, status: h.st})
 	root := t.TempDir()
 	for path, handler := range updateapi.New(updateapi.Config{Root: root, CurrentVersion: observe.MachineVersion}).Routes() {
 		s.Routes[path] = handler
 	}
-	registerV2(s, h, h.st, &maintenance{db: db, pipe: pipe, mods: m, worker: worker, server: s, status: h.st})
 	registerV2System(s, root, db)
 	for _, path := range []string{"runtime", "deliveries/latest", "memories", "memories/graph", "body", "names", "worldline", "chats", "settings", "system", "recovery"} {
 		req := httptest.NewRequest("GET", "/v2/"+path+"?chat_id=A", nil)

@@ -350,7 +350,8 @@ func (s *status) view(chat string) map[string]any {
 	}
 }
 
-// handler answers GET /status?chat_id=<the chat in view>.
+// handler answers the status view of one chat (?chat_id=). It is not a public
+// route: the plugin reads /v2/runtime.
 func (s *status) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

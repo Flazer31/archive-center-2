@@ -16,16 +16,17 @@ import (
 )
 
 type presetInput struct {
-	ID        string           `json:"id"`
-	Kind      string           `json:"kind"`
-	Name      string           `json:"name"`
-	Provider  string           `json:"provider"`
-	Model     string           `json:"model"`
-	URL       string           `json:"url"`
-	Key       *string          `json:"key"`
-	ClearKey  bool             `json:"clear_key"`
-	Reasoning string           `json:"reasoning"`
-	Options   provider.Options `json:"options"`
+	ID          string           `json:"id"`
+	Kind        string           `json:"kind"`
+	Name        string           `json:"name"`
+	Provider    string           `json:"provider"`
+	Model       string           `json:"model"`
+	URL         string           `json:"url"`
+	Key         *string          `json:"key"`
+	ClearKey    bool             `json:"clear_key"`
+	Reasoning   string           `json:"reasoning"`
+	Options     provider.Options `json:"options"`
+	Concurrency optLanes         `json:"concurrency"` // requests in flight (0 = automatic); left out or null, a saved preset keeps its own
 }
 
 type presetView struct {
@@ -39,6 +40,7 @@ type presetView struct {
 	HasKey           bool             `json:"has_key"`
 	Reasoning        string           `json:"reasoning"`
 	Options          provider.Options `json:"options"`
+	Concurrency      int              `json:"concurrency"`
 	SupportedTargets []string         `json:"supported_targets"`
 }
 
@@ -46,7 +48,7 @@ func publicPreset(p store.ModelPreset) presetView {
 	return presetView{
 		ID: p.ID, Kind: presetKind(p), Name: p.Name, Provider: p.Provider,
 		Model: p.Model, URL: p.URL, Origin: p.Origin, HasKey: p.Key != "",
-		Reasoning: p.Reasoning, Options: p.Options, SupportedTargets: presetTargets(p),
+		Reasoning: p.Reasoning, Options: p.Options, Concurrency: p.Concurrency, SupportedTargets: presetTargets(p),
 	}
 }
 
@@ -126,6 +128,16 @@ func (req presetInput) record(previous store.ModelPreset) (store.ModelPreset, er
 	}
 	if err := p.Options.Check(); err != nil {
 		return p, err
+	}
+	if !req.Concurrency.ok() {
+		return p, errors.New("bad_concurrency_lanes")
+	}
+	// a decision model and the host relay have no lanes of their own
+	if presetKind(p) != store.PresetKindDecision && p.Provider != provider.HostProviderID {
+		p.Concurrency = req.Concurrency.val
+		if !req.Concurrency.set && previous.ID != "" && p.ID == previous.ID {
+			p.Concurrency = previous.Concurrency
+		}
 	}
 	chat, chatOK := provider.Find(p.Provider)
 	decision, decisionOK := provider.FindDecision(p.Provider)
@@ -392,6 +404,9 @@ func (m *models) applyPreset(target string, p store.ModelPreset, cfg provider.Co
 		vault := activeVault(s)
 		s.CriticSet, s.CriticPresetID = true, p.ID
 		s.Provider, s.Model, s.URL, s.Key, s.Reasoning, s.Options = cfg.Provider, cfg.Model, cfg.URL, cfg.Key, cfg.Reasoning, cfg.Options
+		if p.Provider != provider.HostProviderID { // the host relay has no lanes: the saved count stays for the next critic
+			s.CriticConcurrency = p.Concurrency
+		}
 		if err := m.db.SetModelSettingsWithVault(m.box, s, vault); err != nil {
 			return err
 		}
@@ -423,6 +438,7 @@ func (m *models) applyPreset(target string, p store.ModelPreset, cfg provider.Co
 		s.EmbedModel = strings.TrimSpace(p.Model)
 		s.EmbedURL = strings.TrimSpace(p.URL)
 		s.EmbedKey = p.Key
+		s.EmbedConcurrency = p.Concurrency
 		nextEmbed, _ := m.embedding(s)
 		if nextEmbed.Provider != prevEmbed.Provider || nextEmbed.Model != prevEmbed.Model || effectiveEmbedURL(nextEmbed) != effectiveEmbedURL(prevEmbed) {
 			s.EmbedDeployment = ""

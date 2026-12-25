@@ -6,26 +6,38 @@ package_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$package_dir"
 umask 077
 
-# Match the backend's last explicit -data argument without consuming argv.
-# Same default as the backend's shared data folder (datapath.Resolve); logs only.
-if [ -n "${AC2_DATA_DIR:-}" ]; then
-    log_data=$AC2_DATA_DIR
-elif [ "$(uname -s)" = Darwin ]; then
-    log_data="${HOME}/Library/Application Support/ArchiveCenter2/data"
-else
-    log_data="${XDG_DATA_HOME:-$HOME/.local/share}/archive-center2/data"
-fi
-expect_data=false
+# Match the backend's last explicit -data argument without consuming argv: the
+# flags end at "--", "-" or a word, and a flag's value is not a flag.
+log_data=
+expect=
 for argument do
-    if "$expect_data"; then log_data=$argument; expect_data=false; continue; fi
+    case "$expect" in
+        data) log_data=$argument; expect=; continue ;;
+        value) expect=; continue ;;
+    esac
     case "$argument" in
-        -data|--data) expect_data=true ;;
+        --|-) break ;;
+        -data|--data) expect=data ;;
         -data=*|--data=*) log_data=${argument#*=} ;;
+        -managed|--managed|-update-managed|--update-managed|-migration-only|--migration-only|-*=*) ;;
+        -*) expect=value ;;
+        *) break ;;
     esac
 done
-case "$log_data" in /*) ;; *) log_data="$package_dir/$log_data" ;; esac
+# Same default as the backend's shared data folder (datapath.Resolve); logs only.
+# Without any of these the backend itself tells what is missing.
+if [ -n "$log_data" ]; then :
+elif [ -n "${AC2_DATA_DIR:-}" ]; then log_data=$AC2_DATA_DIR
+elif [ "$(uname -s)" = Darwin ]; then
+    if [ -n "${HOME:-}" ]; then log_data="$HOME/Library/Application Support/ArchiveCenter2/data"; fi
+elif [ -n "${XDG_DATA_HOME:-}" ]; then log_data="$XDG_DATA_HOME/archive-center2/data"
+elif [ -n "${HOME:-}" ]; then log_data="$HOME/.local/share/archive-center2/data"
+fi
+case "$log_data" in ''|/*) ;; *) log_data="$package_dir/$log_data" ;; esac
 log_dir="$log_data/logs"
-if ! (mkdir -p -- "$log_dir" && chmod 700 "$log_dir" && : > "$log_dir/.start-write-$$") 2>/dev/null; then
+temporary_log=false
+if [ -z "$log_data" ] || ! (mkdir -p -- "$log_dir" && chmod 700 "$log_dir" && : > "$log_dir/.start-write-$$") 2>/dev/null; then
+    temporary_log=true
     log_dir="${TMPDIR:-/tmp}/ac2-start-logs"
     mkdir -p -- "$log_dir"
     chmod 700 "$log_dir"
@@ -50,6 +62,10 @@ done | LC_ALL=C sort -r | while IFS= read -r old_log; do
     if [ "$retained" -gt 10 ]; then rm -f -- "$log_dir/$old_log"; fi
 done
 log_line "시작 로그: $AC2_START_LOG"
+if "$temporary_log"; then
+    log_line "안내: 자료 폴더에 시작 로그를 쓸 수 없어 임시 폴더에 남깁니다: $log_dir"
+    log_line '안내: 진단 보고서에는 이 로그가 들어가지 않습니다. 문제를 알릴 때 위의 시작 로그 파일도 함께 보내 주세요.'
+fi
 stage='시작 준비'
 command_pid=
 heartbeat_pid=

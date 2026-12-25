@@ -25,6 +25,7 @@ func (w *Worker) Forget(session string, sourceKeys []string) {
 	delete(w.retryAt, session)
 	delete(w.last, session)
 	delete(w.gaveUp, session)
+	delete(w.backfills, session)
 	for _, key := range sourceKeys {
 		delete(w.held, key)
 		delete(w.storeFails, key)

@@ -38,6 +38,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ data: ["fake-json", "fake-sse", "fake-sse-cut", "fake-fail-once", "fake-stall-body"].map((id) => ({ id, object: "model" })) }));
   }
+  // The stream decoder keeps a character split between two chunks whole.
+  req.setEncoding("utf8");
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => {

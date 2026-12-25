@@ -15,10 +15,12 @@ import (
 type HUDSettings struct {
 	Enabled bool `json:"enabled"`
 	Compact bool `json:"compact"`
+	// the cache guard's warning on the HUD; a row saved without it means on
+	CacheWarnings bool `json:"cache_warnings"`
 }
 
 func (d *DB) HUDSettings() (HUDSettings, error) {
-	v := HUDSettings{Enabled: true, Compact: true}
+	v := HUDSettings{Enabled: true, Compact: true, CacheWarnings: true}
 	var raw string
 	err := d.sql.QueryRow(`SELECT value FROM settings WHERE name='hud'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -83,10 +85,41 @@ func (d *DB) HUDJob(src memory.Source) (HUDJob, error) {
 }
 
 // RearmHUDTurn is the turn-scoped form of RearmFailedJobs. The worker invokes
-// it between runs, so it cannot reset the attempt of an in-flight call.
+// it between runs, so it cannot reset the attempt of an in-flight call. The
+// retry is the user's own asking: whoever asked for the turn before, a cancel
+// of the cold start leaves it from here on.
 func (d *DB) RearmHUDTurn(src memory.Source) error {
-	_, err := d.sql.Exec(`UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE session_key=? AND turn_id=? AND source_key=? AND state IN ('requested','failed','unreadable') AND attempts>0`, src.Session, src.Turn, src.Key())
+	_, err := againOnConflict(func() (struct{}, error) { return struct{}{}, d.rearmHUDTurn(src) })
 	return err
+}
+
+func (d *DB) rearmHUDTurn(src memory.Source) error {
+	defer d.invalidateKnown() // after the commit
+	// a turn the chat has not gone on past is made only while it is asked
+	// for, and a cancel may have taken that back before this retry
+	var ask int
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM logical_turns t JOIN gen_jobs j ON j.session_key=t.session_key AND j.turn_id=t.turn_id
+		WHERE t.session_key=? AND t.turn_id=? AND NOT t.confirmed AND NOT t.inactive AND NOT t.greeting AND NOT t.off
+		AND j.source_key=? AND j.state<>'done'`, src.Session, src.Turn, src.Key()).Scan(&ask); err != nil {
+		return err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE session_key=? AND turn_id=? AND source_key=? AND state IN ('requested','failed','unreadable') AND attempts>0`, src.Session, src.Turn, src.Key()); err != nil {
+		return err
+	}
+	if ask > 0 {
+		err = putGrant(tx, src.Session, src, grantRetry)
+	} else {
+		_, err = tx.Exec(`UPDATE gen_grants SET origin=? WHERE session_key=? AND turn_id=?`, grantRetry, src.Session, src.Turn)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type HUDNotice struct {
@@ -103,14 +136,15 @@ type HUDJobSource struct {
 
 func (d *DB) HUDJobSources(jobs []int64) ([]HUDJobSource, error) {
 	out := []HUDJobSource{}
-	in, args := inJobs(jobs)
-	err := d.each(`SELECT turn_id,source_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
-		var s HUDJobSource
-		if err := rows.Scan(&s.Turn, &s.Source); err != nil {
-			return err
-		}
-		out = append(out, s)
-		return nil
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return d.each(`SELECT turn_id,source_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var s HUDJobSource
+			if err := rows.Scan(&s.Turn, &s.Source); err != nil {
+				return err
+			}
+			out = append(out, s)
+			return nil
+		})
 	})
 	return out, err
 }

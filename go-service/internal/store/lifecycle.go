@@ -6,21 +6,72 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
 
-// SaveSession writes the current state of a session and its new events in
-// one transaction. Turns, members and rows are kept with a state; the text
-// of a reply a reroll replaced is emptied and a reply's earlier texts are
-// deleted (only the newest value is kept), as the session reports them.
+// SaveSession writes what changed in a session since it was last read or
+// saved, and its new events, in one transaction. Turns, members and rows are
+// kept with a state; the text of a reply a reroll replaced is emptied and a
+// reply's earlier texts are deleted (only the newest value is kept), as the
+// session reports them. After an error nothing is taken as stored: saving
+// the session again writes all of it, with the texts it forgot.
 func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames []lifecycle.Rename) error {
-	tx, err := d.sql.Begin()
+	was := storedSessionOf(d, s)
+	s.SetStored(nil)
+	if was != nil {
+		was.rename(renames)
+	}
+	pruned := s.TakePruned()
+	now, err := againOnConflict(func() (*storedSession, error) {
+		return d.saveSession(s, was, pruned, events, renames)
+	})
 	if err != nil {
+		s.PutPruned(pruned)
 		return err
 	}
+	s.SetStored(now)
+	return nil
+}
+
+// saveSession writes the rows that differ from was and returns the note of
+// what is stored now.
+func (d *DB) saveSession(s *lifecycle.Session, was *storedSession, pruned lifecycle.Pruned, events []lifecycle.Event, renames []lifecycle.Rename) (*storedSession, error) {
+	if len(pruned.Texts) > 0 {
+		// after the commit: a dropped text's quotes go from the stored items
+		// (scrubDropped). The turns, rows and dates saved here only choose
+		// the jobs, turns and dates of a read, which are its key (knownKeyOf).
+		defer d.invalidateKnown()
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return nil, err
+	}
 	defer tx.Rollback()
+	if was != nil {
+		if holds, err := was.holds(tx); err != nil {
+			return nil, fmt.Errorf("stored state: %w", err)
+		} else if !holds {
+			was = nil
+		}
+	}
+	changes := changesSince(s, was)
+	if err := d.writeSession(tx, s, changes, pruned, events, renames); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if was == nil {
+		was = newStoredSession(d, s.Key)
+	}
+	was.written(s, changes)
+	return was, nil
+}
+
+func (d *DB) writeSession(tx *sql.Tx, s *lifecycle.Session, changes sessionChanges, pruned lifecycle.Pruned, events []lifecycle.Event, renames []lifecycle.Rename) error {
 	exec := func(q string, args ...any) error {
 		_, err := tx.Exec(q, args...)
 		return err
@@ -45,7 +96,7 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	turn := newSessionBatch(tx, batchBytes, "turn",
 		`INSERT INTO logical_turns (session_key, turn_id, greeting, confirmed, inactive, off, dates) VALUES `, "(?,?,?,?,?,?,?)",
 		` ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), inactive=VALUES(inactive), off=VALUES(off), dates=VALUES(dates)`)
-	for _, t := range s.Turns {
+	for _, t := range changes.turns {
 		if err := turn.add(s.Key, t.ID, t.Greeting, t.Confirmed, t.Inactive, t.Off, datesJSON(t.Dates)); err != nil {
 			return err
 		}
@@ -53,14 +104,14 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	if err := turn.flush(); err != nil {
 		return err
 	}
+	// ord too: a row inserted between two others moves the ones after it
 	member := newSessionBatch(tx, batchBytes, "member",
 		`INSERT INTO turn_members (session_key, member_key, turn_id, ord, data, state, cut) VALUES `, "(?,?,?,?,?,?,?)",
-		` ON DUPLICATE KEY UPDATE data=VALUES(data), state=VALUES(state), cut=VALUES(cut)`)
-	for _, t := range s.Turns {
-		for i, m := range t.Members {
-			if err := member.add(s.Key, m.Key, t.ID, i, m.Data, memberState(m), m.Cut); err != nil {
-				return err
-			}
+		` ON DUPLICATE KEY UPDATE ord=VALUES(ord), data=VALUES(data), state=VALUES(state), cut=VALUES(cut)`)
+	for _, c := range changes.members {
+		m := c.row
+		if err := member.add(s.Key, m.Key, c.turn, c.ord, m.Data, memberState(m), m.Cut); err != nil {
+			return err
 		}
 	}
 	if err := member.flush(); err != nil {
@@ -69,11 +120,10 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	response := newSessionBatch(tx, batchBytes, "response",
 		`INSERT INTO response_rows (session_key, row_key, turn_id, ord, state, generation_id, awaiting_replacement, off, cut) VALUES `, "(?,?,?,?,?,?,?,?,?)",
 		` ON DUPLICATE KEY UPDATE ord=VALUES(ord), state=VALUES(state), generation_id=VALUES(generation_id), awaiting_replacement=VALUES(awaiting_replacement), off=VALUES(off), cut=VALUES(cut)`)
-	for _, t := range s.Turns {
-		for i, r := range t.Responses {
-			if err := response.add(s.Key, r.Key, t.ID, i, string(r.State), r.Gen, r.AwaitingReplacement, r.Off, r.Cut); err != nil {
-				return err
-			}
+	for _, c := range changes.responses {
+		r := c.row
+		if err := response.add(s.Key, r.Key, c.turn, c.ord, string(r.State), r.Gen, r.AwaitingReplacement, r.Off, r.Cut); err != nil {
+			return err
 		}
 	}
 	if err := response.flush(); err != nil {
@@ -82,21 +132,16 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	revision := newSessionBatch(tx, batchBytes, "revision",
 		`INSERT INTO revisions (session_key, row_key, seq, data, generation_id, source, confirmed) VALUES `, "(?,?,?,?,?,?,?)",
 		` ON DUPLICATE KEY UPDATE confirmed=VALUES(confirmed), generation_id=VALUES(generation_id)`)
-	for _, t := range s.Turns {
-		for _, r := range t.Responses {
-			for _, rev := range r.Revisions {
-				if err := revision.add(s.Key, r.Key, rev.Seq, rev.Data, rev.GenerationID, string(rev.Source), rev.Confirmed); err != nil {
-					return err
-				}
-			}
+	for _, c := range changes.revisions {
+		rev := c.rev
+		if err := revision.add(s.Key, c.key, rev.Seq, rev.Data, rev.GenerationID, string(rev.Source), rev.Confirmed); err != nil {
+			return err
 		}
 	}
 	if err := revision.flush(); err != nil {
 		return err
 	}
-	// what the session forgot (a failed save drops the session; the reload
-	// reads the last good state, so nothing is lost twice)
-	pruned := s.TakePruned()
+	// what the session forgot
 	for key, seq := range pruned.Cleared {
 		if err := exec(`DELETE FROM revisions WHERE session_key=? AND row_key=? AND seq<?`, s.Key, key, seq); err != nil {
 			return fmt.Errorf("prune: %w", err)
@@ -113,13 +158,13 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	if err := scrubDropped(tx, s, pruned.Texts, d.asyncObservationScrub); err != nil {
 		return fmt.Errorf("prune: %w", err)
 	}
-	if s.BranchOf[0] != "" {
+	if changes.branch {
 		if err := exec(`INSERT INTO session_branch (session_key, parent_chat, parent_message, markers, copies_chat, copies_message) VALUES (?,?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE parent_chat=VALUES(parent_chat), parent_message=VALUES(parent_message), markers=VALUES(markers), copies_chat=VALUES(copies_chat), copies_message=VALUES(copies_message)`, s.Key, s.BranchOf[0], s.BranchOf[1], markersJSON(s.Markers), s.CopiesOf[0], s.CopiesOf[1]); err != nil {
 			return fmt.Errorf("branch: %w", err)
 		}
 	}
-	if s.CopiesOf[0] != "" {
+	if changes.copies {
 		// the recorded copies (they replace any recorded against another parent)
 		if err := exec(`DELETE FROM branch_copies WHERE session_key=?`, s.Key); err != nil {
 			return fmt.Errorf("copies: %w", err)
@@ -135,8 +180,8 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 			return err
 		}
 	}
-	for b, q := range s.Progress {
-		if err := exec(`INSERT INTO session_progress (session_key, boot_id, seq) VALUES (?,?,?) ON DUPLICATE KEY UPDATE seq=VALUES(seq)`, s.Key, b, q); err != nil {
+	for _, b := range changes.progress {
+		if err := exec(`INSERT INTO session_progress (session_key, boot_id, seq) VALUES (?,?,?) ON DUPLICATE KEY UPDATE seq=VALUES(seq)`, s.Key, b, s.Progress[b]); err != nil {
 			return fmt.Errorf("progress: %w", err)
 		}
 	}
@@ -148,7 +193,7 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 	if err := regrant(tx, s); err != nil {
 		return fmt.Errorf("grants: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // regrant keeps a turn asked for (gen_grants) asking for its text as
@@ -187,9 +232,9 @@ func grantsToMove(tx *sql.Tx, session string) (map[int]string, error) {
 
 // moveGrants points each grant read at its turn's text now.
 func moveGrants(tx *sql.Tx, s *lifecycle.Session, asked map[int]string) error {
-	for _, t := range s.ActiveTurns() {
-		key, ok := asked[t.ID]
-		if !ok {
+	for id, key := range asked {
+		t := s.Turn(id)
+		if t == nil || t.Inactive || t.Greeting {
 			continue
 		}
 		if now := memory.SourceOf(s.Key, t).Key(); now != key {
@@ -201,7 +246,10 @@ func moveGrants(tx *sql.Tx, s *lifecycle.Session, asked map[int]string) error {
 	return nil
 }
 
-// LoadSession reads a stored session; ok is false when none is stored.
+// LoadSession reads a stored session; ok is false when none is stored. A chat
+// observed without any turn is not a stored one, but its session comes along
+// (not ok) with what was applied to it: without its progress an older view of
+// the chat would be applied after a reload.
 func (d *DB) LoadSession(key string) (*lifecycle.Session, bool, error) {
 	// one read-only transaction: every table is read at the same committed
 	// state, also when the observation path saves the chat meanwhile
@@ -210,10 +258,22 @@ func (d *DB) LoadSession(key string) (*lifecycle.Session, bool, error) {
 		return nil, false, err
 	}
 	defer tx.Rollback()
-	return loadSessionOn(tx, key)
+	note := newStoredSession(d, key)
+	s, found, err := loadSession(tx, key, note)
+	if err == nil && found {
+		s.SetStored(note)
+	}
+	return s, found, err
 }
 
+// loadSessionOn reads a session that is not saved again.
 func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
+	return loadSession(tx, key, nil)
+}
+
+// loadSession reads a stored session and, when note is not nil, notes the
+// rows as they are stored.
+func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Session, bool, error) {
 	var err error
 	turns := []*lifecycle.Turn{}
 	byID := map[int]*lifecycle.Turn{}
@@ -229,6 +289,9 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 			}
 			turns = append(turns, t)
 			byID[t.ID] = t
+			if note != nil {
+				note.turns[t.ID] = storedTurn{confirmed: t.Confirmed, inactive: t.Inactive, off: t.Off, dates: dates.String}
+			}
 			return nil
 		})
 	if err != nil {
@@ -246,22 +309,45 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	progress := map[string]int64{}
+	err = eachOn(tx, `SELECT boot_id, seq FROM session_progress WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
+		var b string
+		var q int64
+		if err := rows.Scan(&b, &q); err != nil {
+			return err
+		}
+		progress[b] = q
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
 	if len(turns) == 0 {
-		if len(past) == 0 {
+		// attached before the host showed any turn of this chat, or shown
+		// without one: only an attached past makes it a stored chat
+		s := lifecycle.Restore(key, nil, progress)
+		s.Past = past
+		if err := restoreBranch(tx, s); err != nil {
+			return nil, false, err
+		}
+		if len(past) == 0 && len(progress) == 0 && s.BranchOf[0] == "" {
 			return nil, false, nil
 		}
-		// attached before the host showed any turn of this chat
-		s := lifecycle.NewSession(key)
-		s.Past = past
-		return s, true, nil
+		if note != nil {
+			note.progress, note.branch = progress, storedBranchOf(s)
+		}
+		return s, len(past) > 0, nil
 	}
-	err = eachOn(tx, `SELECT turn_id, member_key, data, state, cut FROM turn_members WHERE session_key=? ORDER BY turn_id, ord`,
+	err = eachOn(tx, `SELECT turn_id, member_key, data, state, cut, ord FROM turn_members WHERE session_key=? ORDER BY turn_id, ord`,
 		[]any{key}, func(rows *sql.Rows) error {
-			var id int
+			var id, ord int
 			m := &lifecycle.Member{}
 			var st string
-			if err := rows.Scan(&id, &m.Key, &m.Data, &st, &m.Cut); err != nil {
+			if err := rows.Scan(&id, &m.Key, &m.Data, &st, &m.Cut, &ord); err != nil {
 				return err
+			}
+			if note != nil {
+				note.members[m.Key] = storedMember{ord: ord, data: m.Data, state: st, cut: m.Cut}
 			}
 			decodeMemberState(m, st)
 			byID[id].Members = append(byID[id].Members, m)
@@ -274,15 +360,18 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 		restoreLegacyMemberOff(t)
 	}
 	rowByKey := map[string]*lifecycle.ResponseRow{}
-	err = eachOn(tx, `SELECT turn_id, row_key, state, generation_id, awaiting_replacement, off, cut FROM response_rows WHERE session_key=? ORDER BY turn_id, ord`,
+	err = eachOn(tx, `SELECT turn_id, row_key, state, generation_id, awaiting_replacement, off, cut, ord FROM response_rows WHERE session_key=? ORDER BY turn_id, ord`,
 		[]any{key}, func(rows *sql.Rows) error {
-			var id int
+			var id, ord int
 			r := &lifecycle.ResponseRow{}
 			var st string
-			if err := rows.Scan(&id, &r.Key, &st, &r.Gen, &r.AwaitingReplacement, &r.Off, &r.Cut); err != nil {
+			if err := rows.Scan(&id, &r.Key, &st, &r.Gen, &r.AwaitingReplacement, &r.Off, &r.Cut, &ord); err != nil {
 				return err
 			}
 			r.State = lifecycle.RowState(st)
+			if note != nil {
+				note.responses[r.Key] = storedResponseOf(r, ord)
+			}
 			byID[id].Responses = append(byID[id].Responses, r)
 			rowByKey[r.Key] = r
 			return nil
@@ -304,32 +393,8 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	progress := map[string]int64{}
-	err = eachOn(tx, `SELECT boot_id, seq FROM session_progress WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
-		var b string
-		var q int64
-		if err := rows.Scan(&b, &q); err != nil {
-			return err
-		}
-		progress[b] = q
-		return nil
-	})
-	if err != nil {
-		return nil, false, err
-	}
 	restored := lifecycle.Restore(key, turns, progress)
-	err = eachOn(tx, `SELECT parent_chat, parent_message, markers, copies_chat, copies_message FROM session_branch WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
-		var markers, cc, cm sql.NullString
-		if err := rows.Scan(&restored.BranchOf[0], &restored.BranchOf[1], &markers, &cc, &cm); err != nil {
-			return err
-		}
-		if markers.Valid {
-			json.Unmarshal([]byte(markers.String), &restored.Markers)
-		}
-		restored.CopiesOf = [2]string{cc.String, cm.String}
-		return nil
-	})
-	if err != nil {
+	if err := restoreBranch(tx, restored); err != nil {
 		return nil, false, err
 	}
 	err = eachOn(tx, `SELECT turn_id, own_key, source FROM branch_copies WHERE session_key=?`, []any{key}, func(rows *sql.Rows) error {
@@ -348,7 +413,30 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 		return nil, false, err
 	}
 	restored.Past = past
+	if note != nil {
+		for k, r := range rowByKey {
+			note.revisions[k] = storedRevisionsOf(r)
+		}
+		note.progress = progress // Restore copied it
+		note.branch, note.copies = storedBranchOf(restored), maps.Clone(restored.Copies)
+	}
 	return restored, true, nil
+}
+
+// restoreBranch reads the branch markers of a chat, and the parent its copies
+// were recorded against.
+func restoreBranch(tx *sql.Tx, s *lifecycle.Session) error {
+	return eachOn(tx, `SELECT parent_chat, parent_message, markers, copies_chat, copies_message FROM session_branch WHERE session_key=?`, []any{s.Key}, func(rows *sql.Rows) error {
+		var markers, cc, cm sql.NullString
+		if err := rows.Scan(&s.BranchOf[0], &s.BranchOf[1], &markers, &cc, &cm); err != nil {
+			return err
+		}
+		if markers.Valid {
+			json.Unmarshal([]byte(markers.String), &s.Markers)
+		}
+		s.CopiesOf = [2]string{cc.String, cm.String}
+		return nil
+	})
 }
 
 // ScopeMemoryCount counts the memories a read scope reads (the turns not

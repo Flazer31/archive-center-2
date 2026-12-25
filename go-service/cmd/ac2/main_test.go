@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -112,8 +111,17 @@ func TestBackfillEndpoint(t *testing.T) {
 	// a made turn counts as made; a failed one with its calls used up as failed
 	conn, _ := sql.Open("mysql", base+"ac2_test_backfill?parseTime=true")
 	defer conn.Close()
+	// (a job of the text the turn has now: a turn is judged by that one, M-71)
+	sourceKeys := map[int]string{}
+	if err := pipe.WithSession("chat:H", func(s *lifecycle.Session) {
+		for _, turn := range memory.Own(s) {
+			sourceKeys[turn.Source.Turn] = turn.Source.Key()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	add := func(turn int, state string, attempts int, notes string) {
-		res, err := conn.Exec(`INSERT INTO gen_jobs (session_key, turn_id, source_key, source, state, attempts, model, created_at) VALUES ('chat:H',?,?,'{}',?,?,'m',NOW())`, turn, fmt.Sprint("k", turn, state), state, attempts)
+		res, err := conn.Exec(`INSERT INTO gen_jobs (session_key, turn_id, source_key, source, state, attempts, model, created_at) VALUES ('chat:H',?,?,'{}',?,?,'m',NOW())`, turn, sourceKeys[turn], state, attempts)
 		if err != nil {
 			t.Fatal(err)
 		}

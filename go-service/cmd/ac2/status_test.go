@@ -62,7 +62,7 @@ func TestStatusView(t *testing.T) {
 	st := newStatus(db, m, w)
 
 	v := getStatus(t, st)
-	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "2.0.2" {
+	if v["build_commit"] != "8ebb0c4" || v["build_dirty"] != false || v["version"] != "2.1.0" {
 		t.Fatalf("status build metadata: %v", v)
 	}
 	if obs := v["observation"].(map[string]any); db.MaxAllowedPacket() <= 0 || obs["db_max_allowed_packet"] != float64(db.MaxAllowedPacket()) {
@@ -249,8 +249,10 @@ func TestStatusGivenUpChats(t *testing.T) {
 	}
 }
 
-// A critic whose calls are not serialized starts at most as many chats as
-// its gate has slots; a serialized one keeps no such bound.
+// The worker starts at most as many chats as the critic's gate has slots: the
+// user's own number when one is set, the cloud default for parallel calls and
+// one for serial. Lowering the bound leaves the chats under way going on and
+// starts no other until they are below it.
 func TestCloudCriticBoundsRunningChats(t *testing.T) {
 	db := modelsDB(t)
 	pipe := pipeline.New(db)
@@ -261,8 +263,10 @@ func TestCloudCriticBoundsRunningChats(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	release := make(chan struct{})
+	// every call tells it has come in and is answered by one send on release
+	entered, release := make(chan struct{}, 4*chats), make(chan struct{})
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
 		<-release
 		w.Write([]byte(`{"message":{"content":"{\"memories\":[]}"}}`))
 	}))
@@ -271,7 +275,7 @@ func TestCloudCriticBoundsRunningChats(t *testing.T) {
 	box, _ := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
 	w := generate.NewWorker(db, nil, "", time.Minute)
 	m := &models{db: db, box: box, worker: w, flagCritic: provider.Config{Provider: "ollama", Model: "m", URL: model.URL}}
-	m.apply(store.ModelSettings{Retries: 0, RequestConcurrency: "parallel"}, false)
+	m.apply(store.ModelSettings{Retries: 0, CriticConcurrency: 2}, false)
 	st := newStatus(db, m, w)
 	for i := 0; i < chats; i++ {
 		pipe.WithSession(fmt.Sprintf("chat:C%d", i), func(s *lifecycle.Session) { w.Notify(s.Key, memory.Own(s)) })
@@ -293,11 +297,59 @@ func TestCloudCriticBoundsRunningChats(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	expect(provider.DefaultCloudChatConcurrency, 2)
-	time.Sleep(50 * time.Millisecond)
-	expect(provider.DefaultCloudChatConcurrency, 2)
+	steady := func(running, waiting int) {
+		t.Helper()
+		expect(running, waiting)
+		time.Sleep(50 * time.Millisecond)
+		g := getStatus(t, st)["generation"].(map[string]any)
+		if g["running_chats"] != float64(running) || g["waiting_chats"] != float64(waiting) {
+			t.Fatalf("running %v waiting %v, want it to stay %d and %d", g["running_chats"], g["waiting_chats"], running, waiting)
+		}
+	}
+	calls := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%d calls came in, want %d", i, n)
+			}
+		}
+	}
+	answer := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			select {
+			case release <- struct{}{}:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%d calls took an answer, want %d", i, n)
+			}
+		}
+	}
+	// the user's two lanes, on an endpoint that is serialized without them
+	steady(2, chats-2)
+	// more lanes start waiting chats at once
+	m.apply(store.ModelSettings{Retries: 0, RequestConcurrency: "parallel"}, false)
+	steady(provider.DefaultCloudChatConcurrency, 2)
+	calls(provider.DefaultCloudChatConcurrency)
+	// serial while they are being called: none of the waiting chats starts
 	m.apply(store.ModelSettings{Retries: 0, RequestConcurrency: "serial"}, false)
-	expect(chats, 0)
+	steady(provider.DefaultCloudChatConcurrency, 2)
+	// once they end, the waiting ones are generated one at a time
+	answer(provider.DefaultCloudChatConcurrency)
+	calls(1)
+	steady(1, 1)
+	if n := len(entered); n != 0 {
+		t.Fatalf("%d more calls beside the serial one", n)
+	}
+	answer(1)
+	calls(1)
+	steady(1, 0)
+	answer(1)
+	steady(0, 0)
+	if n := len(entered); n != 0 {
+		t.Fatalf("%d calls more than one for each chat", n)
+	}
 }
 
 // A chat whose turn is being called is generating: the real worker reaches

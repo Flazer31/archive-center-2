@@ -118,10 +118,10 @@ func TestInjectionBodyLines(t *testing.T) {
 	checkViews := func(st *status) {
 		t.Helper()
 		routes := observe.NewServer(nil)
-		routes.Routes = map[string]http.HandlerFunc{"/injection": st.injectionHandler()}
-		registerV2(routes, h, st, &maintenance{})
-		for _, path := range []string{"/injection", "/v2/deliveries/latest"} {
-			a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+		routes.Routes = map[string]http.HandlerFunc{}
+		registerV2(routes, map[string]http.HandlerFunc{}, h, st, &maintenance{})
+		for path, handler := range map[string]http.HandlerFunc{"/injection": st.injectionHandler(), "/v2/deliveries/latest": routes.Routes["/v2/deliveries/latest"]} {
+			a := callMem(t, handler, "GET", path+"?chat_id=A", "")
 			if a.Code != 200 {
 				t.Fatalf("%s: %d %s", path, a.Code, a.Raw)
 			}
@@ -201,10 +201,10 @@ func TestInjectionBodyLinesFirstPublication(t *testing.T) {
 		t.Fatal("fixture already published the post-trace copy")
 	}
 	routes := observe.NewServer(nil)
-	routes.Routes = map[string]http.HandlerFunc{"/injection": h.st.injectionHandler(), "/status": h.st.handler(), "/hud": h.handler()}
-	registerV2(routes, h, h.st, &maintenance{})
-	for _, path := range []string{"/injection", "/v2/deliveries/latest"} {
-		a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+	routes.Routes = map[string]http.HandlerFunc{}
+	registerV2(routes, map[string]http.HandlerFunc{}, h, h.st, &maintenance{})
+	for path, handler := range map[string]http.HandlerFunc{"/injection": h.st.injectionHandler(), "/v2/deliveries/latest": routes.Routes["/v2/deliveries/latest"]} {
+		a := callMem(t, handler, "GET", path+"?chat_id=A", "")
 		if a.Code != 200 {
 			t.Fatalf("%s: %d %s", path, a.Code, a.Raw)
 		}
@@ -220,8 +220,8 @@ func TestInjectionBodyLinesFirstPublication(t *testing.T) {
 			t.Fatalf("%s: incomplete first publication: %s", path, a.Raw)
 		}
 	}
-	for _, path := range []string{"/status", "/hud", "/v2/runtime"} {
-		a := callMem(t, routes.Routes[path], "GET", path+"?chat_id=A", "")
+	for path, handler := range map[string]http.HandlerFunc{"/status": h.st.handler(), "/hud": h.handler(), "/v2/runtime": routes.Routes["/v2/runtime"]} {
+		a := callMem(t, handler, "GET", path+"?chat_id=A", "")
 		if a.Code != 200 || strings.Contains(a.Raw, `"body_lines"`) || strings.Contains(a.Raw, person) {
 			t.Fatalf("%s: body detail escaped: %s", path, a.Raw)
 		}

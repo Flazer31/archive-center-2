@@ -1,6 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -81,6 +84,60 @@ type DeliveryRequest struct {
 	Only map[string]bool
 	// LazyWhole defers independent basis expansion until a consumer reads a line.
 	LazyWhole bool
+	// Snapshot, when set, keeps the reads and the ranking of the first Deliver
+	// it is given to; the later ones of the same request (the wide list, the
+	// chosen set) render from it with their own Chars, Secret, Body, Only and
+	// LazyWhole. For one request's sequential calls only.
+	Snapshot *DeliverySnapshot
+}
+
+// DeliverySnapshot is what Deliver read and ranked for one request, before
+// any ceiling is looked at. The zero value is an empty holder.
+type DeliverySnapshot struct {
+	render      func(DeliveryRequest) (Delivery, error)
+	db          *DB
+	epoch       uint64
+	vectorEpoch uint64
+	scopeHash   [sha256.Size]byte
+	failed      bool
+	scope       []memory.ScopedTurn
+	req         DeliveryRequest
+	reads       int
+}
+
+// Reads is how many times the holder's memory was read and ranked.
+func (s *DeliverySnapshot) Reads() int { return s.reads }
+
+// Fresh reports whether the reads are still valid.
+func (s *DeliverySnapshot) Fresh() bool {
+	if s == nil || s.render == nil || s.failed || s.epoch != s.db.knownEpoch() {
+		return false
+	}
+	epoch, busy := s.db.vectorSnapshotState()
+	return !busy && s.vectorEpoch == epoch
+}
+
+func deliveryScopeHash(scope []memory.ScopedTurn) [sha256.Size]byte {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, t := range scope {
+		_ = enc.Encode(t)
+		_ = enc.Encode(t.OwnSource())
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// serves reports whether the kept reads are those d.Deliver(scope, req)
+// would make: the same chat view, texts, vectors and model, and no stored
+// memory changed since (a secret or an edit made while a preprocessing model
+// answered is read again, as it was before the reads were shared).
+func (s *DeliverySnapshot) serves(d *DB, scope []memory.ScopedTurn, req DeliveryRequest) bool {
+	return s.Fresh() && s.db == d &&
+		len(s.scope) == len(scope) && (len(scope) == 0 || &s.scope[0] == &scope[0]) && s.scopeHash == deliveryScopeHash(scope) &&
+		s.req.Input == req.Input && s.req.Model == req.Model && slices.Equal(s.req.Payload, req.Payload) &&
+		slices.Equal(s.req.Query, req.Query) && slices.Equal(s.req.RecentQuery, req.RecentQuery)
 }
 
 // Delivery is the memory a request gets.
@@ -208,6 +265,37 @@ type renderedRecord struct {
 // facts do not change the ranked candidates or expand further connections.
 // Each uses its own lane's ceiling; unused space adds no other connections.
 func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, error) {
+	snap := req.Snapshot
+	req.Snapshot = nil
+	if snap != nil && snap.serves(d, scope, req) {
+		return snap.render(req)
+	}
+	vectorEpoch, vectorBusy := d.vectorSnapshotState()
+	epoch := d.knownEpoch() // before the reads: a change during them is seen as one
+	var vectorReadFailed bool
+	render, out, err := d.prepareDelivery(scope, req, &vectorReadFailed)
+	if err != nil {
+		if snap != nil {
+			snap.render = nil
+		}
+		return out, err
+	}
+	if snap != nil {
+		frozen := req
+		frozen.Query = slices.Clone(req.Query)
+		frozen.RecentQuery = slices.Clone(req.RecentQuery)
+		frozen.Payload = slices.Clone(req.Payload)
+		*snap = DeliverySnapshot{render: render, db: d, epoch: epoch, vectorEpoch: vectorEpoch, scope: scope, scopeHash: deliveryScopeHash(scope), req: frozen, failed: vectorReadFailed || vectorBusy, reads: snap.reads + 1}
+	}
+	return render(req)
+}
+
+// prepareDelivery makes Deliver's reads and ranking, none of which look at a
+// ceiling or a chosen set, and returns the rendering: selection under the
+// request's ceilings, basis expansion, the replay after contrast, names and
+// labels, all counted anew at each call. Calls to one rendering are
+// sequential (the awareness book keeps its answers between them).
+func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vectorReadFailed *bool) (func(DeliveryRequest) (Delivery, error), Delivery, error) {
 	var out Delivery
 	// finished turns: the input of this request has no reply yet
 	n := len(scope)
@@ -237,7 +325,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	var clock sceneClock
 	k, place, err := d.readKnownScopeClock(scope, true, false, &clock)
 	if err != nil {
-		return out, err
+		return nil, out, err
 	}
 	today := clock.day
 	// F1 (1.11): the user moved the story past its last recorded day without
@@ -274,7 +362,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	}
 	holds, err := d.holdsOf(scopeJobs)
 	if err != nil {
-		return out, err
+		return nil, out, err
 	}
 	var cands, pinned []candidate
 	for i := range sel.Memories {
@@ -346,11 +434,12 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		var recentErr error
 		sim, recent, err, recentErr = d.deliverySimilarities(req.Model, req.Query, req.RecentQuery, docs)
 		if err != nil {
-			return out, err
+			return nil, out, err
 		}
 		similarities = append(similarities, sim)
 		if len(req.RecentQuery) > 0 {
 			if recentErr != nil {
+				*vectorReadFailed = true
 				out.RecentQueryError = recentErr
 				log.Printf("memory delivery: recent turn similarity: %v", recentErr)
 			} else if len(recent) == 0 {
@@ -418,7 +507,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	}
 	order = enteringFirstWithTexts(order, k, turnTexts[cut:n], req.Input, parent)
 	order = append(pinned, order...)
-	secret, byID, closed := book.secret, book.byID, book.closed
+	secret, byID := book.secret, book.byID
 	names := map[string]string{}
 	for _, nm := range k.Names {
 		names[nm.ID] = nm.Name
@@ -509,26 +598,29 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	if len(req.Query) > 0 {
 		// this chat's records only (k is its read scope); no stored vector
 		// table or another size reads as none
-		opt.nearby = func(ids []string) map[string]float64 {
+		opt.nearPassing = func(ids []string, bar simBar) map[string]float64 {
 			ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return parent[id] != "" })
-			near, err := d.similarities(req.Model, req.Query, ids)
+			near, err := d.similaritiesPassing(req.Model, req.Query, ids, bar.passes)
 			if err != nil {
+				*vectorReadFailed = true
 				log.Printf("memory delivery: vector entry skipped: %v", err)
 				return map[string]float64{}
 			}
 			return near
 		}
 	}
+	population := d.vectorPopulation(nil)
 	general, lanes, generalWhy, generalSim, generalSum, anchors, err := generalOrderNear(k, place, scope, cut, n, req.Input, sup, holds, selected, current,
 		func(m *memory.KnownMemory) bool { return secretAsShown(m, "") },
 		func(ids []string) (map[string]float64, []float64, int, error) {
 			if len(req.Query) == 0 {
 				return map[string]float64{}, nil, 0, nil
 			}
+			population = d.vectorPopulation(ids)
 			return d.similaritiesWithSum(req.Model, req.Query, ids)
 		}, opt)
 	if err != nil {
-		return out, err
+		return nil, out, err
 	}
 	isPinned := map[string]bool{}
 	for _, c := range pinned {
@@ -588,13 +680,14 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 	}
 	placed := map[string]bool{}
-	var contrast map[string]float64
+	// Only the sign of a contrast is read: true is a value above 0.
+	var contrast map[string]bool
 	removed := func(id string) bool {
-		value, present := contrast[id]
+		positive, present := contrast[id]
 		m := inGeneral[id]
 		// the secret lane is never trimmed by contrast (1.2:
 		// TestDeliverContrastKeepsSecretLane)
-		if !present || value > 0 || holds[id] == HoldPin || pinnedChild[id] || m == nil {
+		if !present || positive || holds[id] == HoldPin || pinnedChild[id] || m == nil {
 			return false
 		}
 		_, rankedGeneral := lanes[id]
@@ -691,7 +784,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	for i, c := range singleRank {
 		pool[i] = c.mem.ID
 	}
-	contrast, err = d.sceneContrastIDs(pool, req)
+	contrast, err = d.contrastPositive(req.Model, req.Query, pool)
 	if err == nil && len(req.Query) > 0 && len(order) > 1 {
 		// the delivered order's center: the general records' unit vectors
 		// were summed when their similarities were read; the rest of the
@@ -700,6 +793,9 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		for _, c := range general {
 			inPool[c.id] = true
 		}
+		// Keep exactly the general records contributing to the center,
+		// excluding entries admitted by proximity and records later ended.
+		population.general = slices.DeleteFunc(population.general, func(id string) bool { return !inPool[id] })
 		var rest, scored []string
 		for _, c := range order {
 			if !inPool[c.id] {
@@ -709,6 +805,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 				scored = append(scored, c.id)
 			}
 		}
+		population.rest = rest // vectorPopulation.sum repeats the two passes below
 		sum, count := make([]float64, len(req.Query)), generalSum.count
 		copy(sum, generalSum.sum)
 		moreErr := d.unitVectors(req.Model, len(req.Query), rest, func(_ string, v []float64) {
@@ -717,17 +814,18 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 				sum[i] += v[i]
 			}
 		})
-		var more map[string]float64
+		var more map[string]bool
 		if moreErr == nil {
-			more, moreErr = d.contrastAgainst(req, sum, count, scored, func(id string) bool {
+			more, moreErr = d.contrastPositiveAgainst(req.Model, req.Query, sum, count, scored, func(id string) bool {
 				return generalWhy[id] == WhyNear
-			})
+			}, population)
 		}
 		if moreErr != nil {
+			*vectorReadFailed = true
 			log.Printf("scene contrast of the general order skipped: %v", moreErr)
 		} else {
 			if contrast == nil {
-				contrast = map[string]float64{}
+				contrast = map[string]bool{}
 			}
 			for id, v := range more {
 				if _, ok := contrast[id]; !ok {
@@ -737,6 +835,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 	}
 	if err != nil {
+		*vectorReadFailed = true
 		log.Printf("scene contrast skipped: %v", err)
 		contrast = nil // Discard partial scores and render the frozen baseline.
 	}
@@ -752,6 +851,127 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 	baseline, initialAlone := out, alone
 	generalNames, secretNames := aliasLines(k, anchors, book)
 	weekday := sceneWeekday(scope[past:], today)
+	render := deliveryRendering{
+		k: k, clock: clock, today: today, stampToday: stampToday, weekday: weekday,
+		standing: standing, book: book, kept: kept, sup: sup, holds: holds,
+		order: order, rank: rank, parent: parent, sim: sim, generalWhy: generalWhy,
+		isPinned: isPinned, pinnedChild: pinnedChild, contrasted: len(contrast) > 0, removed: removed,
+		names: names, bodies: bodies, echo: echo, nameProtection: nameProtection, placement: placement,
+		generalNames: generalNames, secretNames: secretNames, baseline: baseline, initialAlone: initialAlone,
+	}
+	return render.deliver, out, nil
+}
+
+// DeliverySettings are the settings a memory request reads before it chooses.
+// Each keeps the error its own read gives, for the caller to treat as before.
+type DeliverySettings struct {
+	TTL          CacheTTLSettings
+	TTLErr       error
+	Chars        int
+	Secret       int
+	BudgetsErr   error
+	Body         body.Toggles
+	BodyErr      error
+	Placement    string
+	Anchor       string
+	PlacementErr error
+	Transport    string
+	TransportErr error
+}
+
+// DeliverySettings reads them in one statement. When that read fails, or a
+// value in it is not what its own reader accepts, the setting is read with
+// CacheTTLSettings, MemoryBudgets, BodyTracking, MemoryPlacement or
+// MemoryTransport, whose result and error stand.
+func (d *DB) DeliverySettings() DeliverySettings {
+	values := map[string]string{}
+	readErr := d.each(`SELECT name, value FROM settings WHERE name IN (?,?,?,?,?,?,?,?)`,
+		[]any{ttlGuardSetting, ttlWindowSetting, "memory_chars", "secret_chars", "body_tracking", "memory_placement", "memory_anchor", "memory_transport_mode"},
+		func(rows *sql.Rows) error {
+			var name, value string
+			if err := rows.Scan(&name, &value); err != nil {
+				return err
+			}
+			values[name] = value
+			return nil
+		})
+	number := func(name string, to *int) bool {
+		value, saved := values[name]
+		if !saved {
+			return true
+		}
+		n, err := strconv.Atoi(value)
+		if err == nil {
+			*to = n
+		}
+		return err == nil
+	}
+	s := DeliverySettings{Chars: DefaultMemoryChars, Secret: DefaultSecretChars}
+	if readErr != nil || !number(ttlGuardSetting, &s.TTL.Guard) || !number(ttlWindowSetting, &s.TTL.Window) {
+		s.TTL, s.TTLErr = d.CacheTTLSettings()
+	} else if s.TTL.Guard > 0 && s.TTL.Window == 0 {
+		s.TTL.Window = 300
+	}
+	if readErr != nil || !number("memory_chars", &s.Chars) || !number("secret_chars", &s.Secret) {
+		s.Chars, s.Secret, s.BudgetsErr = d.MemoryBudgets()
+	}
+	raw, saved := values["body_tracking"]
+	if readErr != nil || saved && json.Unmarshal([]byte(raw), &s.Body) != nil {
+		s.Body, s.BodyErr = d.BodyTracking()
+	}
+	if readErr != nil {
+		s.Placement, s.Anchor, s.PlacementErr = d.MemoryPlacement()
+		s.Transport, s.TransportErr = d.MemoryTransport()
+		return s
+	}
+	mode, saved := values["memory_placement"]
+	if !saved {
+		mode = "auto"
+	}
+	s.Placement, s.Anchor = memory.PlacementMode(mode), values["memory_anchor"]
+	s.Transport = MemoryTransportMode(values["memory_transport_mode"])
+	return s
+}
+
+// deliveryRendering is one prepared delivery: everything Deliver read and
+// ranked. deliver only reads it.
+type deliveryRendering struct {
+	k                         memory.Known
+	clock                     sceneClock
+	today, stampToday         time.Time
+	weekday                   int
+	standing                  map[string]bool
+	book                      *AwarenessBook
+	kept, sup                 map[string]bool
+	holds                     map[string]string
+	order                     []candidate
+	rank                      map[string]int
+	parent                    map[string]string
+	sim                       map[string]float64
+	generalWhy                map[string]string
+	isPinned, pinnedChild     map[string]bool
+	contrasted                bool // a contrast was read: selected records are replayed without the removed ones
+	removed                   func(string) bool
+	names, bodies             map[string]string
+	echo                      echoAliases
+	nameProtection            func(*memory.KnownMemory, []memory.KnownAwareness) []memory.KnownAwareness
+	placement                 func(*memory.KnownMemory, string, bool) AwarenessPlacement
+	generalNames, secretNames []string
+	baseline                  Delivery
+	initialAlone              map[string]string
+}
+
+func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
+	k, clock, today, stampToday, weekday := r.k, r.clock, r.today, r.stampToday, r.weekday
+	standing, book, kept, sup, holds := r.standing, r.book, r.kept, r.sup, r.holds
+	order, rank, parent, sim, generalWhy := r.order, r.rank, r.parent, r.sim, r.generalWhy
+	isPinned, pinnedChild, removed := r.isPinned, r.pinnedChild, r.removed
+	names, bodies, echo := r.names, r.bodies, r.echo
+	nameProtection, placement := r.nameProtection, r.placement
+	generalNames, secretNames := r.generalNames, r.secretNames
+	baseline, initialAlone := r.baseline, r.initialAlone
+	secret, byID, closed := book.secret, book.byID, book.closed
+	contrasted := r.contrasted
 	selectPass := func(english bool, dateReserve int) (Delivery, []renderedRecord, []boundaryLabel) {
 		out, alone := baseline, maps.Clone(initialAlone)
 		out.Trace = slices.Clone(out.Trace)
@@ -965,7 +1185,7 @@ func (d *DB) Deliver(scope []memory.ScopedTurn, req DeliveryRequest) (Delivery, 
 		}
 		// Replay the selected records after contrast removes some of them.
 		// Freed contrast capacity never brings in another candidate.
-		if len(contrast) > 0 {
+		if contrasted {
 			originalRendered, originalIDs := rendered, out.IDs
 			lines, rendered, out.IDs = nil, nil, nil
 			marks, out.SecretIDs = map[string]string{}, nil

@@ -602,7 +602,7 @@ func TestStopManagedReapsStuckChildBeforeRollback(t *testing.T) {
 	managedStopGrace = time.Second
 	defer func() { managedStopGrace = oldGrace }()
 	start := time.Now()
-	stopManaged(root, data, cmd, done, nil)
+	stopManaged(context.Background(), root, data, cmd, done, nil)
 	if guard.Err() != nil || time.Since(start) < managedStopGrace {
 		t.Fatalf("stop did not reap child after grace: elapsed %v, guard %v", time.Since(start), guard.Err())
 	}
@@ -615,6 +615,90 @@ func TestStopManagedReapsStuckChildBeforeRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(candidate); !os.IsNotExist(err) {
 		t.Fatalf("candidate survived rollback: %v", err)
+	}
+}
+
+// stopCommandRuns makes stopManaged stop by command, as on Windows, and
+// counts the command's runs. The command lets the child exit.
+func stopCommandRuns(t *testing.T, wait time.Duration, done chan error) *int {
+	t.Helper()
+	oldWait, oldByCommand, oldScript := signalStopWait, stopByCommand, runStopScript
+	t.Cleanup(func() { signalStopWait, stopByCommand, runStopScript = oldWait, oldByCommand, oldScript })
+	runs := 0
+	signalStopWait, stopByCommand = wait, true
+	runStopScript = func(context.Context, string, string, *startupLog) {
+		runs++
+		done <- errors.New("ended by the stop command")
+	}
+	return &runs
+}
+
+// Ctrl+C reaches the backend too: it may finish saving, and the stop command,
+// which would cut it off, is not needed.
+func TestStopManagedLetsASignaledChildFinish(t *testing.T) {
+	done := make(chan error, 1)
+	runs := stopCommandRuns(t, time.Minute, done)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	exit := errors.New("own exit")
+	time.AfterFunc(100*time.Millisecond, func() { done <- exit })
+	start := time.Now()
+	stopManaged(ctx, "", "", &exec.Cmd{}, done, nil)
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("the stop went on for %v after the child's exit", elapsed)
+	}
+	if *runs != 0 {
+		t.Fatalf("the stop command ran %d times", *runs)
+	}
+	select {
+	case err := <-done:
+		if err != exit {
+			t.Fatalf("exit %v", err)
+		}
+	default:
+		t.Fatal("the child's exit is lost")
+	}
+}
+
+func TestStopManagedRunsTheStopCommandAfterTheWait(t *testing.T) {
+	done := make(chan error, 1)
+	const wait = 200 * time.Millisecond
+	runs := stopCommandRuns(t, wait, done)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	stopManaged(ctx, "", "", &exec.Cmd{}, done, nil)
+	if elapsed := time.Since(start); elapsed < wait || *runs != 1 || len(done) != 1 {
+		t.Fatalf("after %v: %d runs, %d exits", elapsed, *runs, len(done))
+	}
+}
+
+// A failed update stops a child that got no signal: waiting for it would only
+// delay the return to the previous version.
+func TestStopManagedDoesNotWaitWithoutASignal(t *testing.T) {
+	done := make(chan error, 1)
+	runs := stopCommandRuns(t, time.Minute, done)
+	start := time.Now()
+	stopManaged(context.Background(), "", "", &exec.Cmd{}, done, nil)
+	if elapsed := time.Since(start); elapsed > 20*time.Second || *runs != 1 || len(done) != 1 {
+		t.Fatalf("after %v: %d runs, %d exits", elapsed, *runs, len(done))
+	}
+}
+
+// A child started after the Ctrl+C would not have got it and be waited for.
+func TestNoChildStartsAfterTheStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	root := t.TempDir() // no backend in it: starting one fails
+	if err := runBackend(ctx, root, filepath.Join(root, "data"), "", nil, nil); err != nil {
+		t.Fatalf("a backend was started after the stop: %v", err)
+	}
+}
+
+func TestStopManagedGraceHoldsEveryStep(t *testing.T) {
+	const databaseStop = 15 * time.Second // managedStopGrace of cmd/ac2
+	if left := managedStopGrace - signalStopWait - databaseStop; left < 10*time.Second {
+		t.Fatalf("%v left for the stop command", left)
 	}
 }
 

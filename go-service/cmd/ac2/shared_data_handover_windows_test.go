@@ -287,11 +287,13 @@ func handoverSettingsHTTP(t *testing.T, data string, port int, body string) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	method := "GET"
+	// The save goes to the old package, which has no /v2; the read asks the
+	// new one, whose settings view reads the model settings too.
+	method, path := "GET", "/v2/settings"
 	if body != "" {
-		method = "POST"
+		method, path = "POST", "/settings/models"
 	}
-	req, e := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d/settings/models", port), strings.NewReader(body))
+	req, e := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), strings.NewReader(body))
 	if e != nil {
 		t.Fatal(e)
 	}

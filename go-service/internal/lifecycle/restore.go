@@ -13,6 +13,7 @@ func Restore(key string, turns []*Turn, progress map[string]int64) *Session {
 		if t.ID >= s.nextTurnID {
 			s.nextTurnID = t.ID + 1
 		}
+		s.turnByID[t.ID] = t
 		for _, m := range t.Members {
 			s.memberTurn[m.Key] = t
 			s.member[m.Key] = m

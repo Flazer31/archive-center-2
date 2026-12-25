@@ -159,7 +159,82 @@ func v2JSON(w http.ResponseWriter, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance) {
+// databaseOps are the backend's own operations under their original paths.
+// The handlers choose an action by these paths, so /v2 passes them on; they
+// are not served themselves.
+func databaseOps(server *observe.Server, hud *hud, maint *maintenance) map[string]http.HandlerFunc {
+	db, pipe, worker, mods, st := maint.db, maint.pipe, maint.worker, maint.mods, maint.status
+	decision := decisionHandler(db, mods.box, mods) // one save lock for both paths
+	cold, clearCold := backfillHandlers(pipe, worker, db, server)
+	maint.clearCold = clearCold // one run list for the paths and the reset
+	ops := map[string]http.HandlerFunc{
+		"/maintenance/reindex":       maint.reindex,
+		"/maintenance/reset":         maint.reset,
+		"/hud/retry":                 hud.handler(),
+		"/settings/hud":              hud.handler(),
+		"/injection/trace":           st.traceHandler(),
+		"/settings/memory":           settingsHandler(db),
+		"/settings/models":           mods.handler(),
+		"/models/presets":            mods.presetsHandler(""),
+		"/models/presets/delete":     mods.presetsHandler("delete"),
+		"/models/presets/apply":      mods.presetsHandler("apply"),
+		"/settings/decision":         decision,
+		"/settings/decision/test":    decision,
+		"/settings/preprocess":       preprocessHandler(mods),
+		"/settings/narrative":        narrativeHandler(mods),
+		"/settings/prompt":           promptHandler(db),
+		"/settings/publisher-prompt": publisherPromptHandler(db),
+		"/memory/backfill":           cold,
+		"/memory/backfill/cancel":    cold,
+		"/memory/backfill/preview":   cold,
+		"/memory/hypa":               hypaHandler(pipe, worker, db, server),
+		"/memory/list":               memoriesHandler(pipe, db, worker, st),
+		"/memory/detail":             memoriesHandler(pipe, db, worker, st),
+		"/memory/edit":               memoriesHandler(pipe, db, worker, st),
+		"/memory/delete":             memoriesHandler(pipe, db, worker, st),
+		"/memory/hold":               memoriesHandler(pipe, db, worker, st),
+		"/worldline":                 worldlineHandler(pipe, db),
+		"/worldline/turn":            worldlineHandler(pipe, db),
+		"/chats":                     chatsHandler(db),
+		"/chats/compare":             chatCompareHandler(db),
+		"/chats/delete":              chatOpsHandler(pipe, db, worker, st),
+		"/chats/copy":                chatOpsHandler(pipe, db, worker, st),
+		"/chats/move":                chatOpsHandler(pipe, db, worker, st),
+		"/chats/attach":              attachHandler(pipe, db, worker),
+		"/body":                      bodyHandler(pipe, db),
+		"/body/scan":                 bodyScanHandler(pipe, db, mods),
+		"/body/settings":             bodyHandler(pipe, db),
+		"/body/person":               bodyHandler(pipe, db),
+		"/body/record":               bodyHandler(pipe, db),
+		"/body/record/delete":        bodyHandler(pipe, db),
+		"/chats/turns":               turnsHandler(pipe, db, worker, st),
+		"/memory/turn/remake":        turnsHandler(pipe, db, worker, st),
+		"/names":                     namesHandler(pipe, db, worker),
+		"/names/edit":                namesHandler(pipe, db, worker),
+		"/names/merge":               namesHandler(pipe, db, worker),
+		"/names/unmerge":             namesHandler(pipe, db, worker),
+		"/names/merge/preview":       namesPreviewHandler(db),
+		"/names/dedup/preview":       namesDedupHandler(pipe, db, worker),
+		"/names/dedup":               namesDedupHandler(pipe, db, worker),
+	}
+	for _, path := range []string{"/settings/models", "/models/presets/apply", "/settings/decision", "/settings/preprocess", "/settings/narrative", "/settings/prompt", "/settings/publisher-prompt"} {
+		ops[path] = st.requests.settingsMutation(ops[path])
+	}
+	return ops
+}
+
+// registerDatabaseRoutes sets what is served with a database: the memory and
+// host model traffic, and /v2 over the operations above.
+func registerDatabaseRoutes(server *observe.Server, relay *relayBroker, hud *hud, maint *maintenance) {
+	server.Routes = map[string]http.HandlerFunc{
+		"/memory/inject":       injectHandler(server, maint.pipe, maint.db, maint.mods.query, maint.status),
+		"/host-relay/poll":     hostRelayAuth(server, relay.pollHandler),
+		"/host-relay/complete": hostRelayAuth(server, relay.completeHandler),
+	}
+	registerV2(server, databaseOps(server, hud, maint), hud, maint.status, maint)
+}
+
+func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hud, st *status, maint *maintenance) {
 	routes := server.Routes
 	routes["/v2/"] = func(w http.ResponseWriter, r *http.Request) { v2Error(w, 404, "not_found", "unknown ViewModel") }
 	aliases := []struct{ path, method, legacy string }{
@@ -196,14 +271,14 @@ func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance
 		{"/v2/runtime/retry", "POST", "/hud/retry"},
 	}
 	for _, a := range aliases {
-		routes[a.path] = v2Route(a.method, a.legacy, routes[a.legacy])
+		routes[a.path] = v2Route(a.method, a.legacy, ops[a.legacy])
 	}
 	routes["/v2/runtime"] = v2Route("GET", "/v2/runtime", v2Runtime(hud, st))
 	routes["/v2/body"] = v2Route("GET", "/body", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		q.Set("view", "v2")
 		r.URL.RawQuery = q.Encode()
-		routes["/body"](w, r)
+		ops["/body"](w, r)
 	})
 	routes["/v2/deliveries/latest"] = v2Route("GET", "/v2/deliveries/latest", v2Delivery(st))
 	routes["/v2/turn"] = v2Route("GET", "/v2/turn", v2Delivery(st))
@@ -212,7 +287,7 @@ func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance
 			settingsError(w, 400, "invalid_delivery_id")
 			return
 		}
-		routes["/injection/trace"](w, r)
+		ops["/injection/trace"](w, r)
 	})
 	routes["/v2/memories/trace"] = v2Route("GET", "/injection/trace", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -237,21 +312,21 @@ func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance
 			}
 		}
 		r.URL.RawQuery = q.Encode()
-		routes["/injection/trace"](w, r)
+		ops["/injection/trace"](w, r)
 	})
 	routes["/v2/memories/graph"] = v2Route("GET", "/v2/memories/graph", v2Graph(maint.pipe, maint.db))
 	routes["/v2/memories"] = v2Route("GET", "/memory/list", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		q.Set("view", "v2")
 		r.URL.RawQuery = q.Encode()
-		routes["/memory/list"](w, r)
+		ops["/memory/list"](w, r)
 	})
 	routes["/v2/worldline"] = v2Route("GET", "/worldline", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		q.Set("memory_dots", "false")
 		q.Set("view", "v2")
 		r.URL.RawQuery = q.Encode()
-		routes["/worldline"](w, r)
+		ops["/worldline"](w, r)
 	})
 	routes["/v2/worldline/turn"] = v2Route("GET", "/worldline/turn", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("turn_id") == "" {
@@ -261,12 +336,12 @@ func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance
 		q := r.URL.Query()
 		q.Set("view", "v2")
 		r.URL.RawQuery = q.Encode()
-		routes["/worldline/turn"](w, r)
+		ops["/worldline/turn"](w, r)
 	})
-	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2Settings(routes))
+	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2Settings(ops))
 	routes["/v2/settings/capabilities"] = v2Route("GET", "/v2/settings/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		v2JSON(w, v2ModelCapabilities(q.Get("provider"), q.Get("model"), q.Get("reasoning")))
+		v2JSON(w, v2ModelCapabilities(q.Get("provider"), q.Get("model"), q.Get("reasoning"), q.Get("url")))
 	})
 	for _, path := range []string{"models", "memory", "decision", "decision/test", "preprocess", "narrative", "prompt", "publisher-prompt", "hud"} {
 		legacy := "/settings/" + path
@@ -274,10 +349,13 @@ func registerV2(server *observe.Server, hud *hud, st *status, maint *maintenance
 		if path == "memory" {
 			methods = "GET POST"
 		}
-		routes["/v2"+legacy] = v2Route(methods, legacy, routes[legacy])
+		routes["/v2"+legacy] = v2Route(methods, legacy, ops[legacy])
 	}
+	// it only reads the saved settings: no settingsMutation, so a delivery
+	// made before it stays valid
+	routes["/v2/settings/models/test"] = v2Route("POST", "/v2/settings/models/test", maint.mods.testHandler())
 	for _, suffix := range []string{"", "/apply", "/delete"} {
 		legacy := "/models/presets" + suffix
-		routes["/v2"+legacy] = v2Route("POST", legacy, routes[legacy])
+		routes["/v2"+legacy] = v2Route("POST", legacy, ops[legacy])
 	}
 }

@@ -1,5 +1,10 @@
 package store
 
+import (
+	"context"
+	"database/sql"
+)
+
 // memorySchema holds the generated memory. Every row a
 // generation job adds carries its job_id: a job belongs to one turn read at
 // one source (input texts + response revisions), so when a reroll or an edit
@@ -197,14 +202,17 @@ var memorySchema = []string{
 		row_total INT NOT NULL DEFAULT 0,
 		KEY by_session (session_key, id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
-	// History turns the user asked to make, bound to their requested source.
+	// History turns the user asked to make, bound to their requested source;
+	// origin tells who asked (backfill21.go).
 	`CREATE TABLE IF NOT EXISTS gen_grants (
 		session_key VARCHAR(191) NOT NULL,
 		turn_id INT NOT NULL,
 		created_at DATETIME(6) NOT NULL,
 		source_key VARCHAR(64) NULL,
+		origin VARCHAR(32) NOT NULL DEFAULT '',
 		PRIMARY KEY (session_key, turn_id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	grantOriginDDL, // a legacy table lacks it
 	// which persistent id each new item of a job's parsed answer got (the
 	// array and the item's place in it), so a later re-read of the same
 	// stored answer can give a changed item its existing id
@@ -238,3 +246,17 @@ var memorySchema = []string{
 }
 
 func init() { schemaV20 = append(schemaV20, memorySchema...) }
+
+const grantOriginDDL = `ALTER TABLE gen_grants ADD COLUMN IF NOT EXISTS origin VARCHAR(32) NOT NULL DEFAULT ''`
+
+// ensureGrantOrigin adds who asked for a turn to a database already stamped
+// 2.0, whose schema statements do not run again. The grants it holds get the
+// empty origin; with the column there it only reads the catalog.
+func ensureGrantOrigin(ctx context.Context, db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='gen_grants' AND column_name='origin')`).Scan(&exists); err != nil || exists {
+		return err
+	}
+	_, err := db.ExecContext(ctx, grantOriginDDL)
+	return err
+}

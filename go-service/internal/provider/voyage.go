@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -23,7 +24,8 @@ type Voyage struct {
 }
 
 // Embedding is one batch's vectors, in input order, with the token count
-// the provider reported.
+// the provider reported. An input the provider gave an empty vector for is
+// nil, the others kept; an answer without any vector is an error.
 type Embedding struct {
 	Vectors [][]float32
 	Tokens  int
@@ -36,7 +38,8 @@ func Contextual(model string) bool {
 }
 
 // GroupEmbedding is one request's vectors: per group, per chunk, in input
-// order, with the token count the provider reported.
+// order, with the token count the provider reported (nil for an empty vector,
+// as in Embedding).
 type GroupEmbedding struct {
 	Vectors [][][]float32
 	Tokens  int
@@ -55,24 +58,23 @@ func (v Voyage) client() *http.Client {
 // endpoint: each chunk's vector is conditioned on the other chunks of its group.
 func (v Voyage) EmbedGroups(ctx context.Context, groups [][]string, inputType string) (GroupEmbedding, error) {
 	url := voyageContextEndpoint(v.URL)
+	secrets := append(urlSecrets(url), v.Key)
 	b, _ := json.Marshal(map[string]any{"model": v.Model, "inputs": groups, "input_type": inputType})
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	if err != nil {
-		return GroupEmbedding{}, err
+		return GroupEmbedding{}, requestError(err, secrets...)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+v.Key)
 	res, err := v.client().Do(req)
 	if err != nil {
-		return GroupEmbedding{}, errors.New(scrub(err.Error(), v.Key))
+		return GroupEmbedding{}, requestError(err, secrets...)
 	}
 	defer res.Body.Close()
-	raw, err := io.ReadAll(res.Body)
-	if err != nil {
-		return GroupEmbedding{}, err
-	}
+	raw, readErr := io.ReadAll(res.Body)
+	cut := readNote(readErr, secrets...) // said by every error below
 	if res.StatusCode >= 300 {
-		return GroupEmbedding{}, statusError(res.StatusCode, truncate(scrub(string(raw), v.Key), 8000))
+		return GroupEmbedding{}, statusError(res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
 	}
 	var out struct {
 		Data []struct {
@@ -87,38 +89,49 @@ func (v Voyage) EmbedGroups(ctx context.Context, groups [][]string, inputType st
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return GroupEmbedding{}, fmt.Errorf("voyage: %v", err)
+		return GroupEmbedding{}, fmt.Errorf("voyage: %v%s", err, cut)
 	}
 	if len(out.Data) != len(groups) {
-		return GroupEmbedding{}, fmt.Errorf("voyage: %d groups for %d inputs", len(out.Data), len(groups))
+		return GroupEmbedding{}, fmt.Errorf("voyage: %d groups for %d inputs%s", len(out.Data), len(groups), cut)
 	}
 	vecs := make([][][]float32, len(groups))
 	seenGroups := make([]bool, len(groups))
+	asked, made := 0, 0
 	for _, group := range out.Data {
 		if group.Index == nil {
-			return GroupEmbedding{}, fmt.Errorf("voyage: missing group index")
+			return GroupEmbedding{}, fmt.Errorf("voyage: missing group index%s", cut)
 		}
 		gi := *group.Index
 		if gi < 0 || gi >= len(groups) || seenGroups[gi] {
-			return GroupEmbedding{}, fmt.Errorf("voyage: bad group index %d", gi)
+			return GroupEmbedding{}, fmt.Errorf("voyage: bad group index %d%s", gi, cut)
 		}
 		if len(group.Data) != len(groups[gi]) {
-			return GroupEmbedding{}, fmt.Errorf("voyage: %d vectors for %d inputs in group %d", len(group.Data), len(groups[gi]), gi)
+			return GroupEmbedding{}, fmt.Errorf("voyage: %d vectors for %d inputs in group %d%s", len(group.Data), len(groups[gi]), gi, cut)
 		}
 		vecs[gi] = make([][]float32, len(groups[gi]))
 		seenChunks := make([]bool, len(groups[gi]))
 		for _, chunk := range group.Data {
 			if chunk.Index == nil {
-				return GroupEmbedding{}, fmt.Errorf("voyage: missing chunk index in group %d", gi)
+				return GroupEmbedding{}, fmt.Errorf("voyage: missing chunk index in group %d%s", gi, cut)
 			}
 			ci := *chunk.Index
 			if ci < 0 || ci >= len(groups[gi]) || seenChunks[ci] {
-				return GroupEmbedding{}, fmt.Errorf("voyage: bad chunk index %d in group %d", ci, gi)
+				return GroupEmbedding{}, fmt.Errorf("voyage: bad chunk index %d in group %d%s", ci, gi, cut)
 			}
-			vecs[gi][ci] = chunk.Embedding
+			asked++
+			if len(chunk.Embedding) > 0 { // an empty one stays nil: no vector
+				vecs[gi][ci] = chunk.Embedding
+				made++
+			}
 			seenChunks[ci] = true
 		}
 		seenGroups[gi] = true
+	}
+	if asked > 0 && made == 0 {
+		return GroupEmbedding{}, fmt.Errorf("voyage: %w in the answer%s", ErrNoVector, cut)
+	}
+	if cut != "" { // the answer itself had arrived whole: it is kept
+		log.Printf("voyage %d: answer kept%s", res.StatusCode, cut)
 	}
 	return GroupEmbedding{Vectors: vecs, Tokens: out.Usage.TotalTokens}, nil
 }
@@ -126,21 +139,23 @@ func (v Voyage) EmbedGroups(ctx context.Context, groups [][]string, inputType st
 // Embed embeds documents (inputType "document") or queries ("query").
 func (v Voyage) Embed(ctx context.Context, texts []string, inputType string) (Embedding, error) {
 	url := voyageEmbedEndpoint(v.URL)
+	secrets := append(urlSecrets(url), v.Key)
 	b, _ := json.Marshal(map[string]any{"model": v.Model, "input": texts, "input_type": inputType})
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	if err != nil {
-		return Embedding{}, err
+		return Embedding{}, requestError(err, secrets...)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+v.Key)
 	res, err := v.client().Do(req)
 	if err != nil {
-		return Embedding{}, errors.New(scrub(err.Error(), v.Key))
+		return Embedding{}, requestError(err, secrets...)
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(res.Body)
+	raw, readErr := io.ReadAll(res.Body)
+	cut := readNote(readErr, secrets...) // said by every error below
 	if res.StatusCode >= 300 {
-		return Embedding{}, statusError(res.StatusCode, truncate(scrub(string(raw), v.Key), 8000))
+		return Embedding{}, statusError(res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
 	}
 	var out struct {
 		Data []struct {
@@ -152,17 +167,29 @@ func (v Voyage) Embed(ctx context.Context, texts []string, inputType string) (Em
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Embedding{}, fmt.Errorf("voyage: %v", err)
+		return Embedding{}, fmt.Errorf("voyage: %v%s", err, cut)
 	}
 	if len(out.Data) != len(texts) {
-		return Embedding{}, fmt.Errorf("voyage: %d vectors for %d inputs", len(out.Data), len(texts))
+		return Embedding{}, fmt.Errorf("voyage: %d vectors for %d inputs%s", len(out.Data), len(texts), cut)
 	}
 	vecs := make([][]float32, len(texts))
+	seen := make([]bool, len(texts))
+	made := 0
 	for _, d := range out.Data {
-		if d.Index < 0 || d.Index >= len(texts) || vecs[d.Index] != nil {
-			return Embedding{}, fmt.Errorf("voyage: bad index %d", d.Index)
+		if d.Index < 0 || d.Index >= len(texts) || seen[d.Index] {
+			return Embedding{}, fmt.Errorf("voyage: bad index %d%s", d.Index, cut)
 		}
-		vecs[d.Index] = d.Embedding
+		seen[d.Index] = true
+		if len(d.Embedding) > 0 { // an empty one stays nil: no vector
+			vecs[d.Index] = d.Embedding
+			made++
+		}
+	}
+	if len(texts) > 0 && made == 0 {
+		return Embedding{}, fmt.Errorf("voyage: %w in the answer%s", ErrNoVector, cut)
+	}
+	if cut != "" { // the answer itself had arrived whole: it is kept
+		log.Printf("voyage %d: answer kept%s", res.StatusCode, cut)
 	}
 	return Embedding{Vectors: vecs, Tokens: out.Usage.TotalTokens}, nil
 }
@@ -186,29 +213,21 @@ var oneLine = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 // EmbeddingEndpoint): a typed full address of the request's kind is used as
 // it is, one of the other kind is turned into it, a base gets the path.
 func voyageEmbedEndpoint(endpoint string) string {
-	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	switch {
-	case endpoint == "":
-		return "https://api.voyageai.com/v1/embeddings"
-	case strings.HasSuffix(endpoint, "/contextualizedembeddings"):
-		return strings.TrimSuffix(endpoint, "/contextualizedembeddings") + "/embeddings"
-	case strings.HasSuffix(endpoint, "/embeddings"):
-		return endpoint
-	}
-	return endpoint + "/embeddings"
+	return voyageEndpoint(endpoint, "/embeddings")
 }
 
 func voyageContextEndpoint(endpoint string) string {
-	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	switch {
-	case endpoint == "":
-		return "https://api.voyageai.com/v1/contextualizedembeddings"
-	case strings.HasSuffix(endpoint, "/contextualizedembeddings"):
-		return endpoint
-	case strings.HasSuffix(endpoint, "/embeddings"):
-		return strings.TrimSuffix(endpoint, "/embeddings") + "/contextualizedembeddings"
+	return voyageEndpoint(endpoint, "/contextualizedembeddings")
+}
+
+func voyageEndpoint(endpoint, kind string) string {
+	endpoint = trimAddress(endpoint)
+	if endpoint == "" {
+		endpoint = "https://api.voyageai.com/v1"
 	}
-	return endpoint + "/contextualizedembeddings"
+	return editPath(endpoint, func(p string) string {
+		return strings.TrimSuffix(strings.TrimSuffix(p, "/contextualizedembeddings"), "/embeddings") + kind
+	})
 }
 
 // RejectedError is a request Voyage refused as it was sent (a 4xx other
@@ -218,9 +237,12 @@ func voyageContextEndpoint(endpoint string) string {
 type RejectedError struct {
 	Status int
 	Body   string
+	Cut    string // why the body was not read to its end ("" = it was)
 }
 
-func (e *RejectedError) Error() string { return fmt.Sprintf("voyage %d: %s", e.Status, e.Body) }
+func (e *RejectedError) Error() string {
+	return fmt.Sprintf("voyage %d: %s%s", e.Status, e.Body, e.Cut)
+}
 
 // Rejected reports an error that is a refused request (RejectedError).
 func Rejected(err error) bool {
@@ -228,9 +250,9 @@ func Rejected(err error) bool {
 	return errors.As(err, &r)
 }
 
-func statusError(status int, body string) error {
+func statusError(status int, body, cut string) error {
 	if status >= 400 && status < 500 && status != 408 && status != 429 {
-		return &RejectedError{Status: status, Body: body}
+		return &RejectedError{Status: status, Body: body, Cut: cut}
 	}
-	return fmt.Errorf("voyage %d: %s", status, body)
+	return fmt.Errorf("voyage %d: %s%s", status, body, cut)
 }

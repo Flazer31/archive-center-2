@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // TailBytes is the most of one log file put in the report (its end).
@@ -165,12 +164,16 @@ type Report struct {
 	StartedAt     *time.Time `json:"started_at,omitempty"`
 	UptimeSeconds int64      `json:"uptime_seconds,omitempty"`
 	DataDirectory string     `json:"data_directory"`
-	Files         []LogFile  `json:"files"`
+	// TemporaryStartLog is where the start log of this run is when the launcher
+	// could not write it in the data directory. Only the path: the file is not
+	// in the report and has to be sent along.
+	TemporaryStartLog string    `json:"temporary_start_log,omitempty"`
+	Files             []LogFile `json:"files"`
 }
 
 func NewReport(dataDir, version string, startedAt time.Time) Report {
 	now := time.Now().UTC()
-	r := Report{Contract: "ac2.diagnostics.v1", GeneratedAt: now, Version: Redact(version), OS: runtime.GOOS, Arch: runtime.GOARCH, DataDirectory: ShortPath(Redact(dataDir)), Files: CollectLogs(dataDir)}
+	r := Report{Contract: "ac2.diagnostics.v1", GeneratedAt: now, Version: Redact(version), OS: runtime.GOOS, Arch: runtime.GOARCH, DataDirectory: ShortPath(Redact(dataDir)), TemporaryStartLog: temporaryStartLog(dataDir), Files: CollectLogs(dataDir)}
 	if !startedAt.IsZero() {
 		start := startedAt.UTC()
 		r.StartedAt, r.UptimeSeconds = &start, max(0, int64(now.Sub(start).Seconds()))
@@ -178,8 +181,37 @@ func NewReport(dataDir, version string, startedAt time.Time) Report {
 	return r
 }
 
-// CollectLogs opens the newest LogFiles start-*.log files (newest first)
-// and mariadb.log.
+// temporaryStartLog is the path of the start log the launcher gave this
+// process (AC2_START_LOG) when it is not in the data directory's logs.
+func temporaryStartLog(dataDir string) string {
+	name := os.Getenv("AC2_START_LOG")
+	if name == "" {
+		return ""
+	}
+	if _, err := os.Stat(name); err != nil {
+		return ""
+	}
+	own, ownErr := os.Stat(filepath.Dir(name))
+	logs, logsErr := os.Stat(filepath.Join(dataDir, "logs"))
+	if ownErr == nil && logsErr == nil && os.SameFile(own, logs) {
+		return ""
+	}
+	return ShortPath(Redact(name))
+}
+
+// temporaryLogsNote names the folder the launchers write start logs to when
+// the data directory cannot be used (bin/start.sh, start.cmd, start.ps1). The
+// folder is not read: logs of other installations can be in it.
+func temporaryLogsNote() string {
+	folder := "ac2-start-logs"
+	if runtime.GOOS == "windows" {
+		folder = "ArchiveCenter2-start-logs"
+	}
+	return "자료 폴더에 쓸 수 없었다면 시작 로그가 임시 폴더에 있을 수 있습니다(이 보고서에는 들어가지 않음): " + ShortPath(Redact(filepath.Join(os.TempDir(), folder)))
+}
+
+// CollectLogs opens the newest LogFiles start-*.log files (newest first; each
+// with the end of its rotated-out file when it is short) and mariadb.log.
 func CollectLogs(dataDir string) []LogFile {
 	files := []LogFile{}
 	type logEntry struct {
@@ -189,7 +221,7 @@ func CollectLogs(dataDir string) []LogFile {
 	var starts []logEntry
 	entries, err := os.ReadDir(filepath.Join(dataDir, "logs"))
 	if err != nil {
-		files = append(files, LogFile{Name: "startup", Error: Redact(err.Error())})
+		files = append(files, LogFile{Name: "startup", Error: Redact(err.Error()) + " " + temporaryLogsNote()})
 	} else {
 		for _, entry := range entries {
 			name := entry.Name()
@@ -207,61 +239,47 @@ func CollectLogs(dataDir string) []LogFile {
 			return starts[i].name > starts[j].name
 		})
 		if len(starts) == 0 {
-			files = append(files, LogFile{Name: "startup", Error: "시작 로그가 없습니다."})
+			files = append(files, LogFile{Name: "startup", Error: "시작 로그가 없습니다. " + temporaryLogsNote()})
 		}
 		for i, e := range starts {
 			if i == LogFiles {
 				break
 			}
-			files = append(files, readTail(filepath.Join(dataDir, "logs", e.name), "logs/"+e.name))
+			files = append(files, readTail(filepath.Join(dataDir, "logs", e.name), "logs/"+e.name, true))
 		}
 	}
-	return append(files, readTail(filepath.Join(dataDir, "mariadb.log"), "mariadb.log"))
+	return append(files, readTail(filepath.Join(dataDir, "mariadb.log"), "mariadb.log", false))
 }
 
 // LogFiles is how many of the newest start logs the report holds.
 const LogFiles = 3
 
-func readTail(path, name string) LogFile {
+// readTail reads the bounded end of one log. A start log that was rotated is
+// short right after it: the end of its previous file fills the rest, so the
+// report still shows what led up to the newest lines.
+func readTail(path, name string, rotates bool) LogFile {
 	item := LogFile{Name: ShortPath(Redact(name))}
-	info, err := os.Lstat(path)
-	if err == nil && !info.Mode().IsRegular() {
-		item.Error = "일반 로그 파일이 아닙니다."
-		return item
-	}
-	var f *os.File
-	if err == nil {
-		f, err = os.Open(path)
-	}
-	if err == nil {
-		defer f.Close()
-		if info.Size() > TailBytes {
-			item.Truncated = true
-			_, err = f.Seek(-TailBytes, io.SeekEnd)
-		}
-		if err == nil {
-			var data []byte
-			data, err = io.ReadAll(io.LimitReader(f, TailBytes))
-			if item.Truncated {
-				// Never export a credential cut halfway at the tail boundary.
-				if at := strings.IndexByte(string(data), '\n'); at >= 0 {
-					data = data[at+1:]
-				} else {
-					data = nil
-				}
-			}
-			item.Text = Redact(string(data))
-			if len(item.Text) > TailBytes {
-				item.Truncated = true
-				item.Text = item.Text[:TailBytes]
-				for !utf8.ValidString(item.Text) {
-					item.Text = item.Text[:len(item.Text)-1]
-				}
-			}
-		}
-	}
+	data, truncated, err := regularTail(path, TailBytes)
 	if err != nil {
 		item.Error = ShortPath(Redact(err.Error()))
+		return item
+	}
+	item.Truncated = truncated
+	if room := TailBytes - len(data) - 1; rotates && !truncated && room > 0 {
+		older, cut, err := regularTail(path+PreviousLogSuffix, int64(room))
+		if err == nil {
+			item.Truncated = cut
+			if len(older) > 0 && older[len(older)-1] != '\n' {
+				older = append(older, '\n')
+			}
+			data = append(older, data...)
+		}
+	}
+	item.Text = Redact(string(data))
+	if len(item.Text) > TailBytes {
+		// masking made it longer: the oldest text goes, the newest lines stay
+		item.Truncated = true
+		item.Text = item.Text[TailStart(item.Text, TailBytes):]
 	}
 	return item
 }

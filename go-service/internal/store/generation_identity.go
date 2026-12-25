@@ -25,19 +25,19 @@ func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bo
 	var jobs []int64
 	var err error
 	if found {
+		visible := make([]memory.ScopedTurn, 0, len(scope))
 		for _, turn := range scope {
 			// Strictly causal: neither the chat's own nor a branch-inherited
 			// turn at or after this one is read; an attached past always is.
-			if !turn.Past && turn.OwnSource().Turn >= j.Turn {
-				continue
+			if turn.Past || turn.OwnSource().Turn < j.Turn {
+				visible = append(visible, turn)
 			}
-			id, err := doneJobOf(tx, turn.Source)
-			if err == nil && id == 0 && turn.Inherited {
-				id, err = doneJobOf(tx, turn.OwnSource())
-			}
-			if err != nil {
-				return nil, nil, err
-			}
+		}
+		ids, _, err := turnJobsOn(tx, visible)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, id := range ids {
 			if id != 0 {
 				jobs = append(jobs, id)
 			}
@@ -64,14 +64,15 @@ func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bo
 	for _, n := range names {
 		persistent[n.ID] = true
 	}
-	in, args := inJobs(jobs)
-	err = eachOn(tx, `SELECT id FROM memories WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return err
-		}
-		persistent[fmt.Sprintf("M%d", id)] = true
-		return nil
+	err = inJobChunks(jobs, func(in string, args []any) error {
+		return eachOn(tx, `SELECT id FROM memories WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			persistent[fmt.Sprintf("M%d", id)] = true
+			return nil
+		})
 	})
 	if err == nil {
 		err = canonicalNames(tx, names, persistent)
@@ -79,32 +80,30 @@ func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bo
 	return names, persistent, err
 }
 
-func doneJobOf(tx *sql.Tx, src memory.Source) (int64, error) {
-	var id int64
-	err := tx.QueryRow(`SELECT job_id FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=? AND state='done'`, src.Session, src.Turn, src.Key()).Scan(&id)
-	if err == sql.ErrNoRows {
-		return 0, nil
-	}
-	return id, err
-}
-
 func jobNames(tx *sql.Tx, jobs []int64) ([]memory.KnownName, error) {
 	names := []memory.KnownName{}
 	if len(jobs) == 0 {
 		return names, nil
 	}
-	in, args := inJobs(jobs)
-	err := eachOn(tx, `SELECT id,name,type,q FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
-		var id int64
-		var n memory.KnownName
-		if err := rows.Scan(&id, &n.Name, &n.Type, &n.Q); err != nil {
-			return err
-		}
-		n.ID = fmt.Sprintf("N%d", id)
-		names = append(names, n)
-		return nil
+	var ids []int64
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return eachOn(tx, `SELECT id,name,type,q FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+			var id int64
+			var n memory.KnownName
+			if err := rows.Scan(&id, &n.Name, &n.Type, &n.Q); err != nil {
+				return err
+			}
+			n.ID = fmt.Sprintf("N%d", id)
+			ids = append(ids, id)
+			names = append(names, n)
+			return nil
+		})
 	})
-	return names, err
+	if err != nil {
+		return names, err
+	}
+	sortByID(ids, names)
+	return names, nil
 }
 
 // revisionName rebinds a remake-owned name row (of this job or its parent) by

@@ -22,11 +22,28 @@ type v2RoleModel struct {
 	HasKey    bool   `json:"has_key"`
 	KeySet    bool   `json:"key_set"`
 	KeyLast4  string `json:"key_last4"`
+	URL       string `json:"url"`
 }
 
-func v2ModelCapabilities(id, model, reasoning string) map[string]any {
+// v2ModelCapabilities describes a chat connection; endpoint is its custom
+// address ("" = the provider's own).
+func v2ModelCapabilities(id, model, reasoning, endpoint string) map[string]any {
 	return map[string]any{"reasoning_choices": provider.ReasoningChoices(id, model), "reasoning_value": provider.NormalizeReasoning(model, reasoning),
-		"preset_targets": presetTargets(store.ModelPreset{Provider: id}), "tier_support": provider.ServiceTierSupport(id), "claude_cache_supported": id == "claude"}
+		"preset_targets": presetTargets(store.ModelPreset{Provider: id}), "tier_support": provider.ServiceTierSupport(id), "claude_cache_supported": id == "claude",
+		"provider_capability": provider.Describe(id, model, endpoint)}
+}
+
+// v2RoleCapabilities is v2ModelCapabilities for a role: the embedding and
+// decision roles call other APIs than chat.
+func v2RoleCapabilities(role string, m v2RoleModel) map[string]any {
+	out := v2ModelCapabilities(m.Provider, m.Model, m.Reasoning, m.URL)
+	switch role {
+	case "embedding":
+		out["provider_capability"] = provider.DescribeEmbedding(m.Provider, m.Model, m.URL)
+	case "decision":
+		out["provider_capability"] = provider.DescribeDecision(m.Provider, m.URL)
+	}
+	return out
 }
 
 func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
@@ -72,7 +89,7 @@ func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
 				relay[role.id] = active
 			}
 			roles = append(roles, map[string]any{"id": role.id, "provider": m.Provider, "model": m.Model, "own_connection": role.own, "has_key": m.HasKey || m.KeySet, "key_last4": m.KeyLast4,
-				"relay_active": active, "capabilities": v2ModelCapabilities(m.Provider, m.Model, m.Reasoning)})
+				"relay_active": active, "capabilities": v2RoleCapabilities(role.id, m)})
 		}
 		out["role_list"] = roles
 		out["relay"] = map[string]any{"roles": relay}
@@ -98,6 +115,8 @@ func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
 			"ttl_guard_default_seconds": 0,
 			"ttl_guard":                 map[string]any{"min_seconds": 0, "default_window_when_enabled_seconds": 300, "default_enabled": false},
 			"concurrency_modes":         []string{provider.ConcurrencyAuto, provider.ConcurrencySerial, provider.ConcurrencyParallel},
+			"max_concurrency_lanes":     provider.MaxRequestLanes,
+			"default_cloud_concurrency": provider.DefaultCloudEmbedConcurrency,
 			"relay_roles":               []string{"critic", "preprocess", "decision", "narrative"},
 			"input_rewrite_position":    "input_rewrite.span.message_index",
 			"name_memory_categories":    []string{"fact", "view"},

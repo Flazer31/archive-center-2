@@ -86,6 +86,8 @@ func (w *Worker) Clear() {
 	w.indexRetry = map[string]time.Time{}
 	w.indexJobs = map[int64]chan struct{}{}
 	w.turnRearms = nil
+	w.making = map[string]string{}
+	w.backfills = map[string]*backfillAsks{}
 	w.done, w.failed, w.indexFailed = 0, 0, 0
 	w.backlog = map[string]bool{}
 	w.held = map[string]map[int64]*Answer{}

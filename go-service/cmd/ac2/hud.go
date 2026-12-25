@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -91,6 +93,9 @@ type hud struct {
 	mu     sync.Mutex
 	chats  map[string]*hudChat
 	now    func() time.Time
+	// one settings write at a time: a partial body keeps the fields it does
+	// not name, so its read and write must not interleave with another's
+	settingsMu sync.Mutex
 }
 
 func newHUD(db *store.DB, pipe *pipeline.Pipeline, worker *generate.Worker, st *status) *hud {
@@ -501,6 +506,35 @@ func (h *hud) view(chat string) (map[string]any, error) {
 	return map[string]any{"chat": chat, "settings": settings, "turns": out, "failures": failures, "notices": notices, "active": active}, nil
 }
 
+// hudSettingsPatch reads a settings write: exactly one JSON object with
+// nothing after it, its known fields of the right type. null is refused, for
+// the object and for a known field (in any letter case, as encoding/json
+// matches names): decoding it changes nothing and would pass as a write.
+func hudSettingsPatch(body io.Reader) (json.RawMessage, bool) {
+	dec := json.NewDecoder(body)
+	var patch, extra json.RawMessage
+	if dec.Decode(&patch) != nil || dec.Decode(&extra) != io.EOF {
+		return nil, false
+	}
+	patch = bytes.TrimSpace(patch)
+	var fields map[string]json.RawMessage
+	var probe store.HUDSettings
+	if len(patch) == 0 || patch[0] != '{' || json.Unmarshal(patch, &fields) != nil || json.Unmarshal(patch, &probe) != nil {
+		return nil, false
+	}
+	for name, raw := range fields {
+		if !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		for _, known := range []string{"enabled", "compact", "cache_warnings"} {
+			if strings.EqualFold(name, known) {
+				return nil, false
+			}
+		}
+	}
+	return patch, true
+}
+
 func (h *hud) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var answer any
@@ -511,13 +545,25 @@ func (h *hud) handler() http.HandlerFunc {
 				settingsError(w, 405, "method_not_allowed")
 				return
 			}
+			if r.Method == http.MethodGet {
+				answer, err = h.db.HUDSettings()
+				break
+			}
+			// the body is read and checked before the lock: a slow sender
+			// holds no one, and a refused body reads and writes nothing
+			patch, ok := hudSettingsPatch(r.Body)
+			if !ok {
+				settingsError(w, 400, "bad_request")
+				return
+			}
+			h.settingsMu.Lock()
+			defer h.settingsMu.Unlock()
 			v, e := h.db.HUDSettings()
 			err = e
-			if err == nil && r.Method == http.MethodPost {
-				if json.NewDecoder(r.Body).Decode(&v) != nil {
-					settingsError(w, 400, "bad_request")
-					return
-				}
+			if err == nil {
+				err = json.Unmarshal(patch, &v)
+			}
+			if err == nil {
 				err = h.db.SetHUDSettings(v)
 			}
 			answer = v

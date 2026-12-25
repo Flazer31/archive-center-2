@@ -652,21 +652,26 @@ func (r *chatRead) compare(p ComparePage) (ChatComparison, error) {
 	if err != nil {
 		return v, err
 	}
-	in, args := inJobs(jobs)
-	err = eachOn(r.tx, `SELECT kind,COUNT(*) FROM memories WHERE job_id IN `+in+` GROUP BY kind`, args, func(rows *sql.Rows) error {
-		var k string
-		var n int
-		if e := rows.Scan(&k, &n); e != nil {
+	err = inJobChunks(jobs, func(in string, args []any) error {
+		if e := eachOn(r.tx, `SELECT kind,COUNT(*) FROM memories WHERE job_id IN `+in+` GROUP BY kind`, args, func(rows *sql.Rows) error {
+			var k string
+			var n int
+			if e := rows.Scan(&k, &n); e != nil {
+				return e
+			}
+			v.Memories[k] += n
+			v.Memories["total"] += n
+			return nil
+		}); e != nil {
 			return e
 		}
-		v.Memories[k] = n
-		v.Memories["total"] += n
+		var names int
+		if e := r.tx.QueryRow(`SELECT COUNT(*) FROM names WHERE job_id IN `+in, args...).Scan(&names); e != nil {
+			return e
+		}
+		v.Names += names
 		return nil
 	})
-	if err != nil {
-		return v, err
-	}
-	err = r.tx.QueryRow(`SELECT COUNT(*) FROM names WHERE job_id IN `+in, args...).Scan(&v.Names)
 	if err != nil {
 		return v, err
 	}
@@ -694,22 +699,86 @@ func (r *chatRead) compare(p ComparePage) (ChatComparison, error) {
 	if err != nil {
 		return v, err
 	}
-	err = eachOn(r.tx, `SELECT m.id,m.job_id,m.session_key,m.kind,LEFT(m.body,500),
-	 EXISTS(SELECT 1 FROM awareness a WHERE a.job_id IN `+in+` AND a.kind IN ('unaware','hide_from') AND (a.target=CONCAT('M',m.id) OR a.target LIKE CONCAT('M',m.id,'.%')))
-	 FROM memories m WHERE m.job_id IN `+in+` AND m.id>? ORDER BY m.id LIMIT ?`, append(append(append([]any{}, args...), args...), p.MemoryAfter, p.Limit+1), func(rows *sql.Rows) error {
-		var id, job int64
-		var session, kind, body string
-		var secret bool
-		if e := rows.Scan(&id, &job, &session, &kind, &body, &secret); e != nil {
-			return e
-		}
+	page, err := r.previewMemories(jobs, p.MemoryAfter, p.Limit+1)
+	if err != nil {
+		return v, err
+	}
+	for _, m := range page {
 		if len(v.MemoryPreview) == p.Limit {
 			last := v.MemoryPreview[len(v.MemoryPreview)-1]["pk"].(int64)
 			v.NextMemory = &last
-			return nil
+			break
 		}
-		v.MemoryPreview = append(v.MemoryPreview, map[string]any{"pk": id, "id": fmt.Sprintf("M%d", id), "job_id": job, "source_session": session, "turn_id": local[job], "kind": kind, "body": body, "secret": secret, "inherited": session != r.chat})
-		return nil
+		v.MemoryPreview = append(v.MemoryPreview, map[string]any{"pk": m.id, "id": fmt.Sprintf("M%d", m.id), "job_id": m.job, "source_session": m.session, "turn_id": local[m.job], "kind": m.kind, "body": m.body, "secret": m.secret, "inherited": m.session != r.chat})
+	}
+	return v, nil
+}
+
+type previewMemory struct {
+	id, job             int64
+	session, kind, body string
+	secret              bool
+}
+
+// previewMemories reads the first limit memories of the jobs after a row id,
+// in row order. A memory is secret when any of the jobs keeps someone unaware
+// of it, whichever statement read the memory itself.
+func (r *chatRead) previewMemories(jobs []int64, after int64, limit int) ([]previewMemory, error) {
+	var page []previewMemory
+	if len(jobs) <= inBatch {
+		in, args := inJobs(jobs)
+		err := eachOn(r.tx, `SELECT m.id,m.job_id,m.session_key,m.kind,LEFT(m.body,500),
+	 EXISTS(SELECT 1 FROM awareness a WHERE a.job_id IN `+in+` AND a.kind IN ('unaware','hide_from') AND (a.target=CONCAT('M',m.id) OR a.target LIKE CONCAT('M',m.id,'.%')))
+	 FROM memories m WHERE m.job_id IN `+in+` AND m.id>? ORDER BY m.id LIMIT ?`, append(append(append([]any{}, args...), args...), after, limit), func(rows *sql.Rows) error {
+			var m previewMemory
+			if e := rows.Scan(&m.id, &m.job, &m.session, &m.kind, &m.body, &m.secret); e != nil {
+				return e
+			}
+			page = append(page, m)
+			return nil
+		})
+		return page, err
+	}
+	var ids []int64
+	err := inJobChunks(jobs, func(in string, args []any) error {
+		return eachOn(r.tx, `SELECT m.id,m.job_id,m.session_key,m.kind,LEFT(m.body,500)
+	 FROM memories m WHERE m.job_id IN `+in+` AND m.id>? ORDER BY m.id LIMIT ?`, append(args, after, limit), func(rows *sql.Rows) error {
+			var m previewMemory
+			if e := rows.Scan(&m.id, &m.job, &m.session, &m.kind, &m.body); e != nil {
+				return e
+			}
+			page = append(page, m)
+			ids = append(ids, m.id)
+			return nil
+		})
 	})
-	return v, err
+	if err != nil {
+		return nil, err
+	}
+	sortByID(ids, page)
+	page = page[:min(limit, len(page))]
+	if len(page) == 0 {
+		return page, nil
+	}
+	at := make(map[string]int, len(page))
+	var targets []any
+	for i, m := range page {
+		id := fmt.Sprintf("M%d", m.id)
+		at[id] = i
+		targets = append(targets, id, id+".%")
+	}
+	err = inJobChunks(jobs, func(in string, args []any) error {
+		return eachOn(r.tx, `SELECT DISTINCT target FROM awareness WHERE job_id IN `+in+` AND kind IN ('unaware','hide_from') AND (`+strings.TrimSuffix(strings.Repeat("target=? OR target LIKE ? OR ", len(page)), " OR ")+`)`, append(args, targets...), func(rows *sql.Rows) error {
+			var target string
+			if e := rows.Scan(&target); e != nil {
+				return e
+			}
+			id, _, _ := strings.Cut(strings.TrimRight(target, " "), ".")
+			if i, ok := at[id]; ok {
+				page[i].secret = true
+			}
+			return nil
+		})
+	})
+	return page, err
 }

@@ -251,7 +251,9 @@ func bodyHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				}
 				if r.URL.Query().Get("view") == "v2" {
 					out.State.CycleWheel = cycleWheel(st)
-					if out.Intensity != nil {
+					// a recovery's progress is calculated: a person not tracked
+					// shows her observed facts only, as delivery sends them
+					if out.Intensity != nil && !st.Excluded {
 						out.State.RecoveryProgress = body.RecoveryView(st, *out.Intensity)
 					}
 					stage := bodyStage(st, out.State.RecoveryProgress)

@@ -24,11 +24,13 @@
   }
 
   await api.addProvider("AC2 test provider", async (args, abortSignal) => {
-    n += 1;
+    // Taken before the first await: a second request entering meanwhile must
+    // not change this call's number.
+    const seq = ++n;
     const m = await mode();
     const last = (args.prompt_chat || []).slice(-1)[0];
-    const text = `테스트 응답 ${n}번입니다. (test reply ${n}, mode ${m}, messages ${(args.prompt_chat || []).length})`;
-    console.log("[AC2 test provider] call", n, m, last && last.role);
+    const text = `테스트 응답 ${seq}번입니다. (test reply ${seq}, mode ${m}, messages ${(args.prompt_chat || []).length})`;
+    console.log("[AC2 test provider] call", seq, m, last && last.role);
 
     if (m === "fail-once") {
       const key = JSON.stringify(args.prompt_chat || []);

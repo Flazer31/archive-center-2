@@ -1,9 +1,6 @@
 package memory
 
-import (
-	"strings"
-	"unicode"
-)
+import "unicode"
 
 // script is a broad writing-system family of a text's letters. It tells
 // scripts apart, not languages: Latin letters are English, French,
@@ -23,57 +20,82 @@ const (
 // dominantScript is the script of more than half of the text's letters;
 // digits, punctuation, symbols and spaces are not counted.
 func dominantScript(text string) script {
-	var n [scriptOther + 1]int
-	total := 0
+	var c scriptCount
+	c.add(text)
+	return c.dominant()
+}
+
+// scriptCount counts the letters of texts read one after another, by script:
+// the counts of the texts joined with line breaks (a line break is no letter,
+// and an unreadable byte is none wherever a text ends).
+type scriptCount struct {
+	n     [scriptOther + 1]int
+	total int
+}
+
+func (c *scriptCount) add(text string) {
 	for _, r := range text {
 		if !unicode.IsLetter(r) {
 			continue
 		}
-		total++
+		c.total++
 		switch {
 		case unicode.Is(unicode.Hangul, r):
-			n[scriptHangul]++
+			c.n[scriptHangul]++
 		case unicode.Is(unicode.Latin, r):
-			n[scriptLatin]++
+			c.n[scriptLatin]++
 		case unicode.Is(unicode.Hiragana, r), unicode.Is(unicode.Katakana, r):
-			n[scriptJapanese]++
+			c.n[scriptJapanese]++
 		case unicode.Is(unicode.Han, r):
-			n[scriptHan]++
+			c.n[scriptHan]++
 		case unicode.Is(unicode.Cyrillic, r):
-			n[scriptCyrillic]++
+			c.n[scriptCyrillic]++
 		default:
-			n[scriptOther]++
+			c.n[scriptOther]++
 		}
 	}
-	if total == 0 {
+}
+
+// dominant is the script of more than half of the letters counted; c is a
+// copy, so more texts can be added after it.
+func (c scriptCount) dominant() script {
+	if c.total == 0 {
 		return scriptNone
 	}
-	if n[scriptJapanese] > 0 {
+	if c.n[scriptJapanese] > 0 {
 		// Han beside kana is Japanese writing
-		n[scriptJapanese] += n[scriptHan]
-		n[scriptHan] = 0
+		c.n[scriptJapanese] += c.n[scriptHan]
+		c.n[scriptHan] = 0
 	}
 	for s := scriptHangul; s <= scriptOther; s++ {
-		if n[s]*2 > total {
+		if c.n[s]*2 > c.total {
 			return s
 		}
 	}
 	return scriptNone
 }
 
-// KnownProse is the stored prose of a chat's memory, as written by the
-// critic: memory bodies and entity names, without the schema labels
-// RenderKnown adds (English field names, Korean mode tags), which every
-// chat shows whatever its language.
+// scriptSample is a text of one letter in each script.
+var scriptSample = [scriptOther + 1]string{
+	scriptHangul: "가", scriptLatin: "a", scriptJapanese: "あ", scriptHan: "漢", scriptCyrillic: "я", scriptOther: "ا",
+}
+
+// KnownProse stands for the stored prose of a chat's memory, as written by
+// the critic, when ReplyLanguageReminder reads its script: memory bodies and
+// entity names, without the schema labels RenderKnown adds (English field
+// names, Korean mode tags), which every chat shows whatever its language.
+// It is one letter of the script that holds the majority of all that prose
+// ("" when none does), counted text by text: a long chat's memory is never
+// joined into one string, and is not read again for each reminder.
 func KnownProse(k Known) string {
-	var b strings.Builder
-	for _, n := range k.Names {
-		b.WriteString(n.Name + "\n")
+	var c scriptCount
+	for i := range k.Names {
+		c.add(k.Names[i].Name)
 	}
-	for _, m := range k.Memories {
-		b.WriteString(m.Body + "\n")
+	for i := range k.Memories {
+		c.add(k.Memories[i].Body)
 	}
-	return b.String()
+	return scriptSample[c.dominant()]
 }
 
 const (
@@ -87,22 +109,22 @@ const (
 // dominates. Korean replies get it when USER or KNOWN prose is mostly in
 // another script. Reading all replies gives each part the same reminder.
 func ReplyLanguageReminder(replySrc Source, known string) string {
-	var reply strings.Builder
+	var reply scriptCount
 	for _, r := range replySrc.Responses {
-		reply.WriteString(r.Data + "\n")
+		reply.add(r.Data)
 	}
-	rs := dominantScript(reply.String())
+	rs := reply.dominant()
 	if rs == scriptNone {
 		return ""
 	}
 	if rs != scriptHangul {
 		return reminderNotKorean
 	}
-	var user strings.Builder
+	var user scriptCount
 	for _, m := range replySrc.Members {
-		user.WriteString(m.Data + "\n")
+		user.add(m.Data)
 	}
-	us, ks := dominantScript(user.String()), dominantScript(known)
+	us, ks := user.dominant(), dominantScript(known)
 	differs := func(s script) bool { return s != scriptNone && s != rs }
 	if differs(us) || differs(ks) {
 		return reminderKorean

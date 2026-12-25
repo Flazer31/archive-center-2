@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"archivecenter2/goservice/internal/datapath"
+	"archivecenter2/goservice/internal/idlemem"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/serve"
@@ -105,22 +106,25 @@ func runBackend(ctx context.Context, root, data, runner string, args []string, b
 			return err
 		}
 		if err := share(); err != nil {
-			stopManaged(root, data, cmd, done, book)
+			stopManaged(ctx, root, data, cmd, done, book)
 			return err
 		}
 	} else {
+		if ctx.Err() != nil {
+			return nil // stopped before the child, which would not get the signal
+		}
 		cmd, done, err = startManaged(root, args, book)
 		if err != nil {
 			return err
 		}
 	}
-	select {
-	case <-ctx.Done():
-		stopManaged(root, data, cmd, done, book)
-		return nil
-	case err := <-done:
+	// From here this process only waits (done is buffered: an exit meanwhile
+	// is not missed); supervise comes back here after each child restart.
+	if ended, err := idlemem.Wait(ctx.Done(), done, nil); ended != idlemem.Stopped {
 		return err
 	}
+	stopManaged(ctx, root, data, cmd, done, book)
+	return nil
 }
 
 func launchWithPendingUpdate(ctx context.Context, root, data, runner string, args []string, book *startupLog) (*exec.Cmd, chan error, error) {
@@ -163,6 +167,13 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 	}
 	var cmd *exec.Cmd
 	var done chan error
+	if startErr == nil && ctx.Err() != nil {
+		// stopped meanwhile: a child started now would not get that signal
+		if !applied.HealthRequired {
+			return nil, nil, nil
+		}
+		startErr = ctx.Err()
+	}
 	if startErr == nil {
 		cmd, done, startErr = startManagedWithOwner(root, args, book, owner, progress)
 	}
@@ -191,7 +202,7 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 		}
 	}
 	if cmd != nil {
-		stopManaged(root, data, cmd, done, book)
+		stopManaged(ctx, root, data, cmd, done, book)
 	}
 	// Rollback re-acquires backend.lock after the failed child has exited.
 	rolledBack, err := packageupdate.RollbackWithDB(root, hooks)
@@ -214,7 +225,7 @@ func launchWithPendingUpdate(ctx context.Context, root, data, runner string, arg
 		return nil, nil, err
 	}
 	if err := waitReady(ctx, data, args, rolledBack.CurrentVersion, done); err != nil {
-		stopManaged(root, data, cmd, done, book)
+		stopManaged(ctx, root, data, cmd, done, book)
 		return nil, nil, fmt.Errorf("restored backend readiness: %w", err)
 	}
 	log.Print("이전 버전 재시작 확인 완료")
@@ -235,7 +246,8 @@ func startManagedWithOwner(root string, args []string, book *startupLog, owner s
 	if err != nil {
 		return nil, nil, err
 	}
-	cmd := exec.Command(filepath.Join(active, "bin", name), append(args, "-update-managed")...)
+	// first, so that a "--" or a word in args does not end the flags before it
+	cmd := exec.Command(filepath.Join(active, "bin", name), append([]string{"-update-managed"}, args...)...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), store.FreshDBOwnerEnv+"="+owner)
@@ -255,10 +267,35 @@ func startManagedWithOwner(root string, args []string, book *startupLog, owner s
 	return cmd, done, nil
 }
 
-// Allow the manager's 15-second SQL shutdown and the normal stop command to finish.
-var managedStopGrace = 30 * time.Second
+var (
+	// managedStopGrace holds the backend's own stop (up to 15 seconds), the
+	// manager's 15-second SQL shutdown and the normal stop command.
+	managedStopGrace = 45 * time.Second
+	// signalStopWait is how long a child that got the user's Ctrl+C itself may
+	// save and exit before the stop command ends its backend: as long as the
+	// manager waits for the backend.
+	signalStopWait = 15 * time.Second
+	// stopByCommand: Windows has no signal to send to the child.
+	stopByCommand = runtime.GOOS == "windows"
+	runStopScript = stopScript // replaced by tests
+)
 
-func stopManaged(root, data string, cmd *exec.Cmd, done chan error, book *startupLog) {
+// stopScript uses the existing normal stop owner: only the installation's
+// backend exits; its managed parent remains alive to shut down MariaDB.
+func stopScript(ctx context.Context, root, data string, book *startupLog) {
+	stop := exec.CommandContext(ctx, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(root, "bin", "stop.ps1"), "-Data", data)
+	stop.Stdout, stop.Stderr = os.Stdout, os.Stderr
+	if book != nil {
+		stop.Stdout, stop.Stderr = book.out, book.err
+	}
+	_ = stop.Run()
+}
+
+// stopManaged ends the child and waits for its exit, which stays in done. ctx
+// ends with a console signal (Ctrl+C in the start window), which reaches the
+// child as well; while ctx still runs (a failed update) nothing asked the
+// child to stop yet.
+func stopManaged(ctx context.Context, root, data string, cmd *exec.Cmd, done chan error, book *startupLog) {
 	select {
 	case err := <-done:
 		done <- err
@@ -267,15 +304,18 @@ func stopManaged(root, data string, cmd *exec.Cmd, done chan error, book *startu
 	}
 	grace, cancel := context.WithTimeout(context.Background(), managedStopGrace)
 	defer cancel()
-	if runtime.GOOS == "windows" {
-		// Use the existing normal stop owner: only the installation's backend
-		// exits; its managed parent remains alive to shut down MariaDB.
-		stop := exec.CommandContext(grace, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(root, "bin", "stop.ps1"), "-Data", data)
-		stop.Stdout, stop.Stderr = os.Stdout, os.Stderr
-		if book != nil {
-			stop.Stdout, stop.Stderr = book.out, book.err
+	if stopByCommand {
+		if ctx.Err() != nil {
+			wait := time.NewTimer(signalStopWait)
+			defer wait.Stop()
+			select {
+			case err := <-done:
+				done <- err
+				return
+			case <-wait.C:
+			}
 		}
-		_ = stop.Run()
+		runStopScript(grace, root, data, book)
 	} else {
 		_ = cmd.Process.Signal(os.Interrupt)
 	}
@@ -300,15 +340,39 @@ func exitCode(err error) int {
 	return -1
 }
 
+// backendFlag reads one backend argument as Go's flag package does. ok is
+// false where the flags end ("--", "-" or a word). Without "=" the flag's
+// value is the next argument, except a bool's (backendBools).
+func backendFlag(arg string) (key, value string, equal, ok bool) {
+	if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+		return "", "", false, false
+	}
+	key, value, equal = strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+	return key, value, equal, true
+}
+
+// backendBools are the backend's bool flags (cmd/ac2 main).
+var backendBools = map[string]bool{"managed": true, "update-managed": true, "migration-only": true}
+
+// argumentValue is the value the backend gets for a flag that takes one: the
+// last one given before the flags end.
 func argumentValue(args []string, name, fallback string) string {
 	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "-"+name || arg == "--"+name {
-			if i+1 < len(args) {
-				fallback = args[i+1]
-				i++
+		key, value, equal, ok := backendFlag(args[i])
+		if !ok {
+			break
+		}
+		if !equal {
+			if backendBools[key] {
+				continue
 			}
-		} else if key, value, ok := strings.Cut(arg, "="); ok && (key == "-"+name || key == "--"+name) {
+			i++
+			if i == len(args) {
+				break
+			}
+			value = args[i]
+		}
+		if key == name {
 			fallback = value
 		}
 	}
@@ -317,17 +381,18 @@ func argumentValue(args []string, name, fallback string) string {
 
 func readinessTimeout(args []string) time.Duration {
 	managed := false
-	for _, arg := range args {
-		if arg == "--" {
+	for i := 0; i < len(args); i++ {
+		key, value, equal, ok := backendFlag(args[i])
+		if !ok {
 			break
 		}
-		key, value, explicit := strings.Cut(arg, "=")
-		if key == "-managed" || key == "--managed" {
-			if explicit {
+		if key == "managed" {
+			managed = true
+			if equal {
 				managed, _ = strconv.ParseBool(value)
-			} else {
-				managed = true
 			}
+		} else if !equal && !backendBools[key] {
+			i++ // its value
 		}
 	}
 	if managed {
@@ -478,12 +543,11 @@ func resolveBackendData(root string, args []string) (string, []string, error) {
 	kept := make([]string, 0, len(args)+2)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+		key, value, equal, ok := backendFlag(arg)
+		if !ok {
 			kept = append(kept, args[i:]...)
 			break
 		}
-		key, value, equal := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
-		key = strings.TrimPrefix(key, "-")
 		if key == "data" {
 			if !equal {
 				if i+1 >= len(args) {
@@ -497,7 +561,7 @@ func resolveBackendData(root string, args []string) (string, []string, error) {
 			continue
 		}
 		kept = append(kept, arg)
-		if !equal && key != "managed" && key != "update-managed" && i+1 < len(args) {
+		if !equal && !backendBools[key] && i+1 < len(args) {
 			i++
 			kept = append(kept, args[i])
 		}

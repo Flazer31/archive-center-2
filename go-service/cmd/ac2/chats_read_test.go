@@ -19,7 +19,8 @@ func TestC26ChatReadHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := observe.NewServer(store.RawSink{DB: db})
-	srv.Routes = map[string]http.HandlerFunc{"/chats/compare": chatCompareHandler(db)}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/chats/compare": chatCompareHandler(db)}, &hud{}, &status{}, &maintenance{})
 	var err error
 	srv.Token, _, err = observe.LoadToken(filepath.Join(t.TempDir(), "synthetic-access-token"))
 	if err != nil {
@@ -29,7 +30,7 @@ func TestC26ChatReadHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_limit=1"} {
+	for _, path := range []string{"/v2/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_limit=1"} {
 		for _, auth := range []string{"", "wrong", token} {
 			r := httptest.NewRequest("GET", path, nil)
 			r.Header.Set(observe.TokenHeader, auth)
@@ -58,12 +59,12 @@ func TestC26ChatReadHTTP(t *testing.T) {
 		method, path, code string
 		status             int
 	}{
-		{"POST", "/chats/compare", "method_not_allowed", 405},
-		{"GET", "/chats/compare?left_chat_id=U3", "chat_required", 400},
-		{"GET", "/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_limit=101", "bad_page", 400},
-		{"GET", "/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&right_turn_after=-1", "bad_page", 400},
-		{"GET", "/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_memory_after=bad", "bad_page", 400},
-		{"GET", "/chats/compare?left_chat_id=U3&right_chat_id=MISSING", "chat_not_found", 404},
+		{"POST", "/v2/chats/compare", "method_not_allowed", 405},
+		{"GET", "/v2/chats/compare?left_chat_id=U3", "chat_required", 400},
+		{"GET", "/v2/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_limit=101", "bad_page", 400},
+		{"GET", "/v2/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&right_turn_after=-1", "bad_page", 400},
+		{"GET", "/v2/chats/compare?left_chat_id=U3&right_chat_id=EMPTY&left_memory_after=bad", "bad_page", 400},
+		{"GET", "/v2/chats/compare?left_chat_id=U3&right_chat_id=MISSING", "chat_not_found", 404},
 	} {
 		r := httptest.NewRequest(c.method, c.path, nil)
 		r.Header.Set(observe.TokenHeader, token)
@@ -77,7 +78,7 @@ func TestC26ChatReadHTTP(t *testing.T) {
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/chats/compare?left_chat_id=U3&right_chat_id=EMPTY"} {
+	for _, path := range []string{"/v2/chats/compare?left_chat_id=U3&right_chat_id=EMPTY"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set(observe.TokenHeader, token)

@@ -42,6 +42,28 @@ type cacheObservation struct {
 	guardWindow   string
 	ttlChanged    bool
 	settingsEpoch uint64
+	prevLastCache *int // the previous request's last cache point; -1 = none, nil = unknown
+	prevStableEnd *int // where the previous request's trailing parts begin
+}
+
+func cloneInt(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// stablePrefixEnd is the end of the part a next turn normally keeps in
+// place. Post-history parts and a prefill after the last user message move
+// back when the chat grows, so a change there is not a broken prefix.
+func stablePrefixEnd(payload []store.TextPrint) int {
+	for i := len(payload) - 1; i >= 0; i-- {
+		if strings.EqualFold(payload[i].Role, "user") {
+			return i + 1
+		}
+	}
+	return len(payload)
 }
 
 // The last explicit provider TTL takes precedence over the configured window.
@@ -80,6 +102,8 @@ type cacheClockEntry struct {
 	Started   time.Time         `json:"started"`
 	TTLWindow string            `json:"ttl_window"`
 	Payload   []store.TextPrint `json:"payload"`
+	// Absent in clocks of earlier versions; -1 = no explicit cache point.
+	LastCacheIndex *int `json:"last_cache_index,omitempty"`
 }
 
 func (h *requestHistory) AttachClockFile(path string) error {
@@ -112,7 +136,7 @@ func (h *requestHistory) AttachClockFile(path string) error {
 		}
 		h.order = append(h.order, saved.Chat)
 		h.chats[saved.Chat] = &chatRequestHistory{
-			started: saved.Started, ttlWindow: saved.TTLWindow,
+			started: saved.Started, ttlWindow: saved.TTLWindow, lastCache: cloneInt(saved.LastCacheIndex),
 			payload: cachePayload(saved.Payload, nil, nil, rewriteFingerprint{}),
 		}
 	}
@@ -130,7 +154,7 @@ func (h *requestHistory) saveClock() error {
 	for _, chat := range h.order {
 		entry := h.chats[chat]
 		if !entry.started.IsZero() {
-			entries = append(entries, cacheClockEntry{chat, entry.started, entry.ttlWindow, slices.Clone(entry.payload)})
+			entries = append(entries, cacheClockEntry{chat, entry.started, entry.ttlWindow, slices.Clone(entry.payload), cloneInt(entry.lastCache)})
 		}
 	}
 	h.mu.Unlock()
@@ -360,17 +384,39 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		}
 	} else {
 		if o.prefix.Total > 0 && o.prefix.PrevTotal > 0 {
+			// A provider caches by length, so a long static head outweighs
+			// many short messages. Count messages only without lengths.
 			pct := 100 * float64(o.prefix.Same) / float64(o.prefix.Total)
+			if o.prefix.Chars > 0 {
+				pct = 100 * float64(o.prefix.SameChars) / float64(o.prefix.Chars)
+			}
 			g.PrefixMatchPct = &pct
 		}
 		if o.prefix.Same < max(o.prefix.Total, o.prefix.PrevTotal) {
 			i := o.prefix.Same
 			g.FirstDiffIndex = &i
-			if i < g.InsertionIndex {
-				g.add("warn", "prefix_diverged_before_injection")
+			stableEnd := o.prefix.PrevTotal
+			if o.prevStableEnd != nil {
+				stableEnd = *o.prevStableEnd
 			}
-			if i <= g.LastCacheIndex {
-				g.add("risk", "prefix_diverged_in_cached_range")
+			if o.prevLastCache != nil && *o.prevLastCache >= 0 {
+				// The previous request cached up to its last cache point: only
+				// a change inside that range breaks what it cached.
+				if i <= *o.prevLastCache {
+					if i < g.InsertionIndex {
+						g.add("warn", "prefix_diverged_before_injection")
+					}
+					g.add("risk", "prefix_diverged_in_cached_range")
+				}
+			} else {
+				// No earlier cache point, or a clock saved without one. Growth
+				// after the previous request's stable part is a normal turn.
+				if i < min(g.InsertionIndex, stableEnd) {
+					g.add("warn", "prefix_diverged_before_injection")
+				}
+				if o.prevLastCache == nil && i <= min(g.LastCacheIndex, stableEnd-1) {
+					g.add("risk", "prefix_diverged_in_cached_range")
+				}
 			}
 		}
 	}
@@ -397,15 +443,13 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		if at <= g.LastCacheIndex {
 			g.add("risk", "explicit_before_cache_point")
 		}
-		if placement.MergeRisk || placement.MergeAvoided {
-			if placement.LeadingSystemMerge {
-				g.add("warn", "leading_system_cache_merge")
-			} else {
-				g.add("warn", "prev_user_merge_risk")
-			}
-		}
+		// A merge that auto placement already avoided is not a warning.
 		if placement.MergeRisk {
-			g.Verdict = "risk"
+			if placement.LeadingSystemMerge {
+				g.add("risk", "leading_system_cache_merge")
+			} else {
+				g.add("risk", "prev_user_merge_risk")
+			}
 		}
 		if placement.TerminalMerge {
 			g.Reasons = append(g.Reasons, "terminal_cached_user_merge")
@@ -430,7 +474,8 @@ func (g *cacheGuard) attribute(o cacheObservation, mergeRisk bool) {
 		}
 		return false
 	})
-	host := g.FirstDiffIndex != nil && *g.FirstDiffIndex < g.InsertionIndex
+	// Normal growth also has a first difference; only a broken prefix is the host's.
+	host := slices.Contains(g.Reasons, "prefix_diverged_before_injection") || slices.Contains(g.Reasons, "prefix_diverged_in_cached_range")
 	switch {
 	case slices.Contains(g.Reasons, "cold_first_request"):
 		g.DiffActor = "cold"

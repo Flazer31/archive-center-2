@@ -4,6 +4,7 @@ $stage = '시작 로그 준비'
 $code = 1
 $utf8 = New-Object Text.UTF8Encoding($false)
 $logPath = $env:AC2_START_LOG
+$temporaryLog = $false
 function Write-StartMessage([string]$Text) {
     Write-Host $Text
     if ($script:logPath) {
@@ -62,26 +63,38 @@ public sealed class AC2StartupWait : IDisposable {
         catch { Write-Host ('시작 로그 경로를 사용할 수 없습니다: ' + $_.Exception.Message); $logPath = $null }
     }
     if (-not $logPath) {
+        # The backend's last -data, read as Go reads its flags: they end at "--",
+        # "-" or a word, and a flag's value is not a flag.
+        $dataRoot = ''
+        $expect = ''
+        foreach ($argument in $args) {
+            if ($expect -eq 'data') { $dataRoot = $argument; $expect = ''; continue }
+            if ($expect) { $expect = ''; continue }
+            if ($argument -cnotmatch '^-' -or $argument -ceq '-' -or $argument -ceq '--') { break }
+            if ($argument -cmatch '^--?data$') { $expect = 'data' }
+            elseif ($argument -cmatch '^--?data=(.*)$') { $dataRoot = $Matches[1] }
+            elseif ($argument -cnotmatch '=' -and $argument -cnotmatch '^--?(managed|update-managed|migration-only)$') { $expect = 'value' }
+        }
         # Same default as the backend's shared data folder (datapath.Resolve); logs only.
-        $dataRoot = $env:AC2_DATA_DIR
+        if (-not $dataRoot) { $dataRoot = $env:AC2_DATA_DIR }
         if (-not $dataRoot) {
             $localRoot = $env:LOCALAPPDATA
-            if (-not $localRoot) { $localRoot = Join-Path $env:USERPROFILE 'AppData\Local' }
-            $dataRoot = Join-Path $localRoot 'ArchiveCenter2\data'
+            if (-not $localRoot -and $env:USERPROFILE) { $localRoot = Join-Path $env:USERPROFILE 'AppData\Local' }
+            if ($localRoot) { $dataRoot = Join-Path $localRoot 'ArchiveCenter2\data' }
         }
-        $expectData = $false
-        foreach ($argument in $args) {
-            if ($expectData) { $dataRoot = $argument; $expectData = $false; continue }
-            if ($argument -in @('-data', '--data')) { $expectData = $true }
-            elseif ($argument -match '^--?data=(.*)$') { $dataRoot = $Matches[1] }
+        $temporaryDir = Join-Path ([IO.Path]::GetTempPath()) 'ArchiveCenter2-start-logs'
+        $logDirs = @($temporaryDir)
+        if ($dataRoot) {
+            if (-not [IO.Path]::IsPathRooted($dataRoot)) { $dataRoot = Join-Path $packageRoot $dataRoot }
+            $logDirs = @((Join-Path $dataRoot 'logs'), $temporaryDir)
         }
-        if (-not [IO.Path]::IsPathRooted($dataRoot)) { $dataRoot = Join-Path $packageRoot $dataRoot }
-        foreach ($logDir in @((Join-Path $dataRoot 'logs'), (Join-Path ([IO.Path]::GetTempPath()) 'ArchiveCenter2-start-logs'))) {
+        foreach ($logDir in $logDirs) {
             try {
                 [IO.Directory]::CreateDirectory($logDir) | Out-Null
                 $candidate = Join-Path $logDir ('start-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID + '.log')
                 [IO.File]::WriteAllText($candidate, 'Archive Center 2 백엔드를 시작합니다. 이 창을 닫으면 백엔드가 꺼집니다.' + [Environment]::NewLine, $utf8)
                 $logPath = $candidate
+                $temporaryLog = $logDir -eq $temporaryDir
                 break
             } catch { Write-Host ('시작 로그 경로를 사용할 수 없습니다: ' + $_.Exception.Message) }
         }
@@ -93,6 +106,10 @@ public sealed class AC2StartupWait : IDisposable {
             Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
     }
     Write-StartMessage ('시작 로그: ' + $logPath)
+    # start.cmd tells this itself when it made the log
+    if ($temporaryLog) {
+        Write-StartMessage '안내: 자료 폴더에 시작 로그를 쓸 수 없어 임시 폴더에 남깁니다. 진단 보고서에는 이 로그가 들어가지 않습니다. 문제를 알릴 때 위의 시작 로그 파일도 함께 보내 주세요.'
+    }
     # A program still marked as downloaded from the internet may be held or
     # scanned long by Windows security (1.0 P02/O10); only told, nothing changed
     foreach ($exe in @('ac2.exe', 'ac2-updater.exe')) {

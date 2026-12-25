@@ -72,8 +72,9 @@ func TestFromEventIssue9DroppedAuxiliaryTextOnlyRequestsResend(t *testing.T) {
 	}
 }
 
-// testdata/plugin-events.json is recorded from the real plugin by
-// tools/make-ingest-fixture.cjs: load, beforeRequest, output, beforeRequest
+// testdata/plugin-events.json was recorded from the real plugin 0.0.6 and
+// stays as it is, for what older plugins sent (the current one's requests:
+// recordedRequests): load, beforeRequest, output, beforeRequest
 // of a chat without id. After the load is acknowledged the plugin sends
 // unchanged rows as fingerprints only, so events are read in order through
 // one TextCache, as the pipeline does.
@@ -185,6 +186,161 @@ func TestFingerprintMatchesPlugin(t *testing.T) {
 	}
 	if n < 7 {
 		t.Fatalf("only %d texts compared", n)
+	}
+}
+
+type recordedBatch struct {
+	PluginVersion string            `json:"plugin_version"`
+	Events        []json.RawMessage `json:"events"`
+}
+
+type recordedRequest struct {
+	Path string `json:"path"`
+	Body struct {
+		recordedBatch
+		Observation        *recordedBatch `json:"observation"`
+		CurrentObservation *recordedBatch `json:"current_observation"`
+	} `json:"body"`
+}
+
+// testdata/plugin-requests-2.0.json and plugin-requests-2.1.json are recorded
+// from the real plugins 2.0.0 and 2.1.0 by tools/make-ingest-fixture.cjs: the
+// /observe requests (events) and the /memory/inject ones (observation, and
+// current_observation when more waits than one batch holds), in the order the
+// backend got them. A recording of an older plugin stays as it is.
+func recordedRequests(t *testing.T, name string) []recordedRequest {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatalf("%v (record it with that plugin version: node tools/make-ingest-fixture.cjs go-service/internal/ingest/testdata/%s)", err, name)
+	}
+	var reqs []recordedRequest
+	if err := json.Unmarshal(b, &reqs); err != nil {
+		t.Fatal(err)
+	}
+	return reqs
+}
+
+// What plugin 2.0.0 sends by either route is read as the 0.0.6 events are.
+func TestRecordedPlugin20Requests(t *testing.T) {
+	checkRecordedRequests(t, "plugin-requests-2.0.json", "2.0.0")
+}
+
+// What plugin 2.1.0 sends is read the same way.
+func TestRecordedPlugin21Requests(t *testing.T) {
+	checkRecordedRequests(t, "plugin-requests-2.1.json", "2.1.0")
+}
+
+func checkRecordedRequests(t *testing.T, name, pluginVersion string) {
+	t.Helper()
+	var observed, carried, current int
+	var batches []recordedBatch
+	for _, r := range recordedRequests(t, name) {
+		switch r.Path {
+		case "/observe":
+			if len(r.Body.Events) == 0 || r.Body.Observation != nil || r.Body.CurrentObservation != nil {
+				t.Fatalf("/observe carries its events at the top: %+v", r)
+			}
+			observed++
+			batches = append(batches, r.Body.recordedBatch)
+		case "/memory/inject":
+			if len(r.Body.Events) != 0 {
+				t.Fatal("/memory/inject has no events at the top")
+			}
+			if b := r.Body.Observation; b != nil {
+				carried++
+				batches = append(batches, *b)
+			}
+			if b := r.Body.CurrentObservation; b != nil {
+				if len(b.Events) != 1 {
+					t.Fatalf("current_observation has %d events, want this request's own", len(b.Events))
+				}
+				current++
+				batches = append(batches, *b)
+			}
+		default:
+			t.Fatalf("unexpected request %q", r.Path)
+		}
+	}
+	if observed == 0 || carried == 0 || current == 0 {
+		t.Fatalf("recorded forms: /observe %d, observation %d, current_observation %d", observed, carried, current)
+	}
+
+	cache := NewTextCache()
+	seen := map[string]bool{} // an event may go by both routes; the backend applies it once
+	hooks := map[string]int{}
+	texts, withID, withoutID := 0, 0, 0
+	for _, b := range batches {
+		if b.PluginVersion != pluginVersion {
+			t.Fatalf("batch of plugin %q", b.PluginVersion)
+		}
+		for _, raw := range b.Events {
+			var ev event
+			var version struct {
+				Plugin string `json:"plugin_version"`
+			}
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &version); err != nil || version.Plugin != pluginVersion {
+				t.Fatalf("event of plugin %q: %v", version.Plugin, err)
+			}
+			id := fmt.Sprintf("%s:%d", ev.BootID, ev.Seq)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			hooks[ev.Hook]++
+			for _, c := range []*eventChat{ev.StoredChat, ev.EventChat, ev.RereadChat} {
+				if c == nil {
+					continue
+				}
+				for _, r := range c.Rows {
+					if r.Data.Text == nil {
+						continue
+					}
+					if l, h := Fingerprint(*r.Data.Text); l != r.Data.Len || h != r.Data.H {
+						t.Fatalf("row %q: go %d/%s plugin %d/%s", *r.Data.Text, l, h, r.Data.Len, r.Data.H)
+					}
+					texts++
+				}
+			}
+			res, err := FromEvent(raw, cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range res {
+				if r.NeedText || r.NeedFull {
+					t.Fatalf("%s %s: need text %v, need full %v", ev.Hook, id, r.NeedText, r.NeedFull)
+				}
+				rows := r.Snapshot.Rows
+				if len(rows) != 8 || rows[1].Data != "첫 입력" || rows[2].Data != "둘째 입력 😀🇰🇷" || rows[3].Data != "ORIGINAL REPLY" ||
+					rows[3].GenerationID != "gen-1" || !rows[4].Unreadable || !rows[5].IsComment || rows[6].Disabled != "allBefore" || rows[7].Data != "lone \ufffd surrogate" {
+					t.Fatalf("%s %s rows: %+v", ev.Hook, id, rows)
+				}
+				switch r.Snapshot.SessionKey {
+				case "chat:chat-A":
+					withID++
+				case "coord:2/5":
+					withoutID++
+				default:
+					t.Fatalf("%s %s session %q", ev.Hook, id, r.Snapshot.SessionKey)
+				}
+			}
+			switch ev.Hook {
+			case "load", "beforeRequest":
+				if len(res) != 1 {
+					t.Fatalf("%s %s: %d results", ev.Hook, id, len(res))
+				}
+			case "output":
+				if len(res) != 2 || res[0].Snapshot.Source != lifecycle.SourceOutputEvent || res[1].Snapshot.Source != lifecycle.SourceOutputReread || res[0].Snapshot.TargetIndex != 3 {
+					t.Fatalf("output %s: %+v", id, res)
+				}
+			}
+		}
+	}
+	if hooks["load"] != 1 || hooks["beforeRequest"] != 3 || hooks["output"] != 1 || hooks["input"] < 200 || withID < 5 || withoutID != 1 || texts < 9 {
+		t.Fatalf("hooks %v, snapshots with id %d, without %d, texts %d", hooks, withID, withoutID, texts)
 	}
 }
 

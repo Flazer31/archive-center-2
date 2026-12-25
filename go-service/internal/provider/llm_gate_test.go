@@ -309,6 +309,41 @@ func TestLLMGateCancelHandoff(t *testing.T) {
 	}
 }
 
+func TestNormalizeLanes(t *testing.T) {
+	for _, tc := range []struct {
+		n, want int
+		ok      bool
+	}{{0, 0, true}, {1, 1, true}, {MaxRequestLanes, MaxRequestLanes, true}, {-1, 0, false}, {MaxRequestLanes + 1, 0, false}} {
+		if got, ok := NormalizeLanes(tc.n); got != tc.want || ok != tc.ok {
+			t.Errorf("NormalizeLanes(%d) = %d %t, want %d %t", tc.n, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestResolveLanes(t *testing.T) {
+	const local, cloud = "http://127.0.0.1:11434", "https://api.neuralwatt.com/v1"
+	for _, tc := range []struct {
+		name         string
+		explicit     int
+		mode, url    string
+		cloudDefault int
+		want         int
+	}{
+		{"local, automatic", 0, ConcurrencyAuto, local, 4, 1},
+		{"cloud, automatic", 0, ConcurrencyAuto, cloud, 4, 4},
+		{"cloud, serial", 0, ConcurrencySerial, cloud, 4, 1},
+		{"local, parallel", 0, ConcurrencyParallel, local, 4, 4},
+		{"own number on a local endpoint", 2, ConcurrencyAuto, local, 4, 2},
+		{"own number over serial", 8, ConcurrencySerial, cloud, 4, 8},
+		{"own number below the default", 1, ConcurrencyParallel, cloud, 4, 1},
+		{"no default", 0, ConcurrencyAuto, cloud, 0, 1},
+	} {
+		if got := ResolveLanes(tc.explicit, tc.mode, tc.url, "m", tc.cloudDefault); got != tc.want {
+			t.Errorf("%s: %d lanes, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
 func gateState(g *LLMGate) (inUse, waiting int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

@@ -820,13 +820,16 @@ type unitSum struct {
 
 // generalOptions are generalOrder's optional inputs. nearby gives the
 // similarity to the input of records no anchor reached (this chat's records
-// only; none read gives an empty map); nil leaves vector entry off. lex is
-// the delivery's lexicon when already read.
+// only; none read gives an empty map). nearPassing, when set, is read in its
+// place: it is told the bar, and may leave out any record whose similarity
+// does not pass it. Both nil leaves vector entry off. lex is the delivery's
+// lexicon when already read.
 type generalOptions struct {
-	nearby func(ids []string) map[string]float64
-	lex    *lexicon
-	texts  []string
-	parent map[string]string // completing facts cannot enter as vector roots
+	nearby      func(ids []string) map[string]float64
+	nearPassing func(ids []string, bar simBar) map[string]float64
+	lex         *lexicon
+	texts       []string
+	parent      map[string]string // completing facts cannot enter as vector roots
 }
 
 // substantiveBaseline is UP10's comparison: the average similarity to the
@@ -893,6 +896,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 	// outside: records the lane may hold but no anchor or Select reached
 	// (vector entry's candidates)
 	var outside []candidate
+	vectorEntry := opt.nearby != nil || opt.nearPassing != nil
 	for i := range k.Memories {
 		m := &k.Memories[i]
 		p, ok := place[m.Job]
@@ -901,7 +905,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		}
 		stale := m.Kind == "fact" && !current[m.ID]
 		if !selected[m.ID] && (stale || !a.reaches(m, p)) {
-			if !stale && opt.parent[m.ID] == "" && opt.nearby != nil && !secretLine(m) {
+			if !stale && opt.parent[m.ID] == "" && vectorEntry && !secretLine(m) {
 				outside = append(outside, candidate{id: m.ID, pos: p, mem: m})
 			}
 			continue
@@ -994,12 +998,16 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 	// stays ended.
 	entered := map[string]bool{}
 	var near map[string]float64
-	if opt.nearby != nil && bar.ok && len(outside) > 0 {
+	if vectorEntry && bar.ok && len(outside) > 0 {
 		ids := make([]string, 0, len(outside))
 		for _, c := range outside {
 			ids = append(ids, c.id)
 		}
-		near = opt.nearby(ids)
+		if opt.nearPassing != nil {
+			near = opt.nearPassing(ids, bar)
+		} else {
+			near = opt.nearby(ids)
+		}
 		for _, c := range outside {
 			if v, ok := near[c.id]; ok && bar.passes(v) {
 				entered[c.id] = true

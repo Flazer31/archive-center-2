@@ -36,9 +36,9 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// runsEnded reports whether no chat waits, is being started or runs. A run is
-// handed from its notice to the running set under startMu, so holding it
-// leaves no gap between the two.
+// runsEnded: no notice waits and no run goes on. startMu is held because the
+// dispatcher takes a notice and registers its run in two steps under it;
+// between them the chat is in none of the three.
 func runsEnded(w *Worker) bool {
 	w.startMu.Lock()
 	defer w.startMu.Unlock()
@@ -144,6 +144,7 @@ func TestOtherChatsNoticeDuringACall(t *testing.T) {
 	close(m.hold)
 	waitUntil(t, "B's call", func() bool { return m.calls() == 2 })
 	waitUntil(t, "B's memory", func() bool { return a28Bodies(t, db, b) == "B 답 기록" })
+	// the two chats are made side by side: B stored does not mean A is
 	waitUntil(t, "A's memory", func() bool { return a28Bodies(t, db, a) == "A 답 기록" })
 	waitUntil(t, "the runs to end", func() bool { return runsEnded(w) })
 	if got := a28Bodies(t, db, a); got != "A 답 기록" {
@@ -153,6 +154,6 @@ func TestOtherChatsNoticeDuringACall(t *testing.T) {
 		t.Fatalf("B %q", got)
 	}
 	if m.calls() != 2 {
-		t.Fatalf("calls %d, want one per chat", m.calls())
+		t.Fatalf("calls %d", m.calls())
 	}
 }

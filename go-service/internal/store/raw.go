@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -29,6 +31,28 @@ type DB struct {
 	// a dropped reply's observations are cleared later, in small steps
 	// (ProcessPendingObservationScrubs), not inside SaveSession
 	asyncObservationScrub bool
+	// the read memories kept between reads (known_cache.go) and the quantized
+	// vectors (vector_int8.go); the zero value of each is ready to use
+	known         knownCache
+	vectors       vectorInt8Cache
+	vectorEpoch   atomic.Uint64
+	vectorWriteMu sync.Mutex
+	vectorWriters int
+}
+
+// beginVectorWrite brackets writes whose commit can become visible before
+// the writer returns. Both transitions invalidate overlapping vector reads.
+func (d *DB) beginVectorWrite() func() {
+	d.vectorWriteMu.Lock()
+	d.vectorWriters++
+	d.vectorEpoch.Add(1)
+	d.vectorWriteMu.Unlock()
+	return func() {
+		d.vectorWriteMu.Lock()
+		d.vectorWriters--
+		d.vectorEpoch.Add(1)
+		d.vectorWriteMu.Unlock()
+	}
 }
 
 // SetAsyncObservationScrub sets whether SaveSession queues the clearing of
@@ -42,7 +66,11 @@ func (d *DB) SetAsyncObservationScrub(on bool) { d.asyncObservationScrub = on }
 // transaction read them fails with 1020 and is run again (againOnConflict)
 // instead of overwriting that change; 1.1 serves older servers that have
 // the setting off.
-func Open(dsn string) (*DB, error) { return OpenWithOptions(dsn, OpenOptions{}) }
+//
+// Its handle keeps no read memories (SetKnownCache) and no quantized vectors
+// (SetVectorCache): it is for tools and tests, which write beside another
+// handle or with their own SQL.
+func Open(dsn string) (*DB, error) { return openDB(dsn, OpenOptions{}) }
 
 // ProbeLegacyDatabase is the compatibility-only readiness check during the
 // old runner's health handoff. It opens no application repository or schema.
@@ -55,7 +83,25 @@ func ProbeLegacyDatabase(dsn string) error {
 	return db.Ping()
 }
 
+// OpenWithOptions is Open for the backend's own handle, which keeps quantized
+// vectors (SetVectorCache): their keys are read from the database on every
+// request.
+//
+// It also keeps read memories (SetKnownCache): every writer of stored items
+// goes through this handle and calls invalidateKnown after its commit. A new
+// writer has to do the same, or a read after it could give a memory as it was
+// before.
 func OpenWithOptions(dsn string, opts OpenOptions) (*DB, error) {
+	d, err := openDB(dsn, opts)
+	if err != nil {
+		return nil, err
+	}
+	d.SetVectorCache(true)
+	d.SetKnownCache(true)
+	return d, nil
+}
+
+func openDB(dsn string, opts OpenOptions) (*DB, error) {
 	cfg, err := connConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -241,8 +287,13 @@ type RawSink struct{ DB *DB }
 func (s RawSink) Ready() error { return s.DB.sql.Ping() }
 
 // Write stores a batch in one transaction. A resent event (same boot_id and
-// seq, after a lost response) is stored once.
+// seq, after a lost response) is stored once. Batches of different chats are
+// written at the same time, so one that meets another's lock runs again.
 func (s RawSink) Write(records []observe.Record) ([]observe.Record, error) {
+	return againOnConflict(func() ([]observe.Record, error) { return s.write(records) })
+}
+
+func (s RawSink) write(records []observe.Record) ([]observe.Record, error) {
 	tx, err := s.DB.sql.Begin()
 	if err != nil {
 		return nil, err

@@ -93,7 +93,8 @@ func TestMemoryDetailHTTPCold(t *testing.T) {
 	// Exercise the registered public-server auth owner with synthetic
 	// credentials only. The detail route has no separate token mechanism.
 	srv := observe.NewServer(store.RawSink{DB: db})
-	srv.Routes = map[string]http.HandlerFunc{"/memory/detail": h}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/memory/detail": h}, &hud{}, &status{}, &maintenance{})
 	srv.Token, _, err = observe.LoadToken(filepath.Join(t.TempDir(), "c15-synthetic-token"))
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +104,7 @@ func TestMemoryDetailHTTPCold(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, value := range []string{"", "wrong", token} {
-		r := httptest.NewRequest("GET", url, nil)
+		r := httptest.NewRequest("GET", strings.Replace(url, "/memory/detail", "/v2/memories/detail", 1), nil)
 		r.Header.Set(observe.TokenHeader, value)
 		w := httptest.NewRecorder()
 		srv.Public().ServeHTTP(w, r)

@@ -56,7 +56,8 @@ func TestC17PreviewHTTP(t *testing.T) {
 		}
 	}
 	srv := observe.NewServer(store.RawSink{DB: db})
-	srv.Routes = map[string]http.HandlerFunc{"/names/merge/preview": h}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/names/merge/preview": h}, &hud{}, &status{}, &maintenance{})
 	srv.Token, _, err = observe.LoadToken(filepath.Join(t.TempDir(), "c17-synthetic-token"))
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +67,7 @@ func TestC17PreviewHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range []string{"", "wrong", token} {
-		r := httptest.NewRequest("POST", "/names/merge/preview", strings.NewReader(body))
+		r := httptest.NewRequest("POST", "/v2/names/merge/preview", strings.NewReader(body))
 		r.Header.Set(observe.TokenHeader, v)
 		w := httptest.NewRecorder()
 		srv.Public().ServeHTTP(w, r)

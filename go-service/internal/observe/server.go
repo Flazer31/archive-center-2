@@ -26,8 +26,8 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "2.0.2"
-var MachineVersion = "2.0.2"
+var ServiceVersion = "2.1.0"
+var MachineVersion = "2.1.0"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""
@@ -66,7 +66,13 @@ const (
 	CodeStoreWriteFailed    = "store_write_failed"
 	CodeApplyFailed         = "apply_failed"
 	CodeMethodNotAllowed    = "method_not_allowed"
+	CodeNeedFull            = "need_full"
 )
+
+// ErrNeedFull (Processor.Process): a chat came as what changed since an
+// earlier snapshot that is not known here (a restart, a lost event). It is
+// no failure: the plugin sends the batch again with whole snapshots.
+var ErrNeedFull = errors.New("observation base unknown: whole snapshot needed")
 
 // Batch is what the plugin posts to /observe.
 type Batch struct {
@@ -100,13 +106,24 @@ type Sink interface {
 type Processor interface {
 	// Process returns true when the plugin should resend texts it sent as
 	// fingerprints only, and an error when applying failed (the plugin keeps
-	// the batch and resends it).
+	// the batch and resends it; ErrNeedFull asks for whole snapshots). It is
+	// called for several batches at the same time.
 	Process(records []Record) (bool, error)
 	Diagnostics() map[string]any
 }
 
+// ChatLister is a Processor that names the chats events are about, each
+// once. Batches of one chat are then stored and applied one after another, in
+// the order they came; with a processor that does not, no batch waits.
+type ChatLister interface {
+	Chats(events []json.RawMessage) []string
+}
+
 type Server struct {
-	applyMu sync.Mutex // raw write + lifecycle apply, shared with maintenance
+	// applyMu is held for reading over a batch's raw write and apply, and
+	// alone by maintenance (Reset). Batches of different chats do not wait
+	// for each other; those of one chat do in takeTurn, taken after it.
+	applyMu sync.RWMutex
 	sink    Sink
 	now     func() time.Time
 	// After, when set, runs on records once they are stored.
@@ -140,7 +157,20 @@ type Server struct {
 	lastLoggedErr       string
 	lastLoggedAt        time.Time
 	suppressedLogs      uint64
+	// failing are the chats whose last batch failed, and when: the failure
+	// streak ends when each of them was observed again or is abandoned, not
+	// with another chat's success.
+	failing map[string]time.Time
+	// lastIn is the last batch let in for each chat, closed when it is done
+	// (takeTurn).
+	lastIn map[string]chan struct{}
 }
+
+// failureAbandoned ends the failure of a chat whose failed batch is not sent
+// again (the plugin was closed, or its outbox let the batch go) at the next
+// success of any chat, whatever other chats failed meanwhile. The plugin sends
+// a failed batch again within about a minute.
+const failureAbandoned = 10 * time.Minute
 
 // ObservationState describes the current observation failure streak and lifetime failure count.
 type ObservationState struct {
@@ -212,7 +242,7 @@ func validateWriteBody(next http.Handler) http.Handler {
 			limit := int64(MaxBodyBytes)
 			path := strings.TrimPrefix(r.URL.Path, "/v2")
 			switch {
-			case path == "/host-relay/poll":
+			case path == "/host-relay/poll", path == "/settings/models/test", path == "/settings/decision/test":
 				limit = 4096
 			case path == "/host-relay/complete":
 				limit = 16 << 20
@@ -359,6 +389,10 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored, resend, code, err := s.Apply(batch)
+	if code == CodeNeedFull {
+		writeJSON(w, http.StatusOK, map[string]any{"status": CodeNeedFull, "need_full": true, "stored": stored})
+		return
+	}
 	if err != nil {
 		message := diagnostics.ErrorSummary(err.Error())
 		out := map[string]any{"status": "error", "code": code, "message": message, "detail": message}
@@ -372,40 +406,86 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 	if resend {
 		out["resend_text"] = true
 	}
+	if s.After != nil {
+		// the version of eventDelta (ingest) this backend reads: the plugin
+		// sends whole snapshots to one that does not say so
+		out["delta"] = 1
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 // Apply stores a batch and applies it, as /observe does: it returns how
 // many records were new, whether the plugin should resend texts, and on
 // failure the stable error code. A batch already stored is applied again
-// (resending is safe).
+// (resending is safe). CodeNeedFull comes with ErrNeedFull and is not
+// counted as a failure, nor as a success.
 func (s *Server) Apply(batch Batch) (int, bool, string, error) {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
+	s.applyMu.RLock()
+	defer s.applyMu.RUnlock()
 	if s.DatabaseConfigured && s.After == nil {
 		return 0, false, CodeStoreWriteFailed, errors.New("configured database unavailable")
 	}
+	var chats []string
+	if lister, ok := s.After.(ChatLister); ok {
+		chats = lister.Chats(batch.Events)
+	}
+	// from the raw write on: a batch whose write is slow is not overtaken by a
+	// later one of the same chat, which would leave it to be passed over as old
+	defer s.takeTurn(chats)()
 	records := s.stamp(batch)
 	stored, err := s.sink.Write(records)
 	if err != nil {
-		s.noteFailure(err)
+		s.noteFailure(err, chats...)
 		return 0, false, CodeStoreWriteFailed, err
 	}
 	resend := false
 	if s.After != nil {
 		// every record, also ones already stored: a resent batch may carry
 		// observations that were stored but not applied
-		if resend, err = s.After.Process(records); err != nil {
-			s.noteFailure(err)
+		resend, err = s.After.Process(records)
+		if errors.Is(err, ErrNeedFull) {
+			return len(stored), false, CodeNeedFull, err
+		}
+		if err != nil {
+			s.noteFailure(err, chats...)
 			return len(stored), false, CodeApplyFailed, err
 		}
 	}
-	s.mu.Lock()
-	s.consecutiveFailures = 0
-	s.lastLoggedErr = ""
-	s.suppressedLogs = 0
-	s.mu.Unlock()
+	s.noteSuccess(chats)
 	return len(stored), resend, "", nil
+}
+
+// takeTurn gives a batch its place behind the batches of the same chats let
+// in before it, waits until those are done and returns the end of its own
+// turn. It takes its place in every chat at once, so a batch only ever waits
+// for earlier ones, and two that share chats cannot wait for each other.
+func (s *Server) takeTurn(chats []string) (done func()) {
+	mine := make(chan struct{})
+	var before []chan struct{}
+	s.mu.Lock()
+	if s.lastIn == nil {
+		s.lastIn = map[string]chan struct{}{}
+	}
+	for _, chat := range chats {
+		if last := s.lastIn[chat]; last != nil && last != mine {
+			before = append(before, last)
+		}
+		s.lastIn[chat] = mine
+	}
+	s.mu.Unlock()
+	for _, last := range before {
+		<-last
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, chat := range chats {
+			if s.lastIn[chat] == mine {
+				delete(s.lastIn, chat)
+			}
+		}
+		close(mine)
+	}
 }
 
 func (s *Server) diagnostics(w http.ResponseWriter, r *http.Request) {
@@ -440,12 +520,40 @@ func (s *Server) stamp(batch Batch) []Record {
 	return out
 }
 
-func (s *Server) noteFailure(err error) {
+// noteSuccess ends the failures of these chats, and the streak with the last
+// one. A failure without a chat known ends with any success.
+func (s *Server) noteSuccess(chats []string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, chat := range chats {
+		delete(s.failing, chat)
+	}
+	now := s.now()
+	for chat, at := range s.failing {
+		if now.Sub(at) >= failureAbandoned {
+			delete(s.failing, chat)
+		}
+	}
+	if len(s.failing) > 0 {
+		return
+	}
+	s.consecutiveFailures = 0
+	s.lastLoggedErr = ""
+	s.suppressedLogs = 0
+}
+
+func (s *Server) noteFailure(err error, chats ...string) {
+	s.mu.Lock()
+	now := s.now()
+	if s.failing == nil {
+		s.failing = map[string]time.Time{}
+	}
+	for _, chat := range chats {
+		s.failing[chat] = now
+	}
 	s.failures++
 	s.consecutiveFailures++
 	s.lastError = err.Error()
-	now := s.now()
 	s.lastFailureAt = now
 	summary := diagnostics.ErrorSummary(s.lastError)
 	if s.consecutiveFailures > 1 && summary == s.lastLoggedErr && now.Sub(s.lastLoggedAt) < 60*time.Second {

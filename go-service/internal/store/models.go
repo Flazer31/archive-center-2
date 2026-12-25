@@ -34,6 +34,10 @@ type ModelSettings struct {
 	KnownChars     int
 	Key            string
 	CriticPresetID string
+	// how many requests each connection may have in flight (0 = automatic, by
+	// RequestConcurrency; user setting, to provider.MaxRequestLanes)
+	CriticConcurrency int
+	EmbedConcurrency  int
 
 	EmbedProvider   string // "" = not set (Voyage, with the -embed-model default)
 	EmbedModel      string // "" = not set (the provider's default model)
@@ -53,7 +57,7 @@ const DefaultRetries = 3
 // earlier is kept.
 const DefaultKnownChars = 50000
 
-var modelSettingNames = []string{"request_concurrency", "critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "critic_preset_id", "embed_provider", "embed_model", "embed_url", "embed_key", "embed_deployment"}
+var modelSettingNames = []string{"request_concurrency", "critic_options", "critic_provider", "critic_model", "critic_url", "critic_reasoning", "critic_retries", "critic_known_chars", "critic_key", "critic_preset_id", "embed_provider", "embed_model", "embed_url", "embed_key", "embed_deployment", "critic_concurrency", "embed_concurrency"}
 
 // ModelSettings reads the saved connections; keys are opened with box.
 func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
@@ -120,10 +124,28 @@ func (d *DB) ModelSettings(box *secret.Box) (ModelSettings, error) {
 			m.EmbedURL = value
 		case "embed_deployment":
 			m.EmbedDeployment = value
+		case "critic_concurrency":
+			m.CriticConcurrency = savedLanes(value)
+		case "embed_concurrency":
+			m.EmbedConcurrency = savedLanes(value)
 		}
 	}
 	return m, rows.Err()
 }
+
+// savedLanes reads a stored lane count; one that cannot be read is automatic.
+func savedLanes(value string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0
+	}
+	n, _ = provider.NormalizeLanes(n)
+	return n
+}
+
+// ErrBadConcurrencyLanes is SetModelSettings' answer to a lane count outside
+// 0 to provider.MaxRequestLanes.
+var ErrBadConcurrencyLanes = errors.New("concurrency lanes must be 0 to 64")
 
 // ErrBadRetries is SetModelSettings' answer to a retry count outside 0-10.
 var ErrBadRetries = errors.New("retries must be 0 to 10")
@@ -153,6 +175,11 @@ func (d *DB) SetModelSettingsWithVault(box *secret.Box, m ModelSettings, vault [
 	if m.KnownChars < 0 {
 		return ErrBadKnownChars
 	}
+	for _, n := range []int{m.CriticConcurrency, m.EmbedConcurrency} {
+		if _, ok := provider.NormalizeLanes(n); !ok {
+			return ErrBadConcurrencyLanes
+		}
+	}
 	seal := func(k string) (string, error) {
 		if strings.TrimSpace(k) == "" {
 			return "", nil
@@ -178,7 +205,8 @@ func (d *DB) SetModelSettingsWithVault(box *secret.Box, m ModelSettings, vault [
 		"critic_provider":     m.Provider, "critic_model": strings.TrimSpace(m.Model), "critic_url": strings.TrimSpace(m.URL),
 		"critic_reasoning": m.Reasoning, "critic_retries": strconv.Itoa(m.Retries), "critic_known_chars": strconv.Itoa(m.KnownChars), "critic_key": ck,
 		"embed_provider": m.EmbedProvider, "embed_model": m.EmbedModel, "embed_url": strings.TrimSpace(m.EmbedURL), "embed_key": ek,
-		"embed_deployment": strings.TrimSpace(m.EmbedDeployment),
+		"embed_deployment":   strings.TrimSpace(m.EmbedDeployment),
+		"critic_concurrency": strconv.Itoa(m.CriticConcurrency), "embed_concurrency": strconv.Itoa(m.EmbedConcurrency),
 	}
 	tx, err := d.sql.Begin()
 	if err != nil {
@@ -281,6 +309,7 @@ type ModelPreset struct {
 	ID, Name, Provider, Model, URL, Origin, Reasoning, Key string
 	Kind                                                   string
 	Options                                                provider.Options
+	Concurrency                                            int `json:"concurrency,omitempty"` // requests in flight (0 = automatic)
 }
 
 type VaultCredential struct {

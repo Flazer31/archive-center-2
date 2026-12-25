@@ -144,18 +144,19 @@ func (d hostDecision) Ask(ctx context.Context, state string, qs []Question) (Ans
 	if err != nil {
 		return out, err
 	}
-	var probabilities map[string]*float64
+	var probabilities map[string]json.RawMessage
 	if json.Unmarshal([]byte(result.Content), &probabilities) != nil {
 		return out, errors.New("host_relay_bad_decision")
 	}
 	for _, q := range qs {
-		p := probabilities[q.ID]
-		if p == nil || *p < 0 || *p > 1 {
-			return out, errors.New("host_relay_bad_decision")
+		// a value that is no probability leaves only its question undecided
+		var p *float64
+		if json.Unmarshal(probabilities[q.ID], &p) == nil && p != nil && ValidProbability(*p) {
+			out.Yes[q.ID] = *p
 		}
 	}
-	for _, q := range qs {
-		out.Yes[q.ID] = *probabilities[q.ID]
+	if len(out.Yes) == 0 {
+		return out, errors.New("host_relay_bad_decision")
 	}
 	out.Calls = 1
 	return out, nil

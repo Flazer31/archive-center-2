@@ -15,7 +15,7 @@ import (
 func TestScrubRawObservationKeepsLiteralHTML(t *testing.T) {
 	kept := strings.Repeat("<Thoughts>a & b</Thoughts>", 4096)
 	raw := fmt.Sprintf(`{"stored_chat":{"chat_id":"A","rows":[{"data":{"text":"old body","h":"old","len":8}},{"data":{"text":%q,"h":"kept"}}],"scriptstate":{"old":{"text":"old body"},"kept":{"text":"<Thoughts>a & b</Thoughts>"}}}}`, kept)
-	got, changed, err := scrubChatEvent(raw, "A", "old body", nil)
+	got, changed, err := scrubChatEvent(raw, "A", copyOfBody("old body", nil))
 	if err != nil || !changed || !json.Valid([]byte(got)) {
 		t.Fatalf("scrub changed=%v: %v", changed, err)
 	}

@@ -132,6 +132,8 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 		if q.Has("turn_id") {
 			n = 0
 		}
+		cut := q.Get("view") == "v2"
+		lo, hi := parseOpen(q.Get("open"))
 		var own []memory.ScopedTurn
 		var parent [2]string
 		var nodes []wlNode // turns shown, and folds
@@ -145,7 +147,7 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					user, reply, others := turnTexts(turns[i])
 					one = map[string]any{"chat": chat, "turn": i + 1, "display_turn": i + 1, "turn_id": turns[i].ID, "user": user, "reply": reply,
 						"inherited": own[i].Inherited, "off": turns[i].Off, "versions": others}
-					if q.Get("view") == "v2" {
+					if cut {
 						one["cut"] = worldlineCut(turns[i])
 					}
 				}
@@ -171,14 +173,8 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 					shown[i+1], shown[i+2] = true, true
 				}
 			}
-			if a, b, ok := strings.Cut(q.Get("open"), "-"); ok {
-				lo, err1 := strconv.Atoi(a)
-				hi, err2 := strconv.Atoi(b)
-				if err1 == nil && err2 == nil {
-					for i := max(lo, hi-worldlineOpenMax+1); i <= hi; i++ {
-						shown[i] = true
-					}
-				}
+			for i, last := openedTurns(lo, hi, len(turns)); i <= last; i++ {
+				shown[i] = true
 			}
 			fold := 0 // first turn of the fold being gathered
 			for i := 1; i <= len(turns); i++ {
@@ -195,7 +191,7 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 				user, reply, others := turnTexts(turns[i-1])
 				node := wlNode{Turn: i, DisplayTurn: i, TurnID: turns[i-1].ID, User: preview(user), Reply: preview(reply), Inherited: own[i-1].Inherited,
 					Off: turns[i-1].Off, Versions: len(others), Branches: branches[i]}
-				if q.Get("view") == "v2" {
+				if cut {
 					node.Cut = worldlineCut(turns[i-1])
 				}
 				nodes = append(nodes, node)
@@ -253,6 +249,32 @@ func worldlineHandler(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 		json.NewEncoder(w).Encode(map[string]any{"chat": chat, "turns": len(own), "parent": from,
 			"start_branches": start, "nodes": nodes, "last_at": lastAt})
 	}
+}
+
+// parseOpen reads the range asked to be opened ("a-b"); one that cannot be
+// read is empty.
+func parseOpen(open string) (lo, hi int) {
+	a, b, ok := strings.Cut(open, "-")
+	if !ok {
+		return 1, 0
+	}
+	lo, err1 := strconv.Atoi(a)
+	hi, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil {
+		return 1, 0
+	}
+	return lo, hi
+}
+
+// openedTurns gives the first and last turn an opened range shows of a chat
+// of n turns: its newest worldlineOpenMax turns as it was asked for, those
+// the chat has. first is after last when that is none. A range that goes on
+// past the chat's last turn is not moved back to it.
+func openedTurns(lo, hi, n int) (first, last int) {
+	if hi < 1 {
+		return 1, 0
+	}
+	return max(lo, hi-worldlineOpenMax+1, 1), min(hi, n)
 }
 
 // forkTurn returns the display place and immutable ID of the turn holding

@@ -14,17 +14,30 @@ func (d *DB) sceneContrastIDs(ids []string, req DeliveryRequest) (map[string]flo
 	if len(q) == 0 || len(ids) <= 1 {
 		return map[string]float64{}, nil
 	}
-	sum := make([]float64, len(q))
+	sum, count, err := d.unitVectorSum(req.Model, len(q), ids, nil)
+	if err != nil {
+		return nil, err
+	}
+	return d.leaveOneOutContrast(req.Model, q, sum, count, ids, nil)
+}
+
+// unitVectorSum is the sum and count of the unit vectors of ids, added in the
+// order they are read. seen, when given, is passed each of them.
+func (d *DB) unitVectorSum(model string, dim int, ids []string, seen func(string, []float64)) ([]float64, int, error) {
+	sum := make([]float64, dim)
 	count := 0
-	if err := d.unitVectors(req.Model, len(q), ids, func(_ string, v []float64) {
+	if err := d.unitVectors(model, dim, ids, func(id string, v []float64) {
 		count++
 		for i := range sum {
 			sum[i] += v[i]
 		}
+		if seen != nil {
+			seen(id, v)
+		}
 	}); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return d.leaveOneOutContrast(req.Model, q, sum, count, ids, nil)
+	return sum, count, nil
 }
 
 // unitVectors streams the stored vectors of ids as unit vectors, in pages
@@ -104,6 +117,12 @@ func unitContrastQuery(query []float32) []float64 {
 }
 
 func (d *DB) leaveOneOutContrast(model string, q, sum []float64, count int, ids []string, outside func(string) bool) (map[string]float64, error) {
+	return d.leaveOneOutScores(model, q, sum, count, ids, outside, nil)
+}
+
+// leaveOneOutScores is leaveOneOutContrast; seen, when given, is passed each
+// unit vector read.
+func (d *DB) leaveOneOutScores(model string, q, sum []float64, count int, ids []string, outside func(string) bool, seen func(string, []float64)) (map[string]float64, error) {
 	out := map[string]float64{}
 	if len(q) == 0 || count <= 1 || len(sum) != len(q) {
 		return out, nil
@@ -119,6 +138,9 @@ func (d *DB) leaveOneOutContrast(model string, q, sum []float64, count int, ids 
 			score += (v[i] - mean) * (q[i] - mean)
 		}
 		out[id] = score
+		if seen != nil {
+			seen(id, v)
+		}
 	})
 	return out, err
 }
@@ -169,6 +191,12 @@ func (d *DB) deliverySimilarities(model string, query, recent []float32, ids []s
 }
 
 func (d *DB) scoreVectors(model string, ids []string, q []float64, qnorm float64, recentQuery []float64, recentNorm float64, withSum bool) (map[string]float64, map[string]float64, []float64, int, error) {
+	return d.scoreVectorsSeen(model, ids, q, qnorm, recentQuery, recentNorm, withSum, nil)
+}
+
+// scoreVectorsSeen is scoreVectors; seen, when given, is passed the stored
+// values and the length of each vector that has a unit vector.
+func (d *DB) scoreVectorsSeen(model string, ids []string, q []float64, qnorm float64, recentQuery []float64, recentNorm float64, withSum bool, seen func(string, []float64, float64)) (map[string]float64, map[string]float64, []float64, int, error) {
 	dim := len(q)
 	sim, recent := map[string]float64{}, map[string]float64{}
 	var sum []float64
@@ -227,7 +255,13 @@ func (d *DB) scoreVectors(model string, ids []string, q []float64, qnorm float64
 					recent[key] = s
 				}
 			}
-			if !withSum || norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+			if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+				continue
+			}
+			if seen != nil {
+				seen(key, raw, length)
+			}
+			if !withSum {
 				continue
 			}
 			for i := range sum {

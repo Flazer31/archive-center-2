@@ -790,16 +790,20 @@ const (
 // 41 references the critic made over 21 stored scenes, so a chat under its
 // ceiling reads as before.)
 func SelectWithin(k Known, text string, earlier []string, max int) (Selection, int) {
-	all, _ := selectKnown(k, text, earlier, nil, nil, true, true)
+	// what replaced what, the statuses and the current facts are read from all
+	// of k: the same for every reading range measured below, whatever is left
+	// out, pinned or followed
+	p := ProjectKnown(k, StatusEffects(k))
+	all, _ := selectProjected(p, text, earlier, nil, nil, true, true)
 	if max <= 0 {
 		return all, 0
 	}
-	sup := Superseded(k)
+	sup := p.Superseded
 	fits := func(sel Selection) bool { return len([]rune(RenderKnown(sel, sup))) <= max }
 	if fits(all) {
 		return all, 0
 	}
-	full, why := selectKnown(k, text, earlier, nil, nil, false, true)
+	full, why := selectProjected(p, text, earlier, nil, nil, false, true)
 	if fits(full) {
 		return full, len(all.Memories) - len(full.Memories)
 	}
@@ -853,7 +857,7 @@ func SelectWithin(k Known, text string, earlier []string, max int) (Selection, i
 		for _, m := range cand[:n] {
 			exclude[m.ID] = true
 		}
-		sel, _ := selectKnown(k, text, earlier, exclude, pin, false, true)
+		sel, _ := selectProjected(p, text, earlier, exclude, pin, false, true)
 		return sel
 	}
 	// the fewest records, in that order, whose leaving out brings the range

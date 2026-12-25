@@ -232,6 +232,208 @@ func TestCacheGuardDiffActor(t *testing.T) {
 	}
 }
 
+// cacheMsg is one message of a prefix fixture: its text and its cache point.
+type cacheMsg struct {
+	role, text string
+	cache      bool
+}
+
+// cacheTurn sends one main request through the history and the placement as
+// injectHandler does, and assesses it with a memory block to insert.
+func cacheTurn(h *requestHistory, at time.Time, msgs ...cacheMsg) cacheGuard {
+	var payload []store.TextPrint
+	var place []memory.PayloadMessage
+	for _, m := range msgs {
+		payload = append(payload, cachePrint(m.role, m.text))
+		place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache})
+	}
+	last := memory.LastCacheIndex(place)
+	_, seen := h.beginWithCache("chat", payload, nil, at, &last, "5m")
+	p, check := memory.ResolveCachePlacement(place, "auto", "")
+	a := injectAnswer{Delivery: store.Delivery{Block: "memory"}, Placement: p}
+	return a.assessCache(place, payload, check, seen, false, false)
+}
+
+func wantCacheGuard(t *testing.T, g cacheGuard, verdict, actor string, reasons ...string) {
+	t.Helper()
+	if g.Verdict != verdict || g.DiffActor != actor || !slices.Equal(g.Reasons, reasons) {
+		t.Fatalf("got verdict=%s actor=%q reasons=%v (insertion %d), want %s %q %v",
+			g.Verdict, g.DiffActor, g.Reasons, g.InsertionIndex, verdict, actor, reasons)
+	}
+}
+
+const (
+	divergedBefore = "prefix_diverged_before_injection"
+	divergedCached = "prefix_diverged_in_cached_range"
+)
+
+var cacheBigSystem = strings.Repeat("rule", 10000)
+
+func TestCacheGuardPrefixPctByChars(t *testing.T) {
+	prev := []store.TextPrint{cachePrint("system", strings.Repeat("s", 30000)), cachePrint("assistant", strings.Repeat("h", 10000))}
+	cur := slices.Clone(prev)
+	for i := range 8 {
+		prev = append(prev, cachePrint("user", strings.Repeat("a", 249)+fmt.Sprint(i)))
+		cur = append(cur, cachePrint("user", strings.Repeat("b", 249)+fmt.Sprint(i)))
+	}
+	pct := func(p store.RequestPrefix) float64 {
+		g := (injectAnswer{}).assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: -1}, cacheObservation{prefix: &p, total: p.Total}, false, false)
+		return *g.PrefixMatchPct
+	}
+	p := store.ComparePrefix(prev, cur)
+	if p.Same != 2 || p.Total != 10 || p.SameChars != 40000 || p.Chars != 42000 {
+		t.Fatalf("fixture: %+v", p)
+	}
+	if got := pct(p); got < 95.23 || got > 95.24 {
+		t.Fatalf("weighted match = %v, want about 95.24", got)
+	}
+	if got := pct(store.RequestPrefix{Same: 2, Total: 10, PrevTotal: 10}); got != 20 {
+		t.Fatalf("without lengths = %v, want the message count's 20", got)
+	}
+}
+
+func TestCacheGuardAppendOnlyMovingCachePoint(t *testing.T) {
+	var h requestHistory
+	start := time.Unix(500, 0)
+	sys := cacheMsg{"system", cacheBigSystem, true}
+	phi, prefill := cacheMsg{"system", "post history", false}, cacheMsg{"assistant", "prefill", false}
+	first := cacheTurn(&h, start, sys, cacheMsg{"user", "u1", false}, cacheMsg{"assistant", "a1", true}, cacheMsg{"user", "u2", false}, phi, prefill)
+	if first.LastCacheIndex != 2 {
+		t.Fatalf("fixture: %+v", first)
+	}
+	g := cacheTurn(&h, start.Add(time.Minute), sys, cacheMsg{"user", "u1", false}, cacheMsg{"assistant", "a1", false}, cacheMsg{"user", "u2", false},
+		cacheMsg{"assistant", "a2", true}, cacheMsg{"user", "u3", false}, phi, prefill)
+	if g.LastCacheIndex != 4 || g.InsertionIndex != 5 || *g.FirstDiffIndex != 4 || *g.PrefixMatchPct <= 90 {
+		t.Fatalf("append-only turn: %+v, match %v", g, *g.PrefixMatchPct)
+	}
+	wantCacheGuard(t, g, "safe", "")
+}
+
+func TestCacheGuardChangeAfterPreviousCachePoint(t *testing.T) {
+	var h requestHistory
+	start := time.Unix(500, 0)
+	// the cached start of each turn and its changing fourth message
+	turn := func(at int, dyn string, dynCached bool, rest ...cacheMsg) cacheGuard {
+		head := []cacheMsg{{"system", cacheBigSystem, true}, {"user", "u1", false}, {"assistant", "a1", true}, {"system", dyn, dynCached}, {"user", "u2", false}}
+		return cacheTurn(&h, start.Add(time.Duration(at)*time.Minute), append(head, rest...)...)
+	}
+	more := []cacheMsg{{"assistant", "a2", false}, {"user", "u3", false}}
+	turn(0, "dyn1", false)
+	g := turn(1, "dyn2", false, more...)
+	if g.LastCacheIndex != 2 || g.InsertionIndex != 6 || *g.FirstDiffIndex != 3 || *g.PrefixMatchPct <= 90 {
+		t.Fatalf("uncached change: %+v", g)
+	}
+	wantCacheGuard(t, g, "safe", "")
+	// the cache point moves onto the changing message: writing it breaks
+	// nothing yet, the next change does
+	wantCacheGuard(t, turn(2, "dyn3", true, more...), "safe", "")
+	wantCacheGuard(t, turn(3, "dyn4", true, more...), "risk", "host", divergedBefore, divergedCached)
+}
+
+func TestCacheGuardBreakInsideCachedRange(t *testing.T) {
+	var h requestHistory
+	start := time.Unix(500, 0)
+	msgs := []cacheMsg{{"system", cacheBigSystem, true}, {"user", "u1", false}, {"assistant", "a1", true}, {"user", "u2", false}}
+	cacheTurn(&h, start, msgs...)
+	msgs[0].text = "changed"
+	g := cacheTurn(&h, start.Add(time.Minute), msgs...)
+	if *g.PrefixMatchPct != 0 {
+		t.Fatalf("match = %v", *g.PrefixMatchPct)
+	}
+	wantCacheGuard(t, g, "risk", "host", divergedBefore, divergedCached)
+}
+
+func TestCacheGuardImplicitPrefix(t *testing.T) {
+	var h requestHistory
+	start := time.Unix(500, 0)
+	phi := cacheMsg{"system", "post history", false}
+	cacheTurn(&h, start, cacheMsg{"system", cacheBigSystem, false}, cacheMsg{"user", "u1", false}, phi)
+	next := []cacheMsg{{"system", cacheBigSystem, false}, {"user", "u1", false}, {"assistant", "a1", false}, {"user", "u2", false}, phi}
+	// without a cache point the verdict stays unknown; the reasons tell
+	g := cacheTurn(&h, start.Add(time.Minute), next...)
+	if *g.FirstDiffIndex != 2 {
+		t.Fatalf("fixture: %+v", g)
+	}
+	wantCacheGuard(t, g, "unknown", "")
+	next[0].text = "changed"
+	wantCacheGuard(t, cacheTurn(&h, start.Add(2*time.Minute), next...), "unknown", "host", divergedBefore)
+}
+
+func TestCacheGuardAvoidedMergeIsSafe(t *testing.T) {
+	for name, msgs := range map[string][]cacheMsg{
+		"leading system": {{"system", "preset", true}, {"user", "u1", false}, {"assistant", "prefill", false}},
+		"cached user":    {{"system", "preset", false}, {"user", "u1", true}, {"assistant", "a1", false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var place []memory.PayloadMessage
+			for _, m := range msgs {
+				place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache})
+			}
+			if _, check := memory.ResolveCachePlacement(place, "auto", ""); !check.MergeAvoided || check.MergeRisk {
+				t.Fatalf("fixture does not avoid a merge: %+v", check)
+			}
+			var h requestHistory
+			cacheTurn(&h, time.Unix(500, 0), msgs...)
+			wantCacheGuard(t, cacheTurn(&h, time.Unix(560, 0), msgs...), "safe", "none")
+		})
+	}
+}
+
+func TestCacheGuardClockKeepsLastCacheIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache-clock.json")
+	start := time.Unix(500, 0)
+	sys, u1 := cacheMsg{"system", cacheBigSystem, true}, cacheMsg{"user", "u1", false}
+	grown := []cacheMsg{sys, u1, {"assistant", "a1", true}, {"user", "u2", false}}
+	restart := func() *requestHistory {
+		t.Helper()
+		var h requestHistory
+		if err := h.AttachClockFile(path); err != nil {
+			t.Fatal(err)
+		}
+		return &h
+	}
+	for _, want := range []int{-1, 0} {
+		first := sys
+		first.cache = want == 0
+		cacheTurn(restart(), start, first, u1)
+		got := restart().chats["chat"].lastCache
+		if got == nil || *got != want {
+			t.Fatalf("restored last cache = %v, want %d", got, want)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a clock of an earlier version has no such field
+	var rows []map[string]any
+	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != 1 {
+		t.Fatalf("clock rows %d: %v", len(rows), err)
+	}
+	if _, ok := rows[0]["last_cache_index"]; !ok {
+		t.Fatal("the clock has no last_cache_index")
+	}
+	delete(rows[0], "last_cache_index")
+	if data, err = json.Marshal(rows); err != nil {
+		t.Fatal(err)
+	}
+	old := func() *requestHistory {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h := restart()
+		if h.chats["chat"].lastCache != nil {
+			t.Fatal("an older clock must leave the cache point unknown")
+		}
+		return h
+	}
+	wantCacheGuard(t, cacheTurn(old(), start.Add(time.Minute), grown...), "safe", "")
+	changed := slices.Clone(grown)
+	changed[0].text = "changed"
+	wantCacheGuard(t, cacheTurn(old(), start.Add(time.Minute), changed...), "risk", "host", divergedBefore, divergedCached)
+}
+
 func TestCacheGuardHandedBackPartialRewrite(t *testing.T) {
 	msgs := []memory.PayloadMessage{{Role: "user"}}
 	original := cachePrint("user", "scene prefix: old input")

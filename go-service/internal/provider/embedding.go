@@ -13,13 +13,8 @@ import (
 	"strings"
 )
 
-// How many requests to a cloud service may be in flight at once. A service
-// refuses requests over its own slot limit, so a start with many chats must
-// not send one per chat.
-const (
-	DefaultCloudEmbedConcurrency = 4
-	DefaultCloudChatConcurrency  = 4
-)
+// ErrNoVector is in the error of an answer that came without any vector.
+var ErrNoVector = errors.New("no vector")
 
 // EmbedConfig is the embedding connection (memory vectors), as the settings
 // screen sets it. The providers and their addresses follow AC1
@@ -241,7 +236,7 @@ func (e *Embedder) Embed(ctx context.Context, texts []string, inputType string) 
 			return Embedding{}, err
 		}
 		if len(v) == 0 {
-			return Embedding{}, fmt.Errorf("%s embedding: no vector", e.c.Provider)
+			return Embedding{}, fmt.Errorf("%s embedding: %w", e.c.Provider, ErrNoVector)
 		}
 		out.Vectors = append(out.Vectors, v)
 		out.Tokens += tokens
@@ -308,10 +303,7 @@ func (e *Embedder) one(ctx context.Context, text string) ([]float32, int, error)
 		if strings.HasSuffix(urlPath(e.base), "/embeddings") {
 			break // an OpenAI-style address typed in is called as it is
 		}
-		endpoint := strings.TrimSuffix(e.base, "/v1")
-		if !strings.HasSuffix(endpoint, "/api/embed") {
-			endpoint += "/api/embed"
-		}
+		endpoint := ollamaEmbedEndpoint(e.base)
 		headers := map[string]string{}
 		if e.c.Key != "" {
 			headers["Authorization"] = "Bearer " + e.c.Key
@@ -384,45 +376,54 @@ func embeddingJSON(ctx context.Context, endpoint string, headers map[string]stri
 	return doJSONClient(ctx, &client, endpoint, headers, body, key)
 }
 
+// ollamaEmbedEndpoint completes an Ollama address for its own embed request.
+func ollamaEmbedEndpoint(base string) string {
+	return editPath(base, func(p string) string {
+		return strings.TrimSuffix(strings.TrimSuffix(p, "/v1"), "/api/embed") + "/api/embed"
+	})
+}
+
 // openAIEmbedEndpoint completes an OpenAI-style address as AC1 does
 // (normalizeEmbeddingEndpoint): /embeddings is kept, a chat address takes
 // its place, a base takes /embeddings.
 func openAIEmbedEndpoint(base string) string {
-	switch {
-	case strings.HasSuffix(base, "/embeddings"):
-		return base
-	case strings.HasSuffix(base, "/chat/completions"):
-		return strings.TrimSuffix(base, "/chat/completions") + "/embeddings"
-	}
-	return base + "/embeddings"
+	return editPath(base, func(p string) string {
+		if strings.HasSuffix(p, "/embeddings") {
+			return p
+		}
+		return strings.TrimSuffix(p, "/chat/completions") + "/embeddings"
+	})
 }
 
 // geminiEmbedEndpoint completes a Gemini address for embedContent as AC1 does
 // (proxyNormalizeGeminiEndpoint with embedContent).
 func geminiEmbedEndpoint(base, model string) string {
-	switch {
-	case regexp.MustCompile(`:embedContent$`).MatchString(base):
-		return base
-	case regexp.MustCompile(`:[a-zA-Z]+$`).MatchString(base):
-		return regexp.MustCompile(`:[a-zA-Z]+$`).ReplaceAllString(base, ":embedContent")
-	case regexp.MustCompile(`(?i)/models/[^/:]+$`).MatchString(base):
-		return base + ":embedContent"
-	case regexp.MustCompile(`(?i)generativelanguage\.googleapis\.com$`).MatchString(base):
-		base += "/v1beta"
-	}
-	return base + "/models/" + model + ":embedContent"
+	google := googleHost(base)
+	return editPath(base, func(p string) string {
+		switch {
+		case regexp.MustCompile(`:[a-zA-Z]+$`).MatchString(p):
+			return regexp.MustCompile(`:[a-zA-Z]+$`).ReplaceAllString(p, ":embedContent")
+		case regexp.MustCompile(`(?i)/models/[^/:]+$`).MatchString(p):
+			return p + ":embedContent"
+		case google:
+			p += "/v1beta"
+		}
+		return p + "/models/" + model + ":embedContent"
+	})
 }
 
 // vertexEmbedEndpoint completes a Vertex address for embedContent as AC1
 // does (proxyNormalizeVertexEmbeddingEndpoint).
 func vertexEmbedEndpoint(base, model string) string {
-	switch {
-	case strings.Contains(base, ":streamGenerateContent"):
-		return strings.Replace(base, ":streamGenerateContent", ":embedContent", 1)
-	case strings.Contains(base, ":generateContent"):
-		return strings.Replace(base, ":generateContent", ":embedContent", 1)
-	case strings.Contains(base, ":embedContent"):
-		return base
-	}
-	return base + "/" + model + ":embedContent"
+	return editPath(base, func(p string) string {
+		switch {
+		case strings.Contains(p, ":streamGenerateContent"):
+			return strings.Replace(p, ":streamGenerateContent", ":embedContent", 1)
+		case strings.Contains(p, ":generateContent"):
+			return strings.Replace(p, ":generateContent", ":embedContent", 1)
+		case strings.Contains(p, ":embedContent"):
+			return p
+		}
+		return p + "/" + model + ":embedContent"
+	})
 }

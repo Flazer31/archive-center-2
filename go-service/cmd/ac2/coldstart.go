@@ -28,8 +28,9 @@ import (
 //	  "oldest" | "recent"} asks for the turns and answers them.
 //	GET  /memory/backfill?chat_id= answers the run's progress: each asked
 //	  turn made, waiting (or retrying) or failed (its calls used up).
-//	POST /memory/backfill/cancel {"chat_id"} drops the turns not made yet;
-//	  a turn being made now finishes.
+//	POST /memory/backfill/cancel {"chat_id"} drops the turns asked for and
+//	  not made yet; a turn being made now finishes, and turns to be made for
+//	  another reason (the chat went on past them, the user's own remake) stay.
 //	GET  /memory/backfill/preview?chat_id=&max_turns=&order= and
 //	POST /memory/backfill/preview (the same fields as a JSON body) answer
 //	  what Start would ask now and its estimated input (1.7 라). Strictly
@@ -106,7 +107,9 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 		}
 		switch {
 		case cancel:
-			n, err := db.UngrantAll(key)
+			// takes its turn with a start of the chat: a start that came
+			// before asks nothing after this answer
+			n, err := worker.CancelBackfill(key)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -120,13 +123,8 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			// is granted, remade or called (the start stays the user's). Only
 			// the chat's scope is copied under the observation lock; the
 			// reads and the estimate run after it is released (review note #2).
-			var scope []memory.ScopedTurn
-			if err := pipe.WithSession(key, func(s *lifecycle.Session) {
-				scope = memory.WithPast(s)
-				for i := range scope {
-					scope[i].Source.Dates = maps.Clone(scope[i].Source.Dates)
-				}
-			}); err != nil {
+			scope, err := chatScope(pipe, key)
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -141,6 +139,9 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			}
 			answerBackfill(map[string]any{"chat": key, "order": order, "max_turns": req.MaxTurns, "preview": plan, "resend_text": false})
 		case r.Method == http.MethodPost:
+			// before the observation is stored, which can take a while: a
+			// cancel answered meanwhile stops this start
+			mark := worker.BackfillMark(key)
 			if b := req.Observation; server != nil && b != nil && len(b.Events) > 0 {
 				if b.Contract != observe.ContractVersion {
 					http.Error(w, "observation contract", http.StatusBadRequest)
@@ -167,7 +168,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			err := pipe.WithSession(key, func(s *lifecycle.Session) {
 				scope := memory.WithPast(s)
 				offTurns = countOwnOffTurns(scope)
-				asked, berr = worker.Backfill(key, scope, req.MaxTurns, req.Order == "recent")
+				asked, berr = worker.BackfillSince(key, scope, req.MaxTurns, req.Order == "recent", mark)
 			})
 			if err == nil {
 				err = berr
@@ -186,7 +187,7 @@ func backfillHandlers(pipe *pipeline.Pipeline, worker *generate.Worker, db *stor
 			mu.Lock()
 			run := runs[key]
 			mu.Unlock()
-			v, err := coldProgress(db, worker, key, run)
+			v, err := coldProgress(pipe, db, worker, key, run)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -209,14 +210,27 @@ func countOwnOffTurns(scope []memory.ScopedTurn) int {
 	return n
 }
 
-// coldProgress counts a run's turns by their latest job: made, failed with
-// its calls used up, or still to be made (asked, or failed and retrying).
-func coldProgress(db *store.DB, worker *generate.Worker, key string, run *coldRun) (map[string]any, error) {
+// chatScope copies a chat's read scope as last observed, to be read after
+// the observation lock is released.
+func chatScope(pipe *pipeline.Pipeline, key string) ([]memory.ScopedTurn, error) {
+	var scope []memory.ScopedTurn
+	err := pipe.WithSession(key, func(s *lifecycle.Session) {
+		scope = memory.WithPast(s)
+		for i := range scope {
+			scope[i].Source.Dates = maps.Clone(scope[i].Source.Dates)
+		}
+	})
+	return scope, err
+}
+
+// coldProgress counts a run's turns by how each stands now, judged as the
+// worker and the preview judge it (generate.TurnStates: by the text the turn
+// has now): made, failed with its calls used up, still to be made (asked, or
+// failed and retrying; "making" is how many of them are being made now), or
+// not made any more (cancelled, or no longer the chat's). A turn turned off
+// or not readable now ("not_eligible") is left out of the total.
+func coldProgress(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, key string, run *coldRun) (map[string]any, error) {
 	grants, err := db.Grants(key)
-	if err != nil {
-		return nil, err
-	}
-	jobs, err := db.TurnJobs(key)
 	if err != nil {
 		return nil, err
 	}
@@ -230,27 +244,17 @@ func coldProgress(db *store.DB, worker *generate.Worker, key string, run *coldRu
 		}
 		sort.Ints(turns)
 	}
-	retries, _ := worker.Diagnostics()["generation_retries"].(int)
-	done, failed, waiting, cancelled := 0, 0, 0, 0
-	failures := []map[string]any{}
-	for _, t := range turns {
-		j, ok := jobs[t]
-		switch {
-		case ok && j.State == "done":
-			done++
-		case ok && j.State == "failed" && j.Attempts >= 1+retries:
-			failed++
-			e := ""
-			if len(j.Notes) > 0 {
-				e = j.Notes[len(j.Notes)-1]
-			}
-			failures = append(failures, map[string]any{"turn": t, "error": e})
-		case grants[t] || (ok && j.State != "done"):
-			waiting++ // asked, or failed and called again
-		default:
-			cancelled++ // dropped by a cancel before it was made
+	var states map[int]generate.TurnStatus
+	if len(turns) > 0 {
+		scope, err := chatScope(pipe, key)
+		if err != nil {
+			return nil, err
+		}
+		if states, err = worker.TurnStates(key, scope); err != nil {
+			return nil, err
 		}
 	}
+	n := countRun(turns, states)
 	cs := worker.Chat(key)
 	// waiting after a failed call (bug report 11-12: shown as running while
 	// nothing ran): the panel tells it apart, with the next call's time
@@ -258,6 +262,39 @@ func coldProgress(db *store.DB, worker *generate.Worker, key string, run *coldRu
 	if cs.RetryWaiting && !cs.RetryAt.IsZero() {
 		retryAt = cs.RetryAt.UTC().Format(time.RFC3339)
 	}
-	return map[string]any{"chat": key, "total": len(turns), "done": done, "failed": failed, "waiting": waiting, "cancelled": cancelled,
-		"asked": len(grants), "running": cs.Running || cs.Waiting, "retry_waiting": cs.RetryWaiting, "retry_at": retryAt, "started_at": started, "failures": failures}, nil
+	return map[string]any{"chat": key, "total": n.total(), "done": n.done, "failed": n.failed, "waiting": n.waiting, "making": n.making, "cancelled": n.cancelled, "not_eligible": n.notEligible,
+		"asked": len(grants), "running": cs.Running || cs.Waiting, "retry_waiting": cs.RetryWaiting, "retry_at": retryAt, "started_at": started, "failures": n.failures}, nil
+}
+
+// runCounts is how the turns of a run stand. making is part of waiting; a
+// turn turned off or not readable now is counted by itself and is no part of
+// the total, as the choice of turns leaves it out.
+type runCounts struct {
+	done, failed, waiting, making, cancelled, notEligible int
+	failures                                              []map[string]any
+}
+
+func (n runCounts) total() int { return n.done + n.failed + n.waiting + n.cancelled }
+
+func countRun(turns []int, states map[int]generate.TurnStatus) runCounts {
+	n := runCounts{failures: []map[string]any{}}
+	for _, t := range turns {
+		switch st := states[t]; st.State {
+		case generate.TurnDone:
+			n.done++
+		case generate.TurnGivenUp:
+			n.failed++
+			n.failures = append(n.failures, map[string]any{"turn": t, "error": st.Reason})
+		case generate.TurnRunning:
+			n.making++
+			n.waiting++ // not made yet
+		case generate.TurnWaiting:
+			n.waiting++ // asked, or failed and called again
+		case generate.TurnNotEligible:
+			n.notEligible++ // off or not readable, not cancelled
+		default:
+			n.cancelled++ // dropped by a cancel before it was made, or gone
+		}
+	}
+	return n
 }

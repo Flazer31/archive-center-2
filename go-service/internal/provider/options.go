@@ -80,6 +80,30 @@ func (c timedChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	return c.Chatter.Chat(ctx, prompt)
 }
 
+// blockedExtraHeader: a header the request sets itself, never a user's extra one.
+func blockedExtraHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "authorization", "content-type", "accept", "x-goog-api-key", "x-api-key", "anthropic-version", "host", "content-length":
+		return true
+	}
+	return false
+}
+
+// sentExtraHeader is the value a user's extra header is sent with, and whether
+// it is sent at all. What is sent (applyOptions) and what is masked
+// (extraHeaderSecrets) are both decided here.
+func sentExtraHeader(name string, v any) (string, bool) {
+	if blockedExtraHeader(name) {
+		return "", false
+	}
+	switch v.(type) {
+	case string, json.Number, float64, bool:
+		s := fmt.Sprint(v)
+		return s, strings.TrimSpace(s) != ""
+	}
+	return "", false
+}
+
 // mergeBody follows AC1's recursive extra body merge and protected root keys.
 func mergeBody(dst, src map[string]any, root bool) {
 	for k, v := range src {
@@ -113,6 +137,7 @@ func requestJSON(ctx context.Context, c Config, transport, endpoint string, head
 	if err := applyOptions(c, transport, headers, body); err != nil {
 		return 0, nil, err
 	}
+	keys = append(keys, extraHeaderSecrets(c.ExtraHeadersJSON)...)
 	configured := *httpClient
 	if c.CallTimeout() > 0 {
 		configured.Timeout = c.CallTimeout()
@@ -337,22 +362,17 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 		return err
 	}
 	for k, v := range h {
-		k = strings.TrimSpace(k)
-		switch strings.ToLower(k) {
-		case "", "authorization", "content-type", "accept", "x-goog-api-key", "x-api-key", "anthropic-version", "host", "content-length":
+		s, sent := sentExtraHeader(k, v)
+		if !sent {
 			continue
 		}
-		switch v.(type) {
-		case string, json.Number, float64, bool:
-			if s := fmt.Sprint(v); strings.TrimSpace(s) != "" {
-				for name := range headers {
-					if strings.EqualFold(name, k) {
-						delete(headers, name)
-					}
-				}
-				headers[http.CanonicalHeaderKey(k)] = s
+		k = strings.TrimSpace(k)
+		for name := range headers {
+			if strings.EqualFold(name, k) {
+				delete(headers, name)
 			}
 		}
+		headers[http.CanonicalHeaderKey(k)] = s
 	}
 	tier := c.ServiceTier
 	switch ServiceTierSupport(c.Provider) {

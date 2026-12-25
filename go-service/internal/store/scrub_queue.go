@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"archivecenter2/goservice/internal/ingest"
 )
 
 // Stages of a queued observation scrub (pending_observation_scrubs.stage).
@@ -19,6 +21,15 @@ const (
 	scrubStageBare      = 3 // clear it from the bare rows
 )
 
+// Marks added to the stored stage, so a restart still knows them: the column
+// holds mark + stage. A row without one is a dropped body whose displays and
+// records are not queued yet (every row a 2.0.0 backend queued).
+const (
+	scrubMarkQueued  = 10 // a dropped body, its displays and records are queued
+	scrubMarkDisplay = 20 // such a display or record itself: cleared by its exact text only
+	scrubMarkUnit    = 10
+)
+
 // DefaultScrubChunk is how many observations one step of a queued scrub
 // looks at: each statement stays far below the connection's read timeout.
 const DefaultScrubChunk = 100
@@ -27,12 +38,37 @@ const DefaultScrubChunk = 100
 // chat's raw observations, with the texts the chat held when it was dropped
 // (what scrubObservations is given as current).
 func enqueueObservationScrub(tx *sql.Tx, chat, text string, held map[string]bool) error {
-	list := make([]string, 0, len(held))
-	for t := range held {
-		list = append(list, t)
+	return (&heldSnapshot{held: held}).enqueue(tx, chat, text)
+}
+
+// heldSnapshot is the texts a chat holds as its queued scrubs keep them. They
+// are written out once for all the texts one save drops; held is not changed
+// in between.
+type heldSnapshot struct {
+	held map[string]bool
+	list string // held as a JSON list, "" until the first text is queued
+}
+
+func (h *heldSnapshot) json() (string, error) {
+	if h.list == "" {
+		list := make([]string, 0, len(h.held))
+		for t := range h.held {
+			list = append(list, t)
+		}
+		sort.Strings(list)
+		b, err := json.Marshal(list)
+		if err != nil {
+			return "", err
+		}
+		h.list = string(b)
 	}
-	sort.Strings(list)
-	b, err := json.Marshal(list)
+	return h.list, nil
+}
+
+// enqueue is enqueueObservationScrub for one more dropped text: each has its
+// own row, with its own ceiling of observations and its own retries.
+func (h *heldSnapshot) enqueue(tx *sql.Tx, chat, text string) error {
+	held, err := h.json()
 	if err != nil {
 		return err
 	}
@@ -41,7 +77,7 @@ func enqueueObservationScrub(tx *sql.Tx, chat, text string, held map[string]bool
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO pending_observation_scrubs (chat_id, dropped_text, held_json, max_obs_id, next_try_at, last_error, created_at)
-		VALUES (?,?,?,?,UTC_TIMESTAMP(6),'',UTC_TIMESTAMP(6))`, chat, text, string(b), maxID)
+		VALUES (?,?,?,?,UTC_TIMESTAMP(6),'',UTC_TIMESTAMP(6))`, chat, text, held, maxID)
 	return err
 }
 
@@ -67,10 +103,75 @@ type pendingScrub struct {
 	chat     string
 	text     string
 	held     map[string]bool
+	mark     int // 0, scrubMarkQueued or scrubMarkDisplay
 	stage    int
 	cursor   int64
 	maxID    int64
 	attempts int
+
+	// what the chat's displays of several blocks say about the text, read
+	// before the first change and, for the records a held display uses,
+	// again after a restart (not stored)
+	scan      *ingest.BlockScan
+	scanned   int64 // the last observation read for it
+	blocksOut bool
+	current   map[string]bool // held, with the records a held display uses
+}
+
+// readBlocks reads the next n observations of the chat for the displays and
+// records of a text of several blocks; done says all were read, and gone are
+// the ones found to be the text's.
+func (p *pendingScrub) readBlocks(ctx context.Context, tx *sql.Tx, n int) (gone []string, done bool, err error) {
+	if p.scan == nil {
+		if p.mark != scrubMarkDisplay {
+			p.scan = ingest.NewBlockScan(p.text, p.held)
+		}
+		if p.scan == nil {
+			p.current, p.blocksOut = p.held, true
+			return nil, true, nil
+		}
+	}
+	ids, err := chatWindow(ctx, tx, p.chat, p.scanned, p.maxID, n)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(ids) > 0 {
+		if err := scanBlocks(ctx, tx, ids, p.maxID, p.chat, p.text, p.scan); err != nil {
+			return nil, false, err
+		}
+		p.scanned = ids[len(ids)-1]
+		return nil, false, nil
+	}
+	gone, needed := p.scan.Result()
+	p.current = withNeeded(p.held, needed)
+	p.scan, p.blocksOut = nil, true
+	return gone, true, nil
+}
+
+// queueBlocks queues the displays and records a dropped body was restored
+// from, each as a text of its own with this scrub's held texts and ceiling,
+// and marks this scrub, so they are queued once. They get the row's own due
+// time, before the texts dropped after it: another text's scrub reads which
+// displays are left. It is committed before anything of this scrub is
+// cleared: a restart then finds them queued, though a record cleared since
+// can no longer show what they are.
+func (p *pendingScrub) queueBlocks(ctx context.Context, tx *sql.Tx, gone []string) error {
+	for _, stored := range gone {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_observation_scrubs (chat_id, dropped_text, held_json, stage, max_obs_id, next_try_at, last_error, created_at)
+			SELECT chat_id, ?, held_json, ?, max_obs_id, next_try_at, '', UTC_TIMESTAMP(6) FROM pending_observation_scrubs WHERE id=?`, stored, scrubMarkDisplay+scrubStageChat, p.id); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE pending_observation_scrubs SET stage=? WHERE id=?`, scrubMarkQueued+p.stage, p.id)
+	return err
+}
+
+// copies are the stored texts this scrub clears, those in held left out.
+func (p *pendingScrub) copies(held map[string]bool) storedCopy {
+	if p.mark == scrubMarkDisplay {
+		return copyOfDisplay(p.text, held)
+	}
+	return copyOfBody(p.text, held)
 }
 
 // ProcessPendingObservationScrubs works on the oldest queued scrub that is
@@ -130,6 +231,7 @@ func (d *DB) duePendingScrub(ctx context.Context) (*pendingScrub, bool, error) {
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
+	p.mark, p.stage = p.stage/scrubMarkUnit*scrubMarkUnit, p.stage%scrubMarkUnit
 	var list []string
 	if err := json.Unmarshal([]byte(held), &list); err != nil {
 		// the scrub is put off like a failed step, never left blocking
@@ -181,6 +283,23 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 	if !exists {
 		return true, nil
 	}
+	if !p.blocksOut {
+		gone, read, err := p.readBlocks(ctx, tx, n)
+		if err != nil || !read {
+			return false, err
+		}
+		if p.mark == 0 {
+			// a step of its own: the first change comes after this commit
+			if err := p.queueBlocks(ctx, tx, gone); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			p.mark = scrubMarkQueued
+			return false, nil
+		}
+	}
 	match, needle := storedTextMatch("event", p.text)
 	stage, cursor := p.stage, p.cursor
 	finish := false
@@ -195,7 +314,7 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 			break
 		}
 		if err := rewriteMatching(ctx, tx, ids, p.maxID, match, needle, func(body string) (string, bool, error) {
-			return scrubChatEvent(body, p.chat, p.text, p.held)
+			return scrubChatEvent(body, p.chat, p.copies(p.current))
 		}); err != nil {
 			return false, err
 		}
@@ -220,7 +339,7 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 				break
 			}
 		} else if err := rewriteMatching(ctx, tx, ids, p.maxID, match, needle, func(body string) (string, bool, error) {
-			return scrubBareEvent(body, p.text, p.held)
+			return scrubBareEvent(body, p.copies(p.held))
 		}); err != nil {
 			return false, err
 		}
@@ -252,7 +371,7 @@ func (d *DB) scrubStep(ctx context.Context, p *pendingScrub, n int) (done bool, 
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_observation_scrubs WHERE id=?`, p.id); err != nil {
 			return false, err
 		}
-	} else if _, err := tx.ExecContext(ctx, `UPDATE pending_observation_scrubs SET stage=?, last_obs_id=? WHERE id=?`, stage, cursor, p.id); err != nil {
+	} else if _, err := tx.ExecContext(ctx, `UPDATE pending_observation_scrubs SET stage=?, last_obs_id=? WHERE id=?`, p.mark+stage, cursor, p.id); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

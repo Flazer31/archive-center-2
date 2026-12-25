@@ -439,6 +439,166 @@ func TestTypedPresetHTTPApply(t *testing.T) {
 	}
 }
 
+func TestPresetConcurrencyRecord(t *testing.T) {
+	for _, tc := range []struct{ kind, id, model string }{
+		{"chat", "neuralwatt", "fixture"}, {"embedding", "neuralwatt", "nw-embed"}, {"decision", "ollama", "fixture"}, {"", "openrouter", ""},
+	} {
+		req := presetInput{ID: "p", Name: "fixture", Kind: tc.kind, Provider: tc.id, Model: tc.model, Key: uPtr("fixture-key")}
+		for _, n := range []int{-1, provider.MaxRequestLanes + 1} {
+			req.Concurrency = optLanes{set: true, val: n}
+			if _, err := req.record(store.ModelPreset{}); err == nil || err.Error() != "bad_concurrency_lanes" {
+				t.Fatalf("%+v with %d lanes: %v", tc, n, err)
+			}
+		}
+		req.Concurrency = optLanes{set: true, val: 6}
+		p, err := req.record(store.ModelPreset{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 6
+		if presetKind(p) == store.PresetKindDecision {
+			want = 0 // a decision model has no lanes of its own
+		}
+		if p.Concurrency != want || publicPreset(p).Concurrency != want {
+			t.Fatalf("%+v: %d lanes, want %d", tc, p.Concurrency, want)
+		}
+		req.Concurrency = optLanes{set: true} // saved again as automatic
+		if p, err = req.record(p); err != nil || p.Concurrency != 0 {
+			t.Fatalf("%+v: automatic became %d: %v", tc, p.Concurrency, err)
+		}
+	}
+}
+
+// A preset's lane count goes with it to the critic and to the embedding, each
+// leaving the other's alone, and to the gates in use.
+func TestPresetConcurrencyApply(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	initial := store.ModelSettings{Retries: 3, KnownChars: store.DefaultKnownChars, CriticConcurrency: 1, EmbedConcurrency: 2}
+	if err := db.SetModelSettings(box, initial); err != nil {
+		t.Fatal(err)
+	}
+	m.apply(initial, false)
+	critic, embed := m.criticGate(), m.embeddingGate()
+	for _, body := range []string{
+		`{"id":"chat","name":"chat","kind":"chat","provider":"neuralwatt","model":"fixture","key":"fixture-key","concurrency":6}`,
+		`{"id":"embed","name":"embed","kind":"embedding","provider":"neuralwatt","model":"nw-embed","key":"fixture-key","concurrency":8}`,
+		`{"id":"auto","name":"auto","kind":"chat","provider":"neuralwatt","model":"fixture","key":"fixture-key"}`,
+	} {
+		if got := callMem(t, m.presetsHandler(""), "POST", "/models/presets", body); got.Code != 200 {
+			t.Fatalf("create: %d %s", got.Code, got.Raw)
+		}
+	}
+	for _, n := range []string{"-1", "65"} {
+		body := `{"id":"chat","name":"chat","kind":"chat","provider":"neuralwatt","model":"fixture","concurrency":` + n + `}`
+		if got := callMem(t, m.presetsHandler(""), "POST", "/models/presets", body); got.Code != 400 || got.V["code"] != "bad_concurrency_lanes" {
+			t.Fatalf("%s lanes: %d %s", n, got.Code, got.Raw)
+		}
+	}
+	list := callMem(t, m.presetsHandler(""), "GET", "/models/presets", "")
+	shown := map[string]any{}
+	for _, p := range list.V["presets"].([]any) {
+		p := p.(map[string]any)
+		shown[p["id"].(string)] = p["concurrency"]
+	}
+	if want := map[string]any{"chat": float64(6), "embed": float64(8), "auto": float64(0)}; !reflect.DeepEqual(shown, want) {
+		t.Fatalf("lanes shown %v, want %v", shown, want)
+	}
+	for _, tc := range []struct {
+		id, target                string
+		critic, embed, criticGate int
+	}{
+		{"chat", "critic", 6, 2, 6},
+		{"embed", "embedding", 6, 8, 6},
+		{"auto", "critic", 0, 8, provider.DefaultCloudChatConcurrency},
+	} {
+		if got := callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", fmt.Sprintf(`{"id":%q,"target":%q}`, tc.id, tc.target)); got.Code != 200 {
+			t.Fatalf("apply %s: %d %s", tc.id, got.Code, got.Raw)
+		}
+		s, err := db.ModelSettings(box)
+		if err != nil || s.CriticConcurrency != tc.critic || s.EmbedConcurrency != tc.embed {
+			t.Fatalf("after %s: stored %d and %d: %v", tc.id, s.CriticConcurrency, s.EmbedConcurrency, err)
+		}
+		if m.criticGate() != critic || m.embeddingGate() != embed {
+			t.Fatalf("after %s: a gate was replaced", tc.id)
+		}
+		if c, e := gateSlots(t, critic), gateSlots(t, embed); c != tc.criticGate || e != tc.embed {
+			t.Fatalf("after %s: %d critic and %d embedding slots", tc.id, c, e)
+		}
+	}
+}
+
+// A preset saved again without a lane count keeps its own; one that is no
+// integer in range is refused by name and changes nothing. The host relay's
+// preset has no lanes and leaves the critic's saved ones alone.
+func TestPresetConcurrencyLeftOut(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	initial := store.ModelSettings{Retries: 3, KnownChars: store.DefaultKnownChars, CriticConcurrency: 8}
+	if err := db.SetModelSettings(box, initial); err != nil {
+		t.Fatal(err)
+	}
+	m.apply(initial, false)
+	save := func(id, kind, service, lanes string, code int) memAnswer {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%q,"name":"fixture","kind":%q,"provider":%q,"model":"submodel"%s}`, id, kind, service, lanes)
+		got := callMem(t, m.presetsHandler(""), "POST", "/models/presets", body)
+		if got.Code != code {
+			t.Fatalf("%s: %d %s", body, got.Code, got.Raw)
+		}
+		return got
+	}
+	stored := func(id string, want int) {
+		t.Helper()
+		p, err := db.ModelPreset(box, id)
+		if err != nil || p.Concurrency != want {
+			t.Fatalf("preset %s: %d lanes, want %d: %v", id, p.Concurrency, want, err)
+		}
+	}
+	for _, x := range []struct{ id, kind string }{{"chat", "chat"}, {"embed", "embedding"}} {
+		save(x.id, x.kind, "neuralwatt", `,"concurrency":8`, 200)
+		for _, lanes := range []string{``, `,"concurrency":null`} {
+			if got := save(x.id, x.kind, "neuralwatt", lanes, 200); got.V["concurrency"] != float64(8) {
+				t.Fatalf("shown after %q: %s", lanes, got.Raw)
+			}
+			stored(x.id, 8)
+		}
+		for _, lanes := range []string{`-1`, `65`, `1.5`, `"4"`, `true`, `[4]`, `{}`, `99999999999999999999`} {
+			if got := save(x.id, x.kind, "neuralwatt", `,"concurrency":`+lanes, 400); got.V["code"] != "bad_concurrency_lanes" {
+				t.Fatalf("%s lanes: %s", lanes, got.Raw)
+			}
+			stored(x.id, 8)
+		}
+	}
+	save("new", "chat", "neuralwatt", `,"concurrency":null`, 200)
+	stored("new", 0)
+	save("decision", "decision", "ollama", `,"concurrency":8`, 200)
+	stored("decision", 0)
+	save("host", "chat", provider.HostProviderID, `,"concurrency":8`, 200)
+	stored("host", 0)
+
+	if got := callMem(t, m.presetsHandler("apply"), "POST", "/models/presets/apply", `{"id":"host","target":"critic"}`); got.Code != 200 {
+		t.Fatalf("apply host: %d %s", got.Code, got.Raw)
+	}
+	s, err := db.ModelSettings(box)
+	if err != nil || s.Provider != provider.HostProviderID || s.CriticConcurrency != 8 || m.saved.CriticConcurrency != 8 {
+		t.Fatalf("after the host preset: %q with %d lanes stored, %d in use: %v", s.Provider, s.CriticConcurrency, m.saved.CriticConcurrency, err)
+	}
+
+	save("chat", "chat", provider.HostProviderID, ``, 200) // the same preset, now the host's
+	stored("chat", 0)
+	save("chat", "chat", "neuralwatt", `,"concurrency":0`, 200) // automatic, said so
+	stored("chat", 0)
+}
+
 func TestPresetVaultAndRoleEndpoints(t *testing.T) {
 	db := modelsDB(t)
 	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))

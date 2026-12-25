@@ -45,16 +45,16 @@ type models struct {
 
 	// The gates are made once and kept over every settings change, so calls
 	// of the last connection still under way count with the new one's.
-	gate      *provider.LLMGate // one slot: local or serialized chat models
-	embedGate *provider.LLMGate // queries and indexing together
-	cloudGate *provider.LLMGate // the critic on a cloud service
-	save      sync.Mutex        // one change at a time: read, store, put to use
-	mu        sync.RWMutex
-	saved     store.ModelSettings
-	embedder  *provider.Embedder
-	problem   string // why the critic cannot run ("" = it can, or none is set)
-	running   string // the critic connection in use (signature; "" = none yet)
-	vectors   string // the embedding connection in use (signature; "" = none)
+	gate       *provider.LLMGate // one slot: serialized models that do not share the critic's gate
+	embedGate  *provider.LLMGate // queries and indexing together
+	criticLane *provider.LLMGate // every critic but the host relay, for whichever role calls it
+	save       sync.Mutex        // one change at a time: read, store, put to use
+	mu         sync.RWMutex
+	saved      store.ModelSettings
+	embedder   *provider.Embedder
+	problem    string // why the critic cannot run ("" = it can, or none is set)
+	running    string // the critic connection in use (signature; "" = none yet)
+	vectors    string // the embedding connection in use (signature; "" = none)
 }
 
 // signature names a connection by its provider, model and key (the key by a
@@ -119,9 +119,17 @@ func (m *models) embedding(s store.ModelSettings) (provider.EmbedConfig, string)
 // filled.
 func (m *models) apply(s store.ModelSettings, saved bool) {
 	s.RequestConcurrency = concurrencyMode(s.RequestConcurrency)
-	gate := m.llmGate()
 	cfg, source := m.critic(s)
 	var chat provider.Chatter
+	// how many chats the worker may generate at once (0 = no bound: no critic,
+	// or the host relay, which has no lanes of its own): as many as the
+	// critic's gate lets call, so no call spends its own timeout waiting for a
+	// slot. The gate is only resized, never exchanged for another: the calls
+	// under way on the last settings count against the new limit.
+	chatLimit := criticLanes(s, cfg)
+	if chatLimit > 0 {
+		m.criticGate().SetLimit(chatLimit)
+	}
 	problem := ""
 	if cfg.Provider != "" {
 		c, err := provider.New(cfg)
@@ -130,10 +138,8 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 			log.Printf("critic: %s (%s)", problem, cfg.Provider)
 		} else {
 			chat = c
-			if serializeChat(s.RequestConcurrency, cfg) {
-				chat = provider.WrapChat(chat, gate, provider.PriorityBackground)
-			} else if cfg.Provider != provider.HostProviderID {
-				chat = provider.WrapChat(chat, m.cloudChatGate(), provider.PriorityBackground)
+			if chatLimit > 0 {
+				chat = provider.WrapChat(chat, m.criticGate(), provider.PriorityBackground)
 			}
 		}
 	}
@@ -142,19 +148,10 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	if err != nil {
 		v = nil
 	}
-	embedLimit := provider.DefaultCloudEmbedConcurrency
-	if serializeEmbed(s.RequestConcurrency, ec) {
-		embedLimit = 1
-	}
+	embedLimit := embedLanes(s, ec)
 	m.embeddingGate().SetLimit(embedLimit)
 	if m.worker != nil {
 		m.worker.SetMaxIndexRunners(embedLimit)
-		// a cloud critic starts no more chats than its gate lets call, so no
-		// call spends its own timeout waiting for a slot
-		chatLimit := 0
-		if chat != nil && !serializeChat(s.RequestConcurrency, cfg) && cfg.Provider != provider.HostProviderID {
-			chatLimit = provider.DefaultCloudChatConcurrency
-		}
 		m.worker.SetMaxChatRunners(chatLimit)
 	}
 	if m.db != nil && v.CanonicalLegacyEligible() {
@@ -270,11 +267,13 @@ func (m *models) view() map[string]any {
 			"preset_id": s.CriticPresetID, "has_key": cfg.Key != "",
 			"provider": cfg.Provider, "model": cfg.Model, "url": cfg.URL, "reasoning": cfg.Reasoning, "retries": retries, "known_chars": s.KnownChars,
 			"key_set": cfg.Key != "", "key_last4": last4(cfg.Key), "source": source, "problem": problem,
+			"concurrency": s.CriticConcurrency, "effective_concurrency": criticLanes(s, cfg),
 		},
 		"embedding": map[string]any{
 			"provider": ec.Provider, "model": ec.Model, "url": ec.URL, "key_set": ec.Key != "", "key_last4": last4(ec.Key), "key_source": esource,
 			"ready": emb != nil, "vector_model": vectorModel, "suggestions": embedSuggestions,
 			"space_key": spaceKey, "space_namespace": spaceNamespace, "dimension": dimension, "deployment_id": ec.DeploymentID, "reindex_state": reindexState, "vectors_waiting": waiting,
+			"concurrency": s.EmbedConcurrency, "effective_concurrency": embedLanes(s, ec),
 		},
 		"request_concurrency":    concurrencyMode(s.RequestConcurrency),
 		"providers":              provider.Providers,
@@ -293,7 +292,9 @@ func modelsError(w http.ResponseWriter, status int, code string) {
 // handler answers GET /settings/models (the view) and POST with the changes:
 // {"critic": {"provider","model","url","reasoning","retries","key","clear_key"},
 // "embedding": {"model","key","clear_key"}}. A key is replaced only when a new
-// one is sent; "provider": "" turns generation off.
+// one is sent; "provider": "" turns generation off. Either may carry
+// "concurrency", its requests in flight (0 = automatic); left out or null, the
+// saved one stays.
 func (m *models) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -303,22 +304,24 @@ func (m *models) handler() http.HandlerFunc {
 				RequestConcurrency *string `json:"request_concurrency"`
 				Critic             *struct {
 					provider.Options
-					Provider   string `json:"provider"`
-					Model      string `json:"model"`
-					URL        string `json:"url"`
-					Reasoning  string `json:"reasoning"`
-					Retries    *int   `json:"retries"`
-					KnownChars *int   `json:"known_chars"`
-					Key        string `json:"key"`
-					ClearKey   bool   `json:"clear_key"`
+					Provider    string   `json:"provider"`
+					Model       string   `json:"model"`
+					URL         string   `json:"url"`
+					Reasoning   string   `json:"reasoning"`
+					Retries     *int     `json:"retries"`
+					KnownChars  *int     `json:"known_chars"`
+					Key         string   `json:"key"`
+					ClearKey    bool     `json:"clear_key"`
+					Concurrency optLanes `json:"concurrency"`
 				} `json:"critic"`
 				Embedding *struct {
-					Provider     string  `json:"provider"`
-					Model        string  `json:"model"`
-					URL          string  `json:"url"`
-					Key          string  `json:"key"`
-					ClearKey     bool    `json:"clear_key"`
-					DeploymentID *string `json:"deployment_id"`
+					Provider     string   `json:"provider"`
+					Model        string   `json:"model"`
+					URL          string   `json:"url"`
+					Key          string   `json:"key"`
+					ClearKey     bool     `json:"clear_key"`
+					DeploymentID *string  `json:"deployment_id"`
+					Concurrency  optLanes `json:"concurrency"`
 				} `json:"embedding"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -330,6 +333,10 @@ func (m *models) handler() http.HandlerFunc {
 					modelsError(w, http.StatusBadRequest, "bad_request_concurrency")
 					return
 				}
+			}
+			if req.Critic != nil && !req.Critic.Concurrency.ok() || req.Embedding != nil && !req.Embedding.Concurrency.ok() {
+				modelsError(w, http.StatusBadRequest, "bad_concurrency_lanes")
+				return
 			}
 			m.save.Lock()
 			defer m.save.Unlock()
@@ -356,6 +363,9 @@ func (m *models) handler() http.HandlerFunc {
 				}
 				if c.KnownChars != nil {
 					s.KnownChars = *c.KnownChars
+				}
+				if c.Concurrency.set {
+					s.CriticConcurrency = c.Concurrency.val
 				}
 				s.Options = c.Options
 				if err := s.Options.Check(); err != nil {
@@ -417,6 +427,9 @@ func (m *models) handler() http.HandlerFunc {
 				} else if e.Provider != cur.Provider || s.EmbedModel != cur.Model || s.EmbedURL != cur.URL {
 					s.EmbedDeployment = ""
 				}
+				if e.Concurrency.set {
+					s.EmbedConcurrency = e.Concurrency.val
+				}
 				if e.ClearKey {
 					s.EmbedKey = ""
 				}
@@ -431,6 +444,10 @@ func (m *models) handler() http.HandlerFunc {
 				}
 				if errors.Is(err, store.ErrBadKnownChars) {
 					modelsError(w, http.StatusBadRequest, "bad_known_chars")
+					return
+				}
+				if errors.Is(err, store.ErrBadConcurrencyLanes) {
+					modelsError(w, http.StatusBadRequest, "bad_concurrency_lanes")
 					return
 				}
 				modelsError(w, http.StatusInternalServerError, "store_failed")
@@ -472,15 +489,64 @@ func (m *models) embeddingGate() *provider.LLMGate {
 	return m.embedGate
 }
 
-// cloudChatGate bounds the critic's calls to a cloud service.
-func (m *models) cloudChatGate() *provider.LLMGate {
+// criticGate bounds the calls to the critic's connection, the worker's and
+// the interactive ones together; apply sets its limit. The host relay does not
+// use it.
+func (m *models) criticGate() *provider.LLMGate {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cloudGate == nil {
-		m.cloudGate = provider.NewBoundedLLMGate(provider.DefaultCloudChatConcurrency)
+	if m.criticLane == nil {
+		m.criticLane = provider.NewBoundedLLMGate(provider.DefaultCloudChatConcurrency)
 	}
-	return m.cloudGate
+	return m.criticLane
 }
+
+// optLanes is a lane count as sent: left out or null (not set), an integer,
+// or something else (bad). Decoding never fails, so the handlers can name
+// what is wrong with it.
+type optLanes struct {
+	set bool
+	val int
+	bad bool
+}
+
+func (l *optLanes) UnmarshalJSON(data []byte) error {
+	*l = optLanes{}
+	if string(data) == "null" {
+		return nil
+	}
+	l.set = true
+	if err := json.Unmarshal(data, &l.val); err != nil {
+		l.val, l.bad = 0, true
+	}
+	return nil
+}
+
+// ok reports whether what was sent is a count the user may set (nothing sent
+// is).
+func (l optLanes) ok() bool {
+	if !l.set {
+		return true
+	}
+	_, inRange := provider.NormalizeLanes(l.val)
+	return !l.bad && inRange
+}
+
+// criticLanes is how many requests the critic may have in flight (0: no
+// critic, or the host relay, which has no lanes of its own).
+func criticLanes(s store.ModelSettings, cfg provider.Config) int {
+	if cfg.Provider == "" || cfg.Provider == provider.HostProviderID {
+		return 0
+	}
+	return provider.ResolveLanes(s.CriticConcurrency, s.RequestConcurrency, chatEndpointFor(cfg), cfg.Model, provider.DefaultCloudChatConcurrency)
+}
+
+// embedLanes is how many requests the embedding connection may have in
+// flight, queries and indexing together.
+func embedLanes(s store.ModelSettings, ec provider.EmbedConfig) int {
+	return provider.ResolveLanes(s.EmbedConcurrency, s.RequestConcurrency, embedEndpointFor(ec), ec.Model, provider.DefaultCloudEmbedConcurrency)
+}
+
 func endpointOrigin(endpoint, fallback string) string {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
@@ -533,36 +599,75 @@ func checkChatConfig(cfg provider.Config, allowNoKey bool) error {
 	return cfg.Check()
 }
 
-func serializeChat(mode string, cfg provider.Config) bool {
+// chatEndpointFor and embedEndpointFor are the address typed, else the
+// provider's default one.
+func chatEndpointFor(cfg provider.Config) string {
 	endpoint := strings.TrimSpace(cfg.URL)
 	if endpoint == "" {
 		if p, ok := provider.Find(cfg.Provider); ok {
 			endpoint = p.DefaultURL
 		}
 	}
-	return provider.ShouldSerialize(mode, endpoint, cfg.Model)
+	return endpoint
 }
 
-// serializeEmbed is serializeChat for the embedding connection.
-func serializeEmbed(mode string, ec provider.EmbedConfig) bool {
+func embedEndpointFor(ec provider.EmbedConfig) string {
 	endpoint := strings.TrimSpace(ec.URL)
 	if endpoint == "" {
 		if p, ok := provider.FindEmbed(ec.Provider); ok {
 			endpoint = p.DefaultURL
 		}
 	}
-	return provider.ShouldSerialize(mode, endpoint, ec.Model)
+	return endpoint
 }
 
+func serializeChat(mode string, cfg provider.Config) bool {
+	return provider.ShouldSerialize(mode, chatEndpointFor(cfg), cfg.Model)
+}
+
+// gatedCritic is the critic in effect when its calls go through criticGate
+// (false: no critic, or the host relay).
+func (m *models) gatedCritic(s store.ModelSettings) (provider.Config, bool) {
+	cfg, _ := m.critic(s)
+	return cfg, cfg.Provider != "" && cfg.Provider != provider.HostProviderID
+}
+
+// sameChatModel reports whether two connections reach the same model at the
+// same address, however it is typed and whichever provider entry it is under.
+func sameChatModel(a, b provider.Config) bool {
+	if a.Provider == "" || b.Provider == "" || a.Provider == provider.HostProviderID || b.Provider == provider.HostProviderID {
+		return false
+	}
+	ea, eb := provider.ResolvedChatEndpoint(a), provider.ResolvedChatEndpoint(b)
+	return ea != "" && ea == eb && strings.TrimSpace(a.Model) == strings.TrimSpace(b.Model)
+}
+
+// interactiveChat puts a role's calls before the worker's waiting ones: on the
+// critic's gate when it calls the critic's own model, or when both are
+// serialized (one local machine answers both), else on the serialized gate, or
+// on none.
 func (m *models) interactiveChat(base provider.Chatter, cfg provider.Config) provider.Chatter {
 	m.mu.RLock()
-	mode := m.saved.RequestConcurrency
+	saved := m.saved
 	m.mu.RUnlock()
-	if serializeChat(mode, cfg) {
+	return m.interactiveChatWith(saved, base, cfg)
+}
+
+// interactiveChatWith is interactiveChat by the settings cfg was read from, so
+// a critic saved meanwhile does not take its calls off the critic's gate.
+func (m *models) interactiveChatWith(saved store.ModelSettings, base provider.Chatter, cfg provider.Config) provider.Chatter {
+	serial := serializeChat(saved.RequestConcurrency, cfg)
+	if critic, ok := m.gatedCritic(saved); ok && (sameChatModel(cfg, critic) || serial && serializeChat(saved.RequestConcurrency, critic)) {
+		return provider.WrapChat(base, m.criticGate(), provider.PriorityInteractive)
+	}
+	if serial {
 		return provider.WrapChat(base, m.llmGate(), provider.PriorityInteractive)
 	}
 	return base
 }
+
+// interactiveDecision does the same for a decision model, which is never the
+// critic's own: only serialized ones wait.
 func (m *models) interactiveDecision(base provider.DecisionClient) provider.DecisionClient {
 	service, endpoint, model := base.Connection()
 	if service == provider.HostProviderID {
@@ -574,9 +679,12 @@ func (m *models) interactiveDecision(base provider.DecisionClient) provider.Deci
 		_, endpoint, _ = base.Connection()
 	}
 	m.mu.RLock()
-	mode := m.saved.RequestConcurrency
+	saved := m.saved
 	m.mu.RUnlock()
-	if provider.ShouldSerialize(mode, endpoint, model) {
+	if provider.ShouldSerialize(saved.RequestConcurrency, endpoint, model) {
+		if critic, ok := m.gatedCritic(saved); ok && serializeChat(saved.RequestConcurrency, critic) {
+			return provider.WrapDecision(base, m.criticGate(), provider.PriorityInteractive)
+		}
 		return provider.WrapDecision(base, m.llmGate(), provider.PriorityInteractive)
 	}
 	return base

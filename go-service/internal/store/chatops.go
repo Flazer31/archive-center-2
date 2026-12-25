@@ -68,6 +68,10 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 	if from == "" || (op != "delete" && (to == "" || from == to)) {
 		return out, fmt.Errorf("invalid_chats")
 	}
+	if !dry {
+		defer d.beginVectorWrite()()
+		defer d.invalidateKnown() // after the commit
+	}
 	s, found, err := d.LoadSession(from)
 	if err != nil {
 		return out, err
@@ -417,6 +421,57 @@ func chatRows(tx *sql.Tx, table, where string, args ...any) ([]chatRow, error) {
 	}
 	return out, r.Err()
 }
+
+// chatRowsOfJobs reads a table's rows of the jobs in the order of the numeric
+// column order ("": in none).
+func chatRowsOfJobs(tx *sql.Tx, table, order string, jobs []int64) ([]chatRow, error) {
+	by := ""
+	if order != "" {
+		by = " ORDER BY " + order
+	}
+	var out []chatRow
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		rows, err := chatRows(tx, table, `job_id IN `+in+by, args...)
+		out = append(out, rows...)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if order != "" {
+		sortChatRows(out, order)
+	}
+	return out, nil
+}
+
+// nameMergesOfJobs reads the merges the jobs own or whose reference changes
+// they own, each once, in the order of their ids.
+func nameMergesOfJobs(tx *sql.Tx, jobs []int64) ([]chatRow, error) {
+	var out []chatRow
+	seen := map[int64]bool{}
+	if err := inJobChunks(jobs, func(in string, args []any) error {
+		rows, err := chatRows(tx, "name_merges", `job_id IN `+in+` OR id IN (SELECT merge_id FROM name_ref_changes WHERE job_id IN `+in+`) ORDER BY id`, append(append([]any{}, args...), args...)...)
+		for _, row := range rows {
+			if id := rowInt(row["id"]); !seen[id] {
+				seen[id] = true
+				out = append(out, row)
+			}
+		}
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	sortChatRows(out, "id")
+	return out, nil
+}
+
+func sortChatRows(rows []chatRow, column string) {
+	ids := make([]int64, len(rows))
+	for i, row := range rows {
+		ids[i] = rowInt(row[column])
+	}
+	sortByID(ids, rows)
+}
+
 func rowString(v any) string {
 	if v == nil {
 		return ""
@@ -571,7 +626,6 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	if dry || len(sourceJobs) == 0 {
 		return turns, mems, nil, nil
 	}
-	in, args := inJobs(sourceJobs)
 	for old, id := range jobs {
 		var parent sql.NullInt64
 		if err := tx.QueryRow(`SELECT parent_job FROM gen_jobs WHERE job_id=?`, old).Scan(&parent); err != nil {
@@ -581,7 +635,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			return 0, 0, nil, err
 		}
 	}
-	revisions, err := chatRows(tx, "memory_revisions", `job_id IN `+in+` ORDER BY write_seq`, args...)
+	revisions, err := chatRowsOfJobs(tx, "memory_revisions", "write_seq", sourceJobs)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -599,9 +653,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	for _, spec := range chatItemTables {
 		order := ""
 		if spec.name != "gen_items" && spec.name != "search_words" && spec.name != "search_refs" {
-			order = " ORDER BY id"
+			order = "id"
 		}
-		rows, err := chatRows(tx, spec.name, `job_id IN `+in+order, args...)
+		rows, err := chatRowsOfJobs(tx, spec.name, order, sourceJobs)
 		if err != nil {
 			return 0, 0, nil, err
 		}
@@ -744,11 +798,11 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			marks = append(marks, row)
 		}
 	}
-	journal, err := chatRows(tx, "name_ref_changes", `job_id IN `+in+` ORDER BY id`, args...)
+	journal, err := chatRowsOfJobs(tx, "name_ref_changes", "id", sourceJobs)
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	operations, err := chatRows(tx, "name_merges", `job_id IN `+in+` OR id IN (SELECT merge_id FROM name_ref_changes WHERE job_id IN `+in+`) ORDER BY id`, append(append([]any{}, args...), args...)...)
+	operations, err := nameMergesOfJobs(tx, sourceJobs)
 	if err != nil {
 		return 0, 0, nil, err
 	}

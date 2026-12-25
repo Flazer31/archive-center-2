@@ -2,6 +2,7 @@ package generate
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -18,7 +19,14 @@ func (w *Worker) signal() {
 // Run dispatches one transient runner per active chat and per index lane.
 // The shared read lock lives until a runner has stopped all writes. Reset
 // cancels every registered runner before acquiring the exclusive lock.
+//
+// It returns when ctx ends or Stop is called, after its runners have ended.
 func (w *Worker) Run(ctx context.Context) {
+	ctx, leave, ok := w.enter(ctx)
+	if !ok {
+		return
+	}
+	defer leave() // after runs.Wait
 	var runs sync.WaitGroup
 	defer runs.Wait()
 	for ctx.Err() == nil {
@@ -47,6 +55,62 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
+// runLoop is one Run going on; done closes once its last runner has ended.
+type runLoop struct {
+	cancel context.CancelCauseFunc
+	done   chan struct{}
+}
+
+// enter registers a Run for Stop; ok is false once the worker stops.
+func (w *Worker) enter(parent context.Context) (ctx context.Context, leave func(), ok bool) {
+	ctx, cancel := context.WithCancelCause(parent)
+	loop := &runLoop{cancel: cancel, done: make(chan struct{})}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping {
+		cancel(errStopped)
+		return ctx, nil, false
+	}
+	if w.loops == nil {
+		w.loops = map[*runLoop]struct{}{}
+	}
+	w.loops[loop] = struct{}{}
+	return ctx, func() {
+		cancel(nil)
+		w.mu.Lock()
+		delete(w.loops, loop)
+		w.mu.Unlock()
+		close(loop.done)
+	}, true
+}
+
+// Stop ends the worker for good before the store closes: no run is admitted
+// any more, waits and provider calls going on are cut off (the turn is not
+// recorded as failed), an answer already received is still stored, and Stop
+// returns once every runner has ended. When ctx ends first it returns its
+// error with the runners still going. It may be called again; a Notify after
+// it is only recorded, and the stored chats go on at the next start.
+func (w *Worker) Stop(ctx context.Context) error {
+	w.mu.Lock()
+	w.stopping = true
+	loops := make([]*runLoop, 0, len(w.loops))
+	for loop := range w.loops {
+		loops = append(loops, loop)
+	}
+	w.mu.Unlock()
+	for _, loop := range loops {
+		loop.cancel(errStopped)
+	}
+	for _, loop := range loops {
+		select {
+		case <-loop.done:
+		case <-ctx.Done():
+			return fmt.Errorf("memory generation is still running: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
 // dispatch never waits for a maintenance writer while holding startMu:
 // Reset must remain able to cancel runners even while Maintain waits.
 func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, maintenance bool) {
@@ -55,6 +119,9 @@ func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, m
 	w.mu.Lock()
 	maintenance = w.maintenance > 0
 	w.mu.Unlock()
+	if ctx.Err() != nil {
+		return false, false // ended since Run looked: nothing is begun
+	}
 	if maintenance || !w.workMu.TryRLock() {
 		// Maintain signals after releasing its writer lock. An expired retry
 		// timer must not spin while that callback is still running.

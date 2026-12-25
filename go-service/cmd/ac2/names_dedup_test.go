@@ -66,7 +66,8 @@ func TestNamesDedupHTTP(t *testing.T) {
 	}
 	// the auth boundary is observe.Server's token, as for /names/merge
 	srv := observe.NewServer(store.RawSink{DB: db})
-	srv.Routes = map[string]http.HandlerFunc{"/names/dedup/preview": h, "/names/dedup": h}
+	srv.Routes = map[string]http.HandlerFunc{}
+	registerV2(srv, map[string]http.HandlerFunc{"/names/dedup/preview": h, "/names/dedup": h}, &hud{}, &status{}, &maintenance{})
 	srv.Token, _, err = observe.LoadToken(filepath.Join(t.TempDir(), "dedup-synthetic-token"))
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +76,7 @@ func TestNamesDedupHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/names/dedup/preview", "/names/dedup"} {
+	for _, path := range []string{"/v2/names/dedup/preview", "/v2/names/dedup"} {
 		for _, v := range []string{"", "wrong"} {
 			r := httptest.NewRequest("POST", path, strings.NewReader(fmt.Sprintf(`{"chat_id":"U3","plan_token":%q}`, p.PlanToken)))
 			r.Header.Set(observe.TokenHeader, v)
@@ -86,7 +87,7 @@ func TestNamesDedupHTTP(t *testing.T) {
 			}
 		}
 	}
-	r := httptest.NewRequest("POST", "/names/dedup", strings.NewReader(fmt.Sprintf(`{"chat_id":"U3","plan_token":%q}`, p.PlanToken)))
+	r := httptest.NewRequest("POST", "/v2/names/dedup", strings.NewReader(fmt.Sprintf(`{"chat_id":"U3","plan_token":%q}`, p.PlanToken)))
 	r.Header.Set(observe.TokenHeader, token)
 	w := httptest.NewRecorder()
 	srv.Public().ServeHTTP(w, r)

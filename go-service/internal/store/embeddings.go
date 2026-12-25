@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -135,6 +138,8 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 		return false, nil
 	}
 	spaceNamespace, legacyVectorModel := e.SpaceKey(), e.VectorModel()
+	end := d.beginVectorWrite()
+	defer end()
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, err
@@ -142,7 +147,7 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 	defer tx.Rollback()
 	var spaceCount, spaceDim int
 	var spaceKey string
-	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(dim),0), COALESCE(MAX(space_key),'') FROM embedding_models WHERE model=? AND space_key LIKE 'space:%' FOR UPDATE`, spaceNamespace).Scan(&spaceCount, &spaceDim, &spaceKey); err != nil || spaceCount > 1 {
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(dim),0), COALESCE(MAX(space_key),'') FROM embedding_models WHERE model=? AND space_key LIKE 'space:%' FOR UPDATE`, spaceNamespace).Scan(&spaceCount, &spaceDim, &spaceKey); err != nil {
 		return false, err
 	}
 	var legacyCount, dim int
@@ -151,7 +156,7 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 		return false, err
 	}
 	newKey := embeddingSpaceKey(spaceNamespace, dim)
-	if spaceCount == 1 && (spaceDim != dim || spaceKey != newKey) {
+	if spaceCount > 1 || spaceCount == 1 && (spaceDim != dim || spaceKey != newKey) {
 		log.Printf("embedding: legacy vectors not auto-adopted: existing canonical space does not match legacy vectors")
 		return false, nil
 	}
@@ -266,6 +271,8 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 	}
 	// DDL commits implicitly in MariaDB, so make the dimension's table before
 	// starting the transaction that registers the model and stores its vectors.
+	end := d.beginVectorWrite()
+	defer end()
 	table := fmt.Sprintf("embedding_vectors_%d", dim)
 	if _, err := d.sql.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 		space_key VARCHAR(191) NOT NULL,
@@ -294,20 +301,55 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 		return fmt.Errorf("embedding model %q: dimension %d does not match stored dimension %d", model, dim, storedDim)
 	}
 	now := time.Now().UTC()
+	// Several rows go in one statement, bounded in rows and bytes. A row over
+	// the bound by itself is written alone, as every row was before. The first
+	// of equal hashes is kept, in one statement as in two.
+	limit := embeddingBatchBytes
+	if d.maxAllowedPacket > 0 {
+		// room for a statement written out as text, its bytes escaped
+		limit = min(limit, int(d.maxAllowedPacket/4))
+	}
+	var args []any
+	rows, size := 0, 0
+	write := func() error {
+		if rows == 0 {
+			return nil
+		}
+		// Keep prepared-statement bytes binary rather than converting them
+		// through the connection's character set (tables made before 1.1 hold
+		// them in a VECTOR column, which validates the length).
+		_, err := tx.Exec(`INSERT INTO `+table+" (space_key, text_hash, `vector`, created_at) VALUES "+strings.TrimSuffix(strings.Repeat("(?,?,CAST(? AS BINARY),?),", rows), ",")+" ON DUPLICATE KEY UPDATE text_hash=text_hash", args...)
+		args, rows, size = nil, 0, 0
+		return err
+	}
 	for i, h := range hashes {
 		b := make([]byte, 4*len(vectors[i]))
 		for j, f := range vectors[i] {
 			binary.LittleEndian.PutUint32(b[4*j:], math.Float32bits(f))
 		}
-		// Keep prepared-statement bytes binary rather than converting them
-		// through the connection's character set (tables made before 1.1 hold
-		// them in a VECTOR column, which validates the length).
-		if _, err := tx.Exec(`INSERT INTO `+table+" (space_key, text_hash, `vector`, created_at) VALUES (?,?,CAST(? AS BINARY),?) ON DUPLICATE KEY UPDATE text_hash=text_hash", key, h, b, now); err != nil {
-			return err
+		charge := len(b) + len(key) + len(h) + 128
+		if rows == embeddingBatchRows || size+charge > limit {
+			if err := write(); err != nil {
+				return err
+			}
 		}
+		args = append(args, key, h, b, now)
+		rows++
+		size += charge
+	}
+	if err := write(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
+
+// One statement of SaveEmbeddings, and the memories of one statement of
+// setDocHashes.
+const (
+	embeddingBatchBytes = 4 << 20
+	embeddingBatchRows  = 100
+	docHashBatch        = 100
+)
 
 // Embedding reads one stored vector.
 func (d *DB) Embedding(model, hash string) ([]float32, bool, error) {
@@ -367,34 +409,92 @@ func (d *DB) setDocHashes(model string, hashes map[string]string, expected ...ma
 	if len(hashes) == 0 {
 		return nil
 	}
+	// every id is read before anything is written, in one order
+	rows := make([]docHashRow, 0, len(hashes))
+	for _, id := range slices.Sorted(maps.Keys(hashes)) {
+		n, err := strconv.ParseInt(strings.TrimPrefix(id, "M"), 10, 64)
+		if err != nil {
+			return fmt.Errorf("memory document id %q: %w", id, err)
+		}
+		row := docHashRow{id: n, hash: hashes[id]}
+		if len(expected) != 0 {
+			row.revision = expected[0][id] // 0, which no document has, when missing
+		}
+		rows = append(rows, row)
+	}
+	slices.SortStableFunc(rows, func(a, b docHashRow) int { return cmp.Compare(a.id, b.id) })
+	end := d.beginVectorWrite()
+	defer end()
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for id, hash := range hashes {
-		n, err := strconv.ParseInt(strings.TrimPrefix(id, "M"), 10, 64)
-		if err != nil {
-			return fmt.Errorf("memory document id %q: %w", id, err)
+	for start := 0; start < len(rows); {
+		// two spellings of one id ("M7", "7") go in separate statements, one
+		// after the other
+		end := start + 1
+		for end < len(rows) && end-start < docHashBatch && rows[end].id != rows[end-1].id {
+			end++
 		}
-		query := `UPDATE memories SET doc_hash=? WHERE id=? AND doc_hash<>?`
-		args := []any{hash, n, hash}
-		if len(expected) != 0 {
-			query += ` AND doc_revision=?`
-			args = append(args, expected[0][id])
-		}
-		if _, err := tx.Exec(query, args...); err != nil {
+		if err := writeDocHashes(tx, model, rows[start:end], len(expected) != 0); err != nil {
 			return err
 		}
-		if strings.HasPrefix(model, "space:") {
-			if _, err := tx.Exec(`INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision)
-				SELECT id,?,?,doc_revision FROM memories WHERE id=? AND doc_revision=?
-				ON DUPLICATE KEY UPDATE doc_hash=VALUES(doc_hash),doc_revision=VALUES(doc_revision)`, model, hash, n, expected[0][id]); err != nil {
-				return err
-			}
-		}
+		start = end
 	}
 	return tx.Commit()
+}
+
+type docHashRow struct {
+	id       int64
+	hash     string
+	revision int64
+}
+
+// writeDocHashes writes distinct memories' document hashes, and their links
+// to a canonical space, with one statement each. Every row keeps its own
+// condition, so a stale revision leaves its row alone and an unchanged hash
+// is not written. The hashes are parameters compared with the columns
+// themselves (no derived table), so the columns' collation decides. The
+// primary key is named because a scan of a small table would lock the rows of
+// other memories too.
+func writeDocHashes(tx *sql.Tx, model string, rows []docHashRow, revisions bool) error {
+	n := len(rows)
+	either := func(condition string) string {
+		return "id IN (" + strings.TrimSuffix(strings.Repeat("?,", n), ",") + ") AND (" + strings.TrimSuffix(strings.Repeat("("+condition+") OR ", n), " OR ") + ")"
+	}
+	hashOf := "CASE id" + strings.Repeat(" WHEN ? THEN ?", n) + " END"
+	var ids, picks []any
+	for _, r := range rows {
+		ids = append(ids, r.id)
+		picks = append(picks, r.id, r.hash)
+	}
+	condition := "id=? AND doc_hash<>?"
+	if revisions {
+		condition += " AND doc_revision=?"
+	}
+	args := append(slices.Clone(picks), ids...)
+	for _, r := range rows {
+		args = append(args, r.id, r.hash)
+		if revisions {
+			args = append(args, r.revision)
+		}
+	}
+	if _, err := tx.Exec("UPDATE memories FORCE INDEX (PRIMARY) SET doc_hash="+hashOf+" WHERE "+either(condition), args...); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(model, "space:") {
+		return nil
+	}
+	args = append([]any{model}, picks...)
+	args = append(args, ids...)
+	for _, r := range rows {
+		args = append(args, r.id, r.revision)
+	}
+	_, err := tx.Exec(`INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision)
+		SELECT id,?,`+hashOf+`,doc_revision FROM memories FORCE INDEX (PRIMARY) WHERE `+either("id=? AND doc_revision=?")+`
+		ON DUPLICATE KEY UPDATE doc_hash=VALUES(doc_hash),doc_revision=VALUES(doc_revision)`, args...)
+	return err
 }
 
 // VectorsWaiting counts the memories indexing has given a text whose vector

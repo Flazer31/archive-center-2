@@ -33,6 +33,7 @@ type chatRequestHistory struct {
 	started       time.Time
 	latestStarted time.Time
 	ttlWindow     string
+	lastCache     *int // payload's last explicit cache point; -1 = none, nil = unknown
 	answer        sentAnswer
 	monitorID     int64
 	monitor       *cacheGuard
@@ -58,7 +59,12 @@ type requestHistory struct {
 	settingsEpoch uint64
 }
 
+// begin is beginWithCache for a request whose cache points are not known.
 func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBack []string, now time.Time, window ...string) (*chatRequestHistory, cacheObservation) {
+	return h.beginWithCache(chat, payload, handedBack, now, nil, window...)
+}
+
+func (h *requestHistory) beginWithCache(chat string, payload []store.TextPrint, handedBack []string, now time.Time, lastCache *int, window ...string) (*chatRequestHistory, cacheObservation) {
 	h.mu.Lock()
 	entry := h.chats[chat]
 	if entry == nil {
@@ -80,6 +86,8 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 		elapsed := max(0, now.Sub(entry.started).Seconds())
 		p := store.ComparePrefix(entry.payload, cur)
 		observation.elapsed, observation.prefix = &elapsed, &p
+		prevStable := stablePrefixEnd(entry.payload)
+		observation.prevStableEnd, observation.prevLastCache = &prevStable, cloneInt(entry.lastCache)
 		observation.ttlChanged = entry.ttlWindow != observation.ttlWindow
 	}
 	// A handed-back request may already hold an improved input. It can
@@ -87,6 +95,7 @@ func (h *requestHistory) begin(chat string, payload []store.TextPrint, handedBac
 	if len(handedBack) == 0 && !now.Before(entry.started) {
 		entry.payload, entry.started = cur, now
 		entry.ttlWindow = observation.ttlWindow
+		entry.lastCache = cloneInt(lastCache)
 	}
 	if i := slices.Index(h.order, chat); i >= 0 {
 		h.order = slices.Delete(h.order, i, i+1)
@@ -219,11 +228,13 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 			return
 		}
 		// the main-model request against the chat's previous one (1.1 A2)
-		ttl, ttlErr := db.CacheTTLSettings()
+		settings := db.DeliverySettings() // read once for the whole request
+		ttl, ttlErr := settings.TTL, settings.TTLErr
 		if ttlErr != nil {
 			log.Printf("memory delivery: cache TTL settings: %s", diagnostics.ErrorSummary(ttlErr.Error()))
 		}
-		entry, cacheSeen := history.begin(req.ChatID, req.Payload, req.HandedBack, started, cacheTTLWindow(req.PlacementMessages, ttl))
+		lastCache := memory.LastCacheIndex(req.PlacementMessages)
+		entry, cacheSeen := history.beginWithCache(req.ChatID, req.Payload, req.HandedBack, started, &lastCache, cacheTTLWindow(req.PlacementMessages, ttl))
 		if guard := ttlWindowLabel(ttl.Window); guard != cacheSeen.ttlWindow {
 			cacheSeen.guardWindow = guard
 		}
@@ -261,20 +272,20 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 		if req.CurrentInput != nil {
 			input = *req.CurrentInput
 		}
-		chars, secret, err := db.MemoryBudgets()
-		if err != nil {
+		chars, secret := settings.Chars, settings.Secret
+		if err := settings.BudgetsErr; err != nil {
 			log.Printf("memory delivery: chat %s failed at budgets: %s", req.ChatID, diagnostics.ErrorSummary(err.Error()))
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		chatKey := "chat:" + req.ChatID
-		toggles, trackingErr := db.BodyTracking()
-		mode, marker, err := db.MemoryPlacement()
-		if err != nil {
+		toggles, trackingErr := settings.Body, settings.BodyErr
+		mode, marker := settings.Placement, settings.Anchor
+		if err := settings.PlacementErr; err != nil {
 			storeFailed(w, 500, err)
 			return
 		}
-		transportMode, transportErr := db.MemoryTransport()
+		transportMode, transportErr := settings.Transport, settings.TransportErr
 		placement, check := memory.ResolveCachePlacement(req.PlacementMessages, mode, marker)
 		placementKey := replayPlacement{Mode: mode, Anchor: marker, Transport: transportMode,
 			Messages: req.PlacementMessages, TTL: ttl}
@@ -344,7 +355,9 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				return
 			}
 		}
-		dr := store.DeliveryRequest{Input: input, Payload: planPayload, Chars: chars, Secret: secret}
+		// the basic delivery, the wide list and the chosen sets of this request
+		// are rendered from one read of the memory
+		dr := store.DeliveryRequest{Input: input, Payload: planPayload, Chars: chars, Secret: secret, Snapshot: &store.DeliverySnapshot{}}
 		warning := ""
 		var queryErr error
 		embedMS := int64(0)
@@ -461,6 +474,7 @@ func injectHandler(server *observe.Server, pipe *pipeline.Pipeline, db *store.DB
 				prep = &store.PreprocessRecord{Ran: "go", Fallback: problem}
 			}
 		}
+		dr.Snapshot = nil // the memory read is not held while a guide is written
 		step("preprocess")
 		// narrative support (E03, step 4): a guide beside the memory and the
 		// input improved for the main model only; any failure sends without
@@ -876,26 +890,62 @@ func queryVectors(ctx context.Context, v *provider.Embedder, input, recent strin
 		var groups provider.GroupEmbedding
 		groups, err = v.EmbedGroups(batchCtx, [][]string{{input}, {recent}}, "query")
 		for _, group := range groups.Vectors {
-			r.Vectors = append(r.Vectors, group[0])
+			r.Vectors = append(r.Vectors, firstVector(group))
 		}
 	} else {
 		r, err = v.Embed(batchCtx, []string{input, recent}, "query")
 	}
 	cancel()
-	if len(r.Vectors) > 0 && len(r.Vectors[0]) > 0 {
-		if err == nil && len(r.Vectors) > 1 && len(r.Vectors[1]) > 0 {
-			return r.Vectors[0], r.Vectors[1], nil, nil
+	// An empty vector ([]) is no vector. The one the batch did give is kept.
+	var inputVector, recentVector []float32
+	if len(r.Vectors) > 0 {
+		inputVector = r.Vectors[0]
+	}
+	if len(r.Vectors) > 1 {
+		recentVector = r.Vectors[1]
+	}
+	if len(inputVector) > 0 {
+		if len(recentVector) > 0 {
+			recentVector, err = usableQueryVector(recentVector, err)
+			return inputVector, recentVector, nil, err
 		}
 		if err == nil {
 			err = errors.New("embedding: no recent turn vector")
 		}
-		return r.Vectors[0], nil, nil, err
+		return inputVector, nil, nil, err
+	}
+	q, inputErr := queryVector(ctx, v, input)
+	if len(recentVector) > 0 {
+		recentVector, err = usableQueryVector(recentVector, err)
+		return q, recentVector, inputErr, err
 	}
 	if err == nil {
 		err = errors.New("embedding: no input vector in batch")
 	}
-	q, inputErr := queryVector(ctx, v, input)
 	return q, nil, inputErr, err
+}
+
+func firstVector(vectors [][]float32) []float32 {
+	if len(vectors) == 0 {
+		return nil
+	}
+	return vectors[0]
+}
+
+// usableQueryVector judges a query by its vector: an empty one failed even
+// when the provider reported no error, and one received in full is used even
+// when the provider also reported one (it goes to the log).
+func usableQueryVector(vector []float32, err error) ([]float32, error) {
+	if len(vector) == 0 {
+		if err == nil {
+			err = errors.New("embedding: the provider answered with an empty vector")
+		}
+		return nil, err
+	}
+	if err != nil {
+		log.Printf("memory delivery: query vector used, but the provider reported: %s", diagnostics.ErrorSummary(err.Error()))
+	}
+	return vector, nil
 }
 
 func queryVector(ctx context.Context, v *provider.Embedder, input string) ([]float32, error) {
@@ -903,16 +953,13 @@ func queryVector(ctx context.Context, v *provider.Embedder, input string) ([]flo
 	defer cancel()
 	if v.Contextual() {
 		r, err := v.EmbedGroups(ctx, [][]string{{input}}, "query")
-		if err != nil {
-			return nil, err
+		if len(r.Vectors) == 0 {
+			return usableQueryVector(nil, err)
 		}
-		return r.Vectors[0][0], nil
+		return usableQueryVector(firstVector(r.Vectors[0]), err)
 	}
 	r, err := v.Embed(ctx, []string{input}, "query")
-	if err != nil {
-		return nil, err
-	}
-	return r.Vectors[0], nil
+	return usableQueryVector(firstVector(r.Vectors), err)
 }
 
 // storeFailed answers "store_failed" and puts the database error itself in

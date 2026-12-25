@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -672,7 +674,7 @@ func gateSlots(t *testing.T, g *provider.LLMGate) int {
 
 func TestEmbeddingGateFollowsSettings(t *testing.T) {
 	m := &models{worker: generate.NewWorker(nil, nil, "", time.Minute)}
-	gate, cloud := m.embeddingGate(), m.cloudChatGate()
+	gate, cloud := m.embeddingGate(), m.criticGate()
 	for _, tc := range []struct {
 		mode, provider, url, model string
 		want                       int
@@ -689,7 +691,7 @@ func TestEmbeddingGateFollowsSettings(t *testing.T) {
 		if m.query() == nil || m.indexer() == nil {
 			t.Fatalf("%+v: no embedding connection", tc)
 		}
-		if m.embeddingGate() != gate || m.cloudChatGate() != cloud {
+		if m.embeddingGate() != gate || m.criticGate() != cloud {
 			t.Fatalf("%+v: a gate was replaced on apply", tc)
 		}
 		if got := gateSlots(t, gate); got != tc.want {
@@ -761,6 +763,439 @@ func TestQueryPreemptsIndexer(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A lane count of the user's own sets the gate, whatever the request
+// concurrency; automatic follows it. The gates stay the same ones.
+func TestLanesFollowSettings(t *testing.T) {
+	m := &models{worker: generate.NewWorker(nil, nil, "", time.Minute)}
+	critic, embed, serial := m.criticGate(), m.embeddingGate(), m.llmGate()
+	const local, cloud = "http://127.0.0.1:11434", "https://api.neuralwatt.com/v1"
+	for _, tc := range []struct {
+		name                     string
+		provider, url, mode      string
+		criticLanes, embedLanes  int
+		criticShown, criticSlots int // slots 0: the critic does not use this gate
+		embedProvider            string
+		embedSlots               int
+	}{
+		{"local critic with two lanes", "ollama", local, "auto", 2, 0, 2, 2, "ollama", 1},
+		{"cloud critic with eight lanes", "neuralwatt", cloud, "auto", 8, 1, 8, 8, "neuralwatt", 1},
+		{"own numbers over serial", "neuralwatt", cloud, "serial", 3, 6, 3, 3, "neuralwatt", 6},
+		{"automatic on a cloud", "neuralwatt", cloud, "auto", 0, 0, 4, 4, "neuralwatt", 4},
+		{"automatic on a local endpoint", "ollama", local, "auto", 0, 0, 1, 1, "ollama", 1},
+		{"the host relay has no lanes", provider.HostProviderID, "", "auto", 5, 0, 0, 0, "neuralwatt", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.apply(store.ModelSettings{
+				CriticSet: true, Provider: tc.provider, URL: tc.url, Model: "otherAx", Key: "synthetic", RequestConcurrency: tc.mode, CriticConcurrency: tc.criticLanes,
+				EmbedProvider: tc.embedProvider, EmbedModel: "embed", EmbedKey: "synthetic", EmbedConcurrency: tc.embedLanes,
+			}, false)
+			if m.criticGate() != critic || m.embeddingGate() != embed || m.llmGate() != serial {
+				t.Fatal("a gate was replaced on apply")
+			}
+			if m.problem != "" {
+				t.Fatalf("critic: %s", m.problem)
+			}
+			_, v, _ := callModels(t, m.handler(), "GET", "")
+			c, e := v["critic"].(map[string]any), v["embedding"].(map[string]any)
+			if c["concurrency"] != float64(tc.criticLanes) || c["effective_concurrency"] != float64(tc.criticShown) {
+				t.Errorf("critic lanes shown: %v, in effect %v", c["concurrency"], c["effective_concurrency"])
+			}
+			if e["concurrency"] != float64(tc.embedLanes) || e["effective_concurrency"] != float64(tc.embedSlots) {
+				t.Errorf("embedding lanes shown: %v, in effect %v", e["concurrency"], e["effective_concurrency"])
+			}
+			// the worker starts no more chats than the critic has lanes (0:
+			// no bound, for the host relay only)
+			if got := reflect.ValueOf(m.worker).Elem().FieldByName("maxRunners").Int(); got != int64(tc.criticShown) {
+				t.Errorf("the worker runs %d chats at once, want %d", got, tc.criticShown)
+			}
+			if tc.criticSlots > 0 {
+				if got := gateSlots(t, critic); got != tc.criticSlots {
+					t.Errorf("%d critic slots, want %d", got, tc.criticSlots)
+				}
+			}
+			if got := gateSlots(t, embed); got != tc.embedSlots {
+				t.Errorf("%d embedding slots, want %d", got, tc.embedSlots)
+			}
+			if got := gateSlots(t, serial); got != 1 {
+				t.Errorf("%d serialized slots, want 1", got)
+			}
+		})
+	}
+}
+
+func TestModelSettingsLanesValidation(t *testing.T) {
+	// refused before anything is stored (there is no database here)
+	saved := store.ModelSettings{CriticConcurrency: 8, EmbedConcurrency: 6}
+	m := &models{saved: saved}
+	for _, lanes := range []string{"-1", "65", "1.5", `"4"`, "true", "[4]", "{}"} {
+		for _, body := range []string{
+			`{"critic":{"provider":"ollama","model":"a","concurrency":` + lanes + `}}`,
+			`{"embedding":{"provider":"ollama","model":"e","concurrency":` + lanes + `}}`,
+		} {
+			if code, v, raw := callModels(t, m.handler(), "POST", body); code != 400 || v["code"] != "bad_concurrency_lanes" {
+				t.Errorf("%s: %d %s", body, code, raw)
+			}
+		}
+	}
+	if !reflect.DeepEqual(m.saved, saved) {
+		t.Fatalf("a refused count changed the settings: %+v", m.saved)
+	}
+}
+
+func TestModelSettingsLanesRoundTrip(t *testing.T) {
+	db := modelsDB(t)
+	box, err := secret.LoadBox(filepath.Join(t.TempDir(), "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &models{db: db, box: box}
+	initial, err := db.ModelSettings(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.apply(initial, false)
+	const critic = `"provider":"ollama","url":"http://127.0.0.1:11434","model":"a","retries":3`
+	const embedding = `"provider":"ollama","model":"e"`
+	for _, tc := range []struct {
+		name, body            string
+		critic, embed         int
+		criticShown, embShown int
+	}{
+		{"own numbers", `{"critic":{` + critic + `,"concurrency":2},"embedding":{` + embedding + `,"concurrency":6}}`, 2, 6, 2, 6},
+		{"left out", `{"critic":{` + critic + `},"embedding":{` + embedding + `}}`, 2, 6, 2, 6},
+		{"null", `{"critic":{` + critic + `,"concurrency":null},"embedding":{` + embedding + `,"concurrency":null}}`, 2, 6, 2, 6},
+		{"another setting", `{"request_concurrency":"parallel"}`, 2, 6, 2, 6},
+		{"the most", `{"embedding":{` + embedding + `,"concurrency":64}}`, 2, 64, 2, 64},
+		{"automatic again", `{"request_concurrency":"auto","critic":{` + critic + `,"concurrency":0},"embedding":{` + embedding + `,"concurrency":0}}`, 0, 0, 1, 1},
+	} {
+		if code, _, raw := callModels(t, m.handler(), "POST", tc.body); code != 200 {
+			t.Fatalf("%s: %d %s", tc.name, code, raw)
+		}
+		loaded, err := db.ModelSettings(box)
+		if err != nil || loaded.CriticConcurrency != tc.critic || loaded.EmbedConcurrency != tc.embed {
+			t.Fatalf("%s: stored %d and %d: %v", tc.name, loaded.CriticConcurrency, loaded.EmbedConcurrency, err)
+		}
+		restarted := &models{db: db, box: box}
+		restarted.apply(loaded, false)
+		for _, x := range []*models{m, restarted} {
+			_, v, _ := callModels(t, x.handler(), "GET", "")
+			c, e := v["critic"].(map[string]any), v["embedding"].(map[string]any)
+			if c["concurrency"] != float64(tc.critic) || e["concurrency"] != float64(tc.embed) || c["effective_concurrency"] != float64(tc.criticShown) || e["effective_concurrency"] != float64(tc.embShown) {
+				t.Fatalf("%s: shown critic %v (%v), embedding %v (%v)", tc.name, c["concurrency"], c["effective_concurrency"], e["concurrency"], e["effective_concurrency"])
+			}
+		}
+	}
+	if code, v, _ := callModels(t, m.handler(), "POST", `{"critic":{`+critic+`,"concurrency":65}}`); code != 400 || v["code"] != "bad_concurrency_lanes" {
+		t.Fatalf("too many lanes: %d %v", code, v)
+	}
+	if loaded, err := db.ModelSettings(box); err != nil || loaded.CriticConcurrency != 0 {
+		t.Fatalf("a refused count was stored: %d %v", loaded.CriticConcurrency, err)
+	}
+}
+
+// laneProbe is a chat and a decision model whose calls tell when they start
+// and stay in flight until they are let go.
+type laneProbe struct {
+	t        *testing.T
+	ctx      context.Context
+	started  chan string
+	finish   chan struct{}
+	returned chan error
+	mu       sync.Mutex
+	active   int
+	peak     int
+}
+
+func newLaneProbe(t *testing.T) *laneProbe {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return &laneProbe{t: t, ctx: ctx, started: make(chan string, 64), finish: make(chan struct{}), returned: make(chan error, 64)}
+}
+
+func (p *laneProbe) hold(ctx context.Context, name string) error {
+	p.mu.Lock()
+	p.active++
+	p.peak = max(p.peak, p.active)
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.active--
+		p.mu.Unlock()
+	}()
+	p.started <- name
+	select {
+	case <-p.finish:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *laneProbe) Chat(ctx context.Context, prompt string) (provider.Result, error) {
+	return provider.Result{}, p.hold(ctx, prompt)
+}
+
+type laneDecision struct {
+	*laneProbe
+	endpoint string
+}
+
+func (d laneDecision) Ask(ctx context.Context, state string, _ []provider.Question) (provider.Answers, error) {
+	return provider.Answers{}, d.hold(ctx, state)
+}
+func (d laneDecision) Model() string { return "clef" }
+func (d laneDecision) Connection() (string, string, string) {
+	return "ollama", d.endpoint, "clef"
+}
+
+// background calls as the worker does (TestWorkerWaitsForCriticGate shows the
+// worker itself is on this gate).
+func (p *laneProbe) background(m *models, name string) {
+	p.chat(provider.WrapChat(p, m.criticGate(), provider.PriorityBackground), name)
+}
+
+func (p *laneProbe) chat(c provider.Chatter, name string) {
+	go func() { _, err := c.Chat(p.ctx, name); p.returned <- err }()
+}
+
+func (p *laneProbe) decide(d provider.DecisionClient, name string) {
+	go func() { _, err := d.Ask(p.ctx, name, nil); p.returned <- err }()
+}
+
+func (p *laneProbe) next(want string) {
+	p.t.Helper()
+	select {
+	case got := <-p.started:
+		if want != "" && got != want {
+			p.t.Fatalf("%q started, want %q", got, want)
+		}
+	case <-p.ctx.Done():
+		p.t.Fatalf("%q did not start", want)
+	}
+}
+
+// quiet gives waiting calls the time to start, were they let to.
+func (p *laneProbe) quiet() {
+	p.t.Helper()
+	select {
+	case got := <-p.started:
+		p.t.Fatalf("%q started over the lanes", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+func (p *laneProbe) end() {
+	p.t.Helper()
+	p.finish <- struct{}{}
+	if err := <-p.returned; err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// peakSince returns the most calls in flight at once and counts anew.
+func (p *laneProbe) peakSince() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	peak := p.peak
+	p.peak = p.active
+	return peak
+}
+
+const laneLocal = "http://127.0.0.1:11434"
+
+// The critic's lanes bound its calls whoever makes them, and an interactive
+// one goes before the background ones waiting.
+func TestCriticLanesCountInteractiveCalls(t *testing.T) {
+	cloud := store.ModelSettings{CriticSet: true, Provider: "neuralwatt", Model: "critic", Key: "synthetic", RequestConcurrency: "auto"}
+	local := store.ModelSettings{CriticSet: true, Provider: "ollama", URL: laneLocal, Model: "critic", RequestConcurrency: "auto"}
+	based := cloud
+	based.URL = "https://api.neuralwatt.com/v1"
+	const full = "https://api.neuralwatt.com/v1/chat/completions"
+	maxTokens := 8192
+	for _, tc := range []struct {
+		name  string
+		s     store.ModelSettings
+		lanes int // the user's own (0 = automatic)
+		want  int
+		call  func(*provider.Config) // how the role's connection differs
+	}{
+		{"cloud, one lane", cloud, 1, 1, func(*provider.Config) {}},
+		{"cloud, automatic", cloud, 0, provider.DefaultCloudChatConcurrency, func(c *provider.Config) { c.MaxTokens = &maxTokens }},
+		{"cloud, own connection to the same model", cloud, 1, 1, func(c *provider.Config) { c.URL, c.Model = " "+chatEndpointFor(*c)+"/ ", " critic " }},
+		{"cloud, base and full address", based, 1, 1, func(c *provider.Config) { c.URL = full }},
+		{"cloud, default and full address", cloud, 1, 1, func(c *provider.Config) { c.URL = full }},
+		{"cloud, the full address as custom", based, 1, 1, func(c *provider.Config) { c.Provider, c.URL = "custom", full }},
+		{"local, four lanes", local, 4, 4, func(*provider.Config) {}},
+		{"local, automatic", local, 0, 1, func(*provider.Config) {}},
+		{"local, another local model", local, 0, 1, func(c *provider.Config) { c.Model = "other" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &models{}
+			tc.s.CriticConcurrency = tc.lanes
+			m.apply(tc.s, false)
+			if m.problem != "" {
+				t.Fatal(m.problem)
+			}
+			cfg, _ := m.critic(m.saved)
+			tc.call(&cfg)
+			p := newLaneProbe(t)
+			for i := 0; i < tc.want; i++ {
+				p.background(m, "running")
+				p.next("running")
+			}
+			p.background(m, "background")
+			p.quiet()
+			p.chat(m.interactiveChat(p, cfg), "interactive")
+			p.quiet()
+			p.end()
+			p.next("interactive")
+			p.quiet()
+			p.end()
+			p.next("background")
+			for i := 0; i < tc.want; i++ {
+				p.end()
+			}
+			if got := p.peakSince(); got != tc.want {
+				t.Fatalf("%d calls at once, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// One local machine answers the critic, a role's chat and the decision model
+// one at a time.
+func TestLocalDecisionSharesCriticGate(t *testing.T) {
+	m := &models{}
+	m.apply(store.ModelSettings{CriticSet: true, Provider: "ollama", URL: laneLocal, Model: "critic", RequestConcurrency: "auto"}, false)
+	cfg, _ := m.critic(m.saved)
+	p := newLaneProbe(t)
+	p.background(m, "running")
+	p.next("running")
+	p.background(m, "background")
+	p.quiet()
+	p.decide(m.interactiveDecision(laneDecision{p, laneLocal}), "decision")
+	p.quiet()
+	p.chat(m.interactiveChat(p, cfg), "chat")
+	p.quiet()
+	for _, want := range []string{"decision", "chat", "background"} {
+		p.end()
+		p.next(want)
+		p.quiet()
+	}
+	p.end()
+	if got := p.peakSince(); got != 1 {
+		t.Fatalf("%d calls at once", got)
+	}
+}
+
+// A model that is not the critic's does not take the critic's lanes.
+func TestOtherModelsKeepOffCriticGate(t *testing.T) {
+	m := &models{}
+	m.apply(store.ModelSettings{CriticSet: true, Provider: "neuralwatt", Model: "critic", Key: "synthetic", RequestConcurrency: "auto", CriticConcurrency: 1}, false)
+	cfg, _ := m.critic(m.saved)
+	p := newLaneProbe(t)
+	p.background(m, "running")
+	p.next("running")
+	other := cfg
+	other.Model = "other"
+	if got := m.interactiveChat(p, other); got != provider.Chatter(p) {
+		t.Fatal("another cloud model was gated")
+	}
+	other = cfg
+	other.Provider, other.URL = "custom", "https://other.invalid/v1/chat/completions"
+	if got := m.interactiveChat(p, other); got != provider.Chatter(p) {
+		t.Fatal("the same model name at another address was gated")
+	}
+	p.chat(m.interactiveChat(p, provider.Config{Provider: "ollama", URL: laneLocal, Model: "other"}), "local chat")
+	p.next("local chat")
+	p.decide(m.interactiveDecision(laneDecision{p, laneLocal}), "local decision")
+	p.quiet() // the local models still wait for each other
+	p.end()
+	p.end()
+	p.next("local decision")
+	p.end()
+}
+
+// Fewer lanes while the critic is busy: no call starts before those under way
+// leave room under the new limit.
+func TestCriticLanesLoweredWhileBusy(t *testing.T) {
+	m := &models{worker: generate.NewWorker(nil, nil, "", time.Minute)}
+	s := store.ModelSettings{CriticSet: true, Provider: "ollama", URL: laneLocal, Model: "critic", RequestConcurrency: "auto", CriticConcurrency: 8}
+	m.apply(s, false)
+	p := newLaneProbe(t)
+	for i := 0; i < 8; i++ {
+		p.background(m, "running")
+		p.next("running")
+	}
+	s.CriticConcurrency = 0
+	m.apply(s, false)
+	cfg, _ := m.critic(m.saved)
+	p.background(m, "background")
+	p.quiet()
+	p.chat(m.interactiveChat(p, cfg), "interactive")
+	for i := 0; i < 8; i++ {
+		p.quiet()
+		p.end()
+	}
+	if got := p.peakSince(); got != 8 {
+		t.Fatalf("%d calls at once over the change, want 8", got)
+	}
+	p.next("interactive")
+	p.quiet()
+	p.end()
+	p.next("background")
+	p.end()
+	if got := p.peakSince(); got != 1 {
+		t.Fatalf("%d calls at once after the change, want 1", got)
+	}
+}
+
+// The worker's own calls wait on the critic's gate, also after the lanes went
+// from a number to automatic while calls were under way.
+func TestWorkerWaitsForCriticGate(t *testing.T) {
+	called := make(chan struct{}, 8)
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called <- struct{}{}
+		json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": `{"memories":[{"id":"m1","kind":"fact","body":"synthetic memory"}]}`}})
+	}))
+	defer model.Close()
+	h := hudFixture(t, "", 0)
+	m := h.st.mods
+	s := store.ModelSettings{CriticSet: true, Provider: "ollama", URL: model.URL, Model: "critic", RequestConcurrency: "auto", CriticConcurrency: 8}
+	m.apply(s, false)
+	var releases []func()
+	for i := 0; i < 8; i++ {
+		release, err := m.criticGate().Acquire(t.Context(), provider.PriorityBackground)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		releases = append(releases, release)
+	}
+	s.CriticConcurrency = 0
+	m.apply(s, false)
+	u, a := memRow(0, "user", "u1", "", "question"), memRow(1, "char", "a1", "g1", "evidence")
+	for i, rows := range [][]string{{u}, {u, a}, {u, a, memRow(2, "user", "u2", "", "next")}} {
+		if _, err := h.pipe.Process([]observe.Record{memEvent(i+1, "beforeRequest", "gated", rows...)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hudRun(t, h.worker)
+	for _, release := range releases {
+		select {
+		case <-called:
+			t.Fatal("the worker called the critic over its lanes")
+		case <-time.After(60 * time.Millisecond):
+		}
+		release()
+	}
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker did not call the critic")
 	}
 }
 

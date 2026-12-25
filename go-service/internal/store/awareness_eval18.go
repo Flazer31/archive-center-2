@@ -2043,6 +2043,33 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 			}
 		}
 	}
+	// Where a job's boundaries can be reached from: the stored objects they are
+	// about (by id, or by a name written in a record's prose) and the people
+	// they are about (an owner's view). The places are in the boundaries' order.
+	type boundaryIndex struct {
+		objects   []string         // each object once
+		byObject  map[string][]int // object id -> places
+		bySubject map[string][]int // person -> places
+	}
+	index := make(map[int64]*boundaryIndex, len(jobs))
+	for job, list := range jobs {
+		x := &boundaryIndex{byObject: map[string][]int{}, bySubject: map[string][]int{}}
+		for i, b := range list {
+			for _, id := range b.objectIDs {
+				if _, ok := entities[id]; !ok || id == "" {
+					continue
+				}
+				if x.byObject[id] == nil {
+					x.objects = append(x.objects, id)
+				}
+				x.byObject[id] = append(x.byObject[id], i)
+			}
+			for _, id := range b.subjectIDs {
+				x.bySubject[id] = append(x.bySubject[id], i)
+			}
+		}
+		index[job] = x
+	}
 	return func(m *memory.KnownMemory, sourceJob int64, own []memory.KnownAwareness, secret bool, origins *[]string) ([]memory.KnownAwareness, bool) {
 		boundaries := jobs[sourceJob]
 		if len(boundaries) == 0 && len(pregnancies) == 0 {
@@ -2060,13 +2087,53 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 		}
 		ownerID := resolveID(m.Owner)
 		ownerID = cmp.Or(publicIDs[ownerID], ownerID)
+		// The boundaries below that can reach the record: about an object it is
+		// about or its prose names, about its owner (a view), and, for a fact
+		// about an object, every one, since their own prose may name it. The
+		// checks themselves are the loop's, in the boundaries' order.
+		var reach []int
+		if len(boundaries) > 0 {
+			x := index[sourceJob]
+			if m.Kind == "fact" && slices.ContainsFunc(aboutIDs, func(id string) bool { _, ok := entities[id]; return ok }) {
+				for i := range boundaries {
+					reach = append(reach, i)
+				}
+			} else {
+				for _, id := range x.objects {
+					if slices.Contains(aboutIDs, id) || strings.Contains(m.Body, entities[id].Name) {
+						reach = append(reach, x.byObject[id]...)
+					}
+				}
+				if m.Kind == "view" && ownerID != "" {
+					reach = append(reach, x.bySubject[ownerID]...)
+				}
+				slices.Sort(reach)
+				reach = slices.Compact(reach)
+			}
+		}
+		pregnant := pregnancyTopic(m.Body)
+		if len(reach) == 0 && (!pregnant || len(pregnancies) == 0) {
+			return own, secret
+		}
+		// whose pregnancy the text describes, once for each subject and viewer
+		type subjectViewer struct{ subject, viewer string }
+		elsewhere := map[subjectViewer]bool{}
+		attributed := func(subject, viewer string) bool {
+			key := subjectViewer{subject, viewer}
+			v, ok := elsewhere[key]
+			if !ok {
+				v = pregnancyAttributedElsewhere(m.Body, subject, viewer, personNames)
+				elsewhere[key] = v
+			}
+			return v
+		}
 		aboutBase, _, _ := strings.Cut(strings.TrimSpace(m.About), ".")
 		aboutJob, aboutMemory := memoryJobs[aboutBase]
 		selfOrSameJob := targets(ownerID) || (aboutMemory && aboutJob == m.Job)
 		turns := fullKnowledgeTurns(aware[m.ID], whoKey)
 		type appliedBoundary struct{ target, viewer, kind string }
 		applied := map[appliedBoundary]bool{}
-		if pregnancyTopic(m.Body) {
+		if pregnant {
 			for _, b := range pregnancies {
 				a := b.row
 				if b.episodeAfter > 0 && m.Turn <= b.episodeAfter {
@@ -2091,7 +2158,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 				otherPerson := !targets(b.subject) && slices.ContainsFunc(aboutIDs, func(id string) bool {
 					return people[id] && whoKey(id) != b.subject
 				})
-				attributedElsewhere := pregnancyAttributedElsewhere(m.Body, b.subject, viewer, personNames)
+				attributedElsewhere := attributed(b.subject, viewer)
 				subjectMatch := false
 				switch m.Kind {
 				case "fact":
@@ -2138,7 +2205,8 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 				secret = true
 			}
 		}
-		for _, b := range boundaries {
+		for _, i := range reach {
+			b := boundaries[i]
 			if m.ID == b.id {
 				continue
 			}
@@ -2167,14 +2235,14 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 					}
 					linked := linksToBoundary(m.At) || (m.Basis != nil &&
 						(linksToBoundary(m.Basis.Ref) || slices.ContainsFunc(memory.SourceParts(m.Basis.From), linksToBoundary)))
-					topic := (b.pregnancy && pregnancyTopic(m.Body)) || (b.body != "" && strings.Contains(m.Body, b.body))
+					topic := (b.pregnancy && pregnant) || (b.body != "" && strings.Contains(m.Body, b.body))
 					if !targetsViewer && !(selfOrSameJob && (linked || (mentionsViewer && topic))) {
 						continue
 					}
 				}
 				if b.id == "" && b.pregnancy {
 					subject := b.subjectIDs[0]
-					if pregnancyTopic(m.Body) && (!targets(subject) && slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] && whoKey(id) != subject && whoKey(id) != viewer }) || pregnancyAttributedElsewhere(m.Body, subject, viewer, personNames)) {
+					if pregnant && (!targets(subject) && slices.ContainsFunc(aboutIDs, func(id string) bool { return people[id] && whoKey(id) != subject && whoKey(id) != viewer }) || attributed(subject, viewer)) {
 						continue
 					}
 					key := appliedBoundary{b.origin, viewer, a.Kind}

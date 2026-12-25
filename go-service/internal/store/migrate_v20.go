@@ -89,6 +89,9 @@ func MigrateToV20(ctx context.Context, dsn string, opts OpenOptions) error {
 				}
 			}
 		}
+		if err := ensureGrantOrigin(ctx, db); err != nil {
+			return err
+		}
 		var staged bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='delivery_traces' AND column_name='trace')`).Scan(&staged); err != nil || !staged {
 			return err

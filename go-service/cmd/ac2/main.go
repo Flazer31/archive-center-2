@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -189,9 +192,11 @@ func runBackend() int {
 			}
 		}
 	}
-	var startUpkeep func()
+	var startWork func() // the generation worker and the upkeep, once listening
+	var parts backendParts
 	if db != nil {
-		defer db.Close()
+		parts.db = db.Close
+		defer db.Close() // on an early return; closed again it does nothing
 		if managedDSN {
 			if err := store.WriteManagedV20Ready(*dataDir); err != nil {
 				log.Print("Could not write managed schema v20 completion marker")
@@ -205,7 +210,6 @@ func runBackend() int {
 		db.SetAsyncObservationScrub(true)
 		upkeep, stopUpkeep := context.WithCancel(context.Background())
 		defer stopUpkeep()
-		startUpkeep = func() { go rawUpkeep(upkeep, db) }
 		server = observe.NewServer(store.RawSink{DB: db})
 		pipe := pipeline.New(db)
 		server.After = pipe
@@ -221,7 +225,6 @@ func runBackend() int {
 		provider.SetHostRelay(relay)
 		defer provider.SetHostRelay(nil)
 		mods := &models{db: db, box: box, worker: worker, flagEmbed: *embedModel, envKey: os.Getenv("VOYAGE_API_KEY"), flagRetries: *genRetries}
-		decision := decisionHandler(db, box, mods) // one save lock for both paths
 		if *genModel != "" {
 			reasoning := *genThink
 			switch reasoning {
@@ -255,69 +258,8 @@ func runBackend() int {
 		reportModelSecrets = mods.diagnosticSecrets
 		worker.Event = st.workerEvent
 		hud := newHUD(db, pipe, worker, st)
-		cold, clearCold := backfillHandlers(pipe, worker, db, server) // one run list for both paths
-		maint := &maintenance{db: db, mods: mods, worker: worker, pipe: pipe, server: server, status: st, clearCold: clearCold}
-		server.Routes = map[string]http.HandlerFunc{
-			"/maintenance/reindex":       maint.reindex,
-			"/maintenance/reset":         maint.reset,
-			"/hud":                       hud.handler(),
-			"/hud/retry":                 hud.handler(),
-			"/settings/hud":              hud.handler(),
-			"/status":                    st.handler(),
-			"/injection":                 st.injectionHandler(),
-			"/injection/trace":           st.traceHandler(),
-			"/memory/inject":             injectHandler(server, pipe, db, mods.query, st),
-			"/settings/memory":           settingsHandler(db),
-			"/settings/models":           mods.handler(),
-			"/models/presets":            mods.presetsHandler(""),
-			"/models/presets/delete":     mods.presetsHandler("delete"),
-			"/models/presets/apply":      mods.presetsHandler("apply"),
-			"/host-relay/poll":           hostRelayAuth(server, relay.pollHandler),
-			"/host-relay/roles":          hostRelayAuth(server, mods.relayRoles),
-			"/host-relay/complete":       hostRelayAuth(server, relay.completeHandler),
-			"/settings/decision":         decision,
-			"/settings/decision/test":    decision,
-			"/settings/preprocess":       preprocessHandler(mods),
-			"/settings/narrative":        narrativeHandler(mods),
-			"/settings/prompt":           promptHandler(db),
-			"/settings/publisher-prompt": publisherPromptHandler(db),
-			"/memory/backfill":           cold,
-			"/memory/backfill/cancel":    cold,
-			"/memory/backfill/preview":   cold,
-			"/memory/hypa":               hypaHandler(pipe, worker, db, server),
-			"/memory/list":               memoriesHandler(pipe, db, worker, st),
-			"/memory/detail":             memoriesHandler(pipe, db, worker, st),
-			"/memory/edit":               memoriesHandler(pipe, db, worker, st),
-			"/memory/delete":             memoriesHandler(pipe, db, worker, st),
-			"/memory/hold":               memoriesHandler(pipe, db, worker, st),
-			"/worldline":                 worldlineHandler(pipe, db),
-			"/worldline/turn":            worldlineHandler(pipe, db),
-			"/chats":                     chatsHandler(db),
-			"/chats/compare":             chatCompareHandler(db),
-			"/chats/delete":              chatOpsHandler(pipe, db, worker, st),
-			"/chats/copy":                chatOpsHandler(pipe, db, worker, st),
-			"/chats/move":                chatOpsHandler(pipe, db, worker, st),
-			"/chats/attach":              attachHandler(pipe, db, worker),
-			"/body":                      bodyHandler(pipe, db),
-			"/body/scan":                 bodyScanHandler(pipe, db, mods),
-			"/body/settings":             bodyHandler(pipe, db),
-			"/body/person":               bodyHandler(pipe, db),
-			"/body/record":               bodyHandler(pipe, db),
-			"/body/record/delete":        bodyHandler(pipe, db),
-			"/chats/turns":               turnsHandler(pipe, db, worker, st),
-			"/memory/turn/remake":        turnsHandler(pipe, db, worker, st),
-			"/names":                     namesHandler(pipe, db, worker),
-			"/names/edit":                namesHandler(pipe, db, worker),
-			"/names/merge":               namesHandler(pipe, db, worker),
-			"/names/unmerge":             namesHandler(pipe, db, worker),
-			"/names/merge/preview":       namesPreviewHandler(db),
-			"/names/dedup/preview":       namesDedupHandler(pipe, db, worker),
-			"/names/dedup":               namesDedupHandler(pipe, db, worker),
-		}
-		for _, path := range []string{"/settings/models", "/models/presets/apply", "/settings/decision", "/settings/preprocess", "/settings/narrative", "/settings/prompt", "/settings/publisher-prompt"} {
-			server.Routes[path] = st.requests.settingsMutation(server.Routes[path])
-		}
-		registerV2(server, hud, st, maint)
+		maint := &maintenance{db: db, mods: mods, worker: worker, pipe: pipe, server: server, status: st}
+		registerDatabaseRoutes(server, relay, hud, maint)
 		pipe.Changed = func(s *lifecycle.Session) { worker.Notify(s.Key, memory.WithPast(s)) }
 		pipe.Label = func(key, charName, chatName string) {
 			if err := db.SetChatLabel(key, charName, chatName); err != nil {
@@ -329,7 +271,26 @@ func runBackend() int {
 		if err := worker.Resume(); err != nil {
 			log.Printf("memory generation: resume: %v", err)
 		}
-		go worker.Run(context.Background())
+		// both start once the backend listens: nothing is being saved while a
+		// startup error can still end the process
+		startWork = func() {
+			go worker.Run(context.Background()) // until worker.Stop
+			upkeepDone := make(chan struct{})
+			go func() {
+				defer close(upkeepDone)
+				rawUpkeep(upkeep, db)
+			}()
+			parts.worker = worker.Stop
+			parts.upkeep = func(ctx context.Context) error {
+				stopUpkeep()
+				select {
+				case <-upkeepDone:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
 		server.After = withGeneration{pipe, worker}
 		view := mods.view()["critic"].(map[string]any)
 		log.Printf("memory generation: %v %v (%v)", view["provider"], view["model"], view["source"])
@@ -340,12 +301,7 @@ func runBackend() int {
 			log.Fatalf("sink: %v", err)
 		}
 		server = observe.NewServer(sink)
-		// These are existing database-backed routes. Report the missing
-		// dependency instead of letting a settings screen encounter a 404.
-		server.Routes = map[string]http.HandlerFunc{"/": observe.DatabaseUnavailable}
-		server.Routes["/v2/"] = func(w http.ResponseWriter, r *http.Request) {
-			v2Error(w, http.StatusServiceUnavailable, "database_not_ready", observe.DatabaseHelp)
-		}
+		registerNoDatabaseRoutes(server)
 		log.Printf("observation log %s", sink.Path())
 	}
 	server.DataDirectory = *dataDir
@@ -422,6 +378,9 @@ func runBackend() int {
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
+	parts.http = func(ctx context.Context) error { return stopHTTP(ctx, servers) }
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	scheme := "http"
 	if *tlsCert != "" {
 		scheme = "https"
@@ -441,23 +400,123 @@ func runBackend() int {
 		log.Print("Windows에서 처음 시작할 때 방화벽 허용 창이 뜰 수 있어요. 다른 기기에서 연결하려면 허용해 주세요.")
 	}
 	log.Print("[준비 완료] 백엔드가 실행 중입니다. 위 주소로 플러그인에서 연결 시험을 해 주세요.")
-	if startUpkeep != nil {
-		startUpkeep()
+	if startWork != nil {
+		startWork()
 	}
+	// The install lock (unlockBackend) is released by its defer, after the DB
+	// is closed.
 	select {
 	case code := <-shutdown:
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		for _, httpServer := range servers {
-			if err := httpServer.Shutdown(ctx); err != nil {
-				log.Printf("HTTP shutdown: %v", err)
-			}
-		}
+		stopBackend(parts, updateStopBounds, log.Printf)
 		return code
+	case sig := <-signals:
+		// a second Ctrl+C ends the process at once; not a SIGTERM, which the
+		// launcher sends along with the Ctrl+C the start window gave both
+		signal.Reset(os.Interrupt)
+		log.Printf("[종료] %v 신호를 받았습니다. 진행 중인 저장을 마치고 종료합니다. 한 번 더 누르면 바로 종료합니다.", sig)
+		stopBackend(parts, signalStopBounds, log.Printf)
+		return 0
 	case err := <-errs:
 		log.Print(err)
+		stopBackend(parts, signalStopBounds, log.Printf)
 		return 1
 	}
+}
+
+// registerNoDatabaseRoutes answers what needs a database with the missing
+// dependency, so a settings screen does not meet a 404. The paths retired in
+// 2.1 are unknown (404), as they are with a database.
+func registerNoDatabaseRoutes(server *observe.Server) {
+	server.Routes = map[string]http.HandlerFunc{
+		"/memory/inject":       observe.DatabaseUnavailable,
+		"/host-relay/poll":     observe.DatabaseUnavailable,
+		"/host-relay/complete": observe.DatabaseUnavailable,
+		"/v2/": func(w http.ResponseWriter, r *http.Request) {
+			v2Error(w, http.StatusServiceUnavailable, "database_not_ready", observe.DatabaseHelp)
+		},
+	}
+}
+
+// backendParts are the ways to stop what the backend runs; a part it does
+// not run is nil.
+type backendParts struct {
+	http   func(context.Context) error // no request is admitted, those going on end
+	worker func(context.Context) error // no generation is admitted, runs going on end
+	upkeep func(context.Context) error
+	db     func() error
+}
+
+// stopBounds are how long each part may take to stop.
+type stopBounds struct{ http, worker, upkeep, db time.Duration }
+
+func (b stopBounds) total() time.Duration { return b.http + b.worker + b.upkeep + b.db }
+
+var (
+	// a signal, or a listener that failed: in all less than managedStopGrace,
+	// the longest a launcher waits for a process it stops
+	signalStopBounds = stopBounds{http: 3 * time.Second, worker: 6 * time.Second, upkeep: 2 * time.Second, db: 2 * time.Second}
+	// an update or a restart asked over HTTP, whose answer is still being
+	// sent: the launcher only waits for the exit
+	updateStopBounds = stopBounds{http: 15 * time.Second, worker: 6 * time.Second, upkeep: 2 * time.Second, db: 2 * time.Second}
+)
+
+// stopBackend stops the backend's parts one after the other, each user of
+// the DB before the DB itself. A part that does not end within its bound is
+// logged and left: what it had not saved is rolled back by the DB, and the
+// next start goes on from what is stored.
+func stopBackend(parts backendParts, bounds stopBounds, logf func(string, ...any)) {
+	closeDB := func(ctx context.Context) error {
+		done := make(chan error, 1)
+		go func() { done <- parts.db() }()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if parts.db == nil {
+		closeDB = nil
+	}
+	for _, part := range []struct {
+		name  string
+		bound time.Duration
+		stop  func(context.Context) error
+	}{
+		{"HTTP", bounds.http, parts.http},
+		{"memory generation", bounds.worker, parts.worker},
+		{"upkeep", bounds.upkeep, parts.upkeep},
+		{"DB", bounds.db, closeDB},
+	} {
+		if part.stop == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), part.bound)
+		err := part.stop(ctx)
+		cancel()
+		if err != nil {
+			logf("shutdown: %s: %v", part.name, err)
+		}
+	}
+}
+
+// stopHTTP ends the HTTP servers together: no connection is accepted any
+// more, requests going on may finish until ctx ends, and then their
+// connections are closed.
+func stopHTTP(ctx context.Context, servers []*http.Server) error {
+	errs := make([]error, len(servers))
+	var wait sync.WaitGroup
+	for i, srv := range servers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if errs[i] = srv.Shutdown(ctx); errs[i] != nil {
+				srv.Close()
+			}
+		}()
+	}
+	wait.Wait()
+	return errors.Join(errs...)
 }
 
 // installRootOf is the common install root of an installed executable, the

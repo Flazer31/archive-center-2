@@ -12,8 +12,16 @@ import (
 // job. Source text and revision identity stay intact. The retired job and
 // its unbound rows remain history, outside CurrentJobs; anchored IDs carry
 // forward when the new revision is applied. The new job uses the usual
-// generation, received-answer recovery and retry path.
-func (d *DB) RemakeGeneration(src memory.Source) error {
+// generation, received-answer recovery and retry path. The grant is the
+// user's own from then on, also of a turn the cold start had asked for.
+func (d *DB) RemakeGeneration(src memory.Source) error { return d.remake(src, grantRemake) }
+
+// RemakeColdStart is RemakeGeneration asked by the cold start, for a turn
+// whose calls are used up.
+func (d *DB) RemakeColdStart(src memory.Source) error { return d.remake(src, grantColdStart) }
+
+func (d *DB) remake(src memory.Source, origin string) error {
+	defer d.invalidateKnown() // after the commit
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
@@ -36,8 +44,7 @@ func (d *DB) RemakeGeneration(src memory.Source) error {
 	if _, err = tx.Exec(`INSERT INTO gen_jobs (session_key,turn_id,source_key,source,state,created_at,parent_job) VALUES (?,?,?,?,'requested',?,?)`, src.Session, src.Turn, src.Key(), string(b), time.Now().UTC(), nullableParent(old)); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO gen_grants (session_key,turn_id,source_key,created_at) VALUES (?,?,?,?)
-		ON DUPLICATE KEY UPDATE source_key=VALUES(source_key), created_at=VALUES(created_at)`, src.Session, src.Turn, src.Key(), time.Now().UTC()); err != nil {
+	if err = putGrant(tx, src.Session, src, origin); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'retract' FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`, src.Session, src.Turn, src.Key()); err != nil {

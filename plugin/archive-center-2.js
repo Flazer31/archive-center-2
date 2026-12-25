@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 2.0.2
+//@display-name Archive Center 2 2.1.0
 //@api 3.0
-//@version 2.0.2
+//@version 2.1.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "2.0.2";
+  const PLUGIN_VERSION = "2.1.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -53,6 +53,9 @@
   // ids sent at least once and not yet acknowledged: their fate is unknown
   // (a timed-out request may still be applied), so overflow never drops them
   const attempted = new Set();
+  // 2.1 M-105: ids a memory request carries now, with how many carry them:
+  // protected the same way until its answer tells their fate
+  const carrying = new Map();
   let retryTimer = null;
   // /observe failures in a row as this device saw them (reset by a sent
   // batch); the status tab and the cold start panel show them with the
@@ -111,7 +114,7 @@
   function persistOutbox() {
     if (!store) return saving;
     saving = saving.then(async () => {
-      try { await store.setItem(TAB_KEY(), { queue, dropped, attempted: [...attempted] }); } catch (_) {}
+      try { await store.setItem(TAB_KEY(), { queue, dropped, attempted: [...new Set([...attempted, ...carrying.keys()])] }); } catch (_) {}
       // listed again when another tab's write lost this one (no lock)
       try { const tabs = await store.getItem(TABS_KEY()); if (!Array.isArray(tabs) || !tabs.includes(BOOT_ID)) await store.setItem(TABS_KEY(), [...(Array.isArray(tabs) ? tabs : []), BOOT_ID]); } catch (_) {}
     });
@@ -324,7 +327,12 @@
   // time asks the backend for a job, the host model answers it, and the
   // answer goes back. Never in a hook's way; no sendChat.
   const HOST_PROVIDER = "risuai_host";
-  const relay = { wanted: false, running: false, abort: null, sleep: null, inflight: 0, roles: [], error: "", jobs: 0, checked: false, read: 0, recent: [], unknown: "", unknownAt: 0 };
+  const RELAY_SLOTS = 4; // jobs run at once
+  const RELAY_LEASE_MS = 120000; // the longest the backend waits for a job
+  // runs: the jobs being run; slot: wakes the loop when one ends; jobs:
+  // answers the backend took; late: answers that came after it stopped waiting
+  const relay = { wanted: false, running: false, abort: null, sleep: null, slot: null, inflight: 0, runs: new Set(), roles: [], error: "", jobs: 0, late: 0, checked: false, read: 0, recent: [], unknown: "", unknownAt: 0,
+    runningAware: false, conns: 0 }; // runningAware: the backend reads a poll's ?running= (2.1); conns: how often the connection changed
   const relayKey = (s) => { const f = fingerprint(s); return f.len + ":" + f.h; };
   function rememberRelayPrompt(prompt) {
     const text = String(prompt ?? "");
@@ -370,6 +378,12 @@
     relay.wanted = false;
     try { if (relay.abort) relay.abort.abort(); } catch (_) {}
     if (relay.sleep) { clearTimeout(relay.sleep.timer); relay.sleep.done(); relay.sleep = null; }
+    if (relay.slot) relay.slot();
+  }
+  // the plugin ends: the jobs being run end with it
+  function relayEnd() {
+    relayStop();
+    for (const run of [...relay.runs]) run.stop("relay_stopped");
   }
   function relaySync(roles) {
     relay.roles = roles || [];
@@ -411,67 +425,163 @@
     });
   }
   // the host's answer as text: success, a stream read to its end, or lines
-  async function relayText(res) {
+  // run: the job this belongs to (relayRun); ended early, its stream is
+  // cancelled and its lock let go, once
+  async function relayText(res, run) {
     if (typeof res === "string") return { ok: true, content: res };
     if (!res || typeof res !== "object") return { ok: false, error: "empty_result" };
     if (res.type === "success") return { ok: true, content: String(res.result ?? "") };
     if (res.type === "streaming" && res.result && typeof res.result.getReader === "function") {
       const reader = res.result.getReader();
-      let text = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (typeof value === "string") text += value; // a piece
-        else if (value && typeof value === "object") { const k = Object.keys(value)[0]; if (k !== undefined && typeof value[k] === "string") text = value[k]; } // the text so far
+      let locked = true;
+      const release = () => { if (!locked) return; locked = false; try { reader.releaseLock(); } catch (_) {} };
+      const cancel = () => {
+        let ended;
+        try { ended = reader.cancel("relay job ended"); } catch (_) {}
+        Promise.resolve(ended).catch(() => {}).then(release);
+      };
+      if (run.ended) { cancel(); return { ok: false, error: run.ended }; } // the host answered after the job ended
+      run.cancel = cancel;
+      try {
+        let text = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (typeof value === "string") text += value; // a piece
+          else if (value && typeof value === "object") { const k = Object.keys(value)[0]; if (k !== undefined && typeof value[k] === "string") text = value[k]; } // the text so far
+        }
+        return { ok: true, content: text };
+      } finally {
+        run.cancel = null;
+        release();
       }
-      return { ok: true, content: text };
     }
     if (res.type === "multiline" && Array.isArray(res.result)) return { ok: true, content: res.result.map((x) => (Array.isArray(x) ? String(x[1] ?? "") : String(x ?? ""))).join("\n") };
     return { ok: false, error: typeof res.result === "string" ? res.result : String(res.type || "fail") };
   }
-  async function relayRun(job) {
+  // How long the backend still waits for this job. It tells the time left
+  // (remaining_ms); from a backend that does not, the deadline by this
+  // device's clock, unless that clock makes no sense of it.
+  function relayTimeLeft(job) {
+    if (Number.isFinite(job.remaining_ms)) return Math.max(0, job.remaining_ms);
+    const left = Date.parse(job.deadline) - Date.now();
+    return left > 0 && left < RELAY_LEASE_MS ? left : RELAY_LEASE_MS;
+  }
+  async function relayAnswer(job, run) {
+    try {
+      const prompt = String(job.prompt ?? "");
+      rememberRelayPrompt(prompt);
+      const res = await api.runLLMModel({ mode: job.mode || "otherAx", messages: [{ role: "user", content: prompt }], allowPlugins: job.allow_plugins === true });
+      const t = await relayText(res, run);
+      return { ok: !!t.ok, content: t.ok ? String(t.content ?? "") : "", error: t.ok ? "" : String(t.error || "fail").slice(0, 500) };
+    } catch (e) {
+      if (!run.ended) recordPluginError(e);
+      return { ok: false, content: "", error: String((e && e.message) || e).slice(0, 500) };
+    }
+  }
+  // One job, for as long as the backend waits for it: past its deadline, or
+  // when the plugin ends, its slot is free again whatever the host does.
+  // runLLMModel takes no abort signal, so a host request that has not
+  // answered yet may go on in the host; a stream it gave is cancelled.
+  // target: the backend the job is from, which alone is sent its answer;
+  // conns: the connection it came on (relay.conns then)
+  async function relayRun(job, target = undefined, conns = relay.conns) {
+    const run = { id: job.id, conns, ended: "", cancel: null, stop: null };
+    const free = () => {
+      if (!relay.runs.delete(run)) return;
+      relay.inflight--;
+      if (relay.slot) relay.slot();
+    };
+    const stopped = new Promise((done) => {
+      run.stop = (why) => {
+        if (run.ended) return;
+        run.ended = why;
+        if (run.cancel) run.cancel();
+        free();
+        done({ ok: false, content: "", error: why });
+      };
+    });
     relay.inflight++;
+    relay.runs.add(run);
+    const timer = setTimeout(() => run.stop("relay_deadline"), relayTimeLeft(job));
     let out;
     try {
-      if (relay.inflight > 4) out = { ok: false, content: "", error: "relay_busy" };
-      else {
-        const prompt = String(job.prompt ?? "");
-        rememberRelayPrompt(prompt);
-        const res = await api.runLLMModel({ mode: job.mode || "otherAx", messages: [{ role: "user", content: prompt }], allowPlugins: job.allow_plugins === true });
-        const t = await relayText(res);
-        out = { ok: !!t.ok, content: t.ok ? String(t.content ?? "") : "", error: t.ok ? "" : String(t.error || "fail").slice(0, 500) };
-      }
-    } catch (e) {
-      recordPluginError(e);
-      out = { ok: false, content: "", error: String((e && e.message) || e).slice(0, 500) };
+      out = await Promise.race([relayAnswer(job, run), stopped]);
     } finally {
-      relay.inflight--;
+      clearTimeout(timer);
+      free();
     }
-    relay.jobs++;
-    const r = await bridge("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ...out }), timeoutMs: 15000 });
+    if (run.ended === "relay_cancelled") return; // nobody waits for it; the next poll tells that its slot is free
+    const r = await bridgeOnce("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ...out }), timeoutMs: unloaded ? 5000 : 15000 }, target);
+    if (conns !== relay.conns) return; // says nothing of the connection used now
+    offlineSeen("/host-relay/complete", r); // bridgeOnce leaves this out
+    // an answer the backend no longer waited for is not a job done, though
+    // the request itself succeeds
     if (!r.ok) relay.error = "complete: " + (r.code || r.kind || r.status || "failed");
+    else if (r.json && r.json.accepted === false) relay.late++;
+    else relay.jobs++;
+  }
+  // until a running job ends, or the relay is stopped
+  function relaySlot() {
+    return new Promise((done) => { relay.slot = () => { relay.slot = null; done(); }; });
   }
   async function relayLoop() {
     if (relay.running) return;
     relay.running = true;
-    let fails = 0;
+    let fails = 0, lastConns = relay.conns;
     try {
       while (relay.wanted && !unloaded) {
+        // the connection this round is for: its poll, the job it gives and that
+        // job's answer stay with this backend when another one is saved meanwhile
+        const conns = relay.conns;
+        if (conns !== lastConns) { fails = 0; lastConns = conns; } // those were the earlier connection's
+        const target = await conn();
+        if (conns !== relay.conns || !relay.wanted || unloaded) continue;
+        // the poll tells the jobs being run. With every slot taken it asks for
+        // none (one more would wait here while the backend's time for it
+        // runs): the backend sees that the plugin is there, and tells of the
+        // jobs it no longer waits for
+        const full = relay.inflight >= RELAY_SLOTS;
+        const own = [...relay.runs].filter((run) => run.conns === conns).map((run) => run.id);
+        // a 2.0 backend does not read ?running= and would lease one more job to
+        // a full plugin, lost when that poll is ended: a slot is waited for. So
+        // would a 2.1 one while jobs of an earlier connection, which it is not
+        // told of, take some of the slots
+        if (full && (!relay.runningAware || own.length < relay.inflight)) { await relaySlot(); continue; }
         const ac = typeof AbortController === "function" ? new AbortController() : null;
         relay.abort = ac;
-        // the backend holds a poll up to 20 s, then answers 204
-        const r = await bridge("/host-relay/poll", { method: "POST", body: JSON.stringify({ boot_id: BOOT_ID }), timeoutMs: 30000, abort: ac ? ac.signal : undefined });
+        // the backend holds a poll up to 20 s (3 s when full), then answers 204
+        const init = { method: "POST", body: JSON.stringify({ boot_id: BOOT_ID }), timeoutMs: 30000, abort: ac ? ac.signal : undefined };
+        const asked = bridgeOnce("/host-relay/poll?running=" + encodeURIComponent(own.join(",")), init, target);
+        const r = await (full ? Promise.race([asked, relaySlot()]) : asked);
         relay.abort = null;
+        if (full) relay.slot = null;
+        if (!r) { if (ac) ac.abort(); continue; } // a slot is free: a job is asked for now
+        const over = r.ok && r.json && Array.isArray(r.json.cancelled_ids) ? r.json.cancelled_ids : null;
         const job = r.ok && r.status === 200 && r.json && r.json.id ? r.json : null;
-        if (!relay.wanted || unloaded) {
-          // claimed as the loop stopped: answered at once, not left to time out
-          if (job) bridge("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ok: false, content: "", error: "relay_stopped" }), timeoutMs: 5000 });
-          break;
+        if (conns === relay.conns) {
+          offlineSeen("/host-relay/poll", r, init); // bridgeOnce leaves this out
+          // only 2.1 tells cancelled jobs and a job's remaining_ms
+          if (over) relay.runningAware = true;
+          else if (job) relay.runningAware = Number.isFinite(job.remaining_ms);
         }
+        if (over && conns === relay.conns) {
+          for (const run of [...relay.runs]) if (run.conns === conns && over.includes(run.id)) run.stop("relay_cancelled");
+          fails = 0; relay.error = "";
+          continue;
+        }
+        // an older backend gives a job to a full plugin too: it waits for a slot
+        while (job && conns === relay.conns && relay.wanted && !unloaded && relay.inflight >= RELAY_SLOTS) await relaySlot();
+        const stale = conns !== relay.conns; // an answer from the connection used before says nothing of the one used now
+        // claimed as the loop stopped or the connection changed: answered at
+        // once to the backend it is from, not left to time out
+        if (job && (stale || !relay.wanted || unloaded)) bridgeOnce("/host-relay/complete", { method: "POST", body: JSON.stringify({ id: job.id, boot_id: BOOT_ID, ok: false, content: "", error: "relay_stopped" }), timeoutMs: 5000 }, target);
+        if (stale) { fails = 0; continue; }
+        if (!relay.wanted || unloaded) break;
         // a job, or 204 after the idle wait; any other answer waits before asking again
         if (r.ok && (job || r.status === 204)) {
           fails = 0; relay.error = "";
-          if (job) relayRun(job).catch(recordPluginError); // the next poll goes at once
+          if (job) relayRun(job, target, conns).catch(recordPluginError); // the next poll goes at once
           continue;
         }
         fails++;
@@ -522,7 +632,14 @@
   // either way.
   let connWrites = Promise.resolve();
   function saveConn(next) {
+    const before = connCache;
     const saved = connCache = { url: String(next.url || "").trim().replace(/\/+$/, ""), token: String(next.token || "").trim() };
+    if (!before || before.url !== saved.url || before.token !== saved.token) {
+      relay.runningAware = false; relay.error = ""; relay.conns++; // maybe another version's backend
+      // the poll of the old connection, or the wait after its failure, ends
+      try { if (relay.abort) relay.abort.abort(); } catch (_) {}
+      if (relay.sleep) { clearTimeout(relay.sleep.timer); relay.sleep.done(); relay.sleep = null; }
+    }
     offlineReset(); // a new address or token is tried at once
     connWrites = connWrites.then(async () => {
       let kept = false;
@@ -592,33 +709,63 @@
   // exactly); otherwise only the fingerprint goes. The backend keeps the texts
   // it received and asks for a full resend when it does not have one
   // (resend_text).
-  const lastSent = new Map(); // "<chat>|<row or var>" -> { raw, len, h } acknowledged
-  const pendingSent = new Map(); // event id -> [[key, { raw, len, h }]]
+  // Each chat has its own map: ids may hold any character, so a chat's
+  // texts are never told from another's by how a joined key starts.
+  const lastSent = new Map(); // chat -> Map("<chat>|<row or var>" -> { raw, len, h }) acknowledged
+  const pendingSent = new Map(); // event id -> [[chat, key, { raw, len, h }]]
   // Acknowledged texts are kept for the current and the previous chat only;
   // a chat visited again sends its texts once more.
   let recentChats = [];
+  // 2.1 M-106: the same entries under the same keys, for the texts each kept
+  // chat showed last: an acknowledgement coming late, after the row was
+  // changed or deleted, does not bring its older text back into lastSent
+  const shownTexts = new Map();
+  // 2.1 delta observation (wireOf): a chat's last whole snapshot the backend
+  // acknowledged, as what a later one is compared with (no texts), for the
+  // kept chats: { seq, shape, deltas: sent since the last whole one }
+  const deltaBases = new Map();
+  let deltaReady = false; // the backend's last /observe answer said it reads deltas
+  let wholeNext = false; // the next batch goes whole (the backend knew no base, or an event was dropped)
+  const DELTA_FULL_EVERY = 25;
   function keepTextsOf(chatKey) {
     if (recentChats[0] === chatKey) return;
     recentChats = [chatKey, recentChats[0]].filter((c) => c !== undefined);
-    for (const k of lastSent.keys()) {
-      if (!recentChats.includes(k.slice(0, k.lastIndexOf("|")))) lastSent.delete(k);
+    for (const kept of [lastSent, shownTexts]) {
+      for (const [c, texts] of kept) if (!recentChats.includes(c)) { texts.clear(); kept.delete(c); }
     }
+    for (const c of deltaBases.keys()) if (!recentChats.includes(c)) deltaBases.delete(c);
+  }
+  // one chat's texts in lastSent or shownTexts
+  function textsOf(kept, chatKey) {
+    let texts = kept.get(chatKey);
+    if (!texts) kept.set(chatKey, (texts = new Map()));
+    return texts;
+  }
+  // the backend lost texts it had: every chat's go once more
+  function forgetSent() {
+    for (const texts of lastSent.values()) texts.clear();
   }
 
-  function chatText(key, text, pending, capture) {
+  function chatText(chatKey, key, text, pending, capture) {
     const raw = typeof text === "string" ? text : JSON.stringify(text ?? "");
-    const last = lastSent.get(key);
+    const last = textsOf(lastSent, chatKey).get(key);
+    const shown = textsOf(shownTexts, chatKey);
     // unchanged since acknowledged: the stored fingerprint, no rehash
-    if (capture && last && last.raw === raw) return { len: last.len, h: last.h };
-    // already carried by this same event (event chat and re-read): once
-    const carried = capture && pending.byKey.get(key)?.get(raw);
-    if (carried) return { len: carried.len, h: carried.h };
+    if (capture && last && last.raw === raw) { shown.set(key, last); return { len: last.len, h: last.h }; }
+    // already carried by this same event (event chat and re-read): once.
+    // The two may be different chats: the length tells where the chat ends.
+    const own = chatKey.length + ":" + key;
+    const carried = capture && pending.byKey.get(own)?.get(raw);
+    if (carried) { shown.set(key, carried); return { len: carried.len, h: carried.h }; }
     const field = textField(raw, capture);
-    if (field.text !== undefined) {
+    if (field.text === undefined) {
+      shown.delete(key); // sent without its text: nothing to acknowledge
+    } else {
       const entry = { raw, len: field.len, h: field.h };
-      if (!pending.byKey.has(key)) pending.byKey.set(key, new Map());
-      pending.byKey.get(key).set(raw, entry);
-      pending.list.push([key, entry]);
+      shown.set(key, entry);
+      if (!pending.byKey.has(own)) pending.byKey.set(own, new Map());
+      pending.byKey.get(own).set(raw, entry);
+      pending.list.push([chatKey, key, entry]);
     }
     return field;
   }
@@ -681,15 +828,18 @@
         name: m.name ?? null,
         saying: m.saying ?? null,
         generation_id: m.generationInfo && m.generationInfo.generationId ? m.generationInfo.generationId : null,
-        data: chatText(keyOf(m.chatId ? "c:" + m.chatId : "i:" + i), m.data, pending, capture),
+        data: chatText(chatKey, keyOf(m.chatId ? "c:" + m.chatId : "i:" + i), m.data, pending, capture),
       });
     }
     const vars = {};
     const ss = chat.scriptstate || {};
     for (const k of Object.keys(ss)) {
-      vars[k] = { type: typeof ss[k], ...(k.startsWith(TRANSLATION_VAR_PREFIX) ? { translation_record: true } : {}), ...chatText(keyOf("v:" + k), ss[k], pending, capture) };
+      vars[k] = { type: typeof ss[k], ...(k.startsWith(TRANSLATION_VAR_PREFIX) ? { translation_record: true } : {}), ...chatText(chatKey, keyOf("v:" + k), ss[k], pending, capture) };
     }
-    for (const k of [...lastSent.keys()]) if (k.startsWith(chatKey + "|") && !live.has(k)) lastSent.delete(k);
+    for (const kept of [lastSent, shownTexts]) {
+      const texts = textsOf(kept, chatKey);
+      for (const k of texts.keys()) if (!live.has(k)) texts.delete(k);
+    }
     return {
       chat_id: chat.id ?? null,
       name: typeof chat.name === "string" ? chat.name : null,
@@ -724,7 +874,8 @@
       const newest = queue[queue.length - 1];
       for (const keepOutputs of [true, false]) {
         queue = queue.filter((e) => {
-          if ((excess > 0 || over > 0) && e !== newest && !attempted.has(eventId(e)) && !(keepOutputs && e.hook === "output")) {
+          if ((excess > 0 || over > 0) && e !== newest && !attempted.has(eventId(e)) && !carrying.has(eventId(e)) && !(keepOutputs && e.hook === "output")) {
+            wholeNext = true; // after a gap the chats go whole again
             excess--;
             over -= eventBytes(e);
             queueBytes -= eventBytes(e);
@@ -754,7 +905,8 @@
   async function bridgeOnce(path, init, over) {
     const c = over || (await conn());
     const base = c.url;
-    // abort: a signal that ends the request early (the host relay's poll on unload)
+    // abort: a signal that ends the request early (the host relay's poll on
+    // unload, or when a slot is free); ended so, it is no error to record
     const { timeoutMs = FETCH_TIMEOUT_MS, abort, ...request } = init || {};
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     if (abort && ctrl) {
@@ -775,11 +927,11 @@
             signal: ctrl ? ctrl.signal : undefined,
           });
         } catch (e) {
-          recordPluginError(e);
+          if (!(abort && abort.aborted)) recordPluginError(e);
           return { ok: false, kind: "connect_failed", detail: String(e) };
         }
         let text;
-        try { text = await res.text(); } catch (e) { recordPluginError(e); return { ok: false, kind: "body_read_failed", status: res.status, detail: String(e) }; }
+        try { text = await res.text(); } catch (e) { if (!(abort && abort.aborted)) recordPluginError(e); return { ok: false, kind: "body_read_failed", status: res.status, detail: String(e) }; }
         let json = null;
         try { json = text ? JSON.parse(text) : null; } catch (_) {
           return { ok: false, kind: "decode_failed", status: res.status };
@@ -839,13 +991,14 @@
       return false;
     });
     if (resend) {
-      lastSent.clear();
+      forgetSent();
     } else {
       for (const id of ids) {
         // only for chats still kept (an acknowledgement may come after
-        // the user moved on)
-        for (const [k, t] of pendingSent.get(id) || []) {
-          if (recentChats.includes(k.slice(0, k.lastIndexOf("|")))) lastSent.set(k, t);
+        // the user moved on) and texts they still show (2.1 M-106)
+        for (const [chat, k, t] of pendingSent.get(id) || []) {
+          const now = shownTexts.get(chat)?.get(k);
+          if (now && now.raw === t.raw) textsOf(lastSent, chat).set(k, now);
         }
       }
     }
@@ -854,6 +1007,166 @@
       attempted.delete(id);
     }
     persistOutbox();
+  }
+
+  // ---- 2.1 delta observation ----
+  // The outbox keeps every chat snapshot whole. On its way to /observe a
+  // snapshot goes as what changed since the chat's last acknowledged one (or
+  // the one before it in the same request), once the backend said it reads
+  // that (ingest.eventDelta; the format is described there). Every
+  // DELTA_FULL_EVERY deltas, and whenever the backend's side of the base is
+  // not certain (a failed request, a dropped event, another backend), the
+  // whole snapshot goes. A memory request always carries whole ones.
+
+  // what two snapshots are compared by: each row and variable without its
+  // text and place, and the digest the backend checks a delta's result with
+  function snapshotShape(snap) {
+    const rows = [], at = new Map(), vars = new Map();
+    let all = "";
+    for (const { i, data, ...rest } of snap.rows) {
+      const row = JSON.stringify([rest, data.len, data.h]);
+      if (!at.has(row)) at.set(row, rows.length);
+      rows.push(row);
+      all += (rest.role ?? "") + "|" + (rest.chat_id ?? "") + "|" + data.len + "|" + data.h + "\n";
+    }
+    for (const [k, { text, ...rest }] of Object.entries(snap.scriptstate || {})) vars.set(k, JSON.stringify(rest));
+    return { rows, at, vars, digest: fingerprint(all + "vars:" + vars.size + "\n").h };
+  }
+
+  // the snapshot as what changed since base, or null when that saves
+  // nothing. A row or variable with its text always goes itself.
+  function deltaOf(snap, shape, base) {
+    const from = base.shape;
+    const order = [], rows = [], vars = {};
+    let saved = 0;
+    snap.rows.forEach((r, i) => {
+      const last = order[order.length - 1];
+      const next = last && last[0] >= 0 ? last[0] + last[1] : -1;
+      const at = r.data.text !== undefined ? undefined : next >= 0 && from.rows[next] === shape.rows[i] ? next : from.at.get(shape.rows[i]);
+      if (at === undefined) {
+        rows.push(r);
+        if (last && last[0] < 0) last[1]++; else order.push([-1, 1]);
+      } else {
+        saved += shape.rows[i].length;
+        if (at === next) last[1]++; else order.push([at, 1]);
+      }
+    });
+    for (const [k, v] of Object.entries(snap.scriptstate || {})) {
+      if (v.text === undefined && from.vars.get(k) === shape.vars.get(k)) saved += k.length + shape.vars.get(k).length;
+      else vars[k] = v;
+    }
+    const delta = { base_seq: base.seq, order, count: snap.rows.length, vars_removed: [...from.vars.keys()].filter((k) => !shape.vars.has(k)), digest: shape.digest };
+    if (delta.count > from.rows.length + rows.length || saved <= JSON.stringify(delta).length) return null;
+    return { ...snap, error: "delta", delta, rows, scriptstate: vars };
+  }
+
+  // the chat snapshots the backend reads of this load's events
+  const DELTA_PARTS = { load: ["stored_chat"], beforeRequest: ["stored_chat"], output: ["event_chat", "reread_chat"] };
+  function deltaParts(e) {
+    if (e.boot_id !== BOOT_ID) return [];
+    return (DELTA_PARTS[e.hook] || []).filter((p) => {
+      const s = e[p];
+      return s && !s.missing && !s.error && typeof s.chat_id === "string" && s.chat_id && Array.isArray(s.rows);
+    });
+  }
+
+  // The events as they go to /observe (whole: unchanged), with the bases
+  // they make once acknowledged. Both snapshots of an output event are
+  // compared with the base from before the event; the later one is the next
+  // base. An auxiliary request's snapshot is never one (the backend only
+  // learns its texts), and an older event does not replace a newer base.
+  function wireOf(events, whole) {
+    const made = new Map();
+    const baseOf = (chat) => made.get(chat) || deltaBases.get(chat);
+    let deltas = 0;
+    const out = events.map((e) => {
+      const parts = deltaParts(e).map((name) => {
+        const snap = e[name], shape = snapshotShape(snap), base = baseOf(snap.chat_id);
+        const delta = whole || !base || base.deltas >= DELTA_FULL_EVERY ? null : deltaOf(snap, shape, base);
+        return { name, chat: snap.chat_id, shape, delta, deltas: delta ? base.deltas + 1 : 0 };
+      });
+      if (e.hook !== "beforeRequest" || isMainType(e.type)) {
+        for (const p of parts) {
+          const old = baseOf(p.chat);
+          if (!old || old.seq <= e.seq) made.set(p.chat, { seq: e.seq, shape: p.shape, deltas: p.deltas });
+        }
+      }
+      const changed = parts.filter((p) => p.delta);
+      deltas += changed.length;
+      return changed.length ? { ...e, ...Object.fromEntries(changed.map((p) => [p.name, p.delta])) } : e;
+    });
+    return { events: out, deltas, made };
+  }
+
+  function keepBases(made) {
+    for (const [chat, base] of made) {
+      const old = deltaBases.get(chat);
+      if (recentChats.includes(chat) && (!old || old.seq <= base.seq)) deltaBases.set(chat, base);
+    }
+  }
+
+  // 2.1 M-105: whether a memory request's answer tells what became of the
+  // events it carried and did not acknowledge: an answer that says of each
+  // batch carried whether it was taken (the backend always does), or a
+  // refusal with its code, given before anything is applied (4xx). No answer,
+  // one cut short, a server error, one that says nothing of a batch ({}, []:
+  // another program's or an older backend's), or one saying they were not
+  // applied (a part of them may be) leaves it open.
+  function carriedSettled(res, carried) {
+    const said = res && res.json;
+    if (!said || typeof said !== "object" || Array.isArray(said)) return false;
+    // the body's own code: res.code may be another program's error text (bridge)
+    if (!res.ok) return res.status >= 400 && res.status < 500 && typeof said.code === "string" && said.code.trim() !== "";
+    return said.observation !== "observation_not_applied"
+      && (!carried.observation || typeof said.observation_ack === "boolean")
+      && (!carried.current || typeof said.current_observation_ack === "boolean");
+  }
+
+  // 2.1 M-105: the batches of a memory request, within what may be protected
+  // this way. While /observe fails and memory requests leave the fate of what
+  // they carry open, each would add protected events, which the outbox's
+  // limits do not drop. Once these take half of a limit (or would pass a
+  // whole one) no new event goes along: it stays an ordinary one in the
+  // outbox, for /observe. Those protected already go again. A batch is only
+  // cut at its end, so no event goes ahead of an older one of its batch.
+  function carriable({ observation, current }) {
+    const held = (e) => attempted.has(eventId(e)) || carrying.has(eventId(e));
+    let count = 0, bytes = 0, full = false;
+    for (const e of queue) if (held(e)) { count++; bytes += eventBytes(e); }
+    const room = count < OUTBOX_MAX / 2 && bytes < OUTBOX_MAX_BYTES / 2;
+    const fits = (e) => {
+      if (held(e)) return true;
+      count++;
+      bytes += eventBytes(e);
+      return room && count <= OUTBOX_MAX && bytes <= OUTBOX_MAX_BYTES;
+    };
+    const within = (batch) => {
+      if (!batch || full) return null;
+      const end = batch.events.findIndex((e) => !fits(e));
+      if (end < 0) return batch;
+      full = true;
+      return end ? { ...batch, events: batch.events.slice(0, end) } : null;
+    };
+    return { observation: within(observation), current: within(current) };
+  }
+
+  // 2.1 M-105: a memory request carries these batches from now until the
+  // returned function is told whether its answer settled them
+  // (carriedSettled). If not, their events may have been applied and count
+  // as sent once.
+  function carry(batches) {
+    const ids = batches.flatMap((b) => (b ? b.events.map(eventId) : []));
+    const marked = ids.every((id) => attempted.has(id) || carrying.has(id));
+    for (const id of ids) carrying.set(id, (carrying.get(id) || 0) + 1);
+    if (!marked) persistOutbox(); // not waited for: this runs in a hook
+    return (settled) => {
+      const waiting = new Set(settled ? [] : queue.map(eventId));
+      for (const id of ids) {
+        const left = carrying.get(id) - 1;
+        if (left > 0) carrying.set(id, left); else carrying.delete(id);
+        if (waiting.has(id)) attempted.add(id);
+      }
+    };
   }
 
   // Sending never blocks or alters the host flow. Unsent observations stay
@@ -875,17 +1188,26 @@
     inflight = new Set(batch.map(eventId));
     const oversized = bytes > MAX_EVENT_BYTES;
     let res = { ok: false };
+    let wire = { events: batch, deltas: 0, made: null };
     if (!oversized) {
       for (const id of inflight) attempted.add(id);
       // the mark is saved before the request leaves (this runs in the
       // background, not in a hook), so a reload never forgets a sent event
       await persistOutbox();
+      if (deltaReady && !wholeNext) wire = wireOf(batch, false);
+      wholeNext = false;
       res = await bridge("/observe", {
         method: "POST",
-        body: JSON.stringify(envelope(batch)),
+        body: JSON.stringify(envelope(wire.events)),
         timeoutMs: uploadTimeoutMs(bytes),
       });
     }
+    const reply = (res.ok && res.json) || {};
+    // deltas the backend knew no base for, or cannot read (another, older
+    // backend at the address): nothing is acknowledged, the batch goes whole
+    const refused = res.ok && wire.deltas > 0 && (reply.need_full === true || reply.delta !== 1);
+    if (reply.need_full === true && !refused) res = { ok: false, kind: "need_full", status: res.status };
+    if (!res.ok || refused) deltaBases.clear();
     const invalid = res.status === 400 && res.code === "bad_request" &&
       [res.json?.message, res.json?.detail, res.detail].some((s) => typeof s === "string" && s.trim().toLowerCase() === "invalid json");
     const isolate = invalid && batch.length > 1;
@@ -905,6 +1227,10 @@
       await persistOutbox();
     } else if (isolate) {
       observeBatchLimit = Math.ceil(batch.length / 2);
+    } else if (refused) {
+      wholeNext = true;
+      dropped -= gap; // the gap before the batch is stored with it
+      persistOutbox();
     } else if (res.ok) {
       observeBatchLimit = BATCH_EVENTS;
       observeFailCount = 0;
@@ -915,6 +1241,9 @@
       observeLastRecordedError = "";
       dropped -= gap;
       acknowledge(inflight, res.json && res.json.resend_text);
+      deltaReady = reply.delta === 1;
+      if (!deltaReady || reply.resend_text) deltaBases.clear();
+      else keepBases(wire.made || wireOf(batch, true).made);
     } else {
       observeFailCount++;
       observeFailBytes = bytes;
@@ -938,7 +1267,7 @@
     flushing = false;
     // a reply observed may start a turn's generation: the chip asks again
     // once the backend has applied it (the chip is set up later in the load)
-    if (res.ok && batch.some((e) => e.hook === "output" && e.event_chat?.chat_id === runtimeChat)) { try { refreshChip(); } catch (_) {} }
+    if (res.ok && !refused && batch.some((e) => e.hook === "output" && e.event_chat?.chat_id === runtimeChat)) { try { refreshChip(); } catch (_) {} }
     if (queue.length) {
       if (res.ok || discard || isolate) flush();
       else if (!retryTimer && !unloaded) {
@@ -1226,7 +1555,7 @@
       }
     }
     const wire = (list) => shape.map((m) => ({ ...(list !== messages && m.i === held.at ? fingerprint(held.text) : m.content), role: m.role, ...(capture && list[m.i] && typeof list[m.i].content === "string" ? { text: wellFormed(list[m.i].content) } : {}) }));
-    const carried = carriedWith(ev);
+    let carried = carriedWith(ev);
     // the backend known to be unreachable: the request goes on at once
     // without memory (its observation stays in the outbox)
     const gate = offlineState();
@@ -1235,7 +1564,9 @@
       const probe = await bridge("/version", { method: "GET", timeoutMs: OFFLINE_PROBE_MS });
       if (!probe.ok && !probe.status) { offlineWait(); res = { ...probe, offline: true }; }
     } else if (gate === "open") res = { ok: false, kind: "offline", offline: true };
-    if (!res) res = await bridge("/memory/inject", {
+    if (!res) carried = carriable(carried);
+    const carriedDone = res ? () => {} : carry([carried.observation, carried.current]);
+    if (!res) try { res = await bridge("/memory/inject", {
       method: "POST",
       timeoutMs: INJECT_TIMEOUT_MS,
       // this request's observation goes along, after the older ones still
@@ -1250,15 +1581,18 @@
         observation: carried.observation, ...(carried.current ? { current_observation: carried.current } : {}),
         ...(capture && typeof hostInput === "string" ? { current_input: wellFormed(hostInput) } : {}),
         placement_messages: messages.map((m) => ({ role: m && m.role, marker: !!anchor && !!m && typeof m.content === "string" && m.content.includes(anchor), cachePoint: m && m.cachePoint, cache_control: m && m.cache_control, isCache: m && m.isCache })) }),
-    });
+    }); } finally { carriedDone(carriedSettled(res, carried)); }
     // 2.0 M-19: carried observations leave the outbox only when the backend
     // says it stored and applied them; otherwise /observe sends them again
     if (res.ok && res.json) {
-      const ack = new Set();
+      const acked = [];
       for (const [batch, ok] of [[carried.observation, res.json.observation_ack], [carried.current, res.json.current_observation_ack]]) {
-        if (batch && ok === true) for (const e of batch.events) ack.add(eventId(e));
+        if (batch && ok === true) acked.push(...batch.events);
       }
-      if (ack.size) acknowledge(ack, !!res.json.resend_text);
+      if (acked.length) {
+        acknowledge(new Set(acked.map(eventId)), !!res.json.resend_text);
+        if (deltaReady) keepBases(wireOf(acked, true).made); // they went whole
+      }
     }
     // 2.0 M-17: the backend asks for this plugin's improvement taken out
     // before a new plan applies (a replay, reuse, keeps it)
@@ -1286,7 +1620,7 @@
       }
     }
     if (res.ok && res.json && typeof res.json.anchor === "string") placementAnchor = res.json.anchor;
-    if (res.ok && res.json && res.json.resend_text) lastSent.clear();
+    if (res.ok && res.json && res.json.resend_text) { forgetSent(); deltaBases.clear(); }
     const block = res.ok && res.json && typeof res.json.block === "string" ? res.json.block : "";
     const transport = res.ok && res.json && res.json.transport;
     if (transport) console.info("[AC2] memory transport", {
@@ -1512,7 +1846,7 @@
   api.onUnload(async () => {
     // unsent observations stay in the outbox for the next load
     unloaded = true;
-    relayStop(); // the host relay's poll ends with the plugin
+    relayEnd(); // the host relay's poll and jobs end with the plugin
     relay.recent.length = 0;
     if (cacheMon.timer) clearTimeout(cacheMon.timer);
     cacheMon.timer = null;
@@ -1536,6 +1870,7 @@
     token_invalid: "토큰이 맞지 않아요. 백엔드 창에 표시된 토큰을 다시 복사해 붙여 넣어 주세요.",
     invalid_budget: "0 이상의 숫자를 넣어 주세요.",
     bad_request: "보낸 값을 읽지 못했어요.",
+    hud_cache_unsupported: "지금 백엔드는 캐시 경고 끄기를 저장하지 못해요. 백엔드를 업데이트해 주세요.",
     hypa_empty: "가져올 HypaMemory 요약이 없어요.",
     hypa_too_many: "HypaMemory 요약은 한 번에 500개까지 가져올 수 있어요.",
     store_failed: "백엔드가 값을 저장하지 못했어요.",
@@ -1550,6 +1885,7 @@
     bad_reasoning: "이 제공자가 받지 않는 추론 설정이에요.",
     bad_retries: "다시 시도 횟수는 0~10회예요.",
     bad_known_chars: "평론가 요청 최대 크기는 0 이상의 숫자예요.",
+    bad_concurrency_lanes: "동시 요청 수는 비워 두거나 1에서 64 사이 정수로 넣어 주세요.",
     memory_not_found: "이 기억을 찾지 못했어요. 이미 지워졌거나 다른 채팅의 기억이에요.",
     inherited_read_only: "부모 채팅에서 물려받은 기억이에요. 부모 채팅에서 고쳐 주세요.",
     empty_body: "본문을 비울 수는 없어요.",
@@ -1577,6 +1913,13 @@
     invalid_url: "주소를 확인해 주세요 (http 또는 https).",
     invalid_host_mode: "RisuAI 모델 릴레이의 모드를 골라 주세요.",
     host_relay_token_required: "RisuAI 모델 릴레이는 접속 토큰이 있어야 해요. 연결 탭에서 토큰을 확인해 주세요.",
+    update_target_changed: "그사이 새 버전이 올라왔어요. ‘업데이트 확인’을 다시 눌러 최신 버전을 확인해 주세요.",
+    // 2.1 connection tests
+    critic_off: "평론가 모델이 설정되어 있지 않아요.",
+    embed_off: "임베딩 모델이 설정되어 있지 않아요.",
+    ai_off: "연결할 AI 모델이 설정되어 있지 않아요.",
+    bad_target: "시험할 모델 대상을 알 수 없어요.",
+    host_relay_offline: "RisuAI 모델 릴레이가 연결되어 있지 않아요. 먼저 설정을 저장하고 RisuAI 창을 열어 둔 채 다시 시도해 주세요.",
   };
   // a raw chat larger than the database accepts in one write (Issue 7)
   const PACKET_HINT = "큰 채팅 원문이 MariaDB 패킷 한도(max_allowed_packet)를 넘었을 수 있어요. AC2를 최신 버전으로 다시 시작하거나 외부 MariaDB의 max_allowed_packet을 256M 이상으로 설정해 주세요.";
@@ -1588,23 +1931,30 @@
   function observeFailureDetail(info) {
     return (info.error ? " (" + info.error + ")" : "") + (info.packetTooLarge || info.largeBatch ? " " + PACKET_HINT : "");
   }
-  // A 1.x backend has none of the /v2 routes this plugin reads (plain 404).
-  // Only after such a 404 is /version asked, to tell a backend that has to be
-  // updated from a broken one. 1.x names itself "ac2-go". The answer is kept a
-  // minute for the polls; fresh: asked again (a screen or button that needs to
-  // know now). Returns { version, raw } or null.
+  // A 1.x backend has none of the /v2 routes this plugin reads (plain 404), or,
+  // started without its database, answers them 503 database_not_ready (as a 2.x
+  // does too). Only after such an answer is /version asked, to tell a backend
+  // that has to be updated from a broken one. 1.x names itself "ac2-go". The
+  // answer is kept a minute for the polls; fresh: asked again (a screen or
+  // button that needs to know now). Returns { version, raw } or null.
   const LEGACY_SERVICES = ["ac2-go", "archive-center-2", "archive-center"];
   const LEGACY_PROBE_MS = 60000;
-  let legacySeen = null; // { url, at, found }; null when /version did not answer
+  // { url, at, found, modern, status }; modern: /version told a 2.x or later (a
+  // failed or unreadable one tells neither); status: the answer it was asked
+  // for (another one may be another backend's); null when /version did not answer
+  let legacySeen = null;
+  const isNoDatabase = (res) => !!res && !res.ok && res.status === 503 && (res.code === "database_not_ready" || (!!res.json && res.json.code === "database_not_ready"));
   async function probeLegacyBackend(res, fresh) {
-    if (!res || res.ok || res.status !== 404) return null;
+    if (!res || res.ok) return null;
+    if (res.status !== 404 && !isNoDatabase(res)) return null;
     const { url } = await conn();
-    if (!fresh && legacySeen && legacySeen.url === url && Date.now() - legacySeen.at < LEGACY_PROBE_MS) return legacySeen.found;
+    if (!fresh && legacySeen && legacySeen.url === url && legacySeen.status === res.status && Date.now() - legacySeen.at < LEGACY_PROBE_MS) return legacySeen.found;
     const v = await bridge("/version", { method: "GET" });
     const j = (v.ok && v.json) || {};
     const version = String(j.version || j.machine_version || "").trim();
     const found = LEGACY_SERVICES.includes(j.service) && /^[01]\./.test(version) ? { version, raw: j } : null;
-    legacySeen = v.ok || v.status ? { url, at: Date.now(), found } : null;
+    const modern = v.ok && LEGACY_SERVICES.includes(j.service) && /^[2-9]\.|^[1-9]\d+\./.test(version);
+    legacySeen = v.ok || v.status ? { url, at: Date.now(), found, modern, status: res.status } : null;
     return found;
   }
   function errText(res) {
@@ -2097,17 +2447,22 @@
     .ac2-v3-sb1,.ac2-box.ac2-v3-sb1,.ac2-card2.ac2-v3-sb1{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:100%;background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:20px}
     h2.ac2-v3-sbh{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;font-size:16px;line-height:1.4;font-weight:750;color:var(--ink)} .ac2-v3-sbh small{font-size:12px;font-weight:500;color:var(--ink-3)}
     .ac2-v3-sbpart{display:flex;flex-direction:column;gap:10px;min-width:0;padding-top:14px;border-top:1px solid var(--line2)} .ac2-v3-sbh+.ac2-v3-sbpart{padding-top:0;border-top:0}
-    .ac2-v3-set{display:grid;grid-template-columns:264px minmax(0,1fr);gap:22px;align-items:start;min-width:0;max-width:100%}
-    .ac2-v3-set[data-view=menu],.ac2-v3-set[data-view=section]{display:flex;flex-direction:column;gap:16px}
+    .ac2-v3-set{display:grid;grid-template-columns:236px minmax(0,1fr);gap:20px;align-items:start;min-width:0;max-width:100%}
+    @media (min-width:900px) and (max-width:1079px){.ac2-v3-set{grid-template-columns:220px minmax(0,1fr)}}
     .ac2-v3-setside{position:sticky;top:76px;max-height:calc(100vh - 96px);overflow-y:auto;min-width:0;max-width:100%;padding:2px}
     .ac2-v3-setmenu{display:flex;flex-direction:column;gap:2px;min-width:0}
-    button.ac2-v3-setitem{display:flex;align-items:center;gap:10px;width:100%;min-height:52px;padding:6px 10px;border:0;border-radius:12px;background:transparent;color:var(--ink);font:inherit;font-size:14px;text-align:left;cursor:pointer;min-width:0}
+    button.ac2-v3-setitem{display:flex;align-items:center;gap:10px;width:100%;min-height:46px;padding:5px 10px;border:0;border-radius:12px;background:transparent;color:var(--ink);font:inherit;font-size:14px;text-align:left;cursor:pointer;min-width:0}
     button.ac2-v3-setitem:hover{background:var(--soft-2)} button.ac2-v3-setitem[aria-current=page]{background:var(--paper);box-shadow:0 1px 4px var(--shadow)} .ac2-v3-setitem[aria-current=page] b,.ac2-v3-setitem[aria-current=page]>.ac2-ic:first-child{color:var(--teal)}
     .ac2-v3-setitem>.ac2-ic{flex:none;width:19px;height:19px;color:var(--ink-3)} .ac2-v3-setitem>.ac2-ic:last-child{width:15px;height:15px;color:var(--dot)}
     .ac2-v3-setitem>span{flex:1 1 auto;min-width:0;display:flex;flex-direction:column} .ac2-v3-setitem b{font-weight:650} .ac2-v3-setitem small{font-size:12px;line-height:1.45;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .ac2-v3-setsep{height:1px;margin:8px 10px;background:var(--line)}
+    .ac2-v3-setsep{flex:none;height:1px;margin:6px 10px;background:var(--line)} .ac2-v3-setgrp{padding:2px 10px;font-size:11.5px;line-height:1.5;font-weight:650;color:var(--ink-3)}
     .ac2-v3-setmain{display:flex;flex-direction:column;gap:16px;min-width:0;max-width:100%}
-    .ac2-v3-set[data-view=menu] .ac2-v3-setmenu,.ac2-v3-setjumps{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:6px}
+    /* under 900px: the part shown, as a button that opens the menu in a sheet */
+    .ac2-v3-setpick{display:none} .ac2-v3-setpick>span{display:flex;align-items:center;gap:10px;min-width:0} .ac2-v3-setpick>span>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ac2-v3-setpick .ac2-ic{width:19px;height:19px;color:var(--teal)} .ac2-v3-setpick>.ac2-ic{width:16px;height:16px;color:var(--ink-3)} .ac2-v3-setpick-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--warn)}
+    .ac2-pop-sheet{top:76px!important} .ac2-pop-sheet button.ac2-v3-setitem{flex:none;min-height:48px}
+    .ac2-pop-sheet button.ac2-v3-setitem[aria-current=page]{background:var(--teal-soft);box-shadow:none} .ac2-pop-sheet .ac2-v3-setitem[aria-current=page]>.ac2-ic:last-child{width:18px;height:18px;color:var(--teal)}
+    .ac2-v3-setjumps{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:6px}
     .ac2-v3-setrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;min-width:0;max-width:100%}
     .ac2-v3-set .ac2-box,.ac2-v3-set .ac2-card2{border-radius:20px;border-color:var(--line);background:var(--paper)}
     .ac2-v3-ceils{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 22px;min-width:0}
@@ -2154,12 +2509,21 @@
     .ac2-v3-dangerrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;min-width:0;padding-top:14px;border-top:1px solid var(--line2)}
     @media (max-width:899px){
       .ac2-v3-cpanes{grid-template-columns:1fr} .ac2-v3-cpanes[data-view=list] .ac2-v3-prof{display:none} .ac2-v3-cpanes[data-view=profile] .ac2-v3-plist{display:none} .ac2-v3-cpanes button.ac2-v3-pback{display:inline-flex;align-self:flex-start}
-      .ac2-v3-set{display:flex;flex-direction:column;gap:16px} .ac2-v3-setside{position:static;max-height:none;overflow:visible}
+      .ac2-v3-set{display:flex;flex-direction:column;align-items:stretch;gap:14px} .ac2-v3-setside{display:none}
+      .ac2-v3-setpick{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:44px;padding:8px 13px;border:1px solid var(--teal-line);border-radius:14px;background:var(--paper);color:var(--ink);font:inherit;font-size:14.5px;font-weight:700;text-align:left;cursor:pointer;min-width:0}
+      /* the button above names the part: its heading stays for a screen reader only */
+      .ac2-v3-set .ac2-v3-pagehead{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+      .ac2-pop-sheet{left:0!important;right:0;top:auto!important;bottom:0;width:auto;max-height:78vh;border-radius:18px 18px 0 0;border-width:1px 0 0;padding:14px 14px calc(14px + env(safe-area-inset-bottom,0px))} .ac2-sheet-dim{background:rgba(10,12,15,.48)}
       .ac2-v3-ceils,.ac2-v3-tcard{grid-template-columns:1fr}
     }
     @media (max-width:719px){
       .ac2-v3-sb1,.ac2-box.ac2-v3-sb1,.ac2-card2.ac2-v3-sb1{padding:14px;border-radius:16px} .ac2-v3-ceil{flex-wrap:wrap;width:100%} .ac2-v3-ceil>input[type=number]{width:100%} .ac2-v3-track{flex-basis:100%;width:100%}
       .ac2-v3-turns{padding:4px 8px;border-radius:16px} .ac2-v3-lmap{border-radius:16px}
+      /* 설정's sheet and its dim end above the bottom bar, whose buttons stay in reach (--ac2-bot: the bar's height as measured) */
+      .ac2-pop-sheet,.ac2-sheet-dim{bottom:var(--ac2-bot,calc(55px + max(6px,env(safe-area-inset-bottom,0px))))}
+      /* dvh only where it is known: beside a var() an unknown unit drops the whole max-height, not just this line */
+      .ac2-pop-sheet{max-height:calc(100vh - 64px - var(--ac2-bot,calc(55px + max(6px,env(safe-area-inset-bottom,0px)))));padding-bottom:14px}
+      @supports (height:100dvh){.ac2-pop-sheet{max-height:calc(100dvh - 64px - var(--ac2-bot,calc(55px + max(6px,env(safe-area-inset-bottom,0px)))))}}
     }
     @media (prefers-reduced-motion:reduce){*{transition:none!important}}`;
   let settingsTab = "status";
@@ -2951,17 +3315,49 @@
   function rolePolicy(snapshot, id, ai) {
     return { policy: snapshot.policy, capabilities: roleCapabilities(snapshot, id), ai: roleSettings(snapshot, id, ai) };
   }
-  function capabilityReader(select, initial, initialProvider, initialModel, initialReasoning) {
+  // an address as the backend needs it to tell where a request goes: without
+  // an account or query values, which may hold a key
+  function capabilityUrl(raw) {
+    try {
+      const u = new URL(String(raw || "").trim());
+      u.username = ""; u.password = "";
+      for (const k of [...u.searchParams.keys()]) u.searchParams.set(k, "");
+      return u.href;
+    } catch (_) { return ""; }
+  }
+  // what the backend tells of a connection (provider_capability), shown as it
+  // is: under the address where requests go and how it reads the address
+  // typed, and whether it takes batches; under the tier each tier's note
+  function connectionNotes() {
+    const address = el("div", { class: "ac2-help" }), tiers = el("div", { class: "ac2-help" });
+    let of = "";
+    const fill = (node, lines) => {
+      const told = lines.filter((t) => typeof t === "string" && t);
+      node.replaceChildren(...told.map((t) => el("div", {}, t)));
+      node.hidden = !told.length;
+    };
+    const show = (caps, provider) => {
+      of = provider;
+      const c = (caps && caps.provider_capability) || {};
+      fill(address, [c.endpoint && "요청 주소: " + c.endpoint, c.endpoint_guide, c.batch && c.batch.note]);
+      fill(tiers, (Array.isArray(c.tiers) ? c.tiers : []).map((t) => t && t.note && (t.id ? t.id + ": " : "") + t.note));
+    };
+    show(null, "");
+    // another provider's notes do not stay while this one's are read
+    return { address, tiers, show, keep: (provider) => { if (provider !== of) show(null, provider); } };
+  }
+  function capabilityReader(select, initial, initialProvider, initialModel, initialReasoning, initialUrl) {
     let revision = 0;
-    let last = initial && { provider: initialProvider, model: initialModel, reasoning: initialReasoning || "", caps: initial, first: true };
-    const read = (provider, model, reasoning, done) => {
+    let last = initial && { provider: initialProvider, model: initialModel, url: capabilityUrl(initialUrl), reasoning: initialReasoning || "", caps: initial, first: true };
+    const read = (provider, model, reasoning, done, address) => {
       const mine = ++revision;
+      const url = capabilityUrl(address);
       const apply = (caps) => {
         select.replaceChildren(...(caps.reasoning_choices || []).map((r) => el("option", { value: r }, REASONING_TEXT[r] || r)));
         select.value = (caps.reasoning_choices || []).includes(caps.reasoning_value) ? caps.reasoning_value : "";
         done(caps);
       };
-      if (last && last.provider === provider && last.model === model) {
+      if (last && last.provider === provider && last.model === model && last.url === url) {
         const caps = last.caps;
         apply(last.first ? caps : { ...caps, reasoning_value: caps.reasoning_choices.includes(reasoning) ? reasoning : caps.reasoning_value });
         last.first = false;
@@ -2969,11 +3365,11 @@
         return read.pending = Promise.resolve({ ok: true });
       }
       select.disabled = true;
-      const q = "provider=" + encodeURIComponent(provider) + "&model=" + encodeURIComponent(model) + "&reasoning=" + encodeURIComponent(reasoning);
+      const q = "provider=" + encodeURIComponent(provider) + "&model=" + encodeURIComponent(model) + "&reasoning=" + encodeURIComponent(reasoning) + (url ? "&url=" + encodeURIComponent(url) : "");
       return read.pending = bridge("/v2/settings/capabilities?" + q, { method: "GET" }).then((r) => {
         if (mine !== revision) return read.pending;
         if (r.ok) {
-          last = { provider, model, reasoning, caps: r.json };
+          last = { provider, model, url, reasoning, caps: r.json };
           apply(r.json);
           select.disabled = false;
         }
@@ -3030,6 +3426,27 @@
     box.unsaved = () => content.value !== loaded;
     box.dirty = () => content.value !== (submittingVal !== null ? submittingVal : loaded);
     return box;
+  }
+  // How many requests a connection may have in flight, as typed: a field left
+  // empty is 0 (automatic), a whole number from 1 to 64 itself, anything else
+  // NaN. A number field reports text it cannot read as empty, so its badInput
+  // is asked first.
+  const LANES_LABEL = "동시 요청 수 (비우면 자동)";
+  // A 2.0 backend takes a save with a lane number and drops the number without
+  // a word. Only a backend that tells the number in use (2.1) is asked for one.
+  const lanesUnsupportedText = () => "동시 요청 수 지정은 백엔드를 " + PLUGIN_VERSION + " 이상으로 업데이트하면 쓸 수 있어요.";
+  function backendHasLanes(view) {
+    return [view && view.critic, view && view.embedding].some((role) => !!role && Object.prototype.hasOwnProperty.call(role, "effective_concurrency"));
+  }
+  function lanesInput(id, name, saved, placeholder) {
+    return el("input", { id, type: "number", min: "1", max: "64", step: "1", value: saved > 0 ? String(saved) : "", placeholder, "aria-label": name });
+  }
+  function lanesOf(input) {
+    if (input.validity && input.validity.badInput) return NaN;
+    const typed = String(input.value).trim();
+    if (typed === "") return 0;
+    const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+    return n >= 1 && n <= 64 ? n : NaN;
   }
   // embedDraft: the embedding form's unsaved values, kept when the critic is
   // drawn again; carry: the preset shown, and the critic form's unsaved
@@ -3102,6 +3519,8 @@
       keyIn.value = ""; keyJson.value = ""; // a key typed for another provider never goes to this one
       syncKeyOrigin();
       chosenReasoning = view.critic.provider === provider ? view.critic.reasoning || "" : "";
+      // the number fits the service it was set for
+      criticLanes.value = view.critic.provider === provider && view.critic.concurrency > 0 ? String(view.critic.concurrency) : "";
       return draw();
     });
     const criticForm = roleConnectionForm(cd ? { ...view.critic, provider: cd.provider, model: cd.model, url: cd.url } : view.critic, { ids: { model: "ac2-model", url: "ac2-curl", key: "ac2-ckey", keyJson: "ac2-ckeyjson" },
@@ -3110,6 +3529,8 @@
     const reasoning = el("select", { id: "ac2-reason", "aria-label": "추론" });
     const retries = el("input", { id: "ac2-retries", type: "number", min: "0", max: "10", step: "1", value: String(view.critic.retries ?? 3), "aria-label": "다시 시도 횟수" });
     const knownChars = el("input", { id: "ac2-known-chars", type: "number", min: "0", step: "1000", value: String(view.critic.known_chars ?? 50000), "aria-label": "평론가 요청 최대 크기" });
+    const lanesSupported = backendHasLanes(view);
+    const criticLanes = lanesInput("ac2-critic-lanes", "평론가 동시 요청 수", view.critic.concurrency, "자동 (현재 " + (view.critic.effective_concurrency || 4) + "개)");
     const number = (id, name, value, step) => el("input", { id, type: "number", step, value: value ?? "", placeholder: "기존 기본값", "aria-label": name });
     const timeout = number("ac2-timeout", "응답 대기 시간(초)", view.critic.timeout_ms == null ? "" : view.critic.timeout_ms / 1000, "1");
     const temperature = number("ac2-temperature", "Temperature", view.critic.temperature, "0.1");
@@ -3122,7 +3543,8 @@
     const cache = el("select", { id: "ac2-claude-cache", "aria-label": "Claude 프롬프트 캐시" }, ...cacheOptions(view.policy));
     cache.value = view.critic.claude_prompt_cache || "";
     const flex = flexExtra("ac2-tier", cd ? cd.flex : view.critic.flex_fallback_standard);
-    const tierField = field("ac2-tier", "Service Tier", tier, flex.node);
+    const notes = connectionNotes();
+    const tierField = field("ac2-tier", "Service Tier", tier, flex.node, notes.tiers);
     const cacheField = field("ac2-claude-cache", "Claude 프롬프트 캐시", cache);
     const host = cd ? hostFields("ac2-chost", "평론가", view.host_modes, cd.hostMode, cd.hostPlugins)
       : hostFields("ac2-chost", "평론가", view.host_modes, view.critic.provider === HOST_PROVIDER ? view.critic.model : "", view.critic.provider === HOST_PROVIDER && view.critic.allow_plugins);
@@ -3130,6 +3552,7 @@
       model.value = cd.model; keyIn.value = cd.key; keyJson.value = cd.keyJson;
       retries.value = cd.retries; knownChars.value = cd.knownChars; timeout.value = cd.timeout; temperature.value = cd.temperature; maxTokens.value = cd.maxTokens;
       headers.value = cd.headers; extra.value = cd.extra; tier.value = cd.tier; cache.value = cd.cache;
+      criticLanes.value = cd.lanes;
     }
     const urlHelp = el("div", { class: "ac2-help" });
     const keyHelp = el("div", { class: "ac2-help" });
@@ -3137,13 +3560,15 @@
     const keyJsonLabel = el("label", { class: "ac2-label", for: "ac2-ckeyjson" }, "서비스 계정 JSON");
     const keyField = el("div", { class: "ac2-field" }, keyLabel, keyIn, keyJsonLabel, keyJson, keyHelp,
       el("div", { class: "ac2-help" }, "키는 백엔드에 암호화해 저장하고, 화면에는 끝 4자리만 보여요."));
-    const modelField = field("ac2-model", "모델", model), urlField = field("ac2-curl", "주소", url, urlHelp), reasonField = field("ac2-reason", "추론", reasoning);
+    const modelField = field("ac2-model", "모델", model), urlField = field("ac2-curl", "주소", url, urlHelp, notes.address), reasonField = field("ac2-reason", "추론", reasoning);
+    const lanesField = field("ac2-critic-lanes", LANES_LABEL, criticLanes, el("div", { class: "ac2-help" }, "비워 두면 아래 ‘요청 동시 실행’ 설정을 따라요. Neuralwatt 티어나 Ollama 병렬 수에 맞춰 직접 정할 수 있어요 (1~64)."));
     const fields = el("div", { class: "ac2-field", style: "gap:12px" },
       host.node, flex.none,
       el("div", { class: "ac2-grid" },
         modelField, urlField,
         reasonField,
         field("ac2-retries", "실패 시 다시 시도 (회)", retries, el("div", { class: "ac2-help" }, "1분, 5분, 30분 뒤 자동으로 다시 시도해요.")),
+        lanesField,
         field("ac2-known-chars", "평론가 요청 최대 크기 (자)", knownChars, el("div", { class: "ac2-help" }, "기억을 만들 때 평론가에게 보내는 요청 전체(지침/이번 턴 원문/기존 기억)의 크기예요. 지침과 이번 턴 원문이 쓰고 남은 만큼만 기존 기억을 읽어서, 응답이 긴 턴일수록 기존 기억을 덜 읽어요. 넘으면 덜 필요한 기억부터 이번 호출에서만 빼고, 저장된 기억은 그대로예요. 줄이면 입력 토큰이 줄지만 너무 작으면 이전 기억과 잇는 힘이 약해져요. 약속/비밀처럼 꼭 남기는 기억은 넘어도 남아요. 한국어는 모델마다 다르지만 대략 1자에 0.6토큰이에요. 0은 상한 없음."))),
       el("details", { class: "ac2-panel" }, el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "고급 설정, 비워 두면 기본값"),
         el("div", { class: "ac2-grid" },
@@ -3153,9 +3578,10 @@
     let chosenReasoning = cd ? cd.reasoning : view.critic.reasoning || "";
     // the saved role's capabilities fit the saved provider and model only;
     // a kept draft reads its own
-    const readCapabilities = capabilityReader(reasoning, cd ? undefined : roleCapabilities(snapshot.json, "critic"), provider, model.value, chosenReasoning);
+    const readCapabilities = capabilityReader(reasoning, cd ? undefined : roleCapabilities(snapshot.json, "critic"), provider, model.value, chosenReasoning, url.value);
     const draw = () => {
       const p = info();
+      notes.keep(provider);
       const isHost = provider === HOST_PROVIDER;
       fields.hidden = keyField.hidden = !p;
       const tiered = tierSupported(view.policy.tier_support, provider);
@@ -3164,6 +3590,7 @@
       cacheField.hidden = true;
       host.node.hidden = !isHost;
       modelField.hidden = urlField.hidden = reasonField.hidden = isHost;
+      lanesField.hidden = !lanesSupported || !p || isHost; // the host relay has no lanes of its own
       if (!p || isHost) { readCapabilities.skip(); if (isHost) keyField.hidden = true; return; }
       url.placeholder = p.default_url || "https://…/v1";
       urlHelp.textContent = p.needs_url ? "이 제공자는 주소를 꼭 넣어야 해요." : "비워 두면 기본 주소를 써요.";
@@ -3174,7 +3601,8 @@
         : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
       keyIn.hidden = keyLabel.hidden = provider === "vertex";
       keyJson.hidden = keyJsonLabel.hidden = provider !== "vertex";
-      return readCapabilities(provider, model.value, chosenReasoning, (caps) => { chosenReasoning = reasoning.value; cacheField.hidden = !caps.claude_cache_supported; });
+      const asked = provider;
+      return readCapabilities(provider, model.value, chosenReasoning, (caps) => { chosenReasoning = reasoning.value; cacheField.hidden = !caps.claude_cache_supported; notes.show(caps, asked); }, url.value);
     };
     reasoning.addEventListener("change", () => { chosenReasoning = reasoning.value; });
     model.addEventListener("input", draw);
@@ -3193,6 +3621,7 @@
       const back = ev.provider === id;
       emodel.value = back ? ev.model || "" : p.default_model || "";
       eurl.value = back ? ev.url || "" : "";
+      embedLanes.value = back && ev.concurrency > 0 ? String(ev.concurrency) : "";
       syncEmbedKeyOrigin();
       edraw();
     });
@@ -3203,6 +3632,7 @@
     const embeddingForm = roleConnectionForm(embedDraft ? { ...ev, ...embedDraft } : ev, { ids: { model: "ac2-emodel", url: "ac2-eurl", key: "ac2-ekey", keyJson: "ac2-ekeyjson" },
       labels: { model: "임베딩 모델 이름", url: "임베딩 주소", key: "임베딩 API 키", keyJson: "임베딩 서비스 계정 JSON" }, provider: () => eprovider, providers: eproviders, json: true, modelPlaceholder: "모델 이름" });
     const { model: emodel, url: eurl, key: ekey, keyJson: ekeyJson, syncKeyOrigin: syncEmbedKeyOrigin } = embeddingForm;
+    const embedLanes = lanesInput("ac2-embed-lanes", "임베딩 동시 요청 수", ev.concurrency, "자동 (현재 " + (ev.effective_concurrency || 4) + "개)");
     const emodelPick = el("select", { id: "ac2-emodelpick", "aria-label": "임베딩 모델", on: { change: () => {
       if (emodelPick.value !== OWN) emodel.value = emodelPick.value;
       emodel.hidden = emodelPick.value !== OWN;
@@ -3235,20 +3665,22 @@
     concurrency.value = view.request_concurrency || policy.concurrency_modes[0];
     // what the unsaved-edit question compares with: the saved values, also
     // when this form was drawn with a draft carried over
-    let cleanConcurrency = concurrency.value, cleanEmbed = JSON.stringify([ev.provider || "", ev.model || "", ev.url || "", "", ""]);
+    let cleanConcurrency = concurrency.value, cleanEmbed = JSON.stringify([ev.provider || "", ev.model || "", ev.url || "", "", "", lanesOf(embedLanes)]);
     if (embedDraft) {
       emodel.value = embedDraft.model; eurl.value = embedDraft.url;
       ekey.value = embedDraft.key; ekeyJson.value = embedDraft.keyJson;
-      concurrency.value = embedDraft.concurrency;
+      concurrency.value = embedDraft.concurrency; embedLanes.value = embedDraft.lanes;
     }
 
     if (kept.concurrency) concurrency.value = kept.concurrency;
     const criticDraftObj = () => ({ provider, model: model.value, url: url.value, key: keyIn.value, keyJson: keyJson.value, reasoning: reasoning.value, retries: retries.value,
       knownChars: knownChars.value, timeout: timeout.value, temperature: temperature.value, maxTokens: maxTokens.value, headers: headers.value, extra: extra.value,
-      tier: tier.value, cache: cache.value, flex: flex.get(), hostMode: host.mode(), hostPlugins: host.plugins() });
-    const criticDraft = () => JSON.stringify(Object.values(criticDraftObj()));
-    const embedDraftSig = () => JSON.stringify([eprovider, emodel.value, eurl.value, ekey.value, ekeyJson.value]);
-    const draft = () => JSON.stringify([criticDraft(), eprovider, emodel.value, eurl.value, ekey.value, ekeyJson.value, concurrency.value]);
+      tier: tier.value, cache: cache.value, flex: flex.get(), hostMode: host.mode(), hostPlugins: host.plugins(), lanes: criticLanes.value });
+    // lanesOf beside the raw values: a number field shows unreadable text as ""
+    const criticDraft = () => JSON.stringify([...Object.values(criticDraftObj()), lanesOf(criticLanes)]);
+    const embedDraftSig = () => JSON.stringify([eprovider, emodel.value, eurl.value, ekey.value, ekeyJson.value, lanesOf(embedLanes)]);
+    const draft = () => JSON.stringify([criticDraft(), embedDraftSig(), concurrency.value]);
+    const hasCriticLanes = () => lanesSupported && !!provider && provider !== HOST_PROVIDER;
     // the form exactly as the save under way sends it (null: none)
     let saves = 0, submittingDraft = null;
     const formDirty = () => (submittingDraft !== null ? draft() !== submittingDraft
@@ -3261,7 +3693,8 @@
       // save never races it and writes over the role it just set
       if (writing) return status.show(BUSY_TEXT, false);
       status.clear();
-      const wrong = () => (!/^\d+$/.test(retries.value.trim()) ? ERR_TEXT.bad_retries : !/^\d+$/.test(knownChars.value.trim()) ? ERR_TEXT.bad_known_chars : "");
+      const wrong = () => (!/^\d+$/.test(retries.value.trim()) ? ERR_TEXT.bad_retries : !/^\d+$/.test(knownChars.value.trim()) ? ERR_TEXT.bad_known_chars
+        : (hasCriticLanes() && Number.isNaN(lanesOf(criticLanes))) || (lanesSupported && Number.isNaN(lanesOf(embedLanes))) ? ERR_TEXT.bad_concurrency_lanes : "");
       if (wrong()) return status.show(wrong(), false);
       submittingDraft = draft();
       try { await sendForm(++saves, wrong); } finally { submittingDraft = null; }
@@ -3288,7 +3721,8 @@
         if (!provider) { critic.model = ""; critic.url = ""; critic.reasoning = ""; }
         // the host relay: its mode goes as the model, no address or key
         if (provider === HOST_PROVIDER) { critic.model = host.mode(); critic.url = ""; critic.reasoning = ""; }
-        const embedding = embeddingForm.get();
+        if (hasCriticLanes()) critic.concurrency = lanesOf(criticLanes); // left out, the saved one stays
+        const embedding = { ...embeddingForm.get(), ...(lanesSupported ? { concurrency: lanesOf(embedLanes) } : {}) };
         sent = submittingDraft = draft(); sentParts = [criticDraft(), embedDraftSig(), concurrency.value];
         return bridge("/v2/settings/models",{ method: "POST", body: JSON.stringify({ critic, embedding, request_concurrency: concurrency.value }) });
       }, null, status.node);
@@ -3300,7 +3734,10 @@
       clearLeave();
       if (draft() !== sent) {
         [cleanCritic, cleanEmbed, cleanConcurrency] = sentParts;
-        return status.show("저장했어요. 새로 바꾼 값은 아직 저장하지 않았어요.", true);
+        status.show("저장했어요. 새로 바꾼 값은 아직 저장하지 않았어요.", true);
+        const narrative = tail ? tail[0] : await pendingNarrative;
+        if (narrative && narrative.stale) narrative.stale(); // the critic it may borrow was just saved
+        return;
       }
       keyIn.value = ""; keyJson.value = ""; ekey.value = ""; ekeyJson.value = "";
       const boxes = keepers();
@@ -3323,8 +3760,15 @@
       if (selectId !== undefined) selectedPresetId = selectId;
       clearLeave();
       if (target === "critic") {
-        if (criticDraft() !== sent) return status.show(message + " 새로 바꾼 값은 아직 저장하지 않았어요.", true);
-        const draft = { provider: eprovider, model: emodel.value, url: eurl.value, key: ekey.value, keyJson: ekeyJson.value, concurrency: concurrency.value };
+        // the preset is saved but not on the form: no value shown is the saved one
+        if (criticDraft() !== sent) {
+          cleanCritic = null;
+          status.show(message + " 새로 바꾼 값은 아직 저장하지 않았어요.", true);
+          const narrative = tail ? tail[0] : await pendingNarrative;
+          if (narrative && narrative.stale) narrative.stale(); // the critic it may borrow was just replaced
+          return;
+        }
+        const draft = { provider: eprovider, model: emodel.value, url: eurl.value, key: ekey.value, keyJson: ekeyJson.value, concurrency: concurrency.value, lanes: embedLanes.value };
         const boxes = keepers();
         const unsaved = embedDraftSig() !== cleanEmbed || concurrency.value !== cleanConcurrency;
         body.replaceChildren();
@@ -3341,6 +3785,7 @@
         await modelsTab(body, boxes, message, undefined, carryOn);
         return;
       }
+      if (target === "embedding") cleanEmbed = null; // as the critic's above
       const latest = await settingsView();
       const fresh = settingsPart(latest, "presets");
       const freshVault = fresh.ok && fresh.json && Array.isArray(fresh.json.vault) ? fresh.json.vault : vault;
@@ -3364,17 +3809,25 @@
     reload.select = (id) => { selectedPresetId = id; };
     if (keptPresets) { keptPresets.follow(reload); keptPresets.update(catalog, vault, selectedPresetId, view, decView); }
     presetSlot.append(keptPresets || presetsBox(catalog, view, vault, reload, decView, selectedPresetId));
+    const embedLanesField = field("ac2-embed-lanes", LANES_LABEL, embedLanes, el("div", { class: "ac2-help" }, "채팅이 많을 때 한꺼번에 보내는 임베딩 요청 상한이에요. 실시간 기억 검색은 항상 백그라운드 인덱싱보다 먼저 처리돼요."));
+    embedLanesField.hidden = !lanesSupported;
+    const criticTest = modelTest("critic", () => criticDraft() !== cleanCritic, current, criticDraft);
+    const embedTest = modelTest("embedding", () => embedDraftSig() !== cleanEmbed, current, embedDraftSig);
     body.append(
       presetSlot,
-      el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "기억을 만드는 모델: 평론가, 대화를 읽고 기억을 만듭니다"),
-        field("ac2-cprov", "제공자", pick), sourceNote, problem, fields, keyField, cprompt),
-      el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "임베딩 모델, 뜻이 비슷한 기억 찾기"),
+      criticTest.follow(el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "기억을 만드는 모델: 평론가, 대화를 읽고 기억을 만듭니다"),
+        field("ac2-cprov", "제공자", pick), sourceNote, problem, fields, keyField,
+        criticTest, cprompt)),
+      embedTest.follow(el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "임베딩 모델, 뜻이 비슷한 기억 찾기"),
         el("div", { class: "ac2-grid" }, field("ac2-eprov", "제공자", epick), field("ac2-emodelpick", "모델", emodelPick, emodel)),
         field("ac2-eurl", "주소", eurl, eurlHelp),
         el("div", { class: "ac2-field" }, ekeyLabel, ekey, ekeyJsonLabel, ekeyJson, ekeyHelp),
-        el("div", { class: "ac2-help" }, "임베딩을 바꾸면 그 모델의 벡터를 새로 만들어요. 그동안 기억은 단어와 연결로 골라요.")),
+        embedLanesField,
+        el("div", { class: "ac2-help" }, "임베딩을 바꾸면 그 모델의 벡터를 새로 만들어요. 그동안 기억은 단어와 연결로 골라요."),
+        embedTest)),
       el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "요청 동시 실행"), field("ac2-concurrency", "모델 요청을 보내는 방식", concurrency,
-        el("div", { class: "ac2-help" }, "로컬 GPU에서 여러 요청이 한꺼번에 들어와 느려지거나 끊길 때 1개씩 차례대로 보냅니다. 외부 개인 주소(DDNS 등)로 집 PC에 연결할 때는 「항상 1개씩」을 고르세요."))),
+        el("div", { class: "ac2-help" }, "로컬 GPU에서 여러 요청이 한꺼번에 들어와 느려지거나 끊길 때 1개씩 차례대로 보냅니다. 외부 개인 주소(DDNS 등)로 집 PC에 연결할 때는 「항상 1개씩」을 고르세요."),
+        lanesSupported ? null : el("div", { class: "ac2-help" }, lanesUnsupportedText()))),
       status.node,
       el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn ac2-primary", on: { click: save } }, "평론가/임베딩 저장")));
     draw();
@@ -3430,7 +3883,7 @@
     if (!relay.roles.length) return "RisuAI 모델 릴레이: 쓰는 역할이 없어 대기하지 않아요.";
     const names = { critic: "평론가", narrative: "출판사", preprocess: "전처리", decision: "판정" };
     return "RisuAI 모델 릴레이: " + (relay.running ? "대기 중" : "멈춤") + ", " + relay.roles.map((r) => names[r] || r).join(", ")
-      + (relay.jobs ? ", 처리 " + relay.jobs + "건" : "") + (relay.error ? ", 마지막 오류 " + relay.error : "");
+      + (relay.jobs ? ", 처리 " + relay.jobs + "건" : "") + (relay.late ? ", 시간이 지나 쓰지 못한 답 " + relay.late + "건" : "") + (relay.error ? ", 마지막 오류 " + relay.error : "");
   }
   // 1.10 named presets (Models tab): one picker for the saved presets, the
   // chosen one's card, create/edit/delete, and apply to a role in one click.
@@ -3479,7 +3932,8 @@
     let presets = (catalog.json && catalog.json.presets) || [];
     const apply =(p, target, name, slot) => askHere(slot, "‘" + p.name + "’ 프리셋을 " + name + " 연결에 적용할까요? 지금 " + name + " 설정의 제공자/모델/주소/키가 이 프리셋 값으로 바뀌어요."
       + (target === "preprocess" || target === "narrative" ? " ‘평론가 연결 대신 따로 설정’이 켜져요." : "")
-      + (target === "embedding" ? " 임베딩이 바뀌면 새 모델 기준으로 벡터를 다시 만들어요." : ""), "적용", async () => {
+      + (target === "embedding" ? " 임베딩이 바뀌면 새 모델 기준으로 벡터를 다시 만들어요." : "")
+      + (backendHasLanes(activeView) && ((target === "critic" && p.provider !== HOST_PROVIDER) || target === "embedding") ? " 동시 요청 수도 " + (p.concurrency > 0 ? p.concurrency + "개로" : "자동으로") + " 바뀌어요." : ""), "적용", async () => {
       const sent = reload.connectionDraft(target);
       const r = await bridge("/v2/models/presets/apply", { method: "POST", body: JSON.stringify({ id: p.id, target }) });
       if (!r.ok) return r;
@@ -3536,6 +3990,11 @@
       const reasoning = el("select", { id: id + "-reason", "aria-label": "프리셋 추론" });
       const tier = el("select", { id: id + "-tier", "aria-label": "프리셋 Service Tier" }, ...tierOptions());
       tier.value = curKind === "chat" ? o.service_tier || "" : "";
+      const lanes = lanesInput(id + "-lanes", "프리셋 동시 요청 수", cur.concurrency, "자동");
+      // a decision model and the host relay have no lanes of their own
+      const takesLanes = () => !!prov.value && (kind === "embedding" || (kind === "chat" && prov.value !== HOST_PROVIDER));
+      const lanesSupported = backendHasLanes(activeView); // as the editor opened
+      const hasLanes = () => lanesSupported && takesLanes();
       const flex = flexExtra(id + "-tier", curKind === "chat" ? o.flex_fallback_standard : undefined);
       const host = hostFields(id + "-host", "프리셋", view.host_modes || dv.host_modes, isHostNow ? cur.model : "", isHostNow && o.allow_plugins);
       // the embedding model: the provider's known models in a drop-down, the
@@ -3554,9 +4013,12 @@
         emodelPick.hidden = !known.length;
         model.hidden = known.length > 0 && !own;
       };
-      const modelF = setField(id + "-model", "모델", emodelPick, model), urlF = setField(id + "-url", "주소", url), reasonF = setField(id + "-reason", "추론", reasoning);
+      const notes = connectionNotes();
+      const modelF = setField(id + "-model", "모델", emodelPick, model), urlF = setField(id + "-url", "주소", url, notes.address), reasonF = setField(id + "-reason", "추론", reasoning);
       const keyF = setField(id + "-key", "API 키", key, keyJson, keyHelp, keyRow, setHelp("키는 백엔드에 암호화해 저장하고 화면에는 보이지 않아요."));
-      const tierF = setField(id + "-tier", "Service Tier", tier, flex.node);
+      const tierF = setField(id + "-tier", "Service Tier", tier, flex.node, notes.tiers);
+      const lanesF = setField(id + "-lanes", LANES_LABEL, lanes, setHelp("평론가나 임베딩에 적용하면 이 수로 바뀌어요 (1~64)."));
+      const lanesNote = setHelp(lanesUnsupportedText());
       let chosen = curKind === "chat" ? cur.reasoning || "" : "";
       const readCapabilities = capabilityReader(reasoning);
       const pdraw = () => {
@@ -3568,6 +4030,8 @@
         reasonF.hidden = !isChat || isHost || !pi;
         const tiered = isChat && tierSupported(view.policy.tier_support, prov.value);
         tierF.hidden = !tiered;
+        lanesF.hidden = !hasLanes();
+        lanesNote.hidden = lanesSupported || !takesLanes();
         flex.none.hidden = !isChat || !pi || tiered;
         const saved = !!(p && p.has_key && curKind === kind && p.provider === prov.value && originOfUrl(url.value.trim() || pi?.default_url) === p.origin);
         keyRow.hidden = !saved;
@@ -3580,8 +4044,10 @@
             : kind === "decision" ? (pi.key_optional ? "이 PC의 Ollama가 ollama.com에 로그인되어 있으면 키 없이 써요." : "API 키를 넣어 주세요.")
             : pi.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
         }
-        if (!pi || isHost || !isChat) { readCapabilities.skip(); return undefined; }
-        return readCapabilities(prov.value, model.value, chosen, () => { chosen = reasoning.value; });
+        if (!pi || isHost || !isChat) { readCapabilities.skip(); notes.show(null, ""); return undefined; }
+        const asked = prov.value;
+        notes.keep(asked);
+        return readCapabilities(asked, model.value, chosen, (caps) => { chosen = reasoning.value; notes.show(caps, asked); }, url.value);
       };
       // a key typed for one kind or provider never goes to another
       const dropKeys = () => { key.value = ""; keyJson.value = ""; clear.checked = false; };
@@ -3600,8 +4066,9 @@
           url.value = isHostNow ? "" : cur.url || "";
           chosen = curKind === "chat" ? cur.reasoning || "" : "";
           tier.value = curKind === "chat" ? o.service_tier || "" : "";
+          lanes.value = cur.concurrency > 0 ? String(cur.concurrency) : "";
         } else {
-          prov.value = ""; model.value = ""; url.value = ""; chosen = ""; tier.value = "";
+          prov.value = ""; model.value = ""; url.value = ""; chosen = ""; tier.value = ""; lanes.value = "";
         }
         syncKeyOrigin();
         syncPick();
@@ -3624,6 +4091,7 @@
         url.value = back ? (isHostNow ? "" : cur.url || "") : "";
         syncKeyOrigin();
         chosen = back && kind === "chat" ? cur.reasoning || "" : "";
+        lanes.value = back && cur.concurrency > 0 ? String(cur.concurrency) : ""; // the number fits the service it was set for
         syncPick();
         return pdraw();
       });
@@ -3636,6 +4104,8 @@
         enote.clear();
         if (!name.value.trim()) return enote.show(ERR_TEXT.invalid_preset, false);
         if (!prov.value) return enote.show("제공자를 골라 주세요.", false);
+        const badLanes = () => hasLanes() && Number.isNaN(lanesOf(lanes));
+        if (badLanes()) return enote.show(ERR_TEXT.bad_concurrency_lanes, false);
         syncKeyOrigin();
         // held from the capability check through the catalog reload: the
         // kind, the provider, closing, the picker, another editor, a second
@@ -3647,6 +4117,7 @@
             const capabilities = await pdraw();
             if (!editor.isConnected || editor.children[0] !== panel) return { ok: true, _aborted: true }; // closed meanwhile
             if (capabilities && !capabilities.ok) return { ok: true, _capErr: capabilities };
+            if (badLanes()) return { ok: true, _wrong: ERR_TEXT.bad_concurrency_lanes }; // typed during the wait
             const req = request(), sentKey = key.value, sentJson = keyJson.value;
             const sentPlain = plain(), sentReason = reasoning.value;
             editorSending = () => plain() === sentPlain && reasoning.value === sentReason;
@@ -3673,6 +4144,7 @@
         } finally { mine = false; lockedProv = null; editorSending = null; }
         if (res && res._aborted) return undefined;
         if (res && res._capErr) return enote.show(errText(res._capErr), false);
+        if (res && res._wrong) return enote.show(res._wrong, false);
         if (!res || !res.ok) return enote.show(errText(res), false);
         return undefined;
       };
@@ -3687,6 +4159,7 @@
         } else {
           Object.assign(req, { model: model.value.trim(), url: url.value.trim(), reasoning: "", options: {} });
         }
+        if (hasLanes()) req.concurrency = lanesOf(lanes);
         const k = (prov.value === "vertex" ? keyJson.value : key.value).trim();
         if (!isHost && k) req.key = k;
         else if (!isHost && clear.checked && !keyRow.hidden) req.clear_key = true;
@@ -3697,7 +4170,8 @@
         el("div", { class: "ac2-field" }, el("div", { class: "ac2-label" }, "모델 종류"), kindSeg, kindHelp),
         el("div", { class: "ac2-grid" }, setField(id + "-name", "이름", name), setField(id + "-prov", "제공자", prov)),
         host.node, flex.none,
-        el("div", { class: "ac2-grid" }, modelF, urlF, reasonF, keyF, tierF),
+        el("div", { class: "ac2-grid" }, modelF, urlF, reasonF, keyF, tierF, lanesF),
+        lanesNote,
         enote.node,
         el("div", { class: "ac2-acts" }, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: save } }, "프리셋 저장"),
           el("button", { type: "button", class: "ac2-btn", on: { click: () => (mine ? enote.show("저장이 끝난 뒤 닫을 수 있어요.", false) : editor.replaceChildren()) } }, "취소")));
@@ -3722,7 +4196,7 @@
       return el("div", { class: "ac2-item", "data-preset": p.id },
         el("div", { class: "ac2-top" },
           el("div", { class: "ac2-main" }, el("div", { class: "ac2-title2" }, p.name),
-            el("div", { class: "ac2-meta" }, [provLabel(kind, p.provider), modelLabelOf(p, kind), isHost ? "" : p.origin].filter(Boolean).join(", "))),
+            el("div", { class: "ac2-meta" }, [provLabel(kind, p.provider), modelLabelOf(p, kind), isHost ? "" : p.origin, p.concurrency > 0 ? "동시 " + p.concurrency + "개" : ""].filter(Boolean).join(", "))),
           el("div", { class: "ac2-tags" }, tag(PRESET_KIND_LABELS[kind] || kind, kind === "decision" ? "ok" : kind === "embedding" ? "blu" : "acc"),
             p.has_key ? tag("키 저장됨", "acc") : null,
             kind === "chat" && o.service_tier ? tag(o.service_tier, o.service_tier === "flex" ? "blu" : null) : null,
@@ -3782,6 +4256,53 @@
     box.append(...nodes(setHelp("자주 쓰는 연결을 언어 모델, 판정 모델, 임베딩 모델로 나누어 저장하고 역할에 한 번에 적용해요. 적용하면 그 역할의 설정이 프리셋 값으로 바뀌어요."),
       pickerSlot, list, addSlot, editor, note.node, setHelp(relayStatusText())));
     return box;
+  }
+
+  // A role's connection test: one call to the connection as saved, so a form
+  // holding other values (unsaved()) is told to save first. The button stays
+  // off until the answer, and a form drawn again meanwhile sends none for the
+  // same role (modelTesting), so a second click is never a second paid call.
+  // sig() is the connection on the form: an answer is told only beside the
+  // values it was asked for. follow(root): an edit under root takes the last
+  // answer away; drop(): the saved connection changed otherwise.
+  const modelTesting = new Set(); // the roles with a test under way
+  function modelTest(target, unsaved, current, sig) {
+    const note = msgBox();
+    let toldFor = null, asked = 0;
+    const tell = (text, ok) => { toldFor = sig(); note.show(text, ok); };
+    const button = sbtn("연결 시험 (저장된 설정으로 1회 호출)", async () => {
+      if (button.disabled) return;
+      if (modelTesting.has(target)) return tell("이미 연결 시험이 진행 중이에요.", false);
+      if (writing) return tell(BUSY_TEXT, false); // the saved settings are changing
+      if (unsaved()) return tell("바꾼 값이 아직 저장되지 않았어요. 먼저 저장한 뒤 연결 시험을 눌러 주세요.", false);
+      const startSig = sig(), mine = ++asked;
+      modelTesting.add(target);
+      button.disabled = true;
+      tell("연결 시험 중...", true);
+      try {
+        const r = await bridge("/v2/settings/models/test", { method: "POST", body: JSON.stringify({ target }), timeoutMs: 70000 });
+        if (!current()) return;
+        if (mine !== asked || unsaved() || sig() !== startSig) return note.clear(); // about an earlier connection
+        const v = r.json || {};
+        const whose = v.borrowed_critic ? " (평론가 설정 사용)" : "";
+        // a 2.0 backend does not have this route: its /v2 answers any route it
+        // lacks 404 not_found (a 1.x: no code); another code is the route's own
+        if (!r.ok && r.status === 404 && ["", "not_found"].includes(r.code || (r.json && r.json.code) || "")) return tell("지금 백엔드에서는 연결 시험을 지원하지 않아요. 설정 → 관리에서 백엔드를 " + PLUGIN_VERSION + " 이상으로 업데이트해 주세요.", false);
+        if (!r.ok) return tell(errText(r) + whose, false);
+        if (!v.ok) return tell("답을 받지 못했어요" + (v.error ? ", " + (v.error === "host_relay_offline" ? ERR_TEXT.host_relay_offline : v.error) : "") + whose, false);
+        tell("답을 받았어요, " + v.ms + "ms" + (target === "embedding" ? " (" + v.dims + "차원" + (v.model ? ", " + v.model : "") + ")" : whose), true);
+      } finally {
+        modelTesting.delete(target);
+        if (current()) button.disabled = false;
+      }
+    });
+    const node = el("div", { class: "ac2-field" }, el("div", { class: "ac2-row" }, button), note.node);
+    node.drop = () => { asked++; note.clear(); };
+    node.follow = (root) => {
+      for (const ev of ["input", "change"]) root.addEventListener(ev, () => { if (sig() !== toldFor) note.clear(); });
+      return root;
+    };
+    return node;
   }
 
   // Shared parts of the preprocessing tab and the publisher box: a field, a
@@ -3896,9 +4417,10 @@
     tier.value = ai.service_tier || "";
     const cache = el("select", { id: id + "-cache", "aria-label": title + " Claude 프롬프트 캐시" }, ...cacheOptions(x.policy));
     cache.value = ai.claude_prompt_cache || "";
-    const tierField = setField(id + "-tier", "Service Tier", tier, flex.node);
+    const notes = connectionNotes();
+    const tierField = setField(id + "-tier", "Service Tier", tier, flex.node, notes.tiers);
     const cacheField = setField(id + "-cache", "Claude 프롬프트 캐시", cache);
-    const modelF = setField(id + "-model", "모델", model), urlF = setField(id + "-url", "주소", url), reasonF = setField(id + "-reason", "추론", reasoning), keyF = setField(id + "-key", "API 키", key, keyHelp);
+    const modelF = setField(id + "-model", "모델", model), urlF = setField(id + "-url", "주소", url, notes.address), reasonF = setField(id + "-reason", "추론", reasoning), keyF = setField(id + "-key", "API 키", key, keyHelp);
     const fields = el("div", { class: "ac2-field", style: "gap:12px" },
       el("div", { class: "ac2-grid" }, setField(id + "-prov", "제공자", prov), modelF, urlF, reasonF, keyF),
       host.node, flex.none,
@@ -3908,7 +4430,7 @@
           setField(id + "-temperature", "Temperature", temperature), setField(id + "-max-tokens", "Max Tokens", maxTokens), tierField, cacheField),
         setField(id + "-headers", "Extra Headers (JSON)", headers), setField(id + "-body", "Extra Body (JSON)", extra)));
     let chosen = ai.reasoning || "";
-    const readCapabilities = capabilityReader(reasoning, x.capabilities, ai.provider || "", model.value, chosen);
+    const readCapabilities = capabilityReader(reasoning, x.capabilities, ai.provider || "", model.value, chosen, url.value);
     const draw = () => {
       fields.hidden = !on.checked;
       const tiered = tierSupported(x.policy.tier_support, prov.value);
@@ -3920,13 +4442,16 @@
       modelF.hidden = urlF.hidden = reasonF.hidden = keyF.hidden = isHost;
       const p = (providers || []).find((x) => x.id === prov.value) || {};
       keyHelp.textContent = ai.provider === prov.value && ai.key_set ? "저장된 키 끝 4자리 " + ai.key_last4 + ", 바꿀 때만 새로 넣으세요." : p.needs_key ? "API 키를 넣어 주세요." : "키가 필요 없으면 비워 두세요.";
-      if (isHost || !prov.value) { readCapabilities.skip(); return; }
-      return readCapabilities(prov.value, model.value, chosen, (caps) => { chosen = reasoning.value; cacheField.hidden = !caps.claude_cache_supported; });
+      const asked = prov.value;
+      notes.keep(asked);
+      if (isHost || !asked) { readCapabilities.skip(); return; }
+      return readCapabilities(asked, model.value, chosen, (caps) => { chosen = reasoning.value; cacheField.hidden = !caps.claude_cache_supported; notes.show(caps, asked); }, url.value);
     };
     on.addEventListener("change", draw);
     reasoning.addEventListener("change", () => { chosen = reasoning.value; });
     model.addEventListener("input", draw);
     model.addEventListener("change", draw);
+    url.addEventListener("change", draw); // the backend's notes follow the address
     prov.addEventListener("change", () => { key.value = ""; syncKeyOrigin(); chosen = ai.provider === prov.value ? ai.reasoning || "" : ""; return draw(); });
     draw();
     return {
@@ -3990,6 +4515,7 @@
     // the backend says what the saved choice lacks (a turn would skip the publisher)
     const pubUnset = unsetNote("출판사", nv);
     let saves = 0, submittingSig = null; // the values the save under way sends (null: none)
+    let savedConnection = null; // the AI connection as last read or saved
     const wrongChars = () => (/^\d+$/.test(chars.value.trim()) ? "" : "서사 가이드 예산은 0 이상의 정수로 넣어 주세요.");
     const save = async () => {
       // a preset apply, save or delete under way finishes first, so this
@@ -4001,14 +4527,14 @@
       try { await sendForm(); } finally { submittingSig = null; }
     };
     const sendForm = async () => {
-      let sent = null, sentGuide = null, mine = 0;
+      let sent = null, sentGuide = null, sentConnection = null, mine = 0;
       const w = await oneWrite(async () => {
         const capabilities = await pubAI.ready();
         if (!capabilities.ok) return { ok: true, _capErr: capabilities };
         // read after the wait: what is sent is what the form holds now, and
         // only that is told as saved
         if (wrongChars()) return { ok: true, _wrong: wrongChars() };
-        sent = submittingSig = sig(); sentGuide = guide(); mine = ++saves;
+        sent = submittingSig = sig(); sentGuide = guide(); sentConnection = box.connectionDraft(); mine = ++saves;
         return bridge("/v2/settings/narrative", { method: "POST", body: JSON.stringify({ level: level.value, chars: Number(chars.value.trim()), input: input.value, ai_own: pubAI.own(), ai: pubAI.get() }) });
       }, null, note.node);
       if (w && (w._capErr || w._wrong)) return note.show(w._wrong || errText(w._capErr), false);
@@ -4017,7 +4543,7 @@
       if (!current() || mine !== saves) return;
       if (box.isConnected) clearLeave();
       if (sig() !== sent) {
-        first = sent; savedGuide = sentGuide;
+        first = sent; savedGuide = sentGuide; savedConnection = sentConnection;
         return note.show("저장했어요. 새로 바꾼 값은 아직 저장하지 않았어요.", true);
       }
       // a failed read of the saved settings stays shown as it is; an unsaved
@@ -4061,6 +4587,9 @@
     };
     input.addEventListener("change", drawExample);
     drawExample();
+    box.connectionDraft = () => JSON.stringify([pubAI.own(), pubAI.get()]);
+    const pubTest = modelTest("narrative", () => box.connectionDraft() !== savedConnection, current, box.connectionDraft);
+    pubTest.follow(aiSlot);
     box.append(
       sb1("서사 가이드", "고른 기억을 바탕으로 이번 답을 어떻게 이어 갈지 안내를 만들어 함께 보내요.",
         choiceSeg(level, "서사 가이드", GUIDE_SEG), level,
@@ -4071,6 +4600,7 @@
       sb1("출판사 AI", "서사 가이드와 입력 다듬기를 맡는 모델이에요.",
         pubUnset, aiSlot,
         setHelp("비밀 기억 줄은 출판사 AI에 보내지 않아요. 다만 최근 대화는 그대로 보내므로, 대화에 나온 비밀 내용은 출판사 AI도 봐요. 실패하면 가이드 없이, 입력은 원문 그대로 보내요."),
+        pubTest,
         note.node,
         el("div", { class: "ac2-row" }, el("button", { type: "button", class: "ac2-btn ac2-primary", on: { click: save } }, "출판사 설정 저장"))),
       pbox);
@@ -4087,9 +4617,14 @@
     let stale = false; // the critic it may borrow was saved after it was read
     const recheck = () => { if (pubUnset) pubUnset.hidden = stale || sig() !== first; };
     for (const x of [level, chars, input, aiSlot]) for (const ev of ["input", "change"]) x.addEventListener(ev, recheck);
-    box.stale = () => { stale = true; recheck(); };
-    box.connectionDraft = () => JSON.stringify([pubAI.own(), pubAI.get()]);
+    box.stale = () => {
+      stale = true; recheck();
+      if (!pubAI.own()) pubTest.drop(); // it told of the earlier critic
+    };
+    savedConnection = box.connectionDraft();
     box.reloadConnection = async (expected, latest) => {
+      // another connection is saved: until it is on the form, none shown is the saved one
+      savedConnection = null; pubTest.drop();
       const sent = box.connectionDraft();
       if (expected !== undefined && sent !== expected) return;
       latest = latest || await settingsView();
@@ -4098,6 +4633,7 @@
       if (!current() || box.connectionDraft() !== sent) return;
       pubAI = connection({ ...fresh.json, ...rolePolicy(latest.json, "narrative", fresh.json.ai) });
       aiSlot.replaceChildren(pubAI.node);
+      savedConnection = box.connectionDraft();
       first = sig(savedGuide);
       box.stale();
     };
@@ -4145,6 +4681,8 @@
     const modeLabels = { ai: "AI 전처리", jev: "판정 모델(JEV)" };
     const mode = select("ac2-prep-mode", "기억 고르기 방식", (pv.modes || []).map((m) => ({ ...m, label: modeLabels[m.id] || m.label })), pv.mode);
     const prepAI = ownConn("ac2-prep-ai", "전처리 AI", pv.ai_own, pv.ai || {}, pv.providers || [], pv.service_tier_providers, pv.deadline_s, pv);
+    const prepConnection = () => JSON.stringify([prepAI.own(), prepAI.get()]);
+    let savedConnection = prepConnection(); // the AI connection as last read or saved
     // the decision model (JEV)
     // 1.10: the RisuAI host relay as a decision model too
     const dproviders = (dv.providers || []).concat(dv.host_provider ? [{ ...dv.host_provider, label: HOST_LABEL }] : []);
@@ -4183,7 +4721,7 @@
       try { await sendForm(mine); } finally { if (mine === saves) sending = null; }
     };
     const sendForm = async (mine) => {
-      let sent = null, failed = "";
+      let sent = null, sentConnection = null, failed = "";
       const saved = []; // each part is its own save; a failure says which parts went
       const r = await oneWrite(async () => {
         const capabilities = await prepAI.ready();
@@ -4198,7 +4736,7 @@
           : decisionForm.get();
         const steps = [["판정 모델", "/v2/settings/decision", dec],
           ["기억 고르기", "/v2/settings/preprocess", { mode: mode.value, ai_own: prepAI.own(), ai: prepAI.get() }]];
-        sent = sending = psig();
+        sent = sending = psig(); sentConnection = prepConnection();
         for (const [name, path, req] of steps) {
           if (mine !== saves) break;
           const res = await bridge(path, { method: "POST", body: JSON.stringify(req) });
@@ -4211,7 +4749,7 @@
       if (r._capErr) return status.show(errText(r._capErr), false);
       if (!r.ok) return status.show((saved.length ? saved.join(", ") + " 설정은 저장했고, " : "") + failed + " 설정을 저장하지 못했어요: " + u5Error(r), false);
       if (!current() || mine !== saves) return;
-      clean = sent; sending = null;
+      clean = sent; savedConnection = sentConnection; sending = null;
       clearLeave();
       if (psig() !== sent) return status.show("저장했어요. 새로 바꾼 값은 아직 저장하지 않았어요.", true);
       body.replaceChildren();
@@ -4223,7 +4761,9 @@
     const warn = el("div", { class: "ac2-warn" }, "켜면 후보 기억 원문과 최근 대화가 판정 모델과 AI로 나가요.");
     // the backend says what the saved mode lacks (a turn would use Go's choice)
     const prepUnset = unsetNote("전처리", pv);
-    const aiBox = el("div", { class: "ac2-box", id: "ac2-prep-ai-box" }, el("div", { class: "ac2-label" }, "AI 설정, 관계없는 줄을 고르는 AI"), prepAI.node);
+    const prepTest = modelTest("preprocess", () => prepConnection() !== savedConnection, current, prepConnection);
+    prepTest.follow(prepAI.node);
+    const aiBox = el("div", { class: "ac2-box", id: "ac2-prep-ai-box" }, el("div", { class: "ac2-label" }, "AI 설정, 관계없는 줄을 고르는 AI"), prepAI.node, prepTest);
     const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정, Ollama(clef 등), TypeSafe Jev, Gemini Decision, OpenRouter, Vercel AI Gateway 중 하나"),
       field("ac2-dec-prov", "서비스", dprov),
       dgrid, dhost.node,
@@ -4382,7 +4922,7 @@
   const UPDATE_PATHS = { status: "/v2/recovery", check: "/v2/recovery/check", apply: "/v2/recovery/apply" };
   // the same three on a 1.x backend
   const LEGACY_UPDATE_PATHS = { status: "/update/status", check: "/update/check", apply: "/update/apply" };
-  const LEGACY_BACKUP_TEXT = "2.0.0은 DB를 한 번 변환하고, 성공하면 자동 백업이 지워져요. 이전 버전으로 돌아갈 방법은 직접 만든 복사본뿐이에요.";
+  const LEGACY_BACKUP_TEXT = "2.x는 DB를 한 번 변환하고, 성공하면 자동 백업이 지워져요. 1.x로 돌아갈 방법은 직접 만든 복사본뿐이에요.";
   // a file size as a person reads it (decimal units, as a disk is sold)
   function formatBytes(n) {
     if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "크기 미확인";
@@ -4417,9 +4957,14 @@
     const states = { idle: "대기", ok: "확인 완료", accepted: "재시작 요청됨", pending_next_start: "다음 시작에 적용",
       applying: "적용 중", applied_pending_health: "재시작 확인 중", committed: "업데이트 완료", rolled_back: "이전 프로그램으로 복원됨" };
     let recovery = null;
+    // the version "지금 업데이트" was offered for: apply asks for that one, so
+    // a release published since the check is not installed unseen
+    let checkedTarget = "";
+    const keepTarget = (v) => { checkedTarget = v.update_available && v.apply_supported ? String(v.latest_version || v.target_version || "").trim() : ""; };
     // a 1.x backend's answer (GET /update/status, /update/check, POST
     // /update/apply). noUpdater: it is older than the in-app updater.
     const drawLegacy = (v, noUpdater) => {
+      keepTarget(v);
       // what the update that installed this 1.x left behind is not this one's state
       const past = ["committed", "rolled_back"].includes(v.status) && /^[01]\./.test(v.target_version || "");
       const started = !past && ["accepted", "pending_next_start", "applying", "applied_pending_health", "committed"].includes(v.status);
@@ -4482,6 +5027,7 @@
     };
     const draw = (v) => {
       if (legacy) return drawLegacy(v);
+      keepTarget(v);
       box.replaceChildren(el("h2", { class: "ac2-h2" }, "프로그램 업데이트"));
       actions.replaceChildren();
       const configured = v.status !== "not_configured";
@@ -4520,7 +5066,8 @@
       // observation timeout. A manual status refresh reads the restart result.
       // target: the backend a v2 apply is for; its fallback below goes to the same one
       const target = !legacy && kind === "apply" ? await conn() : undefined;
-      let res = await bridge((legacy ? LEGACY_UPDATE_PATHS : UPDATE_PATHS)[kind], kind === "apply" ? { method: "POST", body: "{}", timeoutMs: 0 }
+      const applyBody = JSON.stringify(checkedTarget ? { target_version: checkedTarget } : {});
+      let res = await bridge((legacy ? LEGACY_UPDATE_PATHS : UPDATE_PATHS)[kind], kind === "apply" ? { method: "POST", body: applyBody, timeoutMs: 0 }
         : { method: "GET", ...(kind === "check" ? { timeoutMs: 0 } : {}) }, target);
       // 2.0.0 and 2.0.1 refuse every apply on the v2 route before starting it;
       // their /update/apply works. Only this refusal is sent there, once, and
@@ -4532,7 +5079,7 @@
           for (const b of actions.children) b.disabled = false;
           return note.show("연결 설정이 바뀌어 업데이트를 중단했어요. 상태를 새로고침한 뒤 다시 시도해 주세요.", false);
         }
-        res = await bridge(LEGACY_UPDATE_PATHS.apply, { method: "POST", body: "{}", timeoutMs: 0 }, target);
+        res = await bridge(LEGACY_UPDATE_PATHS.apply, { method: "POST", body: applyBody, timeoutMs: 0 }, target);
       }
       // a route this backend does not have (a 404 with a code is the route's own
       // answer): the other version's backend, or a 1.x without the updater
@@ -4543,7 +5090,15 @@
         // /version answered and it is no 1.x any more: updated meanwhile
         if (legacy && legacySeen) { legacy = null; refreshChip(); return run("status", true); }
       }
+      // started without its database, a 1.x answers the /v2 routes 503 as a 2.x
+      // does: /version tells which; a 2.x keeps its own error below
+      if (!legacy && !asked && isNoDatabase(res)) {
+        const found = await probeLegacyBackend(res, true);
+        if (found) { legacy = found; return run("status", true); }
+      }
       for (const b of actions.children) b.disabled = false;
+      // told in the plugin's words, not the backend's English message
+      if (!res.ok && (res.code || (res.json && res.json.code)) === "update_target_changed") return note.show(ERR_TEXT.update_target_changed, false);
       if (!res.ok) return note.show((res.json && res.json.message) || errText(res), false);
       if (!legacy) {
         if (kind === "status") recovery = res.json;
@@ -5020,7 +5575,7 @@
     setChip(res.ok ? res.json.status.chip : await downChip(res), res.ok ? res.json.memory : null);
     if (res.ok) maintenance.append(maintenanceBox(res));
     body.append(status, dashFold("maintenance", "유지 관리와 진단 보고서", maintenance, diagnosticsBox()));
-    dashboardRuntime = update;
+    dashboardRuntime = (chat, reply) => update(chat, reply); // the poll's third argument is not manual
   }
   async function renderStatus(body, statusChat, res, refreshStatus) {
     const msg = msgBox();
@@ -5150,9 +5705,7 @@
     let cur;
     try { cur = await api.getChatFromIndex(c.character_index, c.chat_index); } catch (_) { return null; }
     if (!cur || String(cur.id ?? "") !== chat) return null;
-    if (again) {
-      for (const k of [...lastSent.keys()]) if (k.startsWith(chat + "|")) lastSent.delete(k);
-    }
+    if (again) lastSent.get(chat)?.clear();
     // built first: the snapshot only fills pending (lastSent is set on an
     // acknowledgement), so one not recorded leaves nothing behind
     const pending = { list: [], byKey: new Map() };
@@ -5419,13 +5972,16 @@
     let state = "offline", memory = null;
     try {
       const chat = runtimeChat || await currentChatId();
+      const savedSeqBefore = hudSavedSeq;
       const res = await bridge(statusPath(chat), { method: "GET" });
       let legacy = null;
+      // off, maybe for its restart: what answers next is asked its version again
+      if (!res.ok && !res.status) legacySeen = null;
       if (res.ok) { state = res.json.status.chip; memory = res.json.memory; legacySeen = null; }
       else if ((legacy = await probeLegacyBackend(res))) state = "legacy";
       if (!runtimeChat || runtimeChat === chat) setChip(state, memory);
-      if (runtimeHUD) await runtimeHUD(chat, res, legacy);
-      if (dashboardRuntime) await dashboardRuntime(chat, res);
+      if (runtimeHUD) await runtimeHUD(chat, res, legacy, hudSavedSeq !== savedSeqBefore);
+      if (dashboardRuntime) await dashboardRuntime(chat, res, legacy);
     } finally {
       chipAsking = false;
     }
@@ -8236,13 +8792,24 @@
             }, box, note.node);
             if (!res.ok) return note.show(errText(res), false);
             await refreshShown();
-            const { added, scanned, remaining } = res.json;
+            // the chat went on through every try: nothing was saved (2.1)
+            if (res.json.stale === true) {
+              const again = "대화가 방금 바뀌어 저장하지 않았어요. 다시 눌러 확인해 주세요.";
+              if (note.node.isConnected) note.show(again, false);
+              else if (!writing) showWrite(again, false);
+              return;
+            }
+            const { added, scanned, remaining, events_saved: events, event_turns_remaining: turnsLeft, events_failed: eventsFailed } = res.json;
             let message = added.length
               ? "여성 인물 " + added.length + "명을 자동으로 추가했어요: " + added.join(", ")
               : scanned > 0
                 ? "대화에서 새로 확인된 여성 인물이 없어요. 명시적 성별 표현이 없는 인물은 직접 추가해 주세요."
                 : "새로 확인할 미등록 인물이 없어요.";
             if (remaining > 0) message += " (아직 확인하지 못한 인물 " + remaining + "명이 남아 있어요.)";
+            // the body events of the past turns, read by the same scan (2.1)
+            if (events > 0) message += " 지난 대화에 나온 신체 일 " + events + "건을 기록했어요.";
+            if (eventsFailed) message += " 신체 일 확인은 중간에 실패했어요.";
+            if (turnsLeft > 0) message += " (신체 일을 아직 확인하지 못한 턴 " + turnsLeft + "개가 남아 있어요. 다시 누르면 이어서 확인해요.)";
             if (note.node.isConnected) note.show(message, true);
             else if (!writing) showWrite(message, true);
           } finally {
@@ -9423,7 +9990,42 @@
   // Maintenance at the end of the status tab (U4): reindex, full database
   // reset; null = none yet.
   let hudDraft = null, hudSaved = null, hudSaveRevision = 0, hudPending = 0, hudSettingsRead = 0;
+  // counts the saves that took: a view asked for before one may still carry the
+  // settings from before it
+  let hudSavedSeq = 0;
   let hudSaveTail = Promise.resolve(), hudDrawSettings = () => {};
+  // the cache warning switch was used and the newest write has not ended yet. Only
+  // then does a write name it, so the other switches never undo a mute made
+  // on the HUD or another device (the backend keeps a field not named)
+  let hudWarnTouched = false;
+  const normHudSettings = (j) => ({ enabled: !!j.enabled, compact: !!j.compact, cache_warnings: j.cache_warnings !== false });
+  // the one way the HUD's settings are written, for the settings screen and
+  // the HUD's own 경고 끄기: writes go one after another, and only the newest
+  // one's answer moves the switches. latest: no newer write waits
+  async function hudPost(body) {
+    const mine = ++hudSaveRevision;
+    hudPending++;
+    const run = async () => {
+      let saved = await bridge("/v2/settings/hud", { method: "POST", body: JSON.stringify(body) });
+      hudPending--;
+      if (saved.ok) {
+        hudSaved = normHudSettings(saved.json);
+        // a backend without the field answers well and drops it
+        if (body.cache_warnings === false && hudSaved.cache_warnings) saved = { ok: false, code: "hud_cache_unsupported" };
+        else hudSavedSeq++;
+      }
+      const latest = mine === hudSaveRevision;
+      if (latest) {
+        hudWarnTouched = false; // the switches go back to what is saved, also after a failure
+        if (hudSaved) hudDraft = { ...hudSaved };
+        hudDrawSettings(saved);
+      }
+      return { saved, latest };
+    };
+    const done = hudSaveTail.then(run);
+    hudSaveTail = done.catch(() => {});
+    return done;
+  }
   // a full reset on its way, kept when the screen is drawn again, and what
   // sets the button of the box drawn last
   let resettingDb = false, armResetShown = () => {};
@@ -9453,35 +10055,29 @@
       const r = settingsPart(await settingsView(), "hud");
       if (read !== hudSettingsRead) return;
       if (!r.ok && !hudDraft) { hudBox.append(hudNote.node); return hudNote.show(errText(r), false); }
-      if (r.ok && !hudPending && revision === hudSaveRevision) {
-        hudSaved = { enabled: !!r.json.enabled, compact: !!r.json.compact };
+      // no draft yet: the HUD's own mute may be on its way or have failed
+      if (r.ok && (!hudDraft || (!hudPending && revision === hudSaveRevision))) {
+        hudSaved = normHudSettings(r.json);
         hudDraft = { ...hudSaved };
       }
       const save = (k) => async (v) => {
         hudNote.clear();
         hudDraft[k] = v;
+        if (k === "cache_warnings") hudWarnTouched = true;
         drawPreview();
-        const next = { ...hudDraft }, mine = ++hudSaveRevision;
-        hudPending++;
-        const run = async () => {
-          const saved = await bridge("/v2/settings/hud", { method: "POST", body: JSON.stringify(next) });
-          hudPending--;
-          if (saved.ok) hudSaved = { enabled: !!saved.json.enabled, compact: !!saved.json.compact };
-          if (mine !== hudSaveRevision) return;
-          hudDraft = { ...hudSaved };
-          hudDrawSettings(saved);
-          hudSettingsChanged();
-        };
         // The next write carries all edits, including those in a failed
         // earlier write, and cannot reach the backend before that write ends.
-        hudSaveTail = hudSaveTail.then(run);
-        await hudSaveTail;
+        const next = { enabled: hudDraft.enabled, compact: hudDraft.compact };
+        if (hudWarnTouched) next.cache_warnings = hudDraft.cache_warnings;
+        if ((await hudPost(next)).latest) hudSettingsChanged();
       };
       const enabled = toggle("ac2-hud-on", o.brief ? "채팅 화면에 작은 표시 보이기" : "채팅 화면에 진행 표시", hudDraft.enabled, save("enabled"));
       const compact = o.brief ? null : toggle("ac2-hud-compact", "처음에는 한 줄로 접어 두기", hudDraft.compact, save("compact"));
+      const cacheWarnToggle = o.brief ? null : toggle("ac2-hud-cache-warn", "캐시 경고 알림 보이기", hudDraft.cache_warnings, save("cache_warnings"));
       hudDrawSettings = (saved) => {
         enabled.children[1].setAttribute("aria-checked", String(hudDraft.enabled));
         if (compact) compact.children[1].setAttribute("aria-checked", String(hudDraft.compact));
+        if (cacheWarnToggle) cacheWarnToggle.children[1].setAttribute("aria-checked", String(hudDraft.cache_warnings));
         drawPreview();
         hudNote.show(saved.ok ? "저장했어요." : errText(saved), saved.ok);
       };
@@ -9489,7 +10085,8 @@
       const back = async () => { hudNote.clear(); await hudPlaceReset(); hudNote.show("처음 자리로 돌렸어요.", true); };
       drawPreview();
       hudBox.append(...nodes(el("div", { class: "ac2-help" }, "채팅 화면 구석에 기억 만들기 진행을 작게 보여 줘요. 넣은 기억은 홈에서 봐요. 표시는 끌어서 옮길 수 있고, 자리는 이 기기에 기억해요."),
-        enabled, compact, preview,
+        enabled, compact, cacheWarnToggle,
+        el("div", { class: "ac2-help" }, "끄면 채팅 화면 표시에서 캐시 경고를 띄우지 않아요. 처리 과정 보기와 분량과 자리에서는 계속 볼 수 있어요."), preview,
         el("div", { class: "ac2-row" }, el("button", { type: "button", class: "ac2-btn", id: "ac2-hud-place", on: { click: back } }, "표시 자리 처음으로")), hudNote.node));
       return undefined;
     })().catch(recordPluginError);
@@ -9746,7 +10343,7 @@
     return out;
   }
   function hudStart() {
-    const ui = { chat: "", view: null, doc: null, denied: false, root: null, listeners: [], open: null, dismissed: false, lookupSeq: 0, claimSeq: 0, seenSeq: 0, seenChat: "", epoch: 0, serial: Promise.resolve(), stopped: false, links: {}, readFail: null, legacy: null, steps: false, raw: false, pos: null, drag: null, dragged: false, noticesMore: false, themeLoaded: false, actionable: "" };
+    const ui = { chat: "", chatGen: 0, view: null, doc: null, denied: false, root: null, listeners: [], open: null, dismissed: false, lookupSeq: 0, claimSeq: 0, seenSeq: 0, seenChat: "", epoch: 0, serial: Promise.resolve(), stopped: false, links: {}, readFail: null, legacy: null, steps: false, raw: false, pos: null, drag: null, dragged: false, noticesMore: false, themeLoaded: false, actionable: "", hudSeq: 0, hudTag: "", muting: false, muteError: "" };
     const safe = (fn) => (...args) => Promise.resolve().then(() => fn(...args)).catch((e) => { recordPluginError(e); console.warn("[AC2] HUD", e); });
     const cancel = () => { if (chipTimer) clearTimeout(chipTimer); chipTimer = null; };
     const remove = async () => {
@@ -9825,19 +10422,23 @@
       const turns = (enabled && v.turns) || [];
       const failures = (enabled && v.failures) || [];
       const guard = enabled ? cacheGuardOf() : null;
+      // the warning switched off: the estimate stays under 처리 과정 보기, but
+      // neither names the state nor brings a hidden HUD back
+      const warnGuard = guard && v.settings.cache_warnings !== false ? guard : null;
       // a 1.x backend: one calm line until it is updated, unless the HUD was
       // read as turned off before
       const old = v && !enabled ? null : ui.legacy;
-      const state = old ? { kind: "legacy", tone: "warn", text: "백엔드 업데이트 필요", title: "백엔드 업데이트 필요", version: old.version } : hudState(v, link, readFail, ui.chip, guard);
+      const state = old ? { kind: "legacy", tone: "warn", text: "백엔드 업데이트 필요", title: "백엔드 업데이트 필요", version: old.version } : hudState(v, link, readFail, ui.chip, warnGuard);
+      if (state.kind !== "cache") ui.muteError = "";
       const actionable = ["bad", "warn"].includes(state.tone)
-        ? JSON.stringify([ui.chat, state.kind, state.failed?.map((f) => [f.turn, f.state, f.attempt]), link, readFail, guard?.verdict]) : "";
+        ? JSON.stringify([ui.chat, state.kind, state.failed?.map((f) => [f.turn, f.state, f.attempt]), link, readFail, warnGuard?.verdict]) : "";
       if (actionable && actionable !== ui.actionable) { ui.dismissed = false; ui.raw = false; }
       ui.actionable = actionable;
-      const hidden = ui.stopped || unloaded || settingsShown || ui.dismissed || ui.denied || !(old || turns.length || failures.length || link || readFail || (enabled && (guard || cacheMon.on || ["no_critic", "embedding_failed", "given_up"].includes(ui.chip))));
+      const hidden = ui.stopped || unloaded || settingsShown || ui.dismissed || ui.denied || !(old || turns.length || failures.length || link || readFail || (enabled && (warnGuard || cacheMon.on || ["no_critic", "embedding_failed", "given_up"].includes(ui.chip))));
       const narrow = typeof window !== "undefined" && window.innerWidth >= 100 && window.innerWidth < 1120;
       const open = ui.open == null ? !(v && v.settings && v.settings.compact) && !narrow : ui.open;
       // Keep the root and its listeners when the visible content has not changed.
-      const shown = JSON.stringify([ui.chat, uiTheme, open, state, ui.steps, ui.raw, ui.noticesMore, open ? v : null, open ? link : null, open ? readFail : null, open ? guard : null, open && ui.steps ? ui.timing : null, open && ui.steps && cacheMon.on ? cacheMonSummary() : null], (k, x) => k === "elapsed_ms" || k === "total_ms" ? undefined : x);
+      const shown = JSON.stringify([ui.chat, uiTheme, open, state, ui.steps, ui.raw, ui.noticesMore, open ? v : null, open ? link : null, open ? readFail : null, open && (hudCacheWarning(warnGuard) || ui.steps) ? guard : null, open && ui.steps ? ui.timing : null, open && ui.steps && cacheMon.on ? cacheMonSummary() : null, ui.muting, ui.muteError], (k, x) => k === "elapsed_ms" || k === "total_ms" ? undefined : x);
       if (!hidden && ui.root && ui.body && shown === ui.shown) {
         if (open && ui.steps) {
           const timings = ((ui.timing && ui.timing.stages) || []).map((stage) => hudStageTime(stage.elapsed_ms));
@@ -9847,7 +10448,17 @@
             if (entry.text !== values[i]) { await entry.node.setTextContent(values[i]); entry.text = values[i]; }
           }
         }
-        await ui.body.appendChild(ui.root);
+        // Appending a mounted root again moves it, and a mobile browser then
+        // scrolls the open panel back to its top: only when the page took it out.
+        let attached = null;
+        if (typeof ui.root.getParent === "function") {
+          try { attached = !!(await ui.root.getParent()); } catch (_) { /* asked by its tag below */ }
+        }
+        if (attached === null && ui.hudTag) {
+          const from = typeof ui.body.querySelector === "function" ? ui.body : ui.doc;
+          try { attached = !!(await from.querySelector('[x-ac2-hud="' + ui.hudTag + '"]')); } catch (_) { /* unknown: put it back */ }
+        }
+        if (!attached) await ui.body.appendChild(ui.root);
         return;
       }
       await remove();
@@ -9863,6 +10474,13 @@
       const at = (ui.drag && ui.drag.at) || ui.pos;
       const wrap = await node("section", null, wrapStyle(at));
       ui.root = wrap;
+      // the host allows only x- attributes; one tag per root, so a root whose
+      // removal failed is not taken for this one
+      ui.hudTag = "";
+      if (typeof wrap.setAttribute === "function") {
+        const tag = BOOT_ID + "-" + (++ui.hudSeq);
+        try { await wrap.setAttribute("x-ac2-hud", tag); ui.hudTag = tag; } catch (e) { recordPluginError(e); }
+      }
       ui.timeNodes = [];
       const loud = state.tone === "bad" || state.tone === "warn";
       const color = state.tone === "bad" ? pal.bad : state.tone === "warn" || state.tone === "run" ? pal.warn : state.tone === "gray" ? pal.mute : pal.acc;
@@ -9889,6 +10507,27 @@
       const models = () => go("models", "models");
       const seeMem = ["넣은 기억 보기", () => go("home")];
       const fix = ["답이 이상했나요?", () => go("fix")];
+      // off only once the backend has saved it; until then, and when it could
+      // not, the warning stays. The setting is every chat's; a failure is told
+      // only where it was pressed, while that chat is still shown
+      const muteCache = async () => {
+        if (ui.muting) return;
+        const startChat = ui.chat, startGen = ui.chatGen;
+        ui.muting = true; ui.muteError = "";
+        let saved = null;
+        try {
+          await render();
+          saved = (await hudPost({ cache_warnings: false })).saved;
+          if (saved.ok) {
+            ui.muteError = "";
+            if (ui.view) ui.view = { ...ui.view, settings: { ...ui.view.settings, ...hudSaved } };
+          } else if (ui.chat === startChat && ui.chatGen === startGen) ui.muteError = errText(saved);
+        } finally {
+          ui.muting = false;
+          await render();
+        }
+        if (saved && saved.ok) poll(); // an answer asked for before the save may still arrive
+      };
       const first = state.failed && state.failed[0];
       let actions = [seeMem, fix], inline = null;
       if (state.kind === "legacy") {
@@ -9907,7 +10546,7 @@
         actions = [["모델 보기", models], seeMem];
         inline = ["왜요?", expand];
       } else if (state.kind === "cache") {
-        actions = [["자리 바꾸기", () => go("budget", "amount")], ["자세한 기록", () => go("record")]];
+        actions = [["자리 바꾸기", () => go("budget", "amount")], [ui.muting ? "끄는 중…" : "경고 끄기", muteCache]];
         inline = ["왜요?", expand];
       }
       let grip;
@@ -9964,10 +10603,13 @@
             await add(rows, "span", text);
           }
         }
-        if (hudCacheWarning(guard) || ui.steps) await drawCache(panel, ui.steps);
+        if (hudCacheWarning(warnGuard) || ui.steps) await drawCache(panel, ui.steps);
+        if (ui.muteError) await add(panel, "div", "경고를 끄지 못했어요. " + ui.muteError, "color:" + pal.bad);
         const acts = await add(panel, "div", null, "display:flex;gap:7px");
         for (const [i, [label, handler]] of actions.entries()) {
-          await button(acts, label, handler, BTN() + ";flex:1;min-width:0;font-weight:600" + (!i ? ";border:0;background:" + (state.tone === "bad" ? pal.badbtn : pal.accbg) + ";color:" + (state.tone === "bad" ? "#fff" : pal.acctx) : ""));
+          await button(acts, label, handler, BTN() + ";flex:1;min-width:0;font-weight:600" + (!i ? ";border:0;background:" + (state.tone === "bad" ? pal.badbtn : pal.accbg) + ";color:" + (state.tone === "bad" ? "#fff" : pal.acctx) : "")
+            // the host's elements have no disabled: a press meanwhile is passed over
+            + (ui.muting && handler === muteCache ? ";opacity:.55;cursor:default" : ""));
         }
         if (ui.raw && state.failed) {
           const raw = await add(panel, "div", null, CARD() + ";font-family:ui-monospace,monospace;font-size:11px;word-break:break-word");
@@ -9999,6 +10641,7 @@
         const foot = await add(panel, "div", null, "display:flex;align-items:center;gap:8px;justify-content:space-between");
         if (state.kind === "failure") await button(foot, ui.raw ? "오류 내용 접기" : "오류 내용 보기", async () => { ui.raw = !ui.raw; await render(); }, QUIET());
         if (state.kind !== "legacy") await button(foot, ui.steps ? "처리 과정 접기" : "처리 과정 보기", async () => { ui.steps = !ui.steps; await render(); }, QUIET());
+        if (state.kind === "cache") await button(foot, "자세한 기록", () => go("record"), QUIET() + ";white-space:nowrap");
         await button(foot, "숨기기", async () => { ui.dismissed = true; await render(); }, QUIET());
       }
       // A drag starts only on the pill or card heading, never on action buttons.
@@ -10025,12 +10668,13 @@
       ui.shown = shown;
     };
     const render = () => { ui.serial = ui.serial.then(draw).catch((e) => { recordPluginError(e); console.warn("[AC2] HUD draw", e); }); return ui.serial; };
-    runtimeHUD = async (chat, r, legacy) => {
+    runtimeHUD = async (chat, r, legacy, staleHudSettings) => {
       if (ui.stopped || unloaded || chat !== ui.chat) return;
       ui.legacy = legacy || null;
       if (legacy) ui.readFail = null;
       else if (r.ok) {
-        ui.view = r.json.hud;
+        // settings saved while this view was on its way are newer than its own
+        ui.view = staleHudSettings && hudSaved && r.json.hud ? { ...r.json.hud, settings: { ...r.json.hud.settings, ...hudSaved } } : r.json.hud;
         ui.chip = r.json.status?.chip;
         ui.timing = r.json.delivery_timing;
         ui.readFail = null;
@@ -10067,7 +10711,8 @@
       const switched = ui.chat !== chat;
       ui.chat = runtimeChat = chat;
       if (switched) {
-        ui.view = null; ui.readFail = null; ui.timing = null; ui.chip = null; ui.noticesMore = false; ui.raw = false;
+        ui.chatGen++;
+        ui.view = null; ui.readFail = null; ui.timing = null; ui.chip = null; ui.noticesMore = false; ui.raw = false; ui.muteError = "";
         if (cacheMon.listeners.size) cacheMonChanged();
         await render();
       }
@@ -10131,27 +10776,30 @@
   }
   // a popover under the button that opened it (a sheet from the bottom on a
   // narrow screen): one at a time, closed by a press outside, Escape, or the
-  // same button again. fill(box) puts its content in.
+  // same button again. fill(box) puts its content in. onClose(dismissed) runs
+  // after it is closed, however that came about; dismissed: put away with
+  // nothing chosen, so the focus may go back to what opened it.
   let popShown = null;
-  const popClose = () => {
+  const popClose = (dismissed) => {
     const p = popShown;
     popShown = null;
     if (!p) return;
     p.bg.remove();
     p.box.remove();
-    p.anchor.setAttribute("aria-expanded", "false");
+    if (p.anchor.hasAttribute("aria-haspopup")) p.anchor.setAttribute("aria-expanded", "false");
+    if (p.onClose) p.onClose(dismissed === true);
   };
-  function popOpen(anchor, label, fill) {
+  function popOpen(anchor, label, fill, onClose) {
     const again = popShown && popShown.anchor === anchor;
     popClose();
     if (again) return null;
-    const bg = el("div", { class: "ac2-sheet-bg", on: { click: () => popClose() } });
+    const bg = el("div", { class: "ac2-sheet-bg", on: { click: () => popClose(true) } });
     const box = el("div", { class: "ac2-pop", role: "dialog", "aria-label": label, tabindex: "-1" });
     box.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
-      popClose();
-      try { anchor.focus(); } catch (_) {}
+      popClose(true);
+      if (!onClose) { try { anchor.focus(); } catch (_) {} }
     });
     // under the button, kept inside the window (a narrow screen's sheet ignores both)
     try {
@@ -10159,8 +10807,9 @@
       const left = Math.round(Math.max(8, Math.min(r.left, wide - Math.min(360, wide - 16) - 8)));
       box.setAttribute("style", "left:" + left + "px;top:" + Math.round(r.bottom + 6) + "px");
     } catch (_) { /* placed by the style sheet alone */ }
-    popShown = { bg, box, anchor };
-    anchor.setAttribute("aria-expanded", "true");
+    popShown = { bg, box, anchor, onClose };
+    // only a button that says it opens a popover (not 설정 on the bottom bar)
+    if (anchor.hasAttribute("aria-haspopup")) anchor.setAttribute("aria-expanded", "true");
     document.body.append(bg, box);
     fill(box);
     try { box.focus(); } catch (_) {}
@@ -10170,7 +10819,7 @@
   const popHead = (text) => {
     const label = el("span", {}, text);
     const head = el("div", { class: "ac2-pop-head" }, label,
-      el("button", { type: "button", class: "ac2-v3-icon", "aria-label": "닫기", title: "닫기", on: { click: () => popClose() } }, iconSvg("close")));
+      el("button", { type: "button", class: "ac2-v3-icon", "aria-label": "닫기", title: "닫기", on: { click: () => popClose(true) } }, iconSvg("close")));
     head.label = label;
     return head;
   };
@@ -10675,12 +11324,14 @@
     };
     await fill();
     if (!current()) return;
-    dashboardRuntime = async (chat, reply) => {
+    dashboardRuntime = async (chat, reply, legacy) => {
       if (!home.isConnected || !settingsShown || !current() || chat !== shownChat) return;
       // the upgrade card stays (with what its updater says) while the backend
-      // is off for its restart; it goes once /v2/runtime answers
-      if (legacyShown && !reply.ok) return;
-      if (keyOf(runtimeView(reply)) === shownKey || !idle()) return;
+      // is off for its restart; it goes once /v2/runtime answers, or once
+      // /version said that the backend without its database is a 2.x now
+      const switchedTo2xNoDb = legacyShown && isNoDatabase(reply) && !legacy && !!legacySeen && !!legacySeen.modern;
+      if (legacyShown && !reply.ok && !switchedTo2xNoDb) return;
+      if ((!switchedTo2xNoDb && keyOf(runtimeView(reply)) === shownKey) || !idle()) return;
       await fill();
     };
     liveView(home, () => (idle() ? fill() : undefined));
@@ -11675,8 +12326,8 @@
   // 인물's four parts, as pills under its heading
   const PEOPLE_SUBS = [["list", "목록"], ["graph", "관계도"], ["body", "몸 상태"], ["names", "이름 정리"]];
   let peopleSub = "list", modelsSub = "models";
-  // the part of 설정 shown; on a narrow screen "" is its menu (with 자주 바꾸는
-  // 것 above it) and a part is drilled into. settingsAsked: a part was asked
+  // the part of 설정 shown; on a narrow screen "" is 자주 바꾸는 것 (where 설정
+  // starts when opened from another screen). settingsAsked: a part was asked
   // for by name, so an offline backend does not turn the screen to 연결.
   // chatsFrom: the screen 채팅 관리 was opened from (its < 뒤로)
   let settingsSection = "often", settingsSectionMob = "", settingsAsked = false, chatsFrom = null;
@@ -12023,13 +12674,19 @@
     const pressedAttrs = (pressed) => ({ "aria-pressed": String(!!pressed), ...(pressed ? { "aria-current": "page" } : {}) });
     // a rail or bottom bar item: 설정 opens its part last shown; the item of
     // the screen shown does nothing (새로고침 reads it again), but 설정 on a
-    // narrow screen goes back from a part to its menu
-    const navButton = (k, label, icon, pressed) => el("button", { type: "button", class: "ac2-v3-navbtn", ...pressedAttrs(pressed),
-      on: { click: () => {
-        if (k !== settingsTab) return pick(k);
-        if (k === "settings" && settingsSectionMob && v3Narrow()) return leave(() => { settingsSectionMob = ""; return draw(); });
-        return undefined;
-      } } }, iconSvg(icon), el("span", {}, label));
+    // narrow screen opens the sheet of its parts, and closes it when open.
+    // settingsMenu: while 설정 is drawn, its sheet (open) and the state as its
+    // menu tells it: the button's dot and name, the line of 연결 (paint)
+    let settingsMenu = null;
+    const navButton = (k, label, icon, pressed) => {
+      const btn = el("button", { type: "button", class: "ac2-v3-navbtn", ...pressedAttrs(pressed),
+        on: { click: () => {
+          if (k !== settingsTab) return pick(k);
+          if (k === "settings" && settingsMenu && v3Narrow()) settingsMenu.open(btn);
+          return undefined;
+        } } }, iconSvg(icon), el("span", {}, label));
+      return btn;
+    };
     // moving inside the settings (a screen, a sub tab, the top refresh): asks
     // here first while the screen shown holds unsaved edits. 닫기 never asks.
     const leaveSlot = el("div", { class: "ac2-leave-slot" });
@@ -12050,18 +12707,20 @@
       return undefined;
     };
     screenLeave = leave;
-    const pick = (k, before) => leave(() => {
-      popClose();
-      // 채팅 관리 opened from another screen (설정 too) goes back there
-      const from = screenOf(settingsTab);
-      if (k === "chats" && from !== "chats") chatsFrom = from;
-      // 설정 asked for from another screen opens its menu on a narrow screen
-      if (k === "settings" && from !== "settings" && from !== "chats") settingsSectionMob = "";
-      if (before) before();
-      if (k === "memories" && (memorySub === "names" || memorySub === "body")) memorySub = "list";
-      settingsTab = k;
-      return draw();
-    });
+    const pick = (k, before) => {
+      popClose(); // before the question, which is drawn under a sheet
+      return leave(() => {
+        // 채팅 관리 opened from another screen (설정 too) goes back there
+        const from = screenOf(settingsTab);
+        if (k === "chats" && from !== "chats") chatsFrom = from;
+        // 설정 asked for from another screen opens 자주 바꾸는 것 on a narrow screen
+        if (k === "settings" && from !== "settings" && from !== "chats") settingsSectionMob = "";
+        if (before) before();
+        if (k === "memories" && (memorySub === "names" || memorySub === "body")) memorySub = "list";
+        settingsTab = k;
+        return draw();
+      });
+    };
     // < 뒤로: only on a screen opened from another (never on the five of the rail)
     let backTo = null;
     const back = el("button", { type: "button", class: "ac2-v3-back", "aria-label": "뒤로", on: { click: () => backTo && pick(backTo) } }, iconSvg("back"), el("span", {}, "뒤로"));
@@ -12109,6 +12768,7 @@
       statusBtn.setAttribute("title", text);
       statusBtn.setAttribute("aria-label", "상태: " + text);
       statusBtn.replaceChildren(el("i", { class: "ac2-sdot", "data-tone": tone || "mute", "aria-hidden": "true" }), el("span", {}, text));
+      if (settingsMenu) settingsMenu.paint();
     };
     sideStatus = drawStatus;
     drawStatus(lastChipState);
@@ -12216,50 +12876,115 @@
         go(PEOPLE_SUBS.some(([key]) => key === peopleSub) ? peopleSub : "list");
       },
       timeline: (pane) => worldlineTab(pane),
-      // 설정: its eight parts in a menu beside the part shown (from 900px);
-      // on a narrow screen the menu under 자주 바꾸는 것, each part drilled into
+      // 설정: its eight parts in a menu beside the part shown (from 900px); on a
+      // narrow screen a button names the part and opens the same menu in a
+      // sheet. Both are drawn and the style sheet shows one, so a turned or
+      // resized screen needs no new draw.
       settings: async (pane, current) => {
-        const narrow = v3Narrow();
-        const at = narrow ? settingsSectionMob : settingsSection;
-        const sec = SETTINGS_SECTIONS.find(([k]) => k === at) || (narrow ? null : SETTINGS_SECTIONS[0]);
-        const key = sec ? sec[0] : "often";
+        const at = v3Narrow() ? (settingsSectionMob || "often") : settingsSection;
+        const sec = SETTINGS_SECTIONS.find(([k]) => k === at) || SETTINGS_SECTIONS[0];
+        const key = sec[0];
+        settingsSection = settingsSectionMob = key; // the same part when drawn again at the other width
         // another part: asked first while this one holds unsaved edits, then drawn as a screen is
         const toSection = (k) => leave(() => {
           settingsSection = settingsSectionMob = k;
           try { if (typeof window !== "undefined") window.scrollTo(0, 0); } catch (_) {}
           return draw();
         });
-        const notes = new Map();
-        const row = (k, label, icon, note, go, on) => {
-          const small = el("small", {}, note);
-          notes.set(k, small);
-          return el("button", { type: "button", class: "ac2-v3-setitem", ...(on ? { "aria-current": "page" } : {}), on: { click: go } },
-            iconSvg(icon), el("span", {}, el("b", {}, label), small), iconSvg("next"));
-        };
-        // on a narrow screen's menu 자주 바꾸는 것 is drawn above it, so it has no row
-        const menu = el("nav", { class: "ac2-v3-setmenu", "aria-label": "설정 갈래" },
-          ...SETTINGS_SECTIONS.filter(([k]) => !(narrow && !sec && k === "often")).map(([k, label, icon, note]) =>
-            row(k, label, icon, note, () => (!narrow && k === key ? undefined : toSection(k)), !narrow && k === key)),
-          el("div", { class: "ac2-v3-setsep", role: "separator" }),
-          row("chats", "채팅 관리", "chats", "지난 대화로 만들기, 잇기, 비교", () => pick("chats"), false));
-        notes.get("care").textContent = "플러그인 " + PLUGIN_VERSION + ", 업데이트와 정비";
-        notes.get("view").textContent = uiTheme === "dark" ? "어둡게" : "밝게";
         const linkNote = (ok) => (lastChipState === "legacy" ? "연결됨, 백엔드 업데이트 필요" : ok ? "연결됨" : "연결되지 않았어요");
-        if (lastChipState) notes.get("link").textContent = linkNote(lastChipState !== "offline");
+        // the line under each name, one text for the side menu and the sheet
+        const notes = new Map(SETTINGS_SECTIONS.map(([k, , , note]) => [k, note]));
+        notes.set("chats", "지난 대화로 만들기, 잇기, 비교");
+        notes.set("care", "플러그인 " + PLUGIN_VERSION + ", 업데이트와 정비");
+        notes.set("view", uiTheme === "dark" ? "어둡게" : "밝게");
+        if (lastChipState) notes.set("link", linkNote(lastChipState !== "offline"));
+        // the menu in its four groups. go(k): a name was pressed; mark: the
+        // icon beside the part shown. write(k) puts notes' text on its row.
+        const buildMenu = (go, mark) => {
+          const rows = new Map();
+          const write = (k) => {
+            const r = rows.get(k);
+            r.small.textContent = notes.get(k);
+            r.btn.setAttribute("title", r.label + " — " + notes.get(k));
+          };
+          const row = (k, label, icon) => {
+            const on = k === key, small = el("small", {}), tail = k === "chats" ? "next" : on ? mark : "";
+            const btn = el("button", { type: "button", class: "ac2-v3-setitem", ...(on ? { "aria-current": "page" } : {}), on: { click: () => go(k) } },
+              iconSvg(icon), el("span", {}, el("b", {}, label), small), tail ? iconSvg(tail) : null);
+            rows.set(k, { btn, small, label });
+            write(k);
+            return btn;
+          };
+          const sep = () => el("div", { class: "ac2-v3-setsep", role: "separator" });
+          const group = (text) => el("div", { class: "ac2-v3-setgrp", "aria-hidden": "true" }, text);
+          const parts = (...keys) => SETTINGS_SECTIONS.filter(([k]) => keys.includes(k)).map(([k, label, icon]) => row(k, label, icon));
+          const node = el("nav", { class: "ac2-v3-setmenu", "aria-label": "설정 갈래" },
+            ...parts("often"),
+            sep(), group("기억과 답"), ...parts("models", "pick", "help", "amount"),
+            sep(), group("앱"), ...parts("view", "link", "care"),
+            sep(), row("chats", "채팅 관리", "chats"));
+          return { node, write, shown: rows.get(key).btn };
+        };
+        const side = buildMenu((k) => (k === key ? undefined : k === "chats" ? pick("chats") : toSection(k)), "");
+        let sheet = null, sheetBox = null; // the menu in the sheet, while it is open
+        const setNote = (k, text) => {
+          notes.set(k, text);
+          side.write(k);
+          if (sheet) sheet.write(k);
+        };
+        const openSheet = (anchor) => {
+          if (popShown && popShown.box === sheetBox) return popClose(); // open already, from either button
+          // a field being typed in lets go first, so the phone's keyboard is away
+          try { if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur(); } catch (_) {}
+          popOpen(anchor, "설정 이동", (box) => {
+            sheetBox = box;
+            box.classList.toggle("ac2-pop-sheet", true);
+            popShown.bg.classList.toggle("ac2-sheet-dim", true);
+            // the bottom bar's height as drawn (a larger system font makes it taller); 0 while it is not shown
+            try {
+              const bh = bottom.getBoundingClientRect().height;
+              if (bh > 0) for (const n of [box, popShown.bg]) n.setAttribute("style", [n.getAttribute("style"), "--ac2-bot:" + Math.ceil(bh) + "px"].filter(Boolean).join(";"));
+            } catch (_) { /* the style sheet's own height */ }
+            // closed before anything else: the leave question is drawn under a sheet
+            sheet = buildMenu((k) => {
+              popClose(k === key);
+              return k === key ? undefined : k === "chats" ? pick("chats") : toSection(k);
+            }, "check");
+            box.append(popHead("설정 이동"), sheet.node);
+          }, (dismissed) => {
+            sheet = null; sheetBox = null;
+            pickBtn.setAttribute("aria-expanded", "false");
+            // the one of the two shown at the width now, not at the width it was opened at
+            if (dismissed) { try { (v3Narrow() ? pickBtn : side.shown).focus(); } catch (_) {} }
+          });
+          pickBtn.setAttribute("aria-expanded", "true"); // from the bottom bar's 설정 too
+          return undefined;
+        };
+        const pickName = el("span", {});
+        const pickBtn = el("button", { type: "button", class: "ac2-v3-setpick", "aria-haspopup": "dialog", "aria-expanded": "false",
+          on: { click: () => openSheet(pickBtn) } }, pickName, iconSvg("down"));
+        const paintPick = () => {
+          const warn = lastChipState === "offline" || lastChipState === "legacy";
+          pickName.replaceChildren(...nodes(iconSvg(sec[2]), el("span", {}, sec[1]), warn ? el("i", { class: "ac2-v3-setpick-dot", "aria-hidden": "true" }) : null));
+          pickBtn.setAttribute("aria-label", "설정 항목 선택, 현재 " + sec[1] + (warn ? ", 연결 확인 필요" : ""));
+          if (lastChipState) setNote("link", linkNote(lastChipState !== "offline"));
+        };
+        paintPick();
+        let linkGen = 0; // how many times the chip has told its state since this draw
+        settingsMenu = { open: openSheet, paint: () => { linkGen++; paintPick(); } };
         const holder = part(current);
         const extra = el("div", { class: "ac2-section" }); // what a part shows under its form (kept when the form is drawn again)
-        const toMenu = el("button", { type: "button", class: "ac2-v3-back", "aria-label": "설정 목록으로", on: { click: () => leave(() => { settingsSectionMob = ""; return draw(); }) } }, iconSvg("back"), el("span", {}, "설정"));
-        const head = el("div", { class: "ac2-v3-pagehead" }, el("div", {}, narrow && sec ? toMenu : null, el("h1", {}, narrow && !sec ? "설정" : sec[1])));
-        const main = el("div", { class: "ac2-v3-setmain" }, head,
-          narrow && !sec ? el("h2", { class: "ac2-v3-sech" }, "자주 바꾸는 것") : null, holder, extra);
-        pane.append(el("div", { class: "ac2-v3-set", "data-view": narrow ? (sec ? "section" : "menu") : "panes" },
-          ...(narrow ? (sec ? [main] : [main, menu]) : [el("aside", { class: "ac2-v3-setside" }, menu), main])));
+        const head = el("div", { class: "ac2-v3-pagehead" }, el("div", {}, el("h1", {}, sec[1])));
+        pane.append(el("div", { class: "ac2-v3-set" }, el("aside", { class: "ac2-v3-setside" }, side.node),
+          el("div", { class: "ac2-v3-setmain" }, pickBtn, head, holder, extra)));
         // the lines under the names, from one read of the saved settings
+        const genAtRead = linkGen;
         settingsView().then((snap) => {
           if (!current()) return;
-          notes.get("link").textContent = linkNote(snap.ok);
+          // a state told while this was read is the newer one, whichever way it went
+          if (linkGen === genAtRead) setNote("link", linkNote(lastChipState === "offline" ? false : snap.ok));
           if (!snap.ok || !snap.json) return;
-          for (const [k, text] of Object.entries(settingsNotes(snap.json))) { const n = notes.get(k); if (n && text) n.textContent = text; }
+          for (const [k, text] of Object.entries(settingsNotes(snap.json))) if (notes.has(k) && text) setNote(k, text);
         }).catch(recordPluginError);
         const jump = (label, k) => el("button", { type: "button", class: "ac2-v3-setitem", on: { click: () => toSection(k) } },
           iconSvg((SETTINGS_SECTIONS.find(([x]) => x === k) || [])[2] || "next"), el("span", {}, el("b", {}, (SETTINGS_SECTIONS.find(([x]) => x === k) || [])[1] || k), el("small", {}, label)), iconSvg("next"));
@@ -12320,6 +13045,7 @@
       settingsAsked = false;
       if (!SETTINGS_SECTIONS.some(([k]) => k === settingsSection)) settingsSection = "often";
       themeSegSync = null;
+      settingsMenu = null;
       dashboardRuntime = null;
       stopLoading(); // the screen left
       stopConnCheck();
@@ -12356,6 +13082,7 @@
     // 닫기 never asks: what the screen was doing ends with it
     const close = el("button", { type: "button", class: "ac2-v3-icon", title: "닫기", "aria-label": "닫기", on: { click: () => {
       dashboardRuntime = null; settingsOpening++; settingsGeneration++; stopLoading(); stopConnCheck(); leaveSlot.replaceChildren(); popClose(); toastClear(); settingsVisible(false);
+      settingsMenu = null; sideStatus = () => {}; // a later state writes nothing on the closed page
       return api.hideContainer();
     } } }, iconSvg("close"));
     const topBar = el("header", { class: "ac2-top-bar", "data-back": "false" }, back, chatBtn, title, el("span", { class: "ac2-v3-gap" }), searchBox(), statusBtn, searchToggle, themeM, reload, close);

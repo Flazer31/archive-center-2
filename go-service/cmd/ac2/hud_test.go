@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -383,6 +386,157 @@ func TestHUDLifecycleNoticesAndSettings(t *testing.T) {
 	}
 	if got := callMem(t, h.handler(), "POST", "/hud", ""); got.Code != 405 {
 		t.Fatal(got.Raw)
+	}
+}
+
+func TestHUDCacheWarningsDefaultAndPartialSave(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	conn, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if v, err := h.db.HUDSettings(); err != nil || v != (store.HUDSettings{Enabled: true, Compact: true, CacheWarnings: true}) {
+		t.Fatalf("defaults %+v %v", v, err)
+	}
+	// a row an earlier version saved has no cache_warnings: on
+	if _, err = conn.Exec(`INSERT INTO settings (name,value) VALUES ('hud','{"enabled":true,"compact":false}') ON DUPLICATE KEY UPDATE value=VALUES(value)`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, enabled, compact, warnings bool) {
+		t.Helper()
+		got := callMem(t, h.handler(), "GET", "/settings/hud", "")
+		if got.Code != 200 || got.V["enabled"] != enabled || got.V["compact"] != compact || got.V["cache_warnings"] != warnings {
+			t.Fatalf("%s: GET %d %s", when, got.Code, got.Raw)
+		}
+		view := hudGet(t, h, "CACHE")["settings"].(map[string]any)
+		if view["enabled"] != enabled || view["compact"] != compact || view["cache_warnings"] != warnings {
+			t.Fatalf("%s: view %v", when, view)
+		}
+	}
+	check("old row", true, false, true)
+	for _, step := range []struct {
+		body                       string
+		enabled, compact, warnings bool
+	}{
+		{`{"cache_warnings":false}`, true, false, false},
+		{`{"enabled":false,"compact":true}`, false, true, false}, // an older plugin's write keeps the mute
+		{`{"cache_warnings":true}`, false, true, true},
+	} {
+		a := callMem(t, h.handler(), "POST", "/settings/hud", step.body)
+		if a.Code != 200 || a.V["enabled"] != step.enabled || a.V["compact"] != step.compact || a.V["cache_warnings"] != step.warnings {
+			t.Fatalf("%s: POST %d %s", step.body, a.Code, a.Raw)
+		}
+		check(step.body, step.enabled, step.compact, step.warnings)
+	}
+	for _, bad := range []string{`{"cache_warnings":`, `{"cache_warnings":"no"}`} {
+		if a := callMem(t, h.handler(), "POST", "/settings/hud", bad); a.Code != 400 {
+			t.Fatalf("%s: %d %s", bad, a.Code, a.Raw)
+		}
+		check("refused "+bad, false, true, true)
+	}
+}
+
+// bodies POST /settings/hud refuses: only one JSON object, its fields of the
+// right type and nothing after it, is a write
+var hudBadSettings = []string{``, `null`, `[]`, `123`, `""`, `true`, `{`, `{"enabled":`, `{"enabled":"bad"}`, `{"enabled":null}`, `{"compact":null}`, `{"cache_warnings":null}`, `{"Cache_Warnings":null}`, `{"enabled":false,"compact": null }`, `{"enabled":false} garbage`, `{"enabled":false}{"compact":true}`}
+
+// Refused before the lock and the database: the lock is held and there is no
+// database here, so a body that got further would hang or panic.
+func TestHUDSettingsRefusedBeforeLock(t *testing.T) {
+	h := &hud{}
+	h.settingsMu.Lock()
+	for _, bad := range hudBadSettings {
+		code := make(chan int, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			h.handler()(w, httptest.NewRequest("POST", "/settings/hud", strings.NewReader(bad)))
+			code <- w.Code
+		}()
+		select {
+		case got := <-code:
+			if got != 400 {
+				t.Errorf("%q: %d", bad, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%q waited for the settings lock", bad)
+		}
+	}
+}
+
+func TestHUDSettingsRefusedBodyWritesNothing(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	conn, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	row := func() (string, error) {
+		var raw string
+		err := conn.QueryRow(`SELECT value FROM settings WHERE name='hud'`).Scan(&raw)
+		return raw, err
+	}
+	refuse := func(bad string) {
+		t.Helper()
+		if a := callMem(t, h.handler(), "POST", "/settings/hud", bad); a.Code != 400 {
+			t.Fatalf("%q: %d %s", bad, a.Code, a.Raw)
+		}
+	}
+	if raw, err := row(); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a row before any write: %q %v", raw, err)
+	}
+	for _, bad := range hudBadSettings {
+		refuse(bad)
+		if raw, err := row(); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%q made a row: %q %v", bad, raw, err)
+		}
+	}
+	// a row an earlier version saved stays as it is, byte for byte
+	const legacy = `{"enabled":true,"compact":false}`
+	if _, err := conn.Exec(`INSERT INTO settings (name,value) VALUES ('hud',?)`, legacy); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range hudBadSettings {
+		refuse(bad)
+		if raw, err := row(); err != nil || raw != legacy {
+			t.Fatalf("%q changed the row: %q %v", bad, raw, err)
+		}
+	}
+	a := callMem(t, h.handler(), "POST", "/settings/hud", "{\"compact\":true} \n")
+	if a.Code != 200 || a.V["enabled"] != true || a.V["compact"] != true || a.V["cache_warnings"] != true {
+		t.Fatalf("whitespace after the object: %d %s", a.Code, a.Raw)
+	}
+	if v, err := h.db.HUDSettings(); err != nil || v != (store.HUDSettings{Enabled: true, Compact: true, CacheWarnings: true}) {
+		t.Fatalf("not saved: %+v %v", v, err)
+	}
+}
+
+// Partial writes at the same time each keep what the others saved.
+func TestHUDSettingsConcurrentPartialSaves(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	for round := range 20 {
+		if err := h.db.SetHUDSettings(store.HUDSettings{Enabled: true, Compact: true, CacheWarnings: true}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		codes := make([]int, 3)
+		for i, body := range []string{`{"enabled":false}`, `{"compact":false}`, `{"cache_warnings":false}`} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				w := httptest.NewRecorder()
+				h.handler()(w, httptest.NewRequest("POST", "/settings/hud", strings.NewReader(body)))
+				codes[i] = w.Code
+			}()
+		}
+		close(start)
+		wg.Wait()
+		v, err := h.db.HUDSettings()
+		if err != nil || v != (store.HUDSettings{}) || fmt.Sprint(codes) != "[200 200 200]" {
+			t.Fatalf("round %d: a partial write was lost: %+v %v %v", round, v, err, codes)
+		}
 	}
 }
 

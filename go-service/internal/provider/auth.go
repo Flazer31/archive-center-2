@@ -85,22 +85,28 @@ func (v *vertexChat) Chat(ctx context.Context, prompt string) (Result, error) {
 	if err := json.Unmarshal([]byte(v.c.Key), &sa); err != nil || sa.ClientEmail == "" || sa.PrivateKey == "" {
 		return Result{}, errors.New("vertex: the key must be a service account JSON with client_email and private_key")
 	}
-	base := v.c.URL
-	if strings.Contains(base, "PROJECT_ID") {
-		if sa.ProjectID == "" {
-			return Result{}, errors.New("vertex: the address has PROJECT_ID but the service account has no project_id")
-		}
-		base = strings.ReplaceAll(base, "PROJECT_ID", url.PathEscape(sa.ProjectID))
+	if sa.ProjectID == "" && strings.Contains(v.c.URL, "PROJECT_ID") {
+		return Result{}, errors.New("vertex: the address has PROJECT_ID but the service account has no project_id")
 	}
+	endpoint := v.endpoint(sa)
 	call := func() (Result, error) {
 		tok, err := v.accessToken(ctx, sa)
 		if err != nil {
 			return Result{}, err
 		}
-		chat := geminiChat{c: v.c, endpoint: vertexEndpoint(base, v.c.Model), bearer: tok, vertex: v}
+		chat := geminiChat{c: v.c, endpoint: endpoint, bearer: tok, vertex: v}
 		return chat.Chat(ctx, prompt)
 	}
 	return vertexRetry401(call)
+}
+
+// endpoint is the address called, with the account's project in it.
+func (v *vertexChat) endpoint(sa serviceAccount) string {
+	base := v.c.URL
+	if sa.ProjectID != "" {
+		base = strings.ReplaceAll(base, "PROJECT_ID", url.PathEscape(sa.ProjectID))
+	}
+	return vertexEndpoint(base, v.c.Model)
 }
 
 // vertexUnauthorized marks a retryable Vertex model 401 (e.g.
@@ -141,13 +147,15 @@ func (v *vertexChat) forgetToken(token string) {
 // (proxyNormalizeVertexEndpoint): a full :generateContent address is kept
 // (a streaming one made plain); a models base takes /<model>:generateContent.
 func vertexEndpoint(base, model string) string {
-	if strings.Contains(base, ":streamGenerateContent") {
-		return strings.Replace(base, ":streamGenerateContent", ":generateContent", 1)
-	}
-	if strings.Contains(base, ":generateContent") {
-		return base
-	}
-	return base + "/" + model + ":generateContent"
+	return editPath(base, func(p string) string {
+		if strings.Contains(p, ":streamGenerateContent") {
+			return strings.Replace(p, ":streamGenerateContent", ":generateContent", 1)
+		}
+		if strings.Contains(p, ":generateContent") {
+			return p
+		}
+		return p + "/" + model + ":generateContent"
+	})
 }
 
 func (v *vertexChat) accessToken(ctx context.Context, sa serviceAccount) (string, error) {
