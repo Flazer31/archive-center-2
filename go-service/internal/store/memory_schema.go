@@ -53,6 +53,9 @@ var memorySchema = []string{
 		request_sha256 CHAR(64) NULL,
 		prompt_tokens BIGINT NULL,
 		output_tokens BIGINT NULL,
+		cache_read_tokens BIGINT NULL,     -- prompt cache; NULL = the provider reported none
+		cache_write_tokens BIGINT NULL,
+		cache_model_mixed TINYINT(1) NOT NULL DEFAULT 0, -- its calls were made by more than one model
 		elapsed_days BIGINT NULL,           -- turn delta; NULL for legacy generations
 		created_at DATETIME(6) NOT NULL,
 		done_at DATETIME(6) NULL,
@@ -77,6 +80,7 @@ var memorySchema = []string{
 		same_as LONGTEXT NOT NULL,     -- N<id>, or the unresolved text
 		how VARCHAR(500) NOT NULL DEFAULT '',
 		q LONGTEXT NOT NULL,
+		KEY by_session (session_key),
 		KEY by_job (job_id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS memories (
@@ -140,6 +144,7 @@ var memorySchema = []string{
 		job_id BIGINT NOT NULL,            -- the job that opened it
 		detail LONGTEXT NULL,
 		origin_job BIGINT NULL,
+		KEY by_session (session_key),
 		KEY by_job (job_id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS scene_marks (
@@ -149,6 +154,7 @@ var memorySchema = []string{
 		scene VARCHAR(500) NOT NULL,       -- S<id>, or the unresolved text
 		change_kind VARCHAR(16) NOT NULL,  -- open | continue | close
 		q LONGTEXT NOT NULL,
+		KEY by_session (session_key),
 		KEY by_job (job_id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS links (
@@ -212,7 +218,8 @@ var memorySchema = []string{
 		origin VARCHAR(32) NOT NULL DEFAULT '',
 		PRIMARY KEY (session_key, turn_id)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
-	grantOriginDDL, // a legacy table lacks it
+	grantOriginDDL,    // a legacy table lacks it
+	jobCacheTokensDDL, // so does a gen_jobs made before 2.2
 	// which persistent id each new item of a job's parsed answer got (the
 	// array and the item's place in it), so a later re-read of the same
 	// stored answer can give a changed item its existing id
@@ -258,5 +265,20 @@ func ensureGrantOrigin(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	_, err := db.ExecContext(ctx, grantOriginDDL)
+	return err
+}
+
+const jobCacheTokensDDL = `ALTER TABLE gen_jobs ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT NULL, ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT NULL, ADD COLUMN IF NOT EXISTS cache_model_mixed TINYINT(1) NOT NULL DEFAULT 0`
+
+// ensureJobCacheTokens adds the prompt-cache counts (2.2) and whose they are
+// to a database already stamped v20, as ensureGrantOrigin does. The jobs it
+// holds read as not reported (NULL); an older backend does not name the
+// columns.
+func ensureJobCacheTokens(ctx context.Context, db *sql.DB) error {
+	var columns int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='gen_jobs' AND column_name IN ('cache_read_tokens','cache_write_tokens','cache_model_mixed')`).Scan(&columns); err != nil || columns == 3 {
+		return err
+	}
+	_, err := db.ExecContext(ctx, jobCacheTokensDDL)
 	return err
 }

@@ -69,6 +69,31 @@ func jobsForSourcesOn(db querier, sources []memory.Source) ([]int64, error) {
 	return out, nil
 }
 
+// SourceStates gives the generation state of each source that has a job, by
+// source key. A turn's jobs for texts it no longer has are not among them.
+func (d *DB) SourceStates(sources []memory.Source) (map[string]string, error) {
+	out := map[string]string{}
+	for start := 0; start < len(sources); start += 250 {
+		end := min(start+250, len(sources))
+		args := make([]any, 0, (end-start)*3)
+		for _, s := range sources[start:end] {
+			args = append(args, s.Session, s.Turn, s.Key())
+		}
+		q := `SELECT source_key, state FROM gen_jobs WHERE (session_key,turn_id,source_key) IN (` + strings.TrimSuffix(strings.Repeat("(?,?,?),", end-start), ",") + ")"
+		if err := d.each(q, args, func(rows *sql.Rows) error {
+			var key, state string
+			if err := rows.Scan(&key, &state); err != nil {
+				return err
+			}
+			out[key] = state
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // turnJobsBatch is turnJobs for every turn of a read scope in one lookup:
 // the current jobs each turn reads (none: nil) and their source.
 func (d *DB) turnJobsBatch(scope []memory.ScopedTurn) ([][]int64, []memory.Source, error) {

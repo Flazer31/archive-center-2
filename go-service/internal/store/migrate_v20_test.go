@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,6 +19,55 @@ func v20Exec(t *testing.T, db *DB, statements ...string) {
 	for _, q := range statements {
 		if _, err := db.sql.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+func assertV20SessionIndexes(t *testing.T, db *DB) {
+	t.Helper()
+	for _, table := range []string{"name_relations", "scenes", "scene_marks"} {
+		var columns string
+		err := db.sql.QueryRow(`SELECT COALESCE(GROUP_CONCAT(column_name ORDER BY seq_in_index), '')
+			FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name='by_session'`, table).Scan(&columns)
+		if err != nil || columns != "session_key" {
+			t.Fatalf("%s.by_session = %q: %v", table, columns, err)
+		}
+	}
+}
+
+func TestV20BootstrapsMissingTablesAndSessionIndexes(t *testing.T) {
+	db := testDB(t)
+	assertV20SessionIndexes(t, db)
+	const stamp = "2024-01-02 03:04:05.123456"
+	v20Exec(t, db,
+		`UPDATE ac2_schema_meta SET migrated_at='`+stamp+`' WHERE id=1`,
+		`INSERT INTO scenes(session_key,job_id,detail) VALUES ('chat:retained',1,'preserved')`,
+		`DROP TABLE memory_revisions, gen_grants, gen_items`,
+		`ALTER TABLE name_relations DROP INDEX by_session`,
+		`ALTER TABLE scenes DROP INDEX by_session`,
+		`ALTER TABLE scene_marks DROP INDEX by_session`,
+	)
+	for i := 0; i < 2; i++ {
+		if err := MigrateToV20(context.Background(), dbDSNForTest(t), OpenOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		assertV20SessionIndexes(t, db)
+		for _, table := range []string{"memory_revisions", "gen_grants", "gen_items"} {
+			if got := count(t, db, table); got != 0 {
+				t.Fatalf("recreated %s has %d rows", table, got)
+			}
+		}
+		var byItem bool
+		if err := db.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='gen_items' AND index_name='by_item' AND column_name='item_id')`).Scan(&byItem); err != nil || !byItem {
+			t.Fatalf("recreated gen_items.by_item index = %t: %v", byItem, err)
+		}
+		var detail string
+		if err := db.sql.QueryRow(`SELECT detail FROM scenes WHERE session_key='chat:retained'`).Scan(&detail); err != nil || detail != "preserved" {
+			t.Fatalf("existing scene detail = %q: %v", detail, err)
+		}
+		var gotStamp string
+		if err := db.sql.QueryRow(`SELECT DATE_FORMAT(migrated_at,'%Y-%m-%d %H:%i:%s.%f') FROM ac2_schema_meta WHERE id=1 AND schema_version=20 AND migrated_from IS NULL`).Scan(&gotStamp); err != nil || gotStamp != stamp {
+			t.Fatalf("v20 stamp = %q, want %q: %v", gotStamp, stamp, err)
 		}
 	}
 }
@@ -51,7 +101,7 @@ func legacyV20Fixture(t *testing.T, db *DB) {
 		`ALTER TABLE gen_jobs ADD COLUMN request LONGTEXT NULL, ADD COLUMN read_items LONGTEXT NULL, ADD COLUMN response LONGTEXT NULL, ADD COLUMN unread_answers LONGTEXT NULL, ADD COLUMN notes LONGTEXT NULL, ADD KEY by_turn(session_key,turn_id)`,
 		`UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET j.request=p.request,j.read_items=p.read_items,j.response=p.response,j.unread_answers=p.unread_answers,j.notes=p.notes`,
 		`DROP TABLE gen_job_payloads`,
-		`ALTER TABLE gen_jobs DROP COLUMN request_sha256, DROP COLUMN prompt_tokens, DROP COLUMN output_tokens`,
+		`ALTER TABLE gen_jobs DROP COLUMN request_sha256, DROP COLUMN prompt_tokens, DROP COLUMN output_tokens, DROP COLUMN cache_read_tokens, DROP COLUMN cache_write_tokens, DROP COLUMN cache_model_mixed`,
 		`ALTER TABLE pending_observation_scrubs ADD COLUMN bare_done BOOL NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE memories ADD COLUMN imp DOUBLE NULL,ADD COLUMN slot VARCHAR(500) NOT NULL DEFAULT '',ADD COLUMN aspect VARCHAR(500) NOT NULL DEFAULT ''`,
 		`UPDATE memories SET imp=JSON_VALUE(detail,'$.imp'),slot=COALESCE(JSON_VALUE(detail,'$.slot'),''),aspect=COALESCE(JSON_VALUE(detail,'$.aspect'),'')`,
@@ -215,14 +265,21 @@ func TestR2V20FreshMigratedSchemaParity(t *testing.T) {
 		return out
 	}
 	fresh := columns()
+	assertV20SessionIndexes(t, db)
 	legacyV20Fixture(t, db)
-	v20Exec(t, db, `ALTER TABLE embedding_models ADD COLUMN provider VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN deployment VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN preprocess VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN doc_version VARCHAR(64) NOT NULL DEFAULT ''`)
+	v20Exec(t, db,
+		`ALTER TABLE embedding_models ADD COLUMN provider VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN deployment VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN preprocess VARCHAR(191) NOT NULL DEFAULT '', ADD COLUMN doc_version VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE name_relations DROP INDEX by_session`,
+		`ALTER TABLE scenes DROP INDEX by_session`,
+		`ALTER TABLE scene_marks DROP INDEX by_session`,
+	)
 	if err := MigrateToV20(context.Background(), dbDSNForTest(t), OpenOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := columns(); !reflect.DeepEqual(fresh, got) {
 		t.Fatalf("fresh columns: %v\nmigrated: %v", fresh, got)
 	}
+	assertV20SessionIndexes(t, db)
 }
 
 func TestR2V20FinishesBackedUp16(t *testing.T) {
@@ -432,6 +489,133 @@ func TestV20TokenNullZeroAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(sql.NullInt64{Int64: 10, Valid: true}, sql.NullInt64{Valid: true})
+}
+
+// 2.2 B3: the prompt-cache counts add up over a job's calls and tell zero
+// from not reported, by each of the four writes of a job's usage.
+func TestJobCacheTokensStored(t *testing.T) {
+	db := testDB(t)
+	j, err := db.JobFor(memory.Source{Session: "chat:cachetokens", Turn: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(read, write *int) { j.CacheReadTokenDelta, j.CacheWriteTokenDelta = read, write }
+	check := func(step string, read, write sql.NullInt64) {
+		t.Helper()
+		var r, w, prompt sql.NullInt64
+		if err := db.sql.QueryRow(`SELECT cache_read_tokens,cache_write_tokens,prompt_tokens FROM gen_jobs WHERE job_id=?`, j.ID).Scan(&r, &w, &prompt); err != nil || r != read || w != write || prompt.Valid {
+			t.Fatalf("%s: read %v write %v prompt %v, want %v %v: %v", step, r, w, prompt, read, write, err)
+		}
+	}
+	n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+	zero, five, seven := 0, 5, 7
+	check("new", sql.NullInt64{}, sql.NullInt64{})
+	set(&zero, nil)
+	if err := db.FailJob(j, "m", "r", "", "retry", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check("failed", n(0), sql.NullInt64{})
+	set(&five, &seven)
+	if err := db.KeepUnreadable(j, "m", "r", "", "broken", nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check("unreadable", n(5), n(7))
+	if err := db.KeepResponse(j, "m", "r", "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	check("received", n(10), n(14))
+	set(nil, &zero)
+	if _, err := db.SaveGeneration(j, Generation{Model: "m", Request: "r", Response: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	check("done", n(10), n(14))
+}
+
+// A 2.0 or 2.1 database, whose jobs lack the counts (or, after an
+// interrupted upgrade, one of them), opens and gets them; its jobs keep what
+// they have and read as not reported.
+func TestJobCacheTokensUpgradeExistingV20(t *testing.T) {
+	old := testDB(t)
+	j, err := old.JobFor(memory.Source{Session: "chat:upgrade", Turn: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seven := 7
+	j.PromptTokenDelta = &seven
+	if err := old.KeepResponse(j, "m", "r", "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	for _, drop := range []string{
+		`ALTER TABLE gen_jobs DROP COLUMN cache_read_tokens, DROP COLUMN cache_write_tokens, DROP COLUMN cache_model_mixed`,
+		`ALTER TABLE gen_jobs DROP COLUMN cache_write_tokens`,
+		`ALTER TABLE gen_jobs DROP COLUMN cache_model_mixed`,
+		`DO 0`, // opened again as it is
+	} {
+		v20Exec(t, old, drop)
+		db, err := Open(dbDSNForTest(t))
+		if err != nil {
+			t.Fatalf("%s: %v", drop, err)
+		}
+		var version, mixed int
+		var prompt, read, write sql.NullInt64
+		err = db.sql.QueryRow(`SELECT schema_version,prompt_tokens,cache_read_tokens,cache_write_tokens,cache_model_mixed FROM gen_jobs, ac2_schema_meta WHERE job_id=?`, j.ID).Scan(&version, &prompt, &read, &write, &mixed)
+		db.Close()
+		if err != nil || version != SchemaVersionV20 || prompt.Int64 != 7 || read.Valid || write.Valid || mixed != 0 {
+			t.Fatalf("%s: version %d prompt %v cache %v %v mixed %d: %v", drop, version, prompt, read, write, mixed, err)
+		}
+	}
+}
+
+// 2.2 rc3: a job whose calls were made by two models keeps the last one's
+// name and tells that its counts are of both, by each of the four writes.
+func TestJobOfTwoModelsTellsItsCountsAreMixed(t *testing.T) {
+	db := testDB(t)
+	n := 5
+	fail := func(j Job, model string) error { return db.FailJob(j, model, "r", "", "retry", time.Now()) }
+	unreadable := func(j Job, model string) error {
+		return db.KeepUnreadable(j, model, "r", "", "broken", nil, time.Now())
+	}
+	receive := func(j Job, model string) error { return db.KeepResponse(j, model, "r", "", "{}") }
+	save := func(j Job, model string) error {
+		_, err := db.SaveGeneration(j, Generation{Model: model, Request: "r", Response: "{}"})
+		return err
+	}
+	type step struct {
+		write func(Job, string) error
+		model string
+	}
+	for i, tc := range []struct {
+		name  string
+		steps []step
+		model string
+		mixed bool
+	}{
+		{"one model", []step{{fail, "A"}, {unreadable, "A"}, {receive, "A"}, {save, "A"}}, "A", false},
+		{"one model by another case", []step{{fail, "A"}, {save, " a "}}, "a", false},
+		{"received from another", []step{{fail, "A"}, {receive, "B"}, {save, "B"}}, "B", true},
+		{"unreadable from another", []step{{fail, "A"}, {unreadable, "B"}}, "B", true},
+		{"failed with another", []step{{unreadable, "A"}, {fail, "B"}}, "B", true},
+		{"stored from another", []step{{unreadable, "A"}, {save, "B"}}, "B", true},
+		{"back to the first", []step{{fail, "A"}, {fail, "B"}, {save, "A"}}, "A", true},
+		// a failure told after the answer came changes nothing of the job
+		{"a late failure", []step{{receive, "A"}, {fail, "B"}}, "A", false},
+	} {
+		session := fmt.Sprintf("chat:models%d", i)
+		j, err := db.JobFor(memory.Source{Session: session, Turn: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.CacheReadTokenDelta, j.CacheWriteTokenDelta = &n, &n
+		for _, s := range tc.steps {
+			if err := s.write(j, s.model); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		}
+		use, err := db.CriticCacheUse(session)
+		if err != nil || use.Jobs != 1 || use.DistinctModels != 1 || use.SingleModel != tc.model || use.HasMixedModel != tc.mixed {
+			t.Fatalf("%s: %+v %v", tc.name, use, err)
+		}
+	}
 }
 
 func TestV20LegacyBackupSurvivesReset(t *testing.T) {

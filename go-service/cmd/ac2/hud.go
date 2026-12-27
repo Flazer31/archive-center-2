@@ -211,6 +211,25 @@ func (h *hud) injected(chat string, in *injection) {
 	})
 }
 
+// injectionTimed gives a shown injection its final timing, once the
+// delivery is kept. A newer injection of the turn is left as it is.
+func (h *hud) injectionTimed(chat string, in *injection) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.chats["chat:"+chat]
+	if c == nil {
+		return
+	}
+	for _, v := range c.turns {
+		if v.injection != nil && v.injection.At.Equal(in.At) {
+			// a copy: a view being written may hold the old one
+			summary := *v.injection
+			summary.TotalMS, summary.Stages = in.TotalMS, in.Stages
+			v.injection = &summary
+		}
+	}
+}
+
 func (h *hud) progress(p generate.Progress) {
 	at := h.now()
 	sources := []store.HUDJobSource{{Turn: p.Turn, Source: p.Source}}

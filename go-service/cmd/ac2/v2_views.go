@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/provider"
@@ -34,9 +36,13 @@ func v2ModelCapabilities(id, model, reasoning, endpoint string) map[string]any {
 }
 
 // v2RoleCapabilities is v2ModelCapabilities for a role: the embedding and
-// decision roles call other APIs than chat.
+// decision roles call other APIs than chat. Only the critic's requests have a
+// reusable prefix, so the Claude cache choice does nothing for another role.
 func v2RoleCapabilities(role string, m v2RoleModel) map[string]any {
 	out := v2ModelCapabilities(m.Provider, m.Model, m.Reasoning, m.URL)
+	if role != "critic" {
+		out["claude_cache_supported"] = false
+	}
 	switch role {
 	case "embedding":
 		out["provider_capability"] = provider.DescribeEmbedding(m.Provider, m.Model, m.URL)
@@ -121,6 +127,12 @@ func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
 			"input_rewrite_position":    "input_rewrite.span.message_index",
 			"name_memory_categories":    []string{"fact", "view"},
 			"saved_key_status_fields":   []string{"has_key", "key_last4"},
+			"non_hoist_user_delivery":   true, // the memory settings have this choice
+			// 2.2: choices an older backend's settings do not have
+			"shift_terminal_cache_point": true,
+			"cache_cost":                 true,
+			"num_ctx_providers":          []string{"ollama"},
+			"json_format_hint_providers": provider.JSONFormatHintProviders,
 		}
 		var ceilings struct {
 			BodyChars     int `json:"body_chars"`
@@ -213,6 +225,9 @@ func (h *requestHistory) cacheView(chat string, deliveryID int64) map[string]any
 	out["delivery_id"] = id
 	out["system_hoist_risk"] = slices.Contains(g.Reasons, "pocketrisu_system_hoisted")
 	out["guard"] = g
+	if g.CacheCost != nil {
+		out["cache_cost"] = g.CacheCost
+	}
 	return out
 }
 
@@ -229,7 +244,22 @@ func v2Runtime(h *hud, st *status) http.HandlerFunc {
 		if in, ok := sv["injection"].(*injection); ok && in != nil {
 			timing = deliveryTiming(in)
 		}
-		v2JSON(w, map[string]any{"status": sv, "hud": hv, "memory": runtimeMemory(st.db.RuntimeDatabasePID()), "delivery_timing": timing})
+		out := map[string]any{"status": sv, "hud": hv, "memory": runtimeMemory(st.db.RuntimeDatabasePID()), "delivery_timing": timing}
+		// a count to look at: without it the rest of the view still answers
+		if use, err := st.db.CriticCacheUse("chat:" + chat); err != nil {
+			log.Printf("runtime: critic cache use: %s", diagnostics.ErrorSummary(err.Error()))
+		} else {
+			out["critic_cache_read_tokens"], out["critic_cache_write_tokens"], out["critic_prompt_tokens"] = use.Read, use.Write, use.Prompt
+			if use.ReadMissing {
+				out["critic_cache_read_missing"] = true
+			}
+			if use.Jobs > 0 && st.mods != nil {
+				if cfg, ok := st.mods.criticNow(); ok {
+					out["critic_cache"] = criticCacheView(cfg, use, time.Now())
+				}
+			}
+		}
+		v2JSON(w, out)
 	}
 }
 

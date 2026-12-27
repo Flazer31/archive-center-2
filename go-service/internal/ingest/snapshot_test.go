@@ -231,6 +231,10 @@ func TestRecordedPlugin21Requests(t *testing.T) {
 	checkRecordedRequests(t, "plugin-requests-2.1.json", "2.1.0")
 }
 
+func TestRecordedPlugin22Requests(t *testing.T) {
+	checkRecordedRequests(t, "plugin-requests-2.2.json", "2.2.0")
+}
+
 func checkRecordedRequests(t *testing.T, name, pluginVersion string) {
 	t.Helper()
 	var observed, carried, current int

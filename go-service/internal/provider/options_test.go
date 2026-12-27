@@ -327,13 +327,9 @@ func TestU5AdvancedRequests(t *testing.T) {
 			} else if got["service_tier"] != nil {
 				t.Fatal("tier on another transport")
 			}
-			if tc.provider == "claude" {
-				cache, _ := got["cache_control"].(map[string]any)
-				if cache["ttl"] != "1h" {
-					t.Fatal("Claude cache")
-				}
-			} else if got["cache_control"] != nil {
-				t.Fatal("cache on another provider")
+			// This call names no reusable prefix, so not even Claude caches it.
+			if got["cache_control"] != nil {
+				t.Fatal("root cache without a reusable prefix")
 			}
 			// Removing all overrides recovers exactly the pre-U5 request body.
 			cfg.Options = Options{}
@@ -540,21 +536,10 @@ func TestU5OptionChoicesAndNumbers(t *testing.T) {
 		if _, err := c.Chat(context.Background(), "test"); err != nil {
 			t.Fatal(err)
 		}
-		if mode == "off" {
-			if body["cache_control"] != nil {
-				t.Fatal("cache off")
-			}
-			continue
-		}
-		cache, _ := body["cache_control"].(map[string]any)
-		if cache["type"] != "ephemeral" {
-			t.Fatal("cache type")
-		}
-		if mode == "ephemeral_1h" && cache["ttl"] != "1h" {
-			t.Fatal("1h cache")
-		}
-		if mode == "ephemeral_5m" && cache["ttl"] != nil {
-			t.Fatal("5m cache")
+		// without a reusable prefix no mode caches (TestClaudeCachePrefixWire
+		// checks the breakpoint of each mode with one)
+		if body["cache_control"] != nil {
+			t.Fatalf("%s: root cache %v", mode, body["cache_control"])
 		}
 	}
 	c, _ := New(Config{Provider: "custom", Model: "test", URL: s.URL, Options: Options{ExtraHeadersJSON: `{"X-Number":9007199254740993}`, ExtraBodyJSON: `{"seed":9007199254740993}`}})

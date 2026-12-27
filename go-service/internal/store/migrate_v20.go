@@ -22,6 +22,14 @@ type OpenOptions struct {
 
 var ErrLegacyMigrationPending = errors.New("database migration to 2.0 is pending")
 
+type v20Index struct{ table, name, ddl string }
+
+var v20SessionIndexes = []v20Index{
+	{"name_relations", "by_session", `CREATE INDEX IF NOT EXISTS by_session ON name_relations (session_key)`},
+	{"scenes", "by_session", `CREATE INDEX IF NOT EXISTS by_session ON scenes (session_key)`},
+	{"scene_marks", "by_session", `CREATE INDEX IF NOT EXISTS by_session ON scene_marks (session_key)`},
+}
+
 func schemaVersion(ctx context.Context, db *sql.DB) (int, sql.NullInt64, bool, error) {
 	var version int
 	var from sql.NullInt64
@@ -60,9 +68,23 @@ func MigrateToV20(ctx context.Context, dsn string, opts OpenOptions) error {
 	if err != nil {
 		return err
 	}
-	// Wave 1.1 development databases already bear the v20 stamp while
-	// their trace payload is still inline. Finish the staged conversion.
 	if version == SchemaVersionV20 {
+		// A stamped database can predate additive tables. Install those
+		// before inspecting indexes and columns on existing tables.
+		for _, q := range schemaV20[1:] {
+			if strings.HasPrefix(q, "CREATE TABLE IF NOT EXISTS ") {
+				if _, err := db.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("schema v20: %w", err)
+				}
+			}
+		}
+		for _, q := range schemaV20[1:] {
+			if strings.HasPrefix(q, "CREATE INDEX IF NOT EXISTS ") {
+				if _, err := db.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("schema v20: %w", err)
+				}
+			}
+		}
 		var obsolete bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='embedding_models' AND (column_name IN ('provider','deployment','preprocess','doc_version') OR (column_name='space_key' AND column_default IS NULL)))`).Scan(&obsolete); err != nil {
 			return err
@@ -72,13 +94,7 @@ func MigrateToV20(ctx context.Context, dsn string, opts OpenOptions) error {
 				return err
 			}
 		}
-		for _, index := range []struct{ table, name, ddl string }{
-			{"gen_jobs", "gen_jobs_state_source", `CREATE INDEX IF NOT EXISTS gen_jobs_state_source ON gen_jobs (state, source_key, job_id)`},
-			{"memories", "memories_job_kind", `CREATE INDEX IF NOT EXISTS memories_job_kind ON memories (job_id, kind)`},
-			{"awareness", "awareness_kind_job", `CREATE INDEX IF NOT EXISTS awareness_kind_job ON awareness (kind, job_id)`},
-			{"turn_members", "by_turn", `CREATE INDEX IF NOT EXISTS by_turn ON turn_members (session_key, turn_id, ord)`},
-			{"response_rows", "by_turn", `CREATE INDEX IF NOT EXISTS by_turn ON response_rows (session_key, turn_id, ord)`},
-		} {
+		for _, index := range v20SessionIndexes {
 			var exists bool
 			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=?)`, index.table, index.name).Scan(&exists); err != nil {
 				return err
@@ -92,6 +108,10 @@ func MigrateToV20(ctx context.Context, dsn string, opts OpenOptions) error {
 		if err := ensureGrantOrigin(ctx, db); err != nil {
 			return err
 		}
+		if err := ensureJobCacheTokens(ctx, db); err != nil {
+			return err
+		}
+		// Wave 1.1 databases can still have inline trace payloads.
 		var staged bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='delivery_traces' AND column_name='trace')`).Scan(&staged); err != nil || !staged {
 			return err
@@ -154,6 +174,11 @@ func MigrateToV20(ctx context.Context, dsn string, opts OpenOptions) error {
 		}
 	}
 	if legacy {
+		for _, index := range v20SessionIndexes {
+			if _, err = db.ExecContext(ctx, index.ddl); err != nil {
+				return fmt.Errorf("legacy indexes: %w", err)
+			}
+		}
 		if err = convertLegacyV20(ctx, db); err != nil {
 			return err
 		}

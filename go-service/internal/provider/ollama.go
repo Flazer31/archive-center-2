@@ -54,15 +54,7 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	if err := applyOptions(Config{Options: o.Options}, "ollama", headers, body); err != nil {
 		return Result{}, err
 	}
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, "POST", o.endpoint(), bytes.NewReader(b))
-	if err != nil {
-		return Result{}, requestError(err, append(urlSecrets(o.URL), o.Key)...) // the address can hold a key
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
+	hint := addLocalHints(Config{Options: o.Options}, "ollama", body)
 	secrets := append(append(credentials(headers), urlSecrets(o.URL)...), o.Key)
 	secrets = append(secrets, extraHeaderSecrets(o.ExtraHeadersJSON)...)
 	client := o.HTTP
@@ -75,12 +67,16 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 		client = &copy
 	}
 	started := time.Now()
-	res, err := client.Do(req)
+	status, raw, readErr, err := o.post(ctx, client, headers, body)
 	if err != nil {
-		return Result{}, requestError(err, secrets...)
+		return Result{}, requestError(err, secrets...) // the address can hold a key
 	}
-	defer res.Body.Close()
-	raw, readErr := io.ReadAll(res.Body)
+	if hint != "" && refusesJSONHint(status, raw) {
+		delete(body, hint)
+		if status, raw, readErr, err = o.post(ctx, client, headers, body); err != nil {
+			return Result{}, requestError(err, secrets...)
+		}
+	}
 	cut := readNote(readErr, secrets...)
 	var out struct {
 		Error   string `json:"error"`
@@ -92,18 +88,42 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 		EvalCount       *int `json:"eval_count"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
+		return Result{}, fmt.Errorf("ollama %d: %s%s", status, truncate(scrub(string(raw), secrets...), 8000), cut)
 	}
 	if out.Error != "" {
-		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(out.Error, secrets...), 8000), cut)
+		return Result{}, fmt.Errorf("ollama %d: %s%s", status, truncate(scrub(out.Error, secrets...), 8000), cut)
 	}
-	if res.StatusCode >= 300 {
-		return Result{}, fmt.Errorf("ollama %d: %s%s", res.StatusCode, truncate(scrub(string(raw), secrets...), 8000), cut)
+	if status >= 300 {
+		return Result{}, fmt.Errorf("ollama %d: %s%s", status, truncate(scrub(string(raw), secrets...), 8000), cut)
 	}
 	if cut != "" { // the answer itself had arrived whole: it is kept
-		log.Printf("ollama %d: answer kept%s", res.StatusCode, cut)
+		log.Printf("ollama %d: answer kept%s", status, cut)
 	}
 	return Result{Content: out.Message.Content, Thinking: out.Message.Thinking, PromptTokens: tokenValue(out.PromptEvalCount), OutputTokens: tokenValue(out.EvalCount), PromptTokenCount: out.PromptEvalCount, OutputTokenCount: out.EvalCount, Seconds: time.Since(started).Seconds()}, nil
+}
+
+// post sends one request. readErr is an answer that broke off while it was
+// read (what arrived is in raw); err is a request that got no answer.
+func (o Ollama) post(ctx context.Context, client *http.Client, headers map[string]string, body map[string]any) (status int, raw []byte, readErr, err error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.endpoint(), bytes.NewReader(b))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer res.Body.Close()
+	raw, readErr = io.ReadAll(res.Body)
+	return res.StatusCode, raw, readErr, nil
 }
 
 func tokenValue(n *int) int {

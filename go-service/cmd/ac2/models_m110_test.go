@@ -39,6 +39,17 @@ func TestWave3ARoleCapabilities(t *testing.T) {
 	}
 }
 
+// 2.2 B3: only the critic names a reusable prompt prefix, so only its role
+// offers the Claude cache choice.
+func TestClaudeCacheIsTheCriticsOnly(t *testing.T) {
+	m := v2RoleModel{Provider: "claude", Model: "claude-sonnet-4-6"}
+	for _, role := range []string{"critic", "preprocess", "narrative", "embedding", "decision"} {
+		if got := v2RoleCapabilities(role, m)["claude_cache_supported"]; got != (role == "critic") {
+			t.Errorf("%s: claude_cache_supported = %v", role, got)
+		}
+	}
+}
+
 // A number that is no probability is never cached, so it is asked again.
 func TestWave3ADecisionCacheKeepsOnlyProbabilities(t *testing.T) {
 	var cache decisionCache

@@ -42,6 +42,10 @@ func TestContrastKeepsSecretEventAndCompletingFactProtected(t *testing.T) {
 	if !completed {
 		t.Fatalf("M2 did not complete M1: %+v", got.Trace)
 	}
+	// the fact attached to the event is not a candidate of its own (M-143)
+	if got.Candidates != 1 {
+		t.Fatalf("candidates %d, want the event alone: %+v", got.Candidates, got.Trace)
+	}
 	for _, id := range []string{"M1", "M2"} {
 		if !got.SecretIDs[id] || !strings.Contains(completionLineOf(got, id), "hide from: 대상") {
 			t.Fatalf("%s lost its protection: %+v", id, got)

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 
+	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/embed"
 	"archivecenter2/goservice/internal/generate"
 	"archivecenter2/goservice/internal/memory"
@@ -149,21 +151,33 @@ func (m *maintenance) reset(w http.ResponseWriter, r *http.Request) {
 	defer m.mods.save.Unlock()
 	err := m.server.Reset(func() error {
 		return m.worker.Reset(func() error {
-			if err := m.pipe.Reset(func() error { return m.db.ResetData(r.Context()) }); err != nil {
-				return err
+			var history *requestHistory
+			if m.status != nil {
+				history = &m.status.requests
 			}
-			m.worker.Clear()
-			m.status.mu.Lock()
-			m.status.events, m.status.last = nil, map[string]*injection{}
-			m.status.index, m.status.query = vectorPath{}, vectorPath{}
-			hud := m.status.hud
-			m.status.mu.Unlock()
-			history := &m.status.requests
-			history.mu.Lock()
-			history.chats, history.order = nil, nil
-			history.mu.Unlock()
-			if hud != nil {
-				hud.clear()
+			err := history.withResetLock(func() error {
+				if err := m.pipe.Reset(func() error { return m.db.ResetData(r.Context()) }); err != nil {
+					return err
+				}
+				m.worker.Clear()
+				if m.status != nil {
+					m.status.mu.Lock()
+					m.status.events, m.status.last = nil, map[string]*injection{}
+					m.status.index, m.status.query = vectorPath{}, vectorPath{}
+					hud := m.status.hud
+					m.status.mu.Unlock()
+					// The data is already gone. Report any cache clock cleanup error.
+					if err := history.clear(); err != nil {
+						log.Printf("cache clock: clear: %s", diagnostics.ErrorSummary(err.Error()))
+					}
+					if hud != nil {
+						hud.clear()
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
 			}
 			if m.clearCold != nil {
 				m.clearCold()

@@ -422,6 +422,8 @@ func TestWave2DeliverySettingsMatchTheirReaders(t *testing.T) {
 		s.Body, s.BodyErr = metered.BodyTracking()
 		s.Placement, s.Anchor, s.PlacementErr = metered.MemoryPlacement()
 		s.Transport, s.TransportErr = metered.MemoryTransport()
+		s.UserRole, _ = metered.UserRoleDelivery()
+		s.Cache, _ = metered.CacheSettings()
 		return s
 	}
 	check := func(name string, statements int) {
@@ -465,6 +467,21 @@ func TestWave2DeliverySettingsMatchTheirReaders(t *testing.T) {
 	check("saved", 1)
 	set(ttlWindowSetting, "3600")
 	check("window saved", 1)
+	set(userRoleSetting, "true")
+	if !metered.DeliverySettings().UserRole {
+		t.Fatal("the saved user role was not read")
+	}
+	check("user role saved", 1)
+	if got := metered.DeliverySettings().Cache; got != (CacheSettings{}) {
+		t.Fatalf("the cache choices are not off by default: %+v", got)
+	}
+	set(shiftCachePointSetting, "true")
+	set(cacheInRateSetting, "2.5")
+	set(cacheOutRateSetting, "no rate")
+	if got := metered.DeliverySettings().Cache; got != (CacheSettings{ShiftTerminalCachePoint: true, CacheInputRatePer1M: 2.5}) {
+		t.Fatalf("the saved cache choices: %+v", got)
+	}
+	check("cache choices saved", 1)
 	set("memory_placement", "no such mode")
 	set("memory_transport_mode", "no such mode")
 	check("unknown modes", 1)

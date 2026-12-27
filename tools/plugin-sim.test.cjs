@@ -150,7 +150,7 @@ async function loadPlugin(state, source = SRC) {
   state.maps = [];
   class TrackedMap extends Map { constructor(...a) { super(...a); state.maps.push(this); } }
   // browsers have TextEncoder; withoutTextEncoder exercises the fallback
-  const ctx = vm.createContext({ URL, Risuai: host.api, console: { warn() {}, log() {}, info: (...args) => { (state.diagnostics = state.diagnostics || []).push(args); } }, setTimeout: st, clearTimeout: ct, AbortController: state.requestTimers ? TrackedAbortController : AbortController, Date, Math, JSON, Promise, Map: TrackedMap, ...(state.withoutTextEncoder ? {} : { TextEncoder }) });
+  const ctx = vm.createContext({ URL, Risuai: host.api, console: { warn() {}, log() {}, info: (...args) => { (state.diagnostics = state.diagnostics || []).push(args); } }, setTimeout: st, clearTimeout: ct, AbortController: state.requestTimers ? TrackedAbortController : AbortController, Date: state.Date || Date, Math, JSON, Promise, Map: TrackedMap, ...(state.withoutTextEncoder ? {} : { TextEncoder }) });
   await vm.runInContext(state.eventLimit ? source.replace("const MAX_EVENT_BYTES = 256 << 20;", "const MAX_EVENT_BYTES = " + state.eventLimit + ";") : source, ctx);
   await tick(20);
   return host.handlers;
@@ -163,6 +163,13 @@ function memoryBlock(body) {
   for (let i = 0; i < body.length; i++) { const c = body.charCodeAt(i); x = (Math.imul(x, 33) + c) >>> 0; y = Math.imul(y ^ c, 0x01000193) >>> 0; }
   return "[Archive Center: records of earlier turns of this story | " + x.toString(16).padStart(8, "0") + y.toString(16).padStart(8, "0") + "]\n" + body;
 }
+
+// The same text as the plugin puts it in a request (2.2): one first line for
+// every turn, without the fingerprint.
+const stable = (text) => text.replace(/ \| [0-9a-f]{16}\]\n/, "]\n");
+// and the part that stays text beside a PDF: a first line of its own
+const keptText = (text) => text.replace(/ \| [0-9a-f]{16}\]\n/, " (protected)]\n");
+const EMPTY_PM = "<pm-pdf>\n\n</pm-pdf>";
 
 const chat = (rows) => ({ id: "chat-1", message: rows, scriptstate: { "$__yumi_tr.ab": '{"model":"orig"}', other: "secret-ish" } });
 
@@ -307,9 +314,9 @@ test("PDF transport uses request markers, preserves text failures, and delegates
     const [br, ar] = await Promise.all([state.pdfBody(body(b), "gemini_base"), state.pdfBody(body(a), "gemini_base")]);
     assert.strictEqual(br.contents[0].parts.at(-1).inlineData.data, "B");
     assert.strictEqual(ar.contents[0].parts.at(-1).inlineData.data, "A");
-    const olderReplay = await state.pdfBody(body(b), "gemini_base");
-    assert.strictEqual(olderReplay.systemInstruction.parts[0].text, "keep instructions\n" + bBlock, "only latest completed envelope retained; old raw replay keeps text");
-    assert.strictEqual(olderReplay.contents[0].parts.length, 2);
+    const older = body(b);
+    assert.strictEqual(await state.pdfBody(older, "gemini_base"), older, "only latest completed envelope retained; an old raw replay goes out as it is, its text in it");
+    assert.ok(older.systemInstruction.parts[0].text.includes("다른 요청의 기억"));
     const sameA = await prepare(block, "google_pdf", "same-A");
     const sameB = await prepare(block, "google_pdf", "same-B");
     assert.strictEqual((await state.pdfBody(body(sameB), "gemini_base")).contents[0].parts.at(-1).inlineData.data, "same-B");
@@ -334,8 +341,8 @@ test("PDF transport uses request markers, preserves text failures, and delegates
     const markedProse = await prepare(bodyWithMarkerProse);
     const repeatedProse = await h.beforeRequest[0](markedProse, "model");
     assert.strictEqual(repeatedProse.length, markedProse.length, "authentic header recognition never rewrites memory body before fingerprinting");
-    const proseResult = await state.pdfBody(body(repeatedProse), "unsupported");
-    assert.strictEqual(proseResult.systemInstruction.parts[0].text, "keep instructions\n" + bodyWithMarkerProse);
+    const proseBody = body(repeatedProse);
+    assert.strictEqual(await state.pdfBody(proseBody, "unsupported"), proseBody, "2.2: another route's body is returned as it is");
     const text = await prepare(block, "text");
     const textBody = body(text);
     assert.strictEqual(await state.pdfBody(textBody, "gemini_base"), textBody, "ordinary text unchanged");
@@ -347,19 +354,88 @@ test("PDF transport uses request markers, preserves text failures, and delegates
     const pmRetry = await h.beforeRequest[0](pm, "model");
     assert.strictEqual(pmRetry.length, pm.length, "Yumi authentic wrapper remains single");
     const emptyPM = await prepare("", "provider_manager_pdf");
-    assert.strictEqual(emptyPM[1].content, "<pm-pdf>\n\n</pm-pdf>", "empty selected span prevents Yumi automatic whole-prompt conversion");
-    const emptyRetry = await h.beforeRequest[0](emptyPM, "model");
-    assert.strictEqual(emptyRetry.length, emptyPM.length, "empty transport wrapper remains single on retry");
+    const withEmpty = ["keep instructions", EMPTY_PM, "now"];
+    assert.deepStrictEqual(emptyPM.map((m) => m.content), withEmpty, "the empty section goes out: without it Yumi would send its last PDF again");
+    const oldEmpty = [request[0], { role: "system", content: EMPTY_PM }, request[1]];
+    assert.deepStrictEqual((await h.beforeRequest[0](oldEmpty, "model")).map((m) => m.content), withEmpty, "handed back, one empty section and not two");
     const spoof = [{ role: "system", content: "<pm-pdf>\nordinary text\n</pm-pdf>" }, ...request];
     assert.ok((await h.beforeRequest[0](spoof, "model")).some((m) => m.content === spoof[0].content));
     const aborted = await prepare(block, "google_pdf", "aborted");
     const abandoned = body(aborted);
     await state.unload();
-    const afterUnload = await state.pdfBody(abandoned, "gemini_base");
-    assert.strictEqual(afterUnload.systemInstruction.parts[0].text, "keep instructions\n" + block, "abandoned context cleared on unload");
-    assert.strictEqual(afterUnload.contents[0].parts.length, 2);
+    assert.strictEqual(await state.pdfBody(abandoned, "gemini_base"), abandoned, "abandoned context cleared on unload");
   } finally { if (!state.pdfUnregistered) await state.unload(); }
   assert.strictEqual(state.pdfUnregistered, true);
+});
+
+test("2.2 PDF body hook: only the four routes are read, with the body's own type kept; any other is returned as the same value", async () => {
+  const block = memoryBlock("선택된 기억");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const prepare = async (mode) => {
+    state.injectReply = { block, transport: { mode, status: "ready", text: block, pdf_text: block, retained_text: "", pdf_base64: "PDF" } };
+    await h.afterRequest[0]("reply", "model"); // the request before is over
+    const out = await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    assert.ok(out[0].content.includes("ac2-pdf:"));
+    return out.map((m) => ({ role: m.role, content: m.content }));
+  };
+  const gemini = (msgs) => ({ contents: [{ role: "user", parts: [{ text: msgs[0].content + "\nnow" }] }] });
+  try {
+    for (const [tag, make] of [["anthropic_bedrock", (v) => v], ["anthropic_batching", (v) => JSON.stringify(v)], ["anthropic_basic", (v) => v], ["cohere", (v) => v], [undefined, (v) => v]]) {
+      const msgs = await prepare("google_pdf");
+      const body = make({ messages: msgs }), saved = JSON.stringify(body);
+      assert.strictEqual(await state.pdfBody(body, tag), body, tag + ": the same value");
+      assert.strictEqual(JSON.stringify(body), saved, tag + ": unchanged");
+      // its PDF is not kept: the same marker later finds none and stays text
+      const later = gemini(msgs);
+      assert.strictEqual(await state.pdfBody(later, "gemini_base"), later, tag + ": a stale PDF was kept");
+      assert.ok(later.contents[0].parts[0].text.includes("선택된 기억"));
+    }
+    // rc5: a body without its marked text is another request's: the PDF stays
+    // for its own body
+    for (const make of [(v) => v, (v) => JSON.stringify(v), (v) => { v.self = v; return v; }]) {
+      const msgs = await prepare("google_pdf");
+      const other = make({ messages: [{ role: "user", content: "another request" }] });
+      assert.strictEqual(await state.pdfBody(other, "anthropic_http"), other);
+      const got = await state.pdfBody(gemini(msgs), "gemini_base");
+      assert.strictEqual(got.contents[0].parts.at(-1).inlineData?.data, "PDF", "the PDF was dropped for another request's body");
+    }
+    for (const [tag, mode] of [["gemini_base", "google_pdf"], ["gemini_base_stream", "google_pdf"], ["openai_basic", "llm_gateway_pdf"], ["openai_streaming", "llm_gateway_pdf"]]) {
+      for (const text of [true, false]) {
+        const msgs = await prepare(mode);
+        const value = mode === "google_pdf" ? gemini(msgs) : { messages: msgs };
+        const got = await state.pdfBody(text ? JSON.stringify(value) : value, tag);
+        assert.strictEqual(typeof got, text ? "string" : "object", tag);
+        assert.ok(JSON.stringify(got).includes("PDF") && !JSON.stringify(got).includes("선택된 기억"), tag + ": the PDF took the text's place");
+      }
+      const plain = { contents: [], messages: [] };
+      assert.strictEqual(await state.pdfBody(plain, tag), plain, tag + ": nothing marked, nothing changed");
+    }
+  } finally { await state.unload(); }
+});
+
+test("2.2 M-115: only the message to change tells whether the input was improved already", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: { ...chat([]), id: "A" }, injectReply: { block: "", input_rewrite: { from: "묻는다", to: "약속을 묻는다" } } };
+  const h = await loadPlugin(state);
+  const send = async (msgs) => (await h.beforeRequest[0](msgs, "model")).map((m) => m.content);
+  const user = (content) => ({ role: "user", content });
+  try {
+    const preset = "예문: 약속을 묻는다";
+    const first = await send([user("묻는다"), user(preset)]);
+    assert.deepStrictEqual(first, ["약속을 묻는다", preset], "a preset holding the improved words stopped the improvement");
+    // another chat's improvement in between: the retry still knows its own
+    state.rereadChat = { ...chat([]), id: "B" };
+    state.injectReply = { block: "", input_rewrite: { from: "본다", to: "다시 본다" } };
+    await send([user("본다")]);
+    state.rereadChat = { ...chat([]), id: "A" };
+    state.injectReply = { block: "", input_rewrite: { from: "묻는다", to: "약속을 묻는다" } };
+    assert.deepStrictEqual(await send([user(first[0]), user("참고: 묻는다")]), [first[0], "참고: 묻는다"], "a retry rewrote another message");
+    // the backend's place is the message looked at
+    state.rereadChat = { ...chat([]), id: "C" };
+    state.injectReply.input_rewrite.span = { message_index: 0, start_utf16: 0, end_utf16: 3 };
+    assert.deepStrictEqual(await send([user("묻는다, 지금"), user(preset)]), ["약속을 묻는다, 지금", preset]);
+    assert.deepStrictEqual(await send([user("약속을 묻는다, 지금"), user(preset)]), ["약속을 묻는다, 지금", preset], "improved already");
+  } finally { await state.unload(); }
 });
 
 test("PDF transport missing hook or backend failure keeps canonical memory text", async () => {
@@ -370,7 +446,7 @@ test("PDF transport missing hook or backend failure keeps canonical memory text"
     const h = await loadPlugin(state);
     try {
       const result = await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
-      assert.strictEqual(result[0].content, block);
+      assert.strictEqual(result[0].content, stable(block));
     } finally { await state.unload(); }
   }
 });
@@ -386,7 +462,7 @@ test("PDF lanes keep protected selected memory outside Google and Yumi PDFs", as
     for (const mode of ["google_pdf", "provider_manager_pdf"]) {
       state.injectReply = { block, transport: { mode, status: mode === "google_pdf" ? "ready" : "delegated", text: block, pdf_text: normal, retained_text: retained, pdf_base64: "ordinary-pdf" } };
       const out = await h.beforeRequest[0](request, "model");
-      assert.strictEqual(out[2].content, retained);
+      assert.strictEqual(out[2].content, keptText(retained));
       assert.strictEqual(out[0].content, request[0].content);
       assert.strictEqual(out[3].content, request[1].content);
       if (mode === "provider_manager_pdf") {
@@ -394,18 +470,18 @@ test("PDF lanes keep protected selected memory outside Google and Yumi PDFs", as
       } else {
         const body = { systemInstruction: { parts: [{ text: out[1].content + "\n" + out[2].content }] }, contents: [{ role: "user", parts: [{ text: "now" }] }] };
         const result = await state.pdfBody(body, "gemini_base");
-        assert.strictEqual(result.systemInstruction.parts[0].text, "\n" + retained);
+        assert.strictEqual(result.systemInstruction.parts[0].text, "\n" + keptText(retained));
         assert.strictEqual(result.contents[0].parts[1].inlineData.data, "ordinary-pdf");
-        const unsupported = await state.pdfBody(body, "unsupported");
-        assert.strictEqual(unsupported.systemInstruction.parts[0].text, normal + "\n" + retained);
+        assert.strictEqual(await state.pdfBody(body, "unsupported"), body, "2.2: another route's body is returned as it is");
       }
       const retried = await h.beforeRequest[0](out, "model");
       assert.strictEqual(retried.length, out.length, "each authentic lane replaced once on retry");
     }
     state.injectReply = { block: retained, transport: { mode: "provider_manager_pdf", status: "delegated", text: retained, pdf_text: "", retained_text: retained } };
     const secretOnly = await h.beforeRequest[0](request, "model");
-    assert.strictEqual(secretOnly[1].content, "<pm-pdf>\n\n</pm-pdf>");
-    assert.strictEqual(secretOnly[2].content, retained);
+    const secretOut = [request[0].content, EMPTY_PM, keptText(retained), request[1].content];
+    assert.deepStrictEqual(secretOnly.map((m) => m.content), secretOut, "the empty section and the text kept out of the PDF");
+    assert.deepStrictEqual((await h.beforeRequest[0](secretOnly, "model")).map((m) => m.content), secretOut, "handed back, each once");
   } finally { await state.unload(); }
 });
 
@@ -578,7 +654,7 @@ test("a request handed back to the hook keeps one memory message, also as a copy
   const h = await loadPlugin(state);
   const first = await h.beforeRequest[0]([{ role: "system", content: "card" }, { role: "user", content: "now" }], "model");
   const again = await h.beforeRequest[0](JSON.parse(JSON.stringify(first)), "model");
-  assert.strictEqual(again.filter((m) => m.content === block).length, 1, "memory delivered twice");
+  assert.strictEqual(again.filter((m) => m.content === stable(block)).length, 1, "memory delivered twice");
   assert.deepStrictEqual(again.map((m) => m.role), ["system", "system", "user"]);
   assert.strictEqual(state.injects[state.injects.length - 1].payload.length, 2, "the plugin's own message is not part of the observed request");
   await state.unload();
@@ -597,17 +673,17 @@ test("narrative support (E03): the guide goes after the memory and, strong, last
   const h = await loadPlugin(state);
   const msgs = [{ role: "system", content: "card" }, { role: "user", content: "old" }, { role: "user", content: "리나에게 묻는다\n(프리셋 뒤 글)" }];
   const out = await h.beforeRequest[0](msgs, "model");
-  assert.deepStrictEqual(out.map((m) => m.role + ":" + m.content), ["system:card", "user:old", "system:" + block, "system:" + after, "user:리나에게 약속을 묻는다\n(프리셋 뒤 글)", "system:" + before]);
+  assert.deepStrictEqual(out.map((m) => m.role + ":" + m.content), ["system:card", "user:old", "system:" + stable(block), "system:" + stable(after), "user:리나에게 약속을 묻는다\n(프리셋 뒤 글)", "system:" + stable(before)]);
   assert.strictEqual(msgs[2].content, "리나에게 묻는다\n(프리셋 뒤 글)", "the host's message is not changed in place");
   const again = await h.beforeRequest[0](JSON.parse(JSON.stringify(out)), "model");
-  assert.strictEqual(again.filter((m) => m.content === after).length, 1, "guide after memory twice");
-  assert.strictEqual(again.filter((m) => m.content === before).length, 1, "guide before reply twice");
+  assert.strictEqual(again.filter((m) => m.content === stable(after)).length, 1, "guide after memory twice");
+  assert.strictEqual(again.filter((m) => m.content === stable(before)).length, 1, "guide before reply twice");
   assert.strictEqual(again.filter((m) => m.content.includes("약속을 묻는다")).length, 1, "the input improved twice or lost");
   assert.ok(!state.injects[state.injects.length - 1].payload.some((p) => p.text && p.text.startsWith("[Archive Center: narrative guide")), "the guide is not part of the observed request");
   // a text the request does not hold is not touched; no memory still takes the guide's tail and the rewrite
   state.injectReply = { block: "", guide: { before_reply: before }, input_rewrite: { from: "없는 글", to: "바꾼 글" } };
   const none = await h.beforeRequest[0](msgs, "model");
-  assert.deepStrictEqual(none.map((m) => m.content), ["card", "old", "리나에게 묻는다\n(프리셋 뒤 글)", before]);
+  assert.deepStrictEqual(none.map((m) => m.content), ["card", "old", "리나에게 묻는다\n(프리셋 뒤 글)", stable(before)]);
   // a guide-titled message whose fingerprint does not match is not the plugin's
   const foreign = "[Archive Center: narrative guide | 0000000000000000]\n남의 글\n";
   state.injectReply = { block: "" };
@@ -625,10 +701,10 @@ test("narrative support without a memory block: after_memory follows backend pla
     state.injectReply = { block: "", guide: { after_memory: after, before_reply: before }, ...(index === undefined ? {} : { placement: { index } }) };
     const out = await h.beforeRequest[0](msgs, "model");
     const expected = msgs.map((m) => m.content);
-    expected.splice(index === undefined ? 2 : index, 0, after);
-    expected.push(before);
+    expected.splice(index === undefined ? 2 : index, 0, stable(after));
+    expected.push(stable(before));
     assert.deepStrictEqual(out.map((m) => m.content), expected, "placement " + index);
-    assert.deepStrictEqual(out.filter((m) => m.content === after || m.content === before).map((m) => m.role), ["system", "system"]);
+    assert.deepStrictEqual(out.filter((m) => m.content === stable(after) || m.content === stable(before)).map((m) => m.role), ["system", "system"]);
     const again = await h.beforeRequest[0](JSON.parse(JSON.stringify(out)), "model");
     assert.deepStrictEqual(again.map((m) => m.content), expected, "handed back, exactly once");
   }
@@ -1357,7 +1433,7 @@ test("the plugin's own memory text handed back after many others is still taken 
   }
   state.injectReply = { block: first };
   const again = await h.beforeRequest[0](kept, "model");
-  assert.strictEqual(again.filter((m) => m.content === first).length, 1, "own memory text put in twice");
+  assert.strictEqual(again.filter((m) => m.content === stable(first)).length, 1, "own memory text put in twice");
   await state.unload();
 });
 
@@ -1385,8 +1461,8 @@ test("editprocess invisibles preserve delivered-block recognition and rewrite id
         .replace("recorded", "re" + invisible + "corded").replace("narrative guide\n", "narrative" + invisible + " guide\n")
         .replace("please", "ple" + invisible + "ase") }));
       const again = await h.beforeRequest[0]([foreign, ordinary, ...altered], "model");
-      assert.equal(again.filter((m) => m.content === block).length, 1);
-      assert.equal(again.filter((m) => m.content === guide).length, 1);
+      assert.equal(again.filter((m) => m.content === stable(block)).length, 1);
+      assert.equal(again.filter((m) => m.content === stable(guide)).length, 1);
       assert.deepEqual(again.filter((m) => m.role === "user").map((m) => m.content), ["ple" + invisible + "ase ask again"]);
       assert.ok(again.some((m) => m.content === foreign.content));
       assert.ok(again.some((m) => m.content === ordinary.content));
@@ -2732,18 +2808,20 @@ test("models tab: the critic and publisher load together from the single snapsho
   assert.ok(ui.text(ui.body).includes("저장했어요. 다음 기억 생성"), "no saved message");
 });
 
-test("own connections (user 11-08): the publisher and the preprocessing AI take the critic's advanced options — wait time, temperature, max tokens, headers, body, tier for the providers that take it, Claude cache — and tell the backend's call bound", async () => {
+test("own connections (user 11-08): the publisher and the preprocessing AI take the critic's advanced options — wait time, temperature, max tokens, headers, body, tier for the providers that take it — keep a saved Claude cache value they do not offer, and tell the backend's call bound", async () => {
   const ui = await u5Screen();
+  ui.prepView["/v2/settings/narrative"].ai.claude_prompt_cache = "ephemeral_1h";
   await ui.models();
   const inside = (e, x) => e === x || (e.children || []).some((c) => inside(c, x));
   const hiddenAt = (id) => ui.all(ui.body).some((e) => e.hidden && inside(e, ui.f(id)));
   assert.ok(ui.text(ui.body).includes("한 요청은 길어도 95초에서 끊겨요."), "the publisher's bound from the backend");
   assert.strictEqual(hiddenAt("ac2-pub-ai-tier"), false, "openai takes a tier");
-  assert.strictEqual(hiddenAt("ac2-pub-ai-cache"), true, "the cache is Claude's");
   ui.f("ac2-pub-ai-prov").value = "claude"; await ui.f("ac2-pub-ai-prov").listeners.change();
-  assert.deepStrictEqual([hiddenAt("ac2-pub-ai-tier"), hiddenAt("ac2-pub-ai-cache")], [true, false]);
+  assert.strictEqual(hiddenAt("ac2-pub-ai-tier"), true);
+  // 2.2: only the critic has a reusable prefix, so no other role offers the cache
+  assert.strictEqual(ui.f("ac2-pub-ai-cache"), undefined);
   ui.f("ac2-pub-ai-timeout").value = "30"; ui.f("ac2-pub-ai-temperature").value = "0.7"; ui.f("ac2-pub-ai-max-tokens").value = "2048";
-  ui.f("ac2-pub-ai-headers").value = '{"H":"2"}'; ui.f("ac2-pub-ai-body").value = '{"top_k":5}'; ui.f("ac2-pub-ai-cache").value = "ephemeral_1h";
+  ui.f("ac2-pub-ai-headers").value = '{"H":"2"}'; ui.f("ac2-pub-ai-body").value = '{"top_k":5}';
   await ui.click("출판사 설정 저장");
   const a = ui.posts.filter((p) => p.url === "/v2/settings/narrative").at(-1).body.ai;
   assert.deepStrictEqual([a.provider, a.timeout_ms, a.temperature, a.max_tokens, a.extra_headers_json, a.extra_body_json, a.claude_prompt_cache], ["claude", 30000, 0.7, 2048, '{"H":"2"}', '{"top_k":5}', "ephemeral_1h"]);
@@ -2970,6 +3048,28 @@ test("U5 plugin applies backend indices, sends placement observations, and keeps
   }
 });
 
+test("2.2 anchor: the first request after a reload is marked with the anchor its backend told, kept by address", async () => {
+  const msgs = [{ role: "system", content: "<U5>" }, { role: "user", content: "now" }];
+  const local = {};
+  const marks = async (reply) => {
+    const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), local, injectReply: reply };
+    const h = await loadPlugin(state);
+    try {
+      await h.beforeRequest[0](msgs, "model");
+      await tick();
+      return state.injects.at(-1).placement_messages.map((m) => m.marker);
+    } finally { await state.unload(); }
+  };
+  assert.deepStrictEqual(await marks({ block: "", anchor: "<U5>" }), [false, false], "never told yet");
+  assert.deepStrictEqual(await marks({ block: "" }), [true, false], "the first request after a reload");
+  await marks({ block: "", anchor: "" }); // the setting was emptied
+  assert.deepStrictEqual(await marks({ block: "" }), [false, false]);
+  local.ac2_anchor_v1 = JSON.stringify({ "http://another": "<U5>" });
+  assert.deepStrictEqual(await marks({ block: "" }), [false, false], "another backend's anchor");
+  local.ac2_anchor_v1 = "not json";
+  assert.deepStrictEqual(await marks({ block: "" }), [false, false], "an unreadable value stops nothing");
+});
+
 test("U5 backend placement integration", { skip: !process.env.AC2_U5_BACKEND }, async () => {
   const base = process.env.AC2_U5_BACKEND;
   const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([{ role: "user", chatId: "u1", data: "과거 입력" }, { role: "char", chatId: "a1", data: "과거 응답" }, { role: "user", chatId: "u2", data: "다음 입력" }, { role: "char", chatId: "a2", data: "다음 응답" }, { role: "user", chatId: "u3", data: "최근 입력" }, { role: "char", chatId: "a3", data: "최근 응답" }]) };
@@ -2992,8 +3092,8 @@ test("U5 backend placement integration", { skip: !process.env.AC2_U5_BACKEND }, 
       const out = await host.handlers.beforeRequest[0](messages, "model");
       const reply = plans.at(-1); assert.ok(reply.block, "real backend must deliver seeded memory: " + JSON.stringify(reply));
       assert.strictEqual(reply.placement.index, index, mode + " backend instruction");
-      assert.strictEqual(out[index].content, reply.block, mode + " Host application");
-      assert.deepStrictEqual(out.filter((m) => m.content !== reply.block), messages);
+      assert.strictEqual(out[index].content, stable(reply.block), mode + " Host application");
+      assert.deepStrictEqual(out.filter((m) => m.content !== stable(reply.block)), messages);
     }
   } finally { await state.unload(); }
 });
@@ -3084,9 +3184,9 @@ async function u6Host(options = {}) {
   const clear = (h) => { if (h && typeof h === "object" && "cleared" in h) h.cleared = true; else clearTimeout(h); };
   const ctx = vm.createContext({ URL, Risuai: host.api, document: { body: frame, get activeElement() { return frame.focused?.isConnected ? frame.focused : null; }, createElement: iframeEl, createElementNS: (ns, tag) => Object.assign(iframeEl(tag), { namespaceURI: ns }), getElementById: () => null, head: iframeEl("head") },
     console: { warn: (...args) => warnings.push(args), log() {} }, setTimeout: set, clearTimeout: clear, AbortController, Event, TextEncoder, Date: options.Date || Date, Math, JSON, Promise, Map });
-  await vm.runInContext(SRC, ctx);
+  await vm.runInContext(options.source || SRC, ctx);
   await tick(30);
-  return { state, root, frame, document: ctx.document, host, asks, posts, settings, timers, warnings, reads: () => hostReads, permissions: () => permissions,
+  return { state, ctx, root, frame, document: ctx.document, host, asks, posts, settings, timers, warnings, reads: () => hostReads, permissions: () => permissions,
     pending: () => timers.filter((t) => t.ms === 2000 && !t.cleared),
     fire: async () => { const t = timers.find((t) => t.ms === 2000 && !t.cleared); assert.ok(t, "HUD should have a timer"); t.cleared = true; await t.fn(); await tick(10); },
     close: () => state.unload() };
@@ -3418,12 +3518,12 @@ test("1.10 cache guard shows backend verdicts, placement evidence, and optional 
     await h.host.handlers.beforeRequest[0]([{ role: "user", content: "incoming" }], "model");
     await afterTasks();
     // folded steps: only an estimate that needs the user is on the card
-    assert.strictEqual(u6Text(h.root).includes("최근 AC2 배치 추정"), verdict !== "safe", verdict);
+    assert.strictEqual(u6Text(h.root).includes("기억 위치 기준 캐시 안전도"), verdict !== "safe", verdict);
     await hudSteps(h);
     const rendered = u6Text(h.root);
     assert.ok(rendered.includes("캐시 " + label), rendered);
     assert.match(rendered, /프리픽스 일치 82%.*직전 요청 뒤 212초/);
-    assert.ok(rendered.includes("최근 AC2 배치 추정 (현재 채팅 기준)"));
+    assert.ok(rendered.includes("기억 위치 기준 캐시 안전도 (예상)"));
     assert.strictEqual(u6All(h.root).filter((e) => e.text === "TTL 우회").length, verdict === "warn" ? 1 : 0);
     assert.match(rendered, /캐시 만료가 가까워요/, "the reason is told with the verdict");
     await hudButton(h, "처리 과정 접기").click();
@@ -3470,10 +3570,10 @@ test("2.1 HUD cache warnings: the settings switch turns only the warning off, an
     await cacheGuarded(h, verdict);
     assert.doesNotMatch(u6Text(h.root), CACHE_WARNED, verdict);
     assert.match(u6Text(h.root), /기억 정리 완료/);
-    assert.ok(!u6Text(h.root).includes("최근 AC2 배치 추정"), "no estimate unasked");
+    assert.ok(!u6Text(h.root).includes("기억 위치 기준 캐시 안전도"), "no estimate unasked");
   }
   await hudSteps(h);
-  assert.match(u6Text(h.root), /최근 AC2 배치 추정.*캐시 위험/);
+  assert.match(u6Text(h.root), /기억 위치 기준 캐시 안전도.*캐시 위험/);
   // back on: the same estimate warns again
   sw = await hudSettingsPane(h);
   assert.strictEqual(sw("ac2-hud-cache-warn").getAttribute("aria-checked"), "false");
@@ -4017,8 +4117,8 @@ test("1.10 Settings and HUD keep delayed global cache drops separate across a ch
   await afterTasks();
   const assertSeparated = (rendered) => {
     {
-      assert.match(rendered, /실측 캐시 적중률 \(브라우저 전체 fetch 로그 기준\)/);
-      assert.match(rendered, /최근 AC2 배치 추정 \(현재 채팅 기준\).*프리픽스 일치 96%/);
+      assert.match(rendered, /실제 캐시 적중률 \(브라우저 기록 기준\)/);
+      assert.match(rendered, /기억 위치 기준 캐시 안전도 \(예상\).*프리픽스 일치 96%/);
       assert.match(rendered, /실측 미제공/);
       assert.match(rendered, /429 응답 1건/);
       assert.match(rendered, /110 토큰 \/ 입력 200 토큰/);
@@ -4115,6 +4215,1594 @@ test("1.10 monitor distinguishes missing Anthropic/Responses cache fields and pr
   await afterTasks();
   assert.match(u6Text(h.root), /실측 적중 0% \(0\/100\)/);
   assert.match(u6Text(h.root), /170 토큰 \/ 입력 400 토큰/);
+});
+
+test("2.2 M-114: a Gemini stream chunk that tells only one of the two counts keeps the other; an omitted 0 is still 0", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(SRC.slice(SRC.indexOf("  // numbers only: { kind, cached"), SRC.indexOf("  const LLM_RESPONSE")) + "\nthis.f = measureUsage;", ctx);
+  const read = (...metas) => { const u = ctx.f(metas.map((usageMetadata) => ({ usageMetadata }))); return u && [u.cached, u.prompt]; };
+  assert.deepStrictEqual(read({ cachedContentTokenCount: 80 }, { promptTokenCount: 100 }), [80, 100], "cache first");
+  assert.deepStrictEqual(read({ promptTokenCount: 100 }, { cachedContentTokenCount: 80 }), [80, 100], "cache last");
+  assert.deepStrictEqual(read({ promptTokenCount: 100, cachedContentTokenCount: 80 }, { cachedContentTokenCount: 80, candidatesTokenCount: 5 }), [80, 100]);
+  assert.deepStrictEqual(read({ promptTokenCount: 100 }), [0, 100], "proto3 leaves a 0 out");
+  assert.strictEqual(read({ cachedContentTokenCount: 80 }), null, "no prompt count, no rate");
+});
+
+test("2.2 cache observations: the host, the provider and the last reply's token counts go on the first placement message, only as seen", async (t) => {
+  let logs = [];
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, hostMethods: { getFetchLogs: async () => logs } });
+  t.after(h.close);
+  const msgs = [{ role: "system", content: "card" }, { role: "user", content: "now" }];
+  const send = async (id, type = "model") => {
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0](msgs, type);
+    const { host, provider, cache_monitor, cache_usage } = h.state.injects.at(-1).placement_messages[0];
+    for (const m of h.state.injects.at(-1).placement_messages.slice(1)) for (const k of ["host", "provider", "cache_monitor", "cache_usage"]) assert.ok(!(k in m), k + " on a later message");
+    return { host, provider, cache_monitor, cache_usage };
+  };
+  const answered = async (...fresh) => { // the reply's output, then the logs read
+    logs = [...fresh, ...logs];
+    await h.host.handlers.output[0](chat([]));
+    const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+    scan.cleared = true;
+    scan.fn();
+    await afterTasks();
+  };
+  let n = 0;
+  const log = (usage, more = {}) => ({ url: "https://provider.example/v1/" + ++n, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage }), ...more });
+  const cached = (cached_tokens) => ({ prompt_tokens: 100, prompt_tokens_details: { cached_tokens } });
+  assert.deepStrictEqual(await send(41), { host: undefined, provider: undefined, cache_monitor: true, cache_usage: undefined }, "nothing seen yet");
+  // RisuAI's rows have no time of their own: the platform "node" names no host
+  await answered(log(cached(0)));
+  assert.deepStrictEqual(await send(42), { host: undefined, provider: undefined, cache_monitor: true, cache_usage: { delivery_id: 41, cached_input_tokens: 0, input_tokens: 100, usage_format: "openai" } }, "a told 0 is 0");
+  await answered(log({ prompt_tokens: 100 }));
+  assert.deepStrictEqual((await send(43)).cache_usage, { delivery_id: 42, cached_input_tokens: null, input_tokens: 100, usage_format: "openai" }, "not told is null, never 0");
+  // two model calls: which one answered is not known, so neither is told as
+  // this chat's; what is known of it stays, under its own delivery
+  const known = { delivery_id: 42, cached_input_tokens: null, input_tokens: 100, usage_format: "openai" };
+  await answered(log(cached(70)), log(cached(20)));
+  assert.deepStrictEqual((await send(44)).cache_usage, known);
+  // a call made before the request is not its answer; PocketRisu's rows have a time
+  await answered(log(cached(30), { timestamp: Date.now() - 60000 }));
+  const old = await send(45);
+  assert.strictEqual(old.host, "PocketRisu");
+  assert.deepStrictEqual(old.cache_usage, known);
+  await answered(log(cached(60), { timestamp: Date.now() + 1000 }));
+  assert.deepStrictEqual((await send(46)).cache_usage, { delivery_id: 45, cached_input_tokens: 60, input_tokens: 100, usage_format: "openai" });
+  // the provider: the tag of the main request's body, once its output came
+  const output = () => h.host.handlers.output[0](chat([]));
+  for (const [tag, provider] of [["anthropic_basic", "claude"], ["gemini_base_stream", "gemini"], ["openai_streaming", "openai"]]) {
+    await h.state.pdfBody({ messages: [] }, tag);
+    await output();
+    assert.strictEqual((await send(47)).provider, provider, tag);
+  }
+  // a body no main request is on its way for (a translation) changes nothing
+  await h.state.pdfBody({ messages: [] }, "openai_streaming");
+  await output();
+  await h.state.pdfBody({ messages: [] }, "anthropic_basic");
+  assert.strictEqual((await send(48)).provider, "openai");
+  // with an auxiliary request waiting too, a body names neither: the one seen
+  // before is doubtful, whichever provider's it is (rc4: the same one's too)
+  for (const tag of ["openai_basic", "anthropic_basic"]) {
+    await send(0, "otherAx");
+    await h.state.pdfBody({ messages: [] }, tag);
+    await output();
+    await h.host.handlers.afterRequest[0]("aux", "otherAx");
+    assert.strictEqual((await send(49)).provider, undefined, tag);
+    await h.state.pdfBody({ messages: [] }, "openai_basic");
+    await output();
+    assert.strictEqual((await send(50)).provider, "openai", "alone again");
+  }
+  assert.ok(!JSON.stringify(h.state.injects).includes("provider.example"), "no address of a log goes along");
+});
+
+test("2.2 cache observations: with the monitor off no usage is sent and no log is read", async () => {
+  let reads = 0;
+  const h = await u6Host({ hud: u6View(false), local: {}, hostMethods: { getFetchLogs: async () => { reads++; return []; } } });
+  try {
+    h.state.injectReply = { block: "", delivery_id: 1 };
+    for (let i = 0; i < 2; i++) {
+      await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      assert.deepStrictEqual(h.state.injects.at(-1).placement_messages, [{ role: "user", marker: false }]);
+      await h.host.handlers.output[0](chat([]));
+    }
+    assert.strictEqual(reads, 0);
+  } finally { await h.close(); }
+});
+
+test("2.2 M-148: the settings screen's cache monitor listener ends with its screen", async () => {
+  const seam = "listeners: new Set()";
+  assert.strictEqual(SRC.split(seam).length, 2);
+  const h = await u6Host({ hud: u6View(false), settingsDOM: true, local: { ac2_cache_monitor_v1: "1" }, source: SRC.replace(seam, "listeners: (globalThis.cacheListeners = new Set())"),
+    hostMethods: { getFetchLogs: async () => [] },
+    route: (url) => url.pathname === "/v2/settings/memory" ? httpReply({ memory_chars: 3000, secret_chars: 3000, placement: "auto", anchor: "", placements: ["auto"] }) : undefined });
+  const held = () => h.ctx.cacheListeners.size;
+  const open = () => h.settings.find((x) => x.id === "ac2-settings").fn();
+  let closed = false;
+  try {
+    await open();
+    for (let i = 0; i < 3; i++) {
+      await uiToSection(h.frame, "분량과 자리"); await tick(20);
+      assert.strictEqual(held(), 1, "one screen, one listener");
+      await uiToSection(h.frame, "화면"); await tick(20);
+      assert.strictEqual(held(), 0, "left by another part");
+    }
+    await uiToSection(h.frame, "분량과 자리"); await tick(20);
+    await uiCloseSettings(h.frame);
+    assert.strictEqual(held(), 0, "closed");
+    await open();
+    await uiToSection(h.frame, "분량과 자리"); await tick(20);
+    assert.strictEqual(held(), 1);
+    closed = true;
+    await h.close();
+    assert.strictEqual(held(), 0, "unloaded");
+  } finally { if (!closed) await h.close(); }
+});
+
+// ---- 2.2 wave 2: next to other cache plugins ----
+const OUT_TITLE = "[Archive Center: records of earlier turns of this story]", OUT_GUIDE = "[Archive Center: narrative guide]";
+const printOf = (text) => text.match(/\| ([0-9a-f]{16})\]/)[1];
+
+test("2.2 B1: memory and guide go out under the same first line every turn, so a cache plugin knows its card again by it", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  const cards = [];
+  try {
+    for (const body of ["- M1\n", "- M2\n- M3\n", "- M4\n"]) {
+      state.injectReply = { block: memoryBlock(body), guide: { before_reply: guideMsg("[plan]\n" + body) } };
+      const out = await h.beforeRequest[0]([{ role: "system", content: "card" }, { role: "user", content: "now" }], "model");
+      assert.deepStrictEqual(out.map((m) => m.content), ["card", OUT_TITLE + "\n" + body, "now", OUT_GUIDE + "\n[plan]\n" + body], "only the first line differs from the backend's text");
+      cards.push(out.map((m) => m.content.split("\n", 1)[0]));
+    }
+    assert.deepStrictEqual(cards[1], cards[0]);
+    assert.deepStrictEqual(cards[2], cards[0]);
+  } finally { await state.unload(); }
+});
+
+test("2.2 B1: a stable header is this plugin's only over a body it delivered; the same header over other words stays", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  const now = { role: "user", content: "now" };
+  const sys = (content) => ({ role: "system", content });
+  try {
+    const block = memoryBlock("- M1\n"), guide = guideMsg("- G1\n");
+    state.injectReply = { block, guide: { after_memory: guide } };
+    await h.beforeRequest[0]([now], "model");
+    state.injectReply = { block: "" };
+    const own = await h.beforeRequest[0]([sys(stable(block)), sys(stable(guide)), now], "model");
+    assert.deepStrictEqual(own.map((m) => m.content), ["now"]);
+    assert.deepStrictEqual(state.injects.at(-1).handed_back, [printOf(block), printOf(guide)], "the backend is told the same prints as before");
+    const spoof = [sys(OUT_TITLE + "\n- never delivered\n"), sys(OUT_GUIDE + "\n- never delivered\n"), now];
+    assert.deepStrictEqual(await h.beforeRequest[0](spoof, "model"), spoof);
+    assert.deepStrictEqual(state.injects.at(-1).handed_back, []);
+    // what is remembered has an end: the last 64 bodies
+    for (let i = 0; i < 64; i++) {
+      state.injectReply = { block: memoryBlock("- later " + i + "\n") };
+      await h.beforeRequest[0]([now], "model");
+    }
+    state.injectReply = { block: "" };
+    assert.strictEqual((await h.beforeRequest[0]([sys(stable(block)), now], "model")).length, 2, "the 65th last body is forgotten");
+    assert.strictEqual((await h.beforeRequest[0]([sys(OUT_TITLE + "\n- later 0\n"), now], "model")).length, 1, "the 64th is not");
+  } finally { await state.unload(); }
+});
+
+test("2.2 B1: the text a PDF will replace keeps the fingerprint and the PDF marker on its first line", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const block = memoryBlock("ordinary"), retained = memoryBlock("kept as text");
+  try {
+    state.injectReply = { block, transport: { mode: "google_pdf", status: "ready", text: block, pdf_text: block, retained_text: retained, pdf_base64: "PDF" } };
+    const out = await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    assert.match(out[0].content.split("\n", 1)[0], /^\[Archive Center: records of earlier turns of this story \| [0-9a-f]{16} \| ac2-pdf:[a-z0-9-]+\]$/);
+    assert.strictEqual(out[1].content, keptText(retained), "the part that stays text has a stable first line of its own");
+  } finally { await state.unload(); }
+});
+
+test("2.2 B2: a retry whose AC2 messages another plugin made user messages still holds each once", async () => {
+  const block = memoryBlock("- M1\n"), after = guideMsg("- G1\n"), before = guideMsg("- plan\n");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), injectReply: { block, guide: { after_memory: after, before_reply: before } } };
+  const h = await loadPlugin(state);
+  try {
+    const out = await h.beforeRequest[0]([{ role: "system", content: "card" }, { role: "user", content: "now" }], "model");
+    const sealed = out.map((m, i) => (i ? { ...m, role: "user" } : m));
+    const again = await h.beforeRequest[0](sealed, "model");
+    assert.deepStrictEqual(again.map((m) => m.role + ":" + m.content), out.map((m) => m.role + ":" + m.content));
+    const asked = state.injects.at(-1);
+    assert.deepStrictEqual(asked.handed_back, [block, after, before].map(printOf));
+    assert.strictEqual(asked.input, "now", "AC2's own guide at the end is not the input");
+    assert.strictEqual(asked.payload.length, 2);
+  } finally { await state.unload(); }
+});
+
+test("2.2 B2: a user message a cache plugin puts at the end is not the input, the memory's place or the one improved", async () => {
+  const block = memoryBlock("- M1\n");
+  const reply = { block, input_rewrite: { from: "묻는다", to: "약속을 묻는다" } };
+  const user = (content, more = {}) => ({ role: "user", content, ...more });
+  const run = async (tail, rows = [], more = {}) => {
+    const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat(rows), injectReply: reply };
+    const h = await loadPlugin(state);
+    try {
+      const out = await h.beforeRequest[0]([user("옛 글", more), { role: "assistant", content: "답" }, user("묻는다", more), tail], "model");
+      return [state.injects[0].input, ...out.map((m) => m.content)];
+    } finally { await state.unload(); }
+  };
+  const right = (tail) => ["묻는다", "옛 글", "답", stable(block), "약속을 묻는다", tail.content];
+  // the host marks its own chat messages (removable); the tail, whoever put
+  // it in and whatever it opens with, is not one
+  for (const tail of [user("<turn_context_updates>\n묻는다 카드\n</turn_context_updates>"), user("[An-chan] 묻는다"), user("묻는다 카드", { removable: false }), user("묻는다 카드")]) {
+    assert.deepStrictEqual(await run(tail, [], { removable: true }), right(tail), JSON.stringify(tail));
+    // or the chat's own row tells which message is the input
+    assert.deepStrictEqual(await run(tail, [{ role: "user", chatId: "u1", data: "묻는다" }]), right(tail), JSON.stringify(tail));
+  }
+  // the user's own words may open like one
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), injectReply: { block } };
+  const h = await loadPlugin(state);
+  try {
+    const own = "[Memory Reference: 내가 쓴 글]";
+    assert.deepStrictEqual((await h.beforeRequest[0]([user(own)], "model")).map((m) => m.content), [stable(block), own]);
+    assert.strictEqual(state.injects[0].input, own);
+    // and in a chat with older turns the newest turn is looked at first
+    const real = "[An-chan real user text]";
+    assert.deepStrictEqual((await h.beforeRequest[0]([user("earlier question"), { role: "assistant", content: "reply" }, user(real)], "model")).map((m) => m.content), ["earlier question", "reply", stable(block), real]);
+    assert.strictEqual(state.injects.at(-1).input, real);
+    // an older turn's words are no match for this turn's input
+    state.rereadChat = chat([{ role: "user", chatId: "u1", data: "earlier question" }]);
+    await h.beforeRequest[0]([user("earlier question", { removable: true }), { role: "assistant", content: "reply" }, user(real)], "model");
+    assert.strictEqual(state.injects.at(-1).input, real);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: a user message is taken out as AC2's own only when it went out in this very chat", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  const user = (content) => ({ role: "user", content }), now = user("now");
+  const block = memoryBlock("- M1\n"), retained = memoryBlock("kept as text"), B = { ...chat([]), id: "chat-B" };
+  const send = async (list) => {
+    const out = (await h.beforeRequest[0](list, "model")).map((m) => m.content);
+    return [out, [...state.injects.at(-1).handed_back]];
+  };
+  try {
+    state.injectReply = { block };
+    await send([now]); // the block went out in chat-1
+    state.injectReply = { block: "" };
+    // the user's own: a quoted text with its true fingerprint, the empty wrapper
+    for (const own of [memoryBlock("- quoted\n"), block, EMPTY_PM, OUT_TITLE + "\n- never delivered\n"]) {
+      assert.deepStrictEqual(await send([user(own), now]), [[own, "now"], []], own);
+    }
+    // the same text pasted into another chat stays there, and goes in its own
+    state.rereadChat = B;
+    assert.deepStrictEqual(await send([user(stable(block)), now]), [[stable(block), "now"], []]);
+    state.rereadChat = chat([]);
+    assert.deepStrictEqual(await send([user(stable(block)), now]), [["now"], [printOf(block)]]);
+    // Yumi's sections, made user messages by a cache plugin: only once AC2
+    // put them in this chat. The empty wrapper is told apart by nothing, so
+    // it is AC2's only where AC2 sent it as a user message itself
+    for (const [role, left] of [["system", [EMPTY_PM, "now"]], ["user", ["now"]]]) {
+      state.injectReply = { block: retained, delivery_role: role, transport: { mode: "provider_manager_pdf", status: "delegated", pdf_text: "", retained_text: retained } };
+      const [out] = await send([now]);
+      assert.deepStrictEqual(out, [EMPTY_PM, keptText(retained), "now"]);
+      state.injectReply = { block: "" };
+      state.rereadChat = B;
+      assert.deepStrictEqual((await send(out.map(user)))[0], out);
+      state.rereadChat = chat([]);
+      assert.deepStrictEqual(await send(out.map(user)), [left, [printOf(retained)]], role);
+    }
+    // a wrapped section goes with its fingerprint and is known by it
+    state.injectReply = { block, transport: { mode: "provider_manager_pdf", status: "delegated", pdf_text: block, retained_text: "" } };
+    const [wrapped] = await send([now]);
+    state.injectReply = { block: "" };
+    assert.deepStrictEqual(await send(wrapped.map(user)), [["now"], [printOf(block)]]);
+    // the last 16 texts of a chat
+    for (let i = 0; i < 16; i++) { state.injectReply = { block: memoryBlock("- later " + i + "\n") }; await send([now]); }
+    state.injectReply = { block: "" };
+    assert.strictEqual((await send([user(stable(block)), now]))[0].length, 2);
+    assert.strictEqual((await send([user(OUT_TITLE + "\n- later 0\n"), now]))[0].length, 1);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc3: the user's own message is never taken out, though AC2 delivered the very same text in this chat", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  const user = (content, more = {}) => ({ role: "user", content, ...more });
+  const block = memoryBlock("- M1\n");
+  const send = async (list, rows = []) => {
+    state.rereadChat = chat(rows);
+    const out = (await h.beforeRequest[0](list, "model")).map((m) => m.content);
+    return [out, [...state.injects.at(-1).handed_back], state.injects.at(-1).input];
+  };
+  const row = (data) => ({ role: "user", chatId: "u" + data.length, data });
+  try {
+    for (const role of ["system", "user"]) {
+      // AC2 delivers both texts in this chat
+      state.injectReply = { block, delivery_role: role };
+      const [sealed] = await send([user("now")]);
+      assert.deepStrictEqual(sealed, [stable(block), "now"]);
+      state.injectReply = { block: "", delivery_role: role, transport: { mode: "provider_manager_pdf", status: "delegated", pdf_text: "", retained_text: "" } };
+      assert.deepStrictEqual((await send([user("now")]))[0], [EMPTY_PM, "now"]);
+      state.injectReply = { block: "" };
+      for (const own of [EMPTY_PM, stable(block)]) {
+        // marked by the host, the host's current row, both, or an older row
+        for (const [list, rows] of [[[user(own, { removable: true })], []], [[user(own)], [row(own)]], [[user(own, { removable: true })], [row(own)]]]) {
+          assert.deepStrictEqual(await send(list, rows), [[own], [], own], role + ": " + JSON.stringify([list, rows]));
+        }
+        assert.deepStrictEqual((await send([user(own), { role: "assistant", content: "reply" }, user("now")], [row(own), { role: "char", chatId: "c", data: "reply" }, row("now")]))[0], [own, "reply", "now"]);
+      }
+      // AC2's own, sealed by a cache plugin: neither marked nor a row
+      assert.deepStrictEqual(await send([user(stable(block)), user("now", { removable: true })], [row("now")]), [["now"], [printOf(block)], "now"]);
+    }
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: the guide sent last goes where the backend says, before a prefill; an older backend's goes to the end", async () => {
+  const block = memoryBlock("- M1\n"), before = guideMsg("- plan\n");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  const list = [{ role: "user", content: "now" }, { role: "assistant", content: "prefill" }];
+  const send = async (more) => {
+    state.injectReply = { block, guide: { before_reply: before }, placement: { index: 1 }, ...more };
+    return (await h.beforeRequest[0](list, "model")).map((m) => m.content);
+  };
+  try {
+    assert.deepStrictEqual(await send({ tail_index: 1 }), ["now", stable(block), stable(before), "prefill"], "the memory first, then the guide");
+    assert.deepStrictEqual(await send({ tail_index: 1, placement: { index: 2 } }), ["now", stable(before), "prefill", stable(block)]);
+    assert.deepStrictEqual(await send({ tail_index: 1, block: "" }), ["now", stable(before), "prefill"]);
+    for (const more of [{}, { tail_index: 9 }, { tail_index: -1 }, { tail_index: "1" }]) assert.deepStrictEqual(await send(more), ["now", stable(block), "prefill", stable(before)], JSON.stringify(more));
+    assert.deepStrictEqual({ ...state.injects.at(-1).plugin_capabilities }, { cache_point_shift: true, delivery_role: true, tail_index: true });
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: a marker that is not this plugin's leaves the body the very same value", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const quoted = "[Archive Center: records of earlier turns of this story | 0123456789abcdef | ac2-pdf:example]\nquoted";
+  try {
+    for (const [tag, value] of [["openai_basic", { messages: [{ role: "user", content: quoted }] }], ["gemini_base", { contents: [{ role: "user", parts: [{ text: quoted }] }] }]]) {
+      for (const body of [value, JSON.stringify(value, null, 2)]) {
+        await h.beforeRequest[0]([{ role: "user", content: quoted }], "model");
+        assert.strictEqual(await state.pdfBody(body, tag), body, tag);
+      }
+    }
+    // beside a real one it stays as it is
+    const block = memoryBlock("ordinary");
+    state.injectReply = { block, transport: { mode: "llm_gateway_pdf", status: "ready", pdf_text: block, retained_text: "", pdf_base64: "PDF" } };
+    const out = await h.beforeRequest[0]([{ role: "user", content: quoted }], "model");
+    const sent = await state.pdfBody({ messages: out.map((m) => ({ role: m.role, content: m.content })) }, "openai_basic");
+    assert.deepStrictEqual(Array.from(sent.messages.at(-1).content, (p) => p.text || p.file.file_data), [quoted, "data:application/pdf;base64,PDF"]);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc3: only a marker AC2 issued is touched, and a chat's applied PDF never goes into another chat", async () => {
+  const block = memoryBlock("ordinary");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const body = (text) => ({ contents: [{ role: "user", parts: [{ text }] }] });
+  const output = () => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: state.rereadChat });
+  try {
+    state.injectReply = { block, transport: { mode: "google_pdf", status: "ready", text: block, pdf_text: block, retained_text: "", pdf_base64: "PDF-A" } };
+    const out = await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    const marked = out[0].content, id = marked.match(/ac2-pdf:([a-z0-9-]+)/)[1];
+    // an ID that opens like this load's own but was never given out
+    const fake = marked.replace(id, id.slice(0, id.lastIndexOf("-")) + "-fake999");
+    assert.notStrictEqual(fake, marked);
+    for (const value of [body(fake), JSON.stringify(body(fake), null, 2)]) assert.strictEqual(await state.pdfBody(value, "gemini_base"), value, "never issued: the very same body");
+    const applied = await state.pdfBody(body(marked + "\nnow"), "gemini_base");
+    assert.strictEqual(applied.contents[0].parts.at(-1).inlineData.data, "PDF-A");
+    await output();
+    // pasted into another chat
+    state.injectReply = { block: "" };
+    state.rereadChat = { ...chat([]), id: "chat-B" };
+    await h.beforeRequest[0]([{ role: "user", content: marked }], "model");
+    const pasted = body(marked);
+    assert.strictEqual(await state.pdfBody(pasted, "gemini_base"), pasted, "chat A's PDF in chat B");
+    await output();
+    // the raw retry of its own chat still has it
+    state.rereadChat = chat([]);
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    assert.strictEqual((await state.pdfBody(body(marked + "\nnow"), "gemini_base")).contents[0].parts.at(-1).inlineData.data, "PDF-A");
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc4: a PDF not applied yet is its own chat's only, and neither one is used while the chat is not known", async () => {
+  const block = memoryBlock("ordinary");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const A = chat([]), B = { ...chat([]), id: "chat-B" };
+  const body = (text) => ({ contents: [{ role: "user", parts: [{ text }] }] });
+  const output = (own) => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: own });
+  const send = async (own, pdf, text = "now") => {
+    state.rereadChat = own;
+    state.injectReply = pdf ? { block, transport: { mode: "google_pdf", status: "ready", text: block, pdf_text: block, retained_text: "", pdf_base64: pdf } } : { block: "" };
+    return (await h.beforeRequest[0]([{ role: "user", content: text }], "model"))[0].content;
+  };
+  const same = async (text, name) => {
+    for (const value of [body(text), JSON.stringify(body(text), null, 2)]) assert.strictEqual(await state.pdfBody(value, "gemini_base"), value, name);
+  };
+  const applied = async (text, pdf, name) => assert.strictEqual((await state.pdfBody(body(text + "\nnow"), "gemini_base")).contents[0].parts.at(-1).inlineData?.data, pdf, name);
+  try {
+    // chat A's body never came; its marked text is pasted into chat B
+    const first = await send(A, "PDF-A");
+    assert.ok(first.includes("ac2-pdf:"));
+    await output(A);
+    await same(first, "no request on its way");
+    await send(B, "", first);
+    await same(first, "chat A's waiting PDF in chat B");
+    await output(B);
+    await send(A, "");
+    // the token without the marked text it was given in
+    const line = first.slice(0, first.indexOf("\n") + 1);
+    assert.match(line, / \| ac2-pdf:[a-z0-9-]+\]\n$/);
+    await same(line + "only words", "a token in prose");
+    await applied(first, "PDF-A", "still waiting for its own chat");
+    // chat A and chat B both on their way: one applied, one waiting
+    const second = await send(A, "PDF-A2");
+    await send(B, "");
+    await same(first, "the applied one, whose chat is not known");
+    await same(second, "the waiting one, whose chat is not known");
+    await output(B);
+    await applied(first, "PDF-A", "applied last, its own chat's raw retry");
+    await applied(second, "PDF-A2", "left waiting");
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc3: a provider is told only to its own chat's next request, and not after a request that had no output", async () => {
+  const A = chat([]), B = { ...chat([]), id: "chat-B" };
+  let ahead = 0;
+  class ShiftedDate extends Date { static now() { return super.now() + ahead; } }
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: A, pdfHook: true, Date: ShiftedDate };
+  const h = await loadPlugin(state);
+  const send = async (own, type = "model") => {
+    state.rereadChat = own;
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], type);
+    return state.injects.at(-1).placement_messages[0].provider;
+  };
+  const body = (tag) => state.pdfBody({ messages: [] }, tag);
+  const output = (own) => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: own });
+  try {
+    await send(A); await body("anthropic_http"); await output(A);
+    assert.strictEqual(await send(B), undefined, "chat A's provider in chat B");
+    await body("gemini_base"); await output(B);
+    assert.strictEqual(await send(A), "claude", "and chat A keeps its own");
+    await body("anthropic_http");
+    // it failed: the host asks again, with a fallback model
+    assert.strictEqual(await send(A), undefined, "the fallback was told the failed request's provider");
+    await body("gemini_base"); // which of the two it is of is not known
+    await output(A);
+    // the failed one's end is never told: it is let go after 3 minutes
+    ahead = 3 * 60 * 1000 + 1;
+    assert.strictEqual(await send(A), undefined);
+    await body("anthropic_http"); await output(A);
+    assert.strictEqual(await send(A), "claude", "seen again");
+    // the main request went to Gemini this time, beside an auxiliary one
+    await send(A, "otherAx");
+    await body("anthropic_http"); await body("gemini_base");
+    await output(A);
+    await h.afterRequest[0]("aux", "otherAx");
+    assert.strictEqual(await send(A), undefined, "a doubtful provider stayed");
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: a provider seen before is not told for requests whose body the hook never saw", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const send = async (type = "model") => {
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], type);
+    return state.injects.at(-1).placement_messages[0].provider;
+  };
+  const output = () => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: state.rereadChat });
+  try {
+    await send();
+    await state.pdfBody({ messages: [] }, "anthropic_http");
+    await output();
+    assert.strictEqual(await send(), "claude");
+    await output();
+    assert.strictEqual(await send(), undefined, "the request before had no body the hook saw");
+    await state.pdfBody({ messages: [] }, "anthropic_http");
+    await output();
+    // a chat on a model preset goes past the hook at once
+    state.rereadChat = { ...chat([]), useModelPreset: true };
+    assert.strictEqual(await send(), undefined);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: PocketRisu is known by its chat's own fields, without the monitor", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]) };
+  const h = await loadPlugin(state);
+  try {
+    for (const [more, host] of [[{}, undefined], [{ useModelPreset: false }, "PocketRisu"], [{ useModelPreset: true }, "PocketRisu"], [{ modelBinding: {} }, "PocketRisu"],
+      [{ modelBinding: null }, undefined], [{ useModelPreset: "yes", modelBinding: "x" }, undefined]]) {
+      state.rereadChat = { ...chat([]), ...more };
+      await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      assert.strictEqual(state.injects.at(-1).placement_messages[0].host, host, JSON.stringify(more));
+    }
+  } finally { await state.unload(); }
+});
+
+// the reply's output, then the monitor's read of the logs
+const monitorOutput = async (h) => {
+  await h.host.handlers.output[0](chat([]));
+  const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+  scan.cleared = true;
+  await scan.fn();
+  await afterTasks();
+};
+
+test("2.2 B3: Gemini's own usage is read from the body hook where the fetch logs are refused, and never an auxiliary request's", async () => {
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, hostMethods: { getFetchLogs: async () => null } });
+  const msgs = [{ role: "user", content: "now" }];
+  const send = async (id, type = "model") => {
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0](msgs, type);
+    return h.state.injects.at(-1).placement_messages[0].cache_usage;
+  };
+  const same = async (value, type) => assert.strictEqual(await h.state.pdfBody(value, type), value, type + ": the same value back");
+  try {
+    assert.strictEqual(await send(41), undefined);
+    await same({ contents: [{ role: "user", parts: [{ text: "now" }] }] }, "gemini_base_stream");
+    // the two counts in two chunks, one of them as raw stream text
+    await same({ usageMetadata: { promptTokenCount: 100 } }, "meta_gemini_stream");
+    await same('data: {"usageMetadata":{"cachedContentTokenCount":80}}\n\n', "meta_gemini_stream");
+    await monitorOutput(h);
+    assert.deepStrictEqual(await send(42), { delivery_id: 41, cached_input_tokens: 80, input_tokens: 100, usage_format: "gemini" });
+    // with an auxiliary request on its way, whose usage it is is not known
+    await same({ contents: [] }, "gemini_base");
+    await send(0, "otherAx");
+    await same({ usageMetadata: { promptTokenCount: 500, cachedContentTokenCount: 0 } }, "meta_gemini");
+    await monitorOutput(h);
+    assert.deepStrictEqual(await send(43), { delivery_id: 41, cached_input_tokens: 80, input_tokens: 100, usage_format: "gemini" });
+  } finally { await h.close(); }
+});
+
+test("2.2 rc2: a chat's usage goes only with that chat's requests, and none is told as a chat's while requests overlap", async () => {
+  let logs = [], n = 0;
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, hostMethods: { getFetchLogs: async () => logs } });
+  const A = chat([]), B = { ...chat([]), id: "chat-B" };
+  const send = async (own, id, type = "model") => {
+    h.state.rereadChat = own;
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], type);
+    return h.state.injects.at(-1).placement_messages[0];
+  };
+  const answered = async (own, cached_tokens) => {
+    logs = [{ url: "https://provider.example/v1/" + ++n, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens } } }) }, ...logs];
+    await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: own });
+    const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+    scan.cleared = true;
+    await scan.fn();
+    await afterTasks();
+  };
+  const usage = (id, cached_input_tokens) => ({ delivery_id: id, cached_input_tokens, input_tokens: 100, usage_format: "openai" });
+  try {
+    await send(A, 41);
+    await answered(A, 80);
+    assert.strictEqual((await send(B, 51)).cache_usage, undefined, "chat A's usage in chat B");
+    await answered(B, 30);
+    assert.deepStrictEqual((await send(A, 42)).cache_usage, usage(41, 80));
+    // chat B's request starts before chat A's answer came
+    assert.deepStrictEqual((await send(B, 52)).cache_usage, usage(51, 30));
+    const body = { messages: [{ role: "user", content: "now" }] };
+    await h.state.pdfBody(body, "openai_basic");
+    await answered(A, 10);
+    await answered(B, 20);
+    assert.deepStrictEqual((await send(A, 43)).cache_usage, usage(41, 80), "no usage of an overlapped answer is chat A's");
+    await answered(A, 70);
+    const next = await send(B, 53);
+    assert.deepStrictEqual(next.cache_usage, usage(51, 30), "nor chat B's");
+    assert.ok(!("wire_diff" in next));
+    await answered(B, 60);
+    // an auxiliary request on its way, until its answer came
+    assert.deepStrictEqual((await send(A, 44)).cache_usage, usage(43, 70));
+    await send(A, 0, "otherAx");
+    await answered(A, 5);
+    assert.deepStrictEqual((await send(A, 45)).cache_usage, usage(43, 70));
+    await h.host.handlers.afterRequest[0]("reply", "model");
+    await h.host.handlers.afterRequest[0]("aux", "otherAx");
+    await answered(A, 6); // 45's own output comes after its afterRequest
+    await send(A, 46);
+    await answered(A, 55);
+    assert.deepStrictEqual((await send(A, 47)).cache_usage, usage(46, 55));
+    // rc3: two main requests of one chat: the answer may be either's
+    await send(A, 48);
+    await h.state.pdfBody(body, "openai_basic");
+    await answered(A, 90);
+    const after = await send(A, 49);
+    assert.deepStrictEqual(after.cache_usage, usage(46, 55), "the first one's answer was told as the second's");
+    assert.strictEqual(after.provider, undefined);
+    // rc4: that output ended one of the two; the other one and the third,
+    // which overlapped it, end first, then an answer is known again
+    await answered(A, 40);
+    await answered(A, 30);
+    assert.deepStrictEqual((await send(A, 50)).cache_usage, usage(46, 55), "an overlapped answer was told");
+    await answered(A, 20);
+    assert.deepStrictEqual((await send(A, 51)).cache_usage, usage(50, 20));
+  } finally { await h.close(); }
+});
+
+test("2.2 rc4: one answer ends one request: a third one of the chat is not told the second's body", async () => {
+  const A = chat([]);
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: A, pdfHook: true };
+  const h = await loadPlugin(state);
+  const send = async () => {
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    return state.injects.at(-1).placement_messages[0];
+  };
+  const body = (text, tag) => state.pdfBody({ messages: [{ role: "user", content: text }] }, tag);
+  const output = () => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+  try {
+    // two wires of the chat: a body taken for its request would change what
+    // is told of them
+    for (let i = 0; i < 2; i++) { await send(); await body("now", "openai_basic"); await output(); }
+    const first = await send(); // A1
+    assert.strictEqual(first.provider, "openai");
+    assert.strictEqual(first.wire_diff.prefix_pct, 100);
+    const unknown = (told, name) => {
+      assert.strictEqual(told.provider, undefined, name);
+      assert.deepStrictEqual(told.wire_diff, first.wire_diff, name);
+    };
+    unknown(await send(), "A2");
+    await output(); // A1's
+    unknown(await send(), "A3");
+    await body("A2's own", "anthropic_http"); // late, while A3 is on its way
+    await output();
+    await output();
+    unknown(await send(), "A2's body was told"); // A4: alone again
+    await body("now and more", "openai_basic");
+    await output();
+    const known = await send();
+    assert.strictEqual(known.provider, "openai", "attributed again");
+    assert.deepStrictEqual([known.wire_diff.prev_bytes, known.wire_diff.total_bytes], [3, 12], "against the last wire that was the chat's own");
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc5: an output after its own afterRequest ends that request, not the next one of the chat", async () => {
+  const A = chat([]);
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: A, pdfHook: true };
+  const h = await loadPlugin(state);
+  const send = async () => {
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    return state.injects.at(-1).placement_messages[0];
+  };
+  const body = (text, tag) => state.pdfBody({ messages: [{ role: "user", content: text }] }, tag);
+  const output = () => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+  try {
+    for (let i = 0; i < 2; i++) { await send(); await body("now", "openai_basic"); await h.afterRequest[0]("reply", "model"); await output(); }
+    const first = await send(); // A1
+    assert.strictEqual(first.provider, "openai");
+    assert.strictEqual(first.wire_diff.prefix_pct, 100);
+    await body("now", "openai_basic");
+    await h.afterRequest[0]("reply", "model"); // A1's
+    await send(); // A2
+    await output(); // A1's
+    await send(); // A3, while A2 is still on its way
+    await body("A2's own", "anthropic_http"); // late: not taken for A3's
+    await output();
+    await output();
+    const next = await send(); // A4
+    assert.strictEqual(next.provider, undefined, "A2's body was told as A3's");
+    assert.deepStrictEqual(next.wire_diff, first.wire_diff, "A2's wire was told as A3's");
+    await body("now and more", "openai_basic");
+    await output();
+    const known = await send();
+    assert.strictEqual(known.provider, "openai", "attributed again");
+    assert.deepStrictEqual([known.wire_diff.prev_bytes, known.wire_diff.total_bytes], [3, 12]);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc5: a stopped request is let go after 3 minutes though the chat goes on without a pause", async () => {
+  let ahead = 0, logs = [], n = 0;
+  class ShiftedDate extends Date { static now() { return super.now() + ahead; } }
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, Date: ShiftedDate, hostMethods: { getFetchLogs: async () => logs } });
+  const A = chat([]);
+  h.state.rereadChat = A;
+  const send = async () => {
+    h.state.injectReply = { block: "", delivery_id: ++n };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    await h.state.pdfBody({ messages: [{ role: "user", content: "now " + n }] }, "anthropic_http");
+    return h.state.injects.at(-1).placement_messages[0];
+  };
+  const turn = async () => {
+    const told = await send();
+    logs = [{ url: "https://provider.example/v1/" + n, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: n } } }) }, ...logs];
+    await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+    const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+    scan.cleared = true;
+    await scan.fn();
+    await afterTasks();
+    return told;
+  };
+  try {
+    await turn();
+    assert.strictEqual((await turn()).provider, "claude");
+    await send(); // stopped: neither afterRequest nor output
+    const told = [];
+    for (let i = 0; i < 8; i++) { ahead += 60 * 1000; told.push(await turn()); }
+    assert.strictEqual(told[0].provider, undefined, "the stopped one may still be on its way");
+    const last = told.at(-1); // delivery 11; the one before it is 10
+    assert.strictEqual(last.provider, "claude", "the provider was never told again");
+    assert.ok(last.wire_diff && last.wire_diff.total_bytes === "now 10".length, JSON.stringify(last.wire_diff));
+    assert.strictEqual(last.cache_usage && last.cache_usage.delivery_id, 10, "the usage was never told again");
+  } finally { await h.close(); }
+});
+
+for (const order of ["before", "after"]) test("2.2 rc6: a script's own model call " + order + " each streamed reply does not hold back the chat's wire", async () => {
+  // six turns take far less than the 3 minutes a request is kept for
+  let n = 0;
+  const A = chat([]);
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: A, pdfHook: true };
+  const h = await loadPlugin(state);
+  const send = async (text) => {
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    const told = state.injects.at(-1).placement_messages[0].wire_diff;
+    await state.pdfBody({ messages: [{ role: "user", content: text }] }, "openai_streaming");
+    return told && [told.prev_bytes, told.total_bytes];
+  };
+  // the script's call: an afterRequest and no output; its size tells it apart
+  const script = async () => { const told = await send("script"); await h.afterRequest[0]("said", "model"); return told; };
+  // the reply: an output and no afterRequest, a byte longer each turn
+  const reply = async () => {
+    const told = await send("x".repeat(100 + ++n));
+    await h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+    return told;
+  };
+  try {
+    // each request tells the wire that went just before it
+    for (let turn = 1; turn <= 6; turn++) {
+      const first = order === "before" ? await script() : null;
+      const ofReply = await reply();
+      const second = order === "after" ? await script() : null;
+      if (turn === 1) continue; // two wires are needed first
+      assert.deepStrictEqual(ofReply, [100 + turn - 1, 6], "turn " + turn + ": the script's wire before the reply");
+      assert.deepStrictEqual(first || second, [6, order === "before" ? 100 + turn - 1 : 100 + turn], "turn " + turn + ": the reply's wire before the script");
+    }
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc6: the usage of an answer whose output comes late is not told as the newer request's", async () => {
+  let logs = [];
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, hostMethods: { getFetchLogs: async () => logs } });
+  const A = chat([]);
+  h.state.rereadChat = A;
+  const send = async (id) => {
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    return h.state.injects.at(-1).placement_messages[0].cache_usage;
+  };
+  const body = () => h.state.pdfBody({ messages: [{ role: "user", content: "now" }] }, "openai_basic");
+  const answered = async (cached_tokens) => {
+    logs = [{ url: "https://provider.example/v1/" + cached_tokens, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens } } }) }, ...logs];
+    await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+    const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+    scan.cleared = true;
+    await scan.fn();
+    await afterTasks();
+  };
+  try {
+    await send(40);
+    await body();
+    await answered(70);
+    const known = { delivery_id: 40, cached_input_tokens: 70, input_tokens: 100, usage_format: "openai" };
+    assert.deepStrictEqual(await send(41), known); // A1
+    await body();
+    await h.host.handlers.afterRequest[0]("reply", "model"); // A1's
+    assert.deepStrictEqual(await send(42), known); // A2: no body, no answer yet
+    await answered(80); // A1's output
+    assert.deepStrictEqual(await send(43), known, "A1's usage was told as A2's");
+  } finally { await h.close(); }
+});
+
+// A1 (its afterRequest came, its output not yet), then A2 with its body: the
+// next output may be either's. The plugin's own hostBody and cacheMon are seen
+const rc7Host = async () => {
+  const seams = [["const hostBody = {", "const hostBody = globalThis.seenHostBody = {"], ["const cacheMon = {", "const cacheMon = globalThis.seenCacheMon = {"]];
+  let source = SRC, logs = [], ahead = 0;
+  for (const [from, to] of seams) { assert.strictEqual(source.split(from).length, 2, from); source = source.replace(from, to); }
+  class ShiftedDate extends Date { static now() { return super.now() + ahead; } }
+  const h = await u6Host({ hud: u6View(false), local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, source, Date: ShiftedDate, hostMethods: { getFetchLogs: async () => logs } });
+  const A = chat([]);
+  h.state.rereadChat = A;
+  const send = async (id) => {
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    return h.state.injects.at(-1).placement_messages[0];
+  };
+  const body = (tag) => h.state.pdfBody(tag.startsWith("gemini") ? { contents: [{ role: "user", parts: [{ text: "now" }] }] } : { messages: [{ role: "user", content: "now" }] }, tag);
+  const answered = async (cached_tokens) => {
+    if (cached_tokens != null) logs = [{ url: "https://provider.example/v1/" + cached_tokens, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens } } }) }, ...logs];
+    await h.host.handlers.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: A });
+    const scan = h.timers.find((x) => x.ms === 400 && !x.cleared);
+    scan.cleared = true;
+    await scan.fn();
+    await afterTasks();
+  };
+  await send(40);
+  await body("openai_basic");
+  await answered(70);
+  const known = { delivery_id: 40, cached_input_tokens: 70, input_tokens: 100, usage_format: "openai" };
+  const first = await send(41); // A1
+  assert.deepStrictEqual([first.cache_usage, first.provider], [known, "openai"]);
+  await body("openai_basic");
+  await h.host.handlers.afterRequest[0]("reply", "model"); // A1's
+  return { h, send, body, answered, known, provider: () => h.ctx.seenHostBody.providerByChat.get(String(A.id)), mon: h.ctx.seenCacheMon, pass: (ms) => { ahead += ms; } };
+};
+
+for (const tag of ["openai_basic", "openai_streaming"]) test("2.2 rc7: a late output after the newer request's body (" + tag + ") tells neither its usage nor a provider", async () => {
+  const { h, send, body, answered, known, provider, pass } = await rc7Host();
+  try {
+    assert.deepStrictEqual((await send(42)).cache_usage, known); // A2
+    await body(tag);
+    assert.strictEqual(provider(), undefined, "A2's body, while A1 is waited for");
+    await answered(80); // A1's output
+    const third = await send(43); // A3
+    assert.deepStrictEqual(third.cache_usage, known, "A1's usage was told as A2's");
+    assert.strictEqual(third.provider, undefined);
+    await body(tag);
+    assert.strictEqual(provider(), undefined, "A3's body, while one is still waited for");
+    await answered(60);
+    // the one left over is let go in time: the next turn is known at once
+    pass(3 * 60 * 1000 + 1000);
+    assert.deepStrictEqual((await send(44)).cache_usage, known);
+    await body(tag);
+    assert.strictEqual(provider(), "openai");
+    await answered(50);
+    const last = await send(45);
+    assert.deepStrictEqual([last.cache_usage, last.provider], [{ ...known, delivery_id: 44, cached_input_tokens: 50 }, "openai"], "known again");
+  } finally { await h.close(); }
+});
+
+for (const tag of ["openai_basic", "openai_streaming"]) test("2.2 rc8: the one left waiting is kept as long as the newer request it may stand for, once (" + tag + ")", async () => {
+  const { h, send, body, answered, known, provider, pass } = await rc7Host(); // 0 s: A1
+  try {
+    pass(120 * 1000);
+    assert.deepStrictEqual((await send(42)).cache_usage, known); // A2
+    await body(tag);
+    await answered(80); // A1's output
+    pass(61 * 1000); // 181 s: A1's own 3 minutes are over, A2's are not
+    const third = await send(43); // A3
+    assert.deepStrictEqual([third.cache_usage, third.provider], [known, undefined], "A3");
+    await body(tag);
+    assert.strictEqual(provider(), undefined, "A3's body, while A2 may be on its way");
+    await answered(60); // A2's output
+    const fourth = await send(44); // A4
+    assert.deepStrictEqual([fourth.cache_usage, fourth.provider], [known, undefined], "A2's usage was told as A3's");
+    await body(tag);
+    await answered(65); // A3's output
+    pass(120 * 1000); // 301 s: 181 s after A2; later turns did not keep it longer
+    const fifth = await send(45); // A5
+    assert.deepStrictEqual([fifth.cache_usage, fifth.provider], [known, undefined], "A5");
+    await body(tag);
+    assert.strictEqual(provider(), "openai", "A5's body, alone again");
+    await answered(50);
+    const sixth = await send(46); // A6
+    assert.deepStrictEqual([sixth.cache_usage, sixth.provider], [{ ...known, delivery_id: 45, cached_input_tokens: 50 }, "openai"], "known again");
+  } finally { await h.close(); }
+});
+
+test("2.2 rc7: a late output does not end the reading of the newer request's own Gemini usage", async () => {
+  const { h, send, body, answered, known, mon } = await rc7Host();
+  try {
+    await send(42); // A2
+    await body("gemini_base");
+    await h.state.pdfBody({ usageMetadata: { promptTokenCount: 100 } }, "meta_gemini");
+    const run = mon.meta, measured = mon.measured;
+    assert.strictEqual(run.delivery, 42);
+    await answered(null); // A1's output
+    assert.strictEqual(mon.meta, run, "A2's usage was taken away by A1's output");
+    assert.strictEqual(mon.measured, measured, "a part of A2's usage was counted");
+    await h.state.pdfBody({ usageMetadata: { cachedContentTokenCount: 80 } }, "meta_gemini");
+    assert.strictEqual(mon.meta.usage.promptTokenCount, 100);
+    assert.strictEqual(mon.meta.usage.cachedContentTokenCount, 80);
+    assert.deepStrictEqual((await send(43)).cache_usage, known);
+  } finally { await h.close(); }
+});
+
+test("2.2 rc4: an auxiliary request's body does not confirm the provider of a main one the hook never saw", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const send = async (type = "model") => {
+    await h.beforeRequest[0]([{ role: "user", content: "now" }], type);
+    return state.injects.at(-1).placement_messages[0].provider;
+  };
+  const body = () => state.pdfBody({ messages: [] }, "anthropic_http");
+  const output = () => h.output[0]({ characterIndex: 0, chatIndex: 0, messageIndex: 0, chat: state.rereadChat });
+  try {
+    await send(); await body(); await output();
+    assert.strictEqual(await send(), "claude");
+    await send("otherAx");
+    await body(); // the auxiliary one's
+    await h.afterRequest[0]("aux", "otherAx");
+    await output();
+    assert.strictEqual(await send(), undefined);
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: only a log of Gemini's own call within 30 s is taken as the answer counted from the body hook", async () => {
+  let logs = [], ahead = 0;
+  class ShiftedDate extends Date { static now() { return super.now() + ahead; } }
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, Date: ShiftedDate, hostMethods: { getFetchLogs: async () => logs } });
+  const usage = { promptTokenCount: 100, cachedContentTokenCount: 80 };
+  const turn = async () => {
+    h.state.injectReply = { block: "", delivery_id: 1 };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    await h.state.pdfBody({ contents: [] }, "gemini_base");
+    await h.state.pdfBody({ usageMetadata: usage }, "meta_gemini");
+    await monitorOutput(h);
+  };
+  const log = (url, response) => { logs = [{ url, date: "12:00:0" + logs.length, status: 200, body: '{"messages":[]}', response }, ...logs]; };
+  const scan = async () => { await hudButton(h, "실측 스캔").click(); await afterTasks(); return u6Text(h.root); };
+  try {
+    await hudSteps(h);
+    await turn();
+    assert.match(u6Text(h.root), /세션 누적 캐시 80 토큰 \/ 입력 100 토큰/);
+    log("https://api.openai.example/v1/chat/completions", "Streamed Fetch");
+    assert.match(await scan(), /실측 미제공 \(RisuAI가 스트리밍/, "another provider's call");
+    // rc3: the word in a query or inside a path is no call to Gemini
+    log("https://gateway.example/v1/chat/completions?label=generateContent", JSON.stringify({ usageMetadata: usage }));
+    assert.match(await scan(), /세션 누적 캐시 160 토큰 \/ 입력 200 토큰/, "a query's word");
+    log("https://gateway.example/v1/x:generateContent/log", JSON.stringify({ usageMetadata: usage }));
+    assert.match(await scan(), /세션 누적 캐시 240 토큰 \/ 입력 300 토큰/, "a path's word");
+    // the answer's own log still finds its count waiting, once
+    log("https://gemini.example/v1/models/g:streamGenerateContent?alt=sse", JSON.stringify({ usageMetadata: usage }));
+    assert.match(await scan(), /세션 누적 캐시 240 토큰 \/ 입력 300 토큰/, "the answer counted already");
+    await turn();
+    assert.match(u6Text(h.root), /세션 누적 캐시 320 토큰 \/ 입력 400 토큰/);
+    ahead = 31000;
+    log("https://gemini.example/v1/models/g:generateContent", JSON.stringify({ usageMetadata: usage }));
+    assert.match(await scan(), /세션 누적 캐시 400 토큰 \/ 입력 500 토큰/, "a later call with the same counts");
+  } finally { await h.close(); }
+});
+
+test("2.2 B3: with the monitor off the usage of Gemini's answer is not read", async () => {
+  const h = await u6Host({ hud: u6View(false), local: {}, pdfHook: true, hostMethods: { getFetchLogs: async () => null } });
+  try {
+    h.state.injectReply = { block: "", delivery_id: 1 };
+    for (let i = 0; i < 2; i++) {
+      await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      assert.ok(!("cache_usage" in h.state.injects.at(-1).placement_messages[0]));
+      await h.state.pdfBody({ contents: [] }, "gemini_base");
+      await h.state.pdfBody({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80 } }, "meta_gemini");
+      await h.host.handlers.output[0](chat([]));
+    }
+  } finally { await h.close(); }
+});
+
+test("2.2 B3 and C1: a call counted from the body hook is not counted again from its log; a Streamed Fetch log says why nothing is measured", async () => {
+  let logs = [];
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, pdfHook: true, hostMethods: { getFetchLogs: async () => logs.map((l) => ({ ...l })) } });
+  const log = (response) => { logs = [{ url: "https://gemini.example/v1/models/g:streamGenerateContent", date: "12:00:0" + logs.length, status: 200, body: '{"contents":[]}', response }, ...logs]; };
+  const turn = async (usage) => {
+    h.state.injectReply = { block: "", delivery_id: 1 };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    await h.state.pdfBody({ contents: [] }, "gemini_base");
+    if (usage) await h.state.pdfBody({ usageMetadata: usage }, "meta_gemini");
+  };
+  try {
+    await hudSteps(h);
+    for (const response of ['{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80}}', "Streamed Fetch"]) {
+      await turn({ promptTokenCount: 100, cachedContentTokenCount: 80 });
+      log(response);
+      await monitorOutput(h);
+      assert.match(u6Text(h.root), /실측 적중 80% \(80\/100\)/);
+    }
+    assert.match(u6Text(h.root), /세션 누적 캐시 160 토큰 \/ 입력 200 토큰/, "two calls, each counted once");
+    await turn(null); // nothing from the hook: only the placeholder
+    log("Streamed Fetch");
+    await monitorOutput(h);
+    assert.match(u6Text(h.root), /실측 미제공 \(RisuAI가 스트리밍 응답 내용을 남기지 않아 읽을 수 없어요\)/);
+    assert.match(u6Text(h.root), /세션 누적 캐시 160 토큰 \/ 입력 200 토큰/);
+  } finally { await h.close(); }
+});
+
+test("2.2 B3: on PocketRisu the HUD asks its state less often while the main answer is on its way", async () => {
+  let logs = [];
+  const h = await u6Host({ hud: u6View(true), local: { ac2_cache_monitor_v1: "1" }, hostMethods: { getFetchLogs: async () => logs } });
+  const slow = [], set = h.ctx.setTimeout;
+  h.ctx.setTimeout = (fn, ms) => {
+    if (ms !== 8000 || !fn || fn.name !== "pollChip") return set(fn, ms);
+    const held = { fn, ms, cleared: false };
+    slow.push(held);
+    return held;
+  };
+  try {
+    await u6Send(h);
+    assert.strictEqual(h.pending().length, 1, "another host: every 2 s, as before");
+    assert.strictEqual(slow.length, 0);
+    logs = [{ timestamp: 1, url: "https://provider.example/v1", status: 200, body: "{}", response: "{}" }]; // only PocketRisu's rows have a time
+    await monitorOutput(h);
+    await u6Send(h);
+    assert.strictEqual(h.pending().length, 0);
+    assert.strictEqual(slow.filter((x) => !x.cleared).length, 1);
+  } finally { await h.close(); }
+});
+
+test("2.2 C1: more than 600 logs held by the host are counted once, and read whole once", async () => {
+  const seam = "logKeys.get(short) || ";
+  assert.strictEqual(SRC.split(seam).length, 2);
+  const logs = Array.from({ length: 700 }, (_, i) => ({ url: "https://provider.example/v1/" + i, date: "12:00:00", status: 200, body: "{}",
+    response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 10 } } }) }));
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, source: SRC.replace(seam, () => seam + "void (globalThis.wholeReads = (globalThis.wholeReads || 0) + 1) || "),
+    hostMethods: { getFetchLogs: async () => logs.map((l) => ({ ...l })) } }); // the host gives new objects each time
+  try {
+    await hudSteps(h);
+    for (let i = 0; i < 3; i++) {
+      await hudButton(h, "실측 스캔").click();
+      await afterTasks();
+      assert.match(u6Text(h.root), /세션 누적 캐시 10 토큰 \/ 입력 100 토큰/, "scan " + (i + 1));
+      assert.strictEqual(h.ctx.wholeReads, 700, "scan " + (i + 1));
+    }
+  } finally { await h.close(); }
+});
+
+test("2.2 C1: the budget screen tells how to use AC2 with other cache tools", async () => {
+  const s = await u5Screen();
+  Object.assign(s.budgetView, { non_hoist_user_delivery: false, shift_terminal_cache_point: false });
+  await s.budget();
+  const mode = s.f("ac2-cache-mode");
+  const help = () => s.text(mode.parent.children[2]);
+  assert.strictEqual(mode.getAttribute("aria-label"), "내 캐시 환경");
+  assert.match(help(), /안쨩, Jevcache, Dusk.*PDF 모드일 때는 안쨩 캐시 보정을 끄는 편이 좋아요/);
+  mode.value = "risuai_claude";
+  mode.listeners.change();
+  assert.match(help(), /마지막 캐시 지점만 1칸 앞으로/);
+  mode.value = "pocketrisu_preset";
+  mode.listeners.change();
+  assert.match(help(), /system 역할 기억이 맨 앞으로 밀려 캐시가 깨지는 일을 막아 줍니다/);
+  mode.value = "auto";
+  mode.listeners.change();
+  assert.match(help(), /안쨩, Jevcache, Dusk/);
+});
+
+test("2.2 C2: the part of the real request that changed first goes with the next memory request, as numbers and a name only", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const A = memoryBlock("- M1\n"), B = memoryBlock("- M2\n");
+  // sends one request and its body; what the request told of the body before it
+  const turn = async ([card, old, now], block, tag = "openai_basic", asText = false) => {
+    state.injectReply = { block };
+    const out = await h.beforeRequest[0]([{ role: "system", content: card }, { role: "user", content: old }, { role: "assistant", content: "reply" }, { role: "user", content: now }], "model");
+    const value = { model: "m", messages: out.map((m) => ({ role: m.role, content: m.content })) }, saved = JSON.stringify(value);
+    const body = asText ? saved : value;
+    assert.strictEqual(state.pdfBody(body, tag), body, "the same value back");
+    assert.strictEqual(JSON.stringify(value), saved, "and unchanged");
+    await h.afterRequest[0]("reply", "model"); // no request left on its way
+    return state.injects.at(-1).placement_messages[0].wire_diff;
+  };
+  try {
+    assert.strictEqual(await turn(["card", "old", "now"], A), undefined);
+    assert.strictEqual(await turn(["card", "old", "now"], B, "openai_basic", true), undefined, "one body so far");
+    const total = "cardoldreplynow".length + Buffer.byteLength(stable(B));
+    assert.deepStrictEqual(await turn(["card 2", "old", "now"], B), { prefix_pct: Math.round((1000 * "cardoldreply".length) / total) / 10, first_diff_region: "ac2_memory", total_bytes: total, prev_bytes: total, provider: "openai" });
+    assert.strictEqual((await turn(["card 2", "old 2", "now"], B)).first_diff_region, "leading_system");
+    assert.strictEqual((await turn(["card 2", "old 2", "now 2"], B)).first_diff_region, "history_prefix");
+    assert.strictEqual((await turn(["card 2", "old 2", "now 2"], B)).first_diff_region, "tail_or_input");
+    // another provider's body is no change of this one
+    assert.strictEqual((await turn(["card 2", "old 2", "now 2"], B, "anthropic_http")).prefix_pct, 100);
+    assert.strictEqual(await turn(["card 2", "old 2", "now 2"], B, "anthropic_http"), undefined, "starts afresh");
+    assert.strictEqual((await turn(["card 2", "old 2", "now 2"], B, "anthropic_http")).provider, "claude");
+  } finally { await state.unload(); }
+});
+
+test("2.2 rc2: the wire is compared by whole texts, as it goes out with its PDF, and at most 256 of its parts are kept", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  // what the last request told, once it is over: none is left on its way
+  const wire = async () => { await h.afterRequest[0]("reply", "model"); return state.injects.at(-1).placement_messages[0].wire_diff; };
+  try {
+    // two pictures of one length that open alike
+    const picture = async (end) => {
+      await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      await state.pdfBody({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x".repeat(4000) + end } }] }, { role: "assistant", content: "reply" }, { role: "user", content: "now" }] }, "openai_basic");
+      return wire();
+    };
+    await picture("a"); await picture("a");
+    assert.strictEqual((await picture("b")).prefix_pct, 100);
+    const changed = await picture("b");
+    assert.deepStrictEqual([changed.prefix_pct, changed.first_diff_region], [0, "history_prefix"]);
+    // the PDF put in is part of it, and AC2's
+    state.rereadChat = { ...chat([]), id: "chat-pdf" };
+    const block = memoryBlock("ordinary"), sizes = [];
+    const withPDF = async (data) => {
+      state.injectReply = { block, transport: { mode: "google_pdf", status: "ready", pdf_text: block, retained_text: "", pdf_base64: data } };
+      const out = await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      const sent = await state.pdfBody({ contents: out.map((m) => ({ role: "user", parts: [{ text: m.content }] })) }, "gemini_base");
+      sizes.push(Buffer.byteLength("now\n" + JSON.stringify(sent.contents[0].parts[1])));
+      return wire();
+    };
+    await withPDF("A".repeat(400) + "1"); await withPDF("A".repeat(400) + "2");
+    const pdf = await withPDF("A".repeat(400) + "2");
+    assert.deepStrictEqual([pdf.first_diff_region, pdf.total_bytes, pdf.prev_bytes], ["ac2_memory", sizes[1], sizes[0]]);
+    // a long chat
+    state.rereadChat = { ...chat([]), id: "chat-long" };
+    state.injectReply = { block: "" };
+    const long = async (changedAt) => {
+      const messages = Array.from({ length: 701 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: "m" + String(i).padStart(4, "0") + (i === changedAt ? "!" : ".") }));
+      await h.beforeRequest[0](messages, "model");
+      await state.pdfBody({ messages }, "openai_basic");
+      return wire();
+    };
+    await long(); await long();
+    assert.strictEqual((await long(350)).prefix_pct, 100);
+    const middle = await long();
+    assert.strictEqual(middle.first_diff_region, "history_prefix");
+    assert.ok(middle.prefix_pct <= 50 && middle.prefix_pct > 48, "no more than what is the same, and close to it: " + middle.prefix_pct);
+    const kept = state.maps.flatMap((m) => [...m.values()]).filter((v) => v && Array.isArray(v.marks));
+    assert.ok(kept.length === 3 && kept.every((v) => v.marks.length <= 256) && kept.at(-1).marks.length > 128);
+  } finally { await state.unload(); }
+});
+
+test("2.2 C2: the body of a route that is not observed is not even looked into", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const closed = new Proxy({}, { get(_, k) { throw new Error("read " + String(k)); }, ownKeys() { throw new Error("listed"); }, has() { throw new Error("asked"); }, set() { throw new Error("written"); } });
+  try {
+    for (const tag of ["anthropic_bedrock", "anthropic_batching", "anthropic_batching_poll", "anthropic_streaming_retry", "anthropic_tool", "openai_tool", "mistral", "ollama_sdk", "ollama_models"]) {
+      await h.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      assert.ok(state.pdfBody(closed, tag) === closed, tag); // not awaited: that alone would read it
+      assert.ok(!("wire_diff" in state.injects.at(-1).placement_messages[0]), tag);
+      await h.afterRequest[0]("reply", "model"); // the next body is one request's again
+    }
+  } finally { await state.unload(); }
+});
+
+test("2.2 C3: the opt-in puts every AC2 message in as a user message; without it, and with an older backend, all are system", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const block = memoryBlock("ordinary"), retained = memoryBlock("kept as text"), after = guideMsg("- G1\n"), before = guideMsg("- plan\n");
+  const reply = { block, guide: { after_memory: after, before_reply: before }, transport: { mode: "google_pdf", status: "ready", text: block, pdf_text: block, retained_text: retained, pdf_base64: "PDF" } };
+  const msgs = [{ role: "system", content: "card" }, { role: "assistant", content: "hi" }, { role: "user", content: "now" }];
+  try {
+    for (const [told, role] of [[{}, "system"], [{ delivery_role: "system" }, "system"], [{ delivery_role: "user" }, "user"], [{ delivery_role: "assistant" }, "system"]]) {
+      state.injectReply = { ...reply, ...told };
+      const out = await h.beforeRequest[0](msgs, "model");
+      assert.deepStrictEqual(out.map((m) => m.role), ["system", "assistant", role, role, role, "user", role], JSON.stringify(told));
+      const again = await h.beforeRequest[0](JSON.parse(JSON.stringify(out)), "model");
+      assert.strictEqual(again.length, out.length, "handed back, each once");
+    }
+    // as a PDF: the message that held only the memory goes with its text
+    state.injectReply = { ...reply, delivery_role: "user" };
+    const out = await h.beforeRequest[0](msgs, "model");
+    const sent = await state.pdfBody({ contents: out.slice(1).map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })) }, "gemini_base");
+    assert.deepStrictEqual(sent.contents.map((c) => c.parts.map((p) => p.text ?? "PDF:" + p.inlineData.data)),
+      [["hi"], [keptText(retained)], [stable(after)], ["now", "PDF:PDF"], [stable(before)]], "beside the user's own words, not AC2's guide");
+  } finally { await state.unload(); }
+});
+
+test("2.2 C3: cache modes save only supported flags and preserve legacy settings until normalized", async () => {
+  const older = await u5Screen();
+  await older.budget();
+  assert.strictEqual(older.f("ac2-cache-mode").parent.hidden, true);
+  await older.click("저장");
+  for (const key of ["non_hoist_user_delivery", "shift_terminal_cache_point"]) assert.ok(!(key in older.posts.at(-1).body), key);
+  const choices = (mode) => mode.options.map((o) => o.value);
+  const pocketOnly = await u5Screen();
+  pocketOnly.budgetView.non_hoist_user_delivery = false;
+  await pocketOnly.budget();
+  const pocketMode = pocketOnly.f("ac2-cache-mode");
+  assert.deepStrictEqual(choices(pocketMode), ["auto", "pocketrisu_preset"]);
+  pocketMode.value = "pocketrisu_preset";
+  await pocketOnly.click("저장");
+  assert.strictEqual(pocketOnly.posts.at(-1).body.non_hoist_user_delivery, true);
+  assert.ok(!("shift_terminal_cache_point" in pocketOnly.posts.at(-1).body));
+
+  const s = await u5Screen();
+  Object.assign(s.budgetView, { non_hoist_user_delivery: false, shift_terminal_cache_point: false });
+  await s.budget();
+  const mode = s.f("ac2-cache-mode");
+  const normal = ["auto", "risuai_claude", "pocketrisu_preset"];
+  const saveMode = async (expected) => {
+    await s.click("저장");
+    const { non_hoist_user_delivery, shift_terminal_cache_point } = s.posts.at(-1).body;
+    assert.deepStrictEqual([non_hoist_user_delivery, shift_terminal_cache_point], expected);
+  };
+  assert.strictEqual(mode.parent.hidden, false);
+  assert.strictEqual(mode.value, "auto");
+  assert.deepStrictEqual(choices(mode), normal);
+  for (const [value, flags] of [["pocketrisu_preset", [true, false]], ["risuai_claude", [false, true]], ["auto", [false, false]]]) {
+    mode.value = value;
+    await saveMode(flags);
+    assert.strictEqual(mode.value, value);
+  }
+
+  Object.assign(s.budgetView, { non_hoist_user_delivery: true, shift_terminal_cache_point: true });
+  s.body.replaceChildren();
+  await s.budget();
+  const legacy = s.f("ac2-cache-mode");
+  assert.strictEqual(legacy.value, "both");
+  assert.deepStrictEqual(choices(legacy), [...normal, "both"]);
+  assert.match(s.text(legacy.parent), /설정이 동시에 켜져 있어요/);
+  await saveMode([true, true]);
+  legacy.value = "pocketrisu_preset";
+  const normalize = saveMode([true, false]);
+  legacy.value = "both"; // still available while the normalization save is pending
+  await normalize;
+  assert.deepStrictEqual(choices(legacy), normal);
+  assert.strictEqual(legacy.value, "pocketrisu_preset");
+});
+
+test("2.2 C4: a saved Gemini cache-write opt-out survives a save of the models screen, and is never sent by itself", async () => {
+  for (const on of [true, false]) {
+    const s = await u5Screen();
+    if (on) for (const ai of [s.view.critic, s.prepView["/v2/settings/narrative"].ai]) ai.gemini_cache_write_opt_out = true;
+    await s.models();
+    await s.click("평론가/임베딩 저장");
+    await s.click("출판사 설정 저장");
+    const last = (url) => s.posts.filter((p) => p.url === url).at(-1).body;
+    for (const ai of [last("/v2/settings/models").critic, last("/v2/settings/narrative").ai]) assert.strictEqual(ai.gemini_cache_write_opt_out, on ? true : undefined);
+  }
+});
+
+test("2.2 C4: the Gemini cache-write box is shown for Gemini and Vertex only, and an older backend is neither shown nor sent it", async () => {
+  const roles = [["critic", "ac2", "ac2-cprov"], ["narrative", "ac2-pub-ai", "ac2-pub-ai-prov"], ["preprocess", "ac2-prep-ai", "ac2-prep-ai-prov"]];
+  for (const known of [true, false]) for (const [role, id, picker] of roles) {
+    const s = await u5Screen();
+    s.view.providers.push({ id: "vertex", label: "vertex" });
+    s.prepView["/v2/settings/narrative"].providers.push({ id: "vertex", label: "vertex" }); // the array both roles share
+    s.prepView["/v2/settings/preprocess"].ai_own = true;
+    const ai = role === "critic" ? s.view.critic : s.prepView["/v2/settings/" + role].ai;
+    if (known) ai.gemini_cache_write_opt_out = false; // a present false is a backend that knows it
+    if (role === "preprocess") await s.prep(); else await s.models();
+    const box = s.f(id + "-gemini-cache-off"), field = box.parent.parent;
+    assert.strictEqual(box.checked, false, role);
+    for (const [provider, shown] of [["gemini", true], ["openai", false], ["vertex", true], ["claude", false], ["custom", false], ["gemini", true]]) {
+      s.f(picker).value = provider; await s.f(picker).listeners.change();
+      assert.strictEqual(field.hidden, !(known && shown), [role, known, provider].join(" "));
+    }
+    assert.match(s.text(field), /^Gemini 캐시 쓰기 끄기기본 꺼짐\. 2027-01-12 /);
+    await s.click(role === "critic" ? "평론가/임베딩 저장" : role === "narrative" ? "출판사 설정 저장" : "저장");
+    const sent = s.posts.filter((p) => p.url === "/v2/settings/" + (role === "critic" ? "models" : role)).at(-1).body;
+    const got = role === "critic" ? sent.critic : sent.ai;
+    assert.strictEqual("gemini_cache_write_opt_out" in got, known, role);
+    if (known) assert.strictEqual(got.gemini_cache_write_opt_out, false, role);
+  }
+});
+
+test("2.2 C4: turning the Gemini cache-write box on and off again sends true, then false", async () => {
+  for (const [role, id, button] of [["critic", "ac2", "평론가/임베딩 저장"], ["narrative", "ac2-pub-ai", "출판사 설정 저장"], ["preprocess", "ac2-prep-ai", "저장"]]) {
+    const s = await u5Screen();
+    const ai = role === "critic" ? s.view.critic : s.prepView["/v2/settings/" + role].ai;
+    Object.assign(ai, { provider: "gemini", model: "gemini-4", gemini_cache_write_opt_out: false });
+    s.prepView["/v2/settings/preprocess"].ai_own = true;
+    const url = "/v2/settings/" + (role === "critic" ? "models" : role);
+    const box = () => s.f(id + "-gemini-cache-off");
+    if (role === "preprocess") await s.prep(); else await s.models();
+    for (const on of [true, false]) {
+      box().checked = on;
+      await s.click(button);
+      const b = s.posts.filter((p) => p.url === url).at(-1).body;
+      assert.strictEqual((role === "critic" ? b.critic : b.ai).gemini_cache_write_opt_out, on, role);
+      assert.strictEqual(box().checked, on, role + " as read again");
+    }
+  }
+});
+
+test("2.2 C4: an unsaved Gemini cache-write choice of the critic stays while an embedding preset is applied", async () => {
+  for (const saved of [false, true]) {
+    const s = await typedPresetScreen([{ id: "v", kind: "embedding", name: "Vec", provider: "voyageai", model: "voyage-3", url: "", has_key: true, supported_targets: TYPED_TARGETS.embedding }]);
+    Object.assign(s.view.critic, { provider: "gemini", model: "gemini-4", gemini_cache_write_opt_out: saved });
+    await s.models();
+    const drawn = s.f("ac2-gemini-cache-off");
+    drawn.checked = !saved; // the only edit
+    await s.click("임베딩");
+    await s.click("적용");
+    assert.notStrictEqual(s.f("ac2-gemini-cache-off"), drawn, "the form was drawn again");
+    assert.strictEqual(s.f("ac2-gemini-cache-off").checked, !saved);
+    await s.click("평론가/임베딩 저장");
+    assert.strictEqual(s.posts.at(-1).body.critic.gemini_cache_write_opt_out, !saved);
+  }
+});
+
+test("2.2: the RAM target is 1,024 MiB, in the numbers and in what the screen tells", () => {
+  assert.match(SRC, /const RAM_TARGET_BYTES = 1073741824;/);
+  assert.doesNotMatch(SRC, /\/ 1 GB|목표 1 GB/);
+  assert.strictEqual(SRC.split(" / 1,024 MiB").length - 1, 3);
+});
+
+test("2.2 C4: the dashboard tells the memory maker's own cache only when there was some", async () => {
+  const status = { chip: "done", version: "fixture", generation: { critic: {}, chat: {} }, embedding: {}, activity: [] };
+  const shown = async (more) => {
+    const s = uiSim([["/v2/runtime", OK({ status, hud: {}, memory: null, delivery_timing: null, ...more })]]);
+    await s.ctx.statusTab(s.body);
+    return uiText(s.body);
+  };
+  // rc4: only the backend's own total is the whole; the raw input count is none
+  const none = await shown({ critic_cache_read_tokens: 1200, critic_cache_write_tokens: 300, critic_prompt_tokens: 4500 });
+  assert.ok(none.includes("기억 만들기 캐시 (이 채팅): 읽음 1,200, 씀 300 토큰") && !none.includes("4,500"), none);
+  const raw = { critic_cache_read_tokens: 900, critic_cache_write_tokens: 0, critic_prompt_tokens: 100 };
+  const cost = { cached_input_tokens: 900, cache_write_tokens: 0, cost_source: "unpriced", calls_estimated: true };
+  const claude = await shown({ ...raw, critic_cache: { cost: { ...cost, total_input_tokens: 1000, hit_pct: 90 } } });
+  assert.ok(claude.includes("읽음 900, 씀 0 / 전체 입력 1,000 토큰") && claude.includes("적중 90%, 읽음 900 / 전체 입력 1,000 토큰") && !claude.includes("/ 입력 100"), claude);
+  const mixed = await shown({ ...raw, critic_cache: { cost } });
+  assert.ok(mixed.includes("읽음 900, 씀 0 토큰") && mixed.includes("적중률 미확정, 읽음 900 토큰") && !mixed.includes("전체 입력") && !mixed.includes("/ 입력") && !mixed.includes("캐시 읽음 미제공"), mixed);
+  // rc5: a read count that was not told is no 0
+  const untold = await shown({ critic_cache_read_tokens: 0, critic_cache_read_missing: true, critic_cache_write_tokens: 900, critic_prompt_tokens: 100, critic_cache: { cost: { cost_source: "unpriced", cache_write_tokens: 900 } } });
+  assert.ok(untold.includes("기억 만들기 캐시 (이 채팅): 읽음 미제공, 씀 900 토큰") && untold.includes("캐시 읽음 미제공, 쓰기 900 토큰") && !untold.includes("읽음 0") && !untold.includes("적중 0%"), untold);
+  for (const none of [{}, { critic_cache_read_tokens: 0, critic_cache_write_tokens: 0, critic_prompt_tokens: 4500 }]) assert.ok(!(await shown(none)).includes("기억 만들기 캐시"));
+});
+
+// ---- 2.2 wave 3 ----
+test("2.2 wave 3: the plugin file holds no middle dot", () => {
+  assert.strictEqual(SRC.split("\u00b7").length - 1, 0);
+});
+
+test("2.2 wave 3: the backend's cache point shift is applied to copies, keeps the count, and memory goes where the backend said", async () => {
+  const block = memoryBlock("- M1\n");
+  const msgs = [{ role: "system", content: "card", cachePoint: true }, { role: "user", content: "old" }, { role: "assistant", content: "reply" }, { role: "user", content: "now", cachePoint: true }];
+  const saved = JSON.stringify(msgs);
+  const run = async (list, reply) => {
+    const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), injectReply: { block, placement: { index: 3 }, ...reply } };
+    const h = await loadPlugin(state);
+    try { return JSON.parse(JSON.stringify(await h.beforeRequest[0](list, "model"))); } finally { await state.unload(); }
+  };
+  const shift = { from: 3, to: 2 };
+  assert.deepStrictEqual(await run(msgs, { cache_point_shift: shift }), [msgs[0], msgs[1], { ...msgs[2], cachePoint: true }, { role: "system", content: stable(block) }, { role: "user", content: "now" }]);
+  assert.strictEqual(JSON.stringify(msgs), saved, "the host's own messages are unchanged");
+  // not told, or not as told: every cache point stays where the host put it
+  const plain = (list) => [...list.slice(0, 3), { role: "system", content: stable(block) }, list[3]];
+  assert.deepStrictEqual(await run(msgs, {}), plain(msgs), "a backend that tells no shift");
+  // rc3: a shift told but not applied: the backend's place counted on it, so
+  // the memory goes after the message that still holds the cache point
+  const after = (list, i = 4) => [...list.slice(0, i), { role: "system", content: stable(block) }, ...list.slice(i)];
+  for (const more of [{ cachePoint: true }, { cache_control: { type: "ephemeral" } }, { isCache: true }]) {
+    const list = [msgs[0], msgs[1], { ...msgs[2], ...more }, msgs[3]];
+    assert.deepStrictEqual(await run(list, { cache_point_shift: shift }), after(list), "the target already has one: " + JSON.stringify(more));
+  }
+  for (const more of [{ role: "user" }, { content: " \n" }, { content: [{ type: "text", text: "reply" }] }]) {
+    const list = [msgs[0], msgs[1], { ...msgs[2], ...more }, msgs[3]];
+    assert.deepStrictEqual(await run(list, { cache_point_shift: shift }), after(list), "the target is no reply with text: " + JSON.stringify(more));
+  }
+  for (const more of [{ cache_control: { type: "ephemeral" } }, { isCache: true }, { content: "" }, { content: " \n" }, { content: [{ type: "text", text: "now" }] }]) {
+    const list = [msgs[0], msgs[1], msgs[2], { ...msgs[3], ...more }];
+    assert.deepStrictEqual(await run(list, { cache_point_shift: shift }), after(list), "not the user's one plain cache point on a text: " + JSON.stringify(more));
+    // never past a reply prefill
+    const prefilled = [...list, { role: "assistant", content: "prefill" }];
+    assert.deepStrictEqual(await run(prefilled, { cache_point_shift: shift }), after(prefilled), "before the prefill: " + JSON.stringify(more));
+  }
+  const replied = [msgs[0], msgs[1], msgs[2], { ...msgs[3], role: "assistant" }];
+  assert.deepStrictEqual(await run(replied, { cache_point_shift: shift }), after(replied, 2), "no user message there: all after the last user one is a prefill");
+  const none = [msgs[0], msgs[1], msgs[2], { role: "user", content: "now" }];
+  assert.deepStrictEqual(await run(none, { cache_point_shift: shift }), after(none), "nothing to move");
+  assert.deepStrictEqual(await run(msgs, { cache_point_shift: { from: 9, to: 8 } }), after(msgs), "outside the request");
+});
+
+test("2.2 wave 3: a message without text is told as empty, and any other never is", async () => {
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), injectReply: { block: "" } };
+  const h = await loadPlugin(state);
+  try {
+    await h.beforeRequest[0]([{ role: "system", content: "card" }, { role: "assistant", content: " \n" }, { role: "assistant", content: "" }, { role: "user", content: "now" }], "model");
+    assert.deepStrictEqual(state.injects.at(-1).placement_messages.map((m) => m.empty), [undefined, true, true, undefined]);
+  } finally { await state.unload(); }
+});
+
+test("2.2 wave 3: the PDF goes beside the user's own words, not on a message of AC2's guide alone", async () => {
+  const block = memoryBlock("ordinary"), before = guideMsg("- plan\n");
+  const state = { storeData: {}, calls: [], backendUp: true, rereadChat: chat([]), pdfHook: true };
+  const h = await loadPlugin(state);
+  const prepare = async (mode) => {
+    state.injectReply = { block, delivery_role: "user", guide: { before_reply: before }, transport: { mode, status: "ready", text: block, pdf_text: block, retained_text: "", pdf_base64: "PDF" } };
+    return (await h.beforeRequest[0]([{ role: "user", content: "now" }], "model")).map((m) => m.content);
+  };
+  const texts = (parts) => parts.map((p) => p.text ?? "PDF:" + p.inlineData.data).filter(Boolean);
+  try {
+    // joined into one message: it holds the user's words too
+    let parts = await prepare("google_pdf");
+    let sent = await state.pdfBody({ contents: [{ role: "user", parts: parts.map((text) => ({ text })) }] }, "gemini_base");
+    assert.deepStrictEqual(sent.contents.map((c) => texts(c.parts)), [["now", stable(before), "PDF:PDF"]]);
+    // nothing but AC2's own texts: the last user message, as before
+    parts = await prepare("google_pdf");
+    sent = await state.pdfBody({ contents: [{ role: "user", parts: [{ text: parts[0] }] }, { role: "user", parts: [{ text: parts[2] }] }] }, "gemini_base");
+    assert.deepStrictEqual(sent.contents.map((c) => texts(c.parts)), [[stable(before), "PDF:PDF"]]);
+    // the OpenAI-compatible form
+    parts = await prepare("llm_gateway_pdf");
+    sent = await state.pdfBody({ messages: parts.map((content) => ({ role: "user", content })) }, "openai_basic");
+    assert.deepStrictEqual(sent.messages.map((m) => (typeof m.content === "string" ? m.content : Array.from(m.content, (p) => p.type))), [["text", "file"], stable(before)]);
+    assert.strictEqual(sent.messages[0].content[0].text, "now");
+  } finally { await state.unload(); }
+});
+
+test("2.2 wave 3: a hidden HUD still asks for the state of a turn under way, and stops when it is done", async () => {
+  const h = await u6Host({ hud: u6View(true) });
+  try {
+    await hudOpen(h);
+    await hudButton(h, "숨기기").click(); await tick(20);
+    assert.strictEqual(h.root.children.length, 0);
+    for (let i = 0; i < 2; i++) {
+      const asks = h.asks.length;
+      await h.fire();
+      assert.ok(h.asks.length > asks);
+      assert.strictEqual(h.pending().length, 1, "asked again");
+    }
+    h.state.hud = u6View(false);
+    await h.fire();
+    assert.strictEqual(h.pending().length, 0, "nothing under way");
+  } finally { await h.close(); }
+});
+
+test("2.2 wave 3: an answer's cache writes, output, cost and model are read only where told; not told is never 0", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(SRC.slice(SRC.indexOf("  // numbers only: { kind, cached"), SRC.indexOf("  const LLM_RESPONSE")) + "\nthis.f = measureUsage;", ctx);
+  const read = (...objs) => ({ ...ctx.f(objs) });
+  const claude = (cache_creation) => read({ type: "message_start", message: { model: "claude-x", usage: { input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, cache_creation, output_tokens: 1 } } }, { type: "message_delta", usage: { output_tokens: 9 } });
+  const seen = { kind: "anthropic", cached: 50, prompt: 100, input: 20, cacheWrite: 30, output: 9, model: "claude-x" };
+  assert.deepStrictEqual(claude({ ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 0 }), { ...seen, cacheWriteTTL: "5m" });
+  assert.deepStrictEqual(claude({ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 30 }), { ...seen, cacheWriteTTL: "1h" });
+  assert.deepStrictEqual(claude({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 20 }), { ...seen, cacheWriteTTL: "mixed" });
+  assert.deepStrictEqual(claude(undefined), seen, "no lifetime told");
+  assert.deepStrictEqual(read({ model: "m", usage: { prompt_tokens: 100, completion_tokens: 7, cost: 0.0123, prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 5 } } }),
+    { kind: "openai", cached: 80, prompt: 100, output: 7, cacheWrite: 5, reportedCost: 0.0123, model: "m" });
+  assert.deepStrictEqual(read({ usage: { prompt_tokens: 100, cost: 0, prompt_tokens_details: { cached_tokens: 0 } } }), { kind: "openai", cached: 0, prompt: 100, reportedCost: 0 }, "a told 0 is 0");
+  assert.deepStrictEqual(read({ usage: { prompt_tokens: 100 } }), { kind: "openai", cached: null, prompt: 100 });
+  assert.deepStrictEqual(read({ modelVersion: "gemini-x", usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80, candidatesTokenCount: 5, thoughtsTokenCount: 3 } }),
+    { kind: "gemini", prompt: 100, cached: 80, output: 8, model: "gemini-x" }, "thoughts are billed as output");
+});
+
+test("2.2 wave 3: the last answer's writes, output, cost and model go to the backend, and the session's totals are shown", async () => {
+  let logs = [];
+  const view = u6View(false);
+  view.settings.compact = false;
+  const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, hostMethods: { getFetchLogs: async () => logs.map((l) => ({ ...l })) } });
+  const send = async (id) => {
+    h.state.injectReply = { block: "", delivery_id: id };
+    await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+    return h.state.injects.at(-1).placement_messages[0].cache_usage;
+  };
+  const answered = async (response) => {
+    logs = [{ url: "https://provider.example/v1/" + logs.length, date: "12:00:00", status: 200, body: "{}", response: JSON.stringify(response) }, ...logs];
+    await monitorOutput(h);
+  };
+  try {
+    await hudSteps(h);
+    await send(1);
+    await answered({ model: "claude-x", stop_reason: "end_turn", usage: { input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, cache_creation: { ephemeral_5m_input_tokens: 30 }, output_tokens: 9 } });
+    assert.deepStrictEqual(await send(2), { delivery_id: 1, cached_input_tokens: 50, input_tokens: 20, cache_write_tokens: 30, cache_write_ttl: "5m", output_tokens: 9, response_model: "claude-x", usage_format: "anthropic" });
+    await answered({ model: "m", choices: [{}], usage: { prompt_tokens: 100, completion_tokens: 7, cost: 0.0123, prompt_tokens_details: { cached_tokens: 80 } } });
+    assert.deepStrictEqual(await send(3), { delivery_id: 2, cached_input_tokens: 80, input_tokens: 100, output_tokens: 7, reported_cost_usd: 0.0123, response_model: "m", usage_format: "openai" });
+    assert.ok(u6Text(h.root).includes("세션 누적 캐시 쓰기 30 토큰, 출력 16 토큰, 실청구 $0.0123 (응답 2건)"), u6Text(h.root));
+  } finally { await h.close(); }
+});
+
+test("2.2 rc3: a session whose calls were told as free shows $0.0000; one told no cost shows none", async () => {
+  for (const cost of [0, undefined]) {
+    let logs = [];
+    const view = u6View(false);
+    view.settings.compact = false;
+    const h = await u6Host({ hud: view, local: { ac2_cache_monitor_v1: "1" }, hostMethods: { getFetchLogs: async () => logs } });
+    try {
+      await hudSteps(h);
+      h.state.injectReply = { block: "", delivery_id: 1 };
+      await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      logs = [{ url: "https://provider.example/v1/0", date: "12:00:00", status: 200, body: "{}", response: JSON.stringify({ choices: [{}], usage: { prompt_tokens: 100, completion_tokens: 7, cost, prompt_tokens_details: { cached_tokens: 80 } } }) }];
+      await monitorOutput(h);
+      assert.ok(u6Text(h.root).includes("출력 7 토큰" + (cost === 0 ? ", 실청구 $0.0000" : "") + " (응답 1건)"), u6Text(h.root));
+    } finally { await h.close(); }
+  }
+});
+
+test("2.2 rc3: cached tokens are shown against an input only when how it was counted is known", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(SRC.slice(SRC.indexOf("  function usageTokensText"), SRC.indexOf("  const CACHE_MEASURE_TITLE")) + "\nthis.f = usageTokensText;", ctx);
+  const seen = { cached_input_tokens: 400, input_tokens: 1000 };
+  assert.strictEqual(ctx.f(seen, undefined), "캐시 읽음 400 토큰", "a 2.1 backend tells neither the format nor the total");
+  assert.strictEqual(ctx.f({ ...seen, usage_format: "openai" }, undefined), "400 / 1000 토큰");
+  assert.strictEqual(ctx.f({ ...seen, usage_format: "anthropic", cache_write_tokens: 100 }, undefined), "400 / 1500 토큰");
+  assert.strictEqual(ctx.f(seen, { total_input_tokens: 1400 }), "400 / 1400 토큰");
+  assert.strictEqual(ctx.f({ cached_input_tokens: null, input_tokens: 1000 }, undefined), "미제공 / 1000 토큰");
+});
+
+const COST = { total_input_tokens: 10000, cached_input_tokens: 8000, cache_write_tokens: 1000, output_tokens: 500, hit_pct: 80, cost_source: "estimated", actual_cost_usd: 0.0103, net_savings_usd: 0.0147, net_savings_pct: 58.8 };
+
+test("2.2 wave 3: a cost is told as billed, as an estimate or as not known, and a loss as a loss", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(SRC.slice(SRC.indexOf("  const CACHE_VERDICT"), SRC.indexOf("  const CACHE_MEASURE_TITLE")) + "\nthis.f = cacheCostText;", ctx);
+  const told = (more) => [...ctx.f({ ...COST, ...more })];
+  const first = "적중 80%, 읽음 8,000 / 전체 입력 10,000 토큰, 쓰기 1,000, 출력 500 토큰";
+  assert.deepStrictEqual(told({}), [first, "추정 $0.0103", "캐시로 $0.0147 절감 (58.8%)"]);
+  assert.deepStrictEqual(told({ upper_bound: true, output_excluded: true }).slice(1), ["추정 최대 $0.0103 (출력 제외)", "캐시로 최소 $0.0147 절감 (58.8%)"]);
+  assert.deepStrictEqual(told({ cost_source: "provider_reported", net_savings_usd: null }).slice(1), ["실청구 $0.0103"]);
+  assert.deepStrictEqual(told({ cost_source: "unpriced", actual_cost_usd: null, net_savings_usd: null, model: "m" }).slice(1), ["단가 미확인 (m), 토큰 수만 보여요"]);
+  assert.deepStrictEqual(told({ net_savings_usd: -0.0005 }).slice(2), ["캐시 쓰기 때문에 $0.0005 더 나왔어요"]);
+  assert.strictEqual(told({ hit_pct: null, cached_input_tokens: undefined, total_input_tokens: 1000 })[0], "캐시 읽음 미제공 / 전체 입력 1,000 토큰, 쓰기 1,000, 출력 500 토큰", "not told is no 0%");
+  assert.strictEqual(told({ hit_pct: null })[0], "적중률 미확정, 읽음 8,000 / 전체 입력 10,000 토큰, 쓰기 1,000, 출력 500 토큰");
+  assert.strictEqual(told({ hit_pct: null, total_input_tokens: undefined, cached_input_tokens: 900, output_tokens: null })[0], "적중률 미확정, 읽음 900 토큰, 쓰기 1,000 토큰");
+  assert.deepStrictEqual(told({ calls_estimated: true }).slice(3), ["호출 수는 작업 수로 어림한 값이에요"]);
+  for (const none of [undefined, null, {}]) assert.strictEqual(ctx.f(none).length, 0);
+});
+
+test("2.2 wave 3: the cost is on the HUD's steps, the budget screen, the dashboard and the records, and nowhere with an older backend", async () => {
+  const memory = { memory_chars: 3000, secret_chars: 3000, placement: "auto", anchor: "", placements: ["auto"] };
+  for (const cost of [COST, undefined]) {
+    const has = (text, where) => assert.strictEqual(text.includes("추정 $0.0103"), !!cost, where + ": " + text);
+    const view = u6View(false);
+    view.settings.compact = false;
+    const h = await u6Host({ hud: view, settingsDOM: true, route: (url) => (url.pathname === "/v2/settings/memory" ? httpReply(memory) : undefined) });
+    try {
+      h.state.injectReply = { block: "", cache_guard: { verdict: "safe", reasons: [], cache_cost: cost } };
+      await h.host.handlers.beforeRequest[0]([{ role: "user", content: "now" }], "model");
+      await tick(20);
+      assert.ok(!u6Text(h.root).includes("추정 $"), "not on the chat unasked");
+      await hudSteps(h);
+      has(u6Text(h.root), "HUD");
+      await h.settings.find((x) => x.id === "ac2-settings").fn();
+      await uiToSection(h.frame, "분량과 자리"); await tick(30);
+      has(uiText(h.frame), "budget");
+    } finally { await h.close(); }
+    const status = { chip: "done", version: "fixture", generation: { critic: {}, chat: {} }, embedding: {}, activity: [] };
+    const board = uiSim([["/v2/runtime", OK({ status, hud: {}, memory: null, delivery_timing: null, ...(cost ? { critic_cache: { cost } } : {}) })]]);
+    await board.ctx.statusTab(board.body);
+    has(uiText(board.body), "dashboard");
+    assert.strictEqual(uiText(board.body).includes("기억 만들기 모델 (이 채팅 누적)"), !!cost);
+    const records = uiSim([["/v2/deliveries/latest", OK({ delivery: GIVEN, cache_monitor: { usage_status: "attributed", usage: { cached_input_tokens: 8000, input_tokens: 1000 }, cache_cost: cost } })]]);
+    await records.ctx.turnTab(records.body);
+    has(uiText(records.body), "records");
+    // without the backend's total the input count may leave the cached out
+    assert.ok(uiText(records.body).includes(cost ? "8000 / 10000 토큰" : "캐시 읽음 8000 토큰"), uiText(records.body));
+    for (const s of [board, records]) uiNoNull(s.body);
+  }
+});
+
+test("2.2 wave 3: the cache point opt-in and the prices are shown and saved only with a backend that has them", async () => {
+  const older = await u5Screen();
+  await older.budget();
+  const hidden = (x) => [x.f("ac2-cache-mode").parent.hidden, x.f("ac2-rate-in").parent.parent.hidden];
+  assert.deepStrictEqual(hidden(older), [true, true]);
+  await older.click("저장");
+  for (const key of ["shift_terminal_cache_point", "cache_input_rate_per_1m", "cache_output_rate_per_1m"]) assert.ok(!(key in older.posts.at(-1).body), key);
+  const s = await u5Screen();
+  Object.assign(s.budgetView, { shift_terminal_cache_point: false, cache_input_rate_per_1m: 0, cache_output_rate_per_1m: 0 });
+  await s.budget();
+  assert.deepStrictEqual(hidden(s), [false, false]);
+  const mode = s.f("ac2-cache-mode");
+  assert.deepStrictEqual(mode.options.map((o) => o.value), ["auto", "risuai_claude"]);
+  assert.ok(s.text(mode).includes("순정 RisuAI + Claude (캐시 플러그인 없음)"));
+  const advanced = s.f("ac2-rate-in").parent.parent.parent;
+  assert.strictEqual(advanced.tag, "details");
+  assert.ok(!advanced.hasAttribute("open"));
+  assert.strictEqual(s.text(advanced.children[0]), "세부 캐시 설정과 위치 진단 (필요할 때만)");
+  assert.match(s.text(advanced), /공식 정가 기준 추정이며 저장을 눌러야 적용돼요/);
+  assert.deepStrictEqual(["ac2-cache-mode", "ac2-rate-in", "ac2-rate-out"].map((id) => s.f(id).value), ["auto", "", ""], "off, and priced by the backend");
+  const saved = () => { const b = s.posts.at(-1).body; return [b.shift_terminal_cache_point, b.cache_input_rate_per_1m, b.cache_output_rate_per_1m]; };
+  await s.click("저장");
+  assert.deepStrictEqual(saved(), [false, 0, 0]);
+  mode.value = "risuai_claude"; s.f("ac2-rate-in").value = "2.5"; s.f("ac2-rate-out").value = "12";
+  await s.click("저장");
+  assert.deepStrictEqual(saved(), [true, 2.5, 12]);
+  assert.ok(!("non_hoist_user_delivery" in s.posts.at(-1).body));
+  s.body.replaceChildren();
+  await s.budget();
+  assert.deepStrictEqual(["ac2-cache-mode", "ac2-rate-in", "ac2-rate-out"].map((id) => s.f(id).value), ["risuai_claude", "2.5", "12"]);
+});
+
+test("2.2 wave 3: a local model's context size and JSON hint are shown and sent only for a provider the backend names", async () => {
+  const screen = async (provider, named) => {
+    const s = await u5Screen();
+    s.view.providers.push({ id: "ollama", label: "ollama" });
+    const narrative = s.prepView["/v2/settings/narrative"];
+    narrative.providers = [...narrative.providers, { id: "ollama", label: "ollama" }];
+    s.view.critic.provider = narrative.ai.provider = provider;
+    if (named) Object.assign(s.policyOverrides, { num_ctx_providers: ["ollama"], json_format_hint_providers: ["ollama", "custom"] });
+    await s.models();
+    return s;
+  };
+  const last = (s, url) => s.posts.filter((p) => p.url === url).at(-1).body;
+  const save = async (s) => {
+    await s.click("평론가/임베딩 저장");
+    await s.click("출판사 설정 저장");
+    return [last(s, "/v2/settings/models").critic, last(s, "/v2/settings/narrative").ai];
+  };
+  for (const [provider, named, ctx, hint] of [["ollama", false, false, false], ["ollama", true, true, true], ["custom", true, false, true], ["openai", true, false, false]]) {
+    const s = await screen(provider, named), where = provider + " " + named;
+    for (const id of ["ac2", "ac2-pub-ai"]) {
+      assert.strictEqual(s.f(id + "-num-ctx").parent.hidden, !ctx, where + " " + id);
+      assert.strictEqual(s.f(id + "-json-hint").parent.hidden, !hint, where + " " + id);
+    }
+    for (const ai of await save(s)) assert.deepStrictEqual([ai.num_ctx, ai.json_format_hint], [ctx ? 0 : undefined, hint ? false : undefined], where);
+  }
+  const s = await screen("ollama", true);
+  for (const id of ["ac2", "ac2-pub-ai"]) { s.f(id + "-num-ctx").value = "16384"; s.f(id + "-json-hint").value = "1"; }
+  for (const ai of await save(s)) assert.deepStrictEqual([ai.num_ctx, ai.json_format_hint], [16384, true]);
 });
 
 test("1.10 monitor excludes AC2's own RisuAI model relay fetch logs while still catching real chat drops", async (t) => {
@@ -9784,7 +11472,7 @@ test("2.0 W3B-2b: runtime RAM and on-demand system projection", async () => {
   const s = uiSim([["/v2/runtime", OK({ status, hud: {}, memory, delivery_timing: null })],
     ["/v2/system", OK({ db_ready: true, database_version: "11.8.9", db_latency_ms: 4, go_elapsed_ms: 8 })]]);
   await s.ctx.statusTab(s.body);
-  assert.match(uiText(s.body), /합산 작업 메모리100\.0 MiB \/ 1 GB/);
+  assert.match(uiText(s.body), /합산 작업 메모리100\.0 MiB \/ 1,024 MiB/);
   assert.match(uiText(s.body), /mariadbd50\.0 MiB, Private 미측정/);
   assert.equal(s.calls.filter((c) => c.path.startsWith("/v2/runtime")).length, 1);
   const box = uiAll(s.body).find((e) => e.tag === "details" && uiText(e.children[0]) === "시스템 정보");
@@ -10756,6 +12444,9 @@ test("2.0 UI-V22: Appendix B delivery, cache, obligations, preprocess and prompt
   assert.match(uiText(s.body), /PocketRisu.*system.*맨 앞으로/);
   usage = { cached_input_tokens: 0, input_tokens: 0 };
   s.body.replaceChildren(); await s.ctx.turnTab(s.body);
+  assert.match(uiText(s.body), /캐시 읽음 0 토큰/);
+  usage = { cached_input_tokens: 0, input_tokens: 0, usage_format: 'openai' };
+  s.body.replaceChildren(); await s.ctx.turnTab(s.body);
   assert.match(uiText(s.body), /0 \/ 0 토큰/);
   const budget = uiSim([["/v2/settings", OK({ ...settingsFixture({ memory: { memory_chars: 100, secret_chars: 50, placement: "auto", anchor: "", placements: ["auto"] } }), budgets: { body: 30, tendency: 40 } })]]);
   budget.ctx.setTab("delivery"); await budget.ctx.openSettings();
@@ -10890,7 +12581,7 @@ test("R2-JS: RAM and timing poll values update inside the same dashboard nodes",
   details.open = true; await details.listeners.toggle();
   const container = details.parent.parent.parent;
   const originalChildren = container.children.slice();
-  const ramText = all().find((e) => e.tag === "b" && uiText(e) === "100.0 MiB / 1 GB");
+  const ramText = all().find((e) => e.tag === "b" && uiText(e) === "100.0 MiB / 1,024 MiB");
   const meter = all().find((e) => e["aria-label"] === "RAM 10%");
   const timing = all().find((e) => e.tag === "b" && uiText(e) === "총 30ms");
   const button = all().find((e) => e.tag === "button" && uiText(e) === "새로고침" && container.contains(e));
@@ -10908,9 +12599,9 @@ test("R2-JS: RAM and timing poll values update inside the same dashboard nodes",
     assert.ok(details.open && details.isConnected);
     assert.match(uiText(details), /fixture/);
     assert.strictEqual(h.document.activeElement, button);
-    assert.strictEqual(uiText(ramText), amount + ".0 MiB / 1 GB");
+    assert.strictEqual(uiText(ramText), amount + ".0 MiB / 1,024 MiB");
     assert.strictEqual(uiText(timing), "총 " + ms + "ms");
-    assert.strictEqual(meter["aria-label"], "RAM " + Math.round(amount * 1048576 / 10000000) + "%");
+    assert.strictEqual(meter["aria-label"], "RAM " + Math.round(100 * amount / 1024) + "%");
     assert.match(uiText(container), new RegExp("ac2 \\(PID 11\\)" + amount + "\\.0 MiB, Private " + (amount - 20) + "\\.0 MiB"));
     assert.match(uiText(container), new RegExp("주입" + (ms - 5) + "ms"));
   }

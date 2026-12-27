@@ -83,6 +83,15 @@ func (m *models) critic(s store.ModelSettings) (provider.Config, string) {
 	return provider.Config{}, "none"
 }
 
+// criticNow is the critic's configuration in effect; false when there is none.
+func (m *models) criticNow() (provider.Config, bool) {
+	m.mu.RLock()
+	saved := m.saved
+	m.mu.RUnlock()
+	cfg, _ := m.critic(saved)
+	return cfg, cfg.Provider != ""
+}
+
 // embedding is the embedding connection in effect and where its key comes
 // from: the saved provider (Voyage until one is saved, with the
 // -embed-model flag), its saved model or the provider's default, and the
@@ -264,7 +273,8 @@ func (m *models) view() map[string]any {
 			"timeout_ms": cfg.TimeoutMS, "temperature": cfg.Temperature, "max_tokens": cfg.MaxTokens,
 			"extra_headers_json": cfg.ExtraHeadersJSON, "extra_body_json": cfg.ExtraBodyJSON,
 			"service_tier": cfg.ServiceTier, "claude_prompt_cache": cfg.ClaudePromptCache, "flex_fallback_standard": cfg.FlexFallbackStandard, "allow_plugins": cfg.AllowPlugins,
-			"preset_id": s.CriticPresetID, "has_key": cfg.Key != "",
+			"preset_id": s.CriticPresetID, "has_key": cfg.Key != "", "gemini_cache_write_opt_out": cfg.GeminiCacheWriteOptOut,
+			"num_ctx": cfg.NumCtx, "json_format_hint": cfg.JSONFormatHint,
 			"provider": cfg.Provider, "model": cfg.Model, "url": cfg.URL, "reasoning": cfg.Reasoning, "retries": retries, "known_chars": s.KnownChars,
 			"key_set": cfg.Key != "", "key_last4": last4(cfg.Key), "source": source, "problem": problem,
 			"concurrency": s.CriticConcurrency, "effective_concurrency": criticLanes(s, cfg),

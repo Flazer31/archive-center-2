@@ -84,6 +84,42 @@ func (d *DB) HUDJob(src memory.Source) (HUDJob, error) {
 	return j, nil
 }
 
+// CriticCacheUse is what the memory calls of a chat told of the prompt cache.
+type CriticCacheUse struct {
+	Read, Write, Prompt int64
+	ReadMissing         bool   // a job told no read count: Read is only the others'
+	Output              *int64 // nil = no job told it
+	Jobs                int64
+	// How many models made those jobs (jobs that name none count as one
+	// more), and the model's name when it was one named model.
+	DistinctModels int
+	SingleModel    string
+	// One of the jobs changed its model between its calls: its counts are of
+	// both, its name only the last one's.
+	HasMixedModel bool
+}
+
+// CriticCacheUse adds up the chat's jobs whose provider reported a cache
+// count; the prompt and output tokens are those same jobs'.
+func (d *DB) CriticCacheUse(session string) (CriticCacheUse, error) {
+	var u CriticCacheUse
+	var output sql.NullInt64
+	var model sql.NullString
+	var unnamed int
+	err := d.sql.QueryRow(`SELECT COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(prompt_tokens),0), SUM(output_tokens), COUNT(*),
+		COUNT(DISTINCT NULLIF(TRIM(model),'')), MAX(NULLIF(TRIM(model),'')), COALESCE(MAX(TRIM(model)=''),0), COALESCE(MAX(cache_model_mixed),0)<>0, COALESCE(MAX(cache_read_tokens IS NULL),0)<>0 FROM gen_jobs
+		WHERE session_key=? AND (cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL)`, session).
+		Scan(&u.Read, &u.Write, &u.Prompt, &output, &u.Jobs, &u.DistinctModels, &model, &unnamed, &u.HasMixedModel, &u.ReadMissing)
+	if output.Valid {
+		u.Output = &output.Int64
+	}
+	u.DistinctModels += unnamed
+	if u.DistinctModels == 1 {
+		u.SingleModel = model.String
+	}
+	return u, err
+}
+
 // RearmHUDTurn is the turn-scoped form of RearmFailedJobs. The worker invokes
 // it between runs, so it cannot reset the attempt of an in-flight call. The
 // retry is the user's own asking: whoever asked for the turn before, a cancel

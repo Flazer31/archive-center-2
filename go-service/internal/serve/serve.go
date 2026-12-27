@@ -229,7 +229,7 @@ func Start(c Config, handler http.Handler) ([]*http.Server, []net.Listener, <-ch
 			}
 			return nil, nil, nil, fmt.Errorf("listen %s: %w", a, err)
 		}
-		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 		servers = append(servers, srv)
 		listeners = append(listeners, ln)
 		go func() {

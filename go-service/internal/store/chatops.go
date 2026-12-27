@@ -587,6 +587,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 		}
 		b, _ := json.Marshal(p.to)
 		row["session_key"], row["turn_id"], row["source_key"], row["source"] = p.to.Session, p.to.Turn, p.to.Key(), string(b)
+		row["cache_read_tokens"], row["cache_write_tokens"], row["cache_model_mixed"] = nil, nil, 0
 		id, err := insertChatRow(tx, "gen_jobs", row, "job_id")
 		if err != nil {
 			return 0, 0, nil, err
@@ -611,6 +612,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			previous := rowInt(a["parent_job"])
 			a["session_key"], a["turn_id"], a["source"] = p.to.Session, p.to.Turn, string(b)
 			a["source_key"] = fmt.Sprintf("remade:copy:%d:%d", id, ancestor)
+			a["cache_read_tokens"], a["cache_write_tokens"], a["cache_model_mixed"] = nil, nil, 0
 			copied, err := insertChatRow(tx, "gen_jobs", a, "job_id")
 			if err != nil {
 				return 0, 0, nil, err

@@ -51,7 +51,7 @@ func TestU5ModelSettingsRoundTripAndRequest(t *testing.T) {
 	m := &models{db: db, box: box}
 	saved, _ := db.ModelSettings(box)
 	m.apply(saved, false)
-	c := map[string]any{"provider": "custom", "model": "test", "url": srv.URL, "retries": 0, "timeout_ms": 2500, "temperature": 0, "max_tokens": 987, "extra_headers_json": `{"X-U5":"saved"}`, "extra_body_json": `{"top_p":0.6}`, "service_tier": "flex", "claude_prompt_cache": "off"}
+	c := map[string]any{"provider": "custom", "model": "test", "url": srv.URL, "retries": 0, "timeout_ms": 2500, "temperature": 0, "max_tokens": 987, "extra_headers_json": `{"X-U5":"saved"}`, "extra_body_json": `{"top_p":0.6}`, "service_tier": "flex", "claude_prompt_cache": "off", "gemini_cache_write_opt_out": true, "num_ctx": 8192, "json_format_hint": true}
 	b, _ := json.Marshal(map[string]any{"critic": c})
 	code, v := u5Call(t, m.handler(), "POST", string(b))
 	if code != 200 {
@@ -69,7 +69,7 @@ func TestU5ModelSettingsRoundTripAndRequest(t *testing.T) {
 	encoded, _ := json.Marshal(cv)
 	var read map[string]any
 	json.Unmarshal(encoded, &read)
-	for _, name := range []string{"timeout_ms", "temperature", "max_tokens", "extra_headers_json", "extra_body_json", "service_tier", "claude_prompt_cache"} {
+	for _, name := range []string{"timeout_ms", "temperature", "max_tokens", "extra_headers_json", "extra_body_json", "service_tier", "claude_prompt_cache", "gemini_cache_write_opt_out", "num_ctx", "json_format_hint"} {
 		wantBytes, _ := json.Marshal(c[name])
 		gotBytes, _ := json.Marshal(read[name])
 		if string(wantBytes) != string(gotBytes) {

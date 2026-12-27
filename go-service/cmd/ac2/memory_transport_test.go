@@ -210,15 +210,43 @@ func TestPDFTransportProviderManagerDelegatesWithoutGenerating(t *testing.T) {
 	}
 }
 
-func TestPDFTransportEmptyProviderManagerExplicitDelegation(t *testing.T) {
-	tr := selectedMemoryTransport("provider_manager_pdf", "", nil)
-	if tr == nil || tr.Mode != "provider_manager_pdf" || tr.Status != "delegated" || tr.Text != "" || tr.PDFBase64 != "" || tr.Error != "" {
-		t.Fatalf("empty delegation: %+v", tr)
-	}
-	for _, mode := range []string{"text", "google_pdf"} {
+// The provider manager is always told of its section, also of an empty one:
+// without it, it converts the wider prompt by itself.
+func TestPDFTransportEmptyProviderManagerIsDelegated(t *testing.T) {
+	for _, mode := range []string{"text", "google_pdf", "llm_gateway_pdf"} {
 		if tr := selectedMemoryTransport(mode, "", nil); tr != nil {
 			t.Fatalf("empty %s must omit transport: %+v", mode, tr)
 		}
+	}
+	tr := selectedMemoryTransport("provider_manager_pdf", "", nil)
+	if tr == nil || tr.Status != "delegated" || tr.PDFText != "" || tr.RetainedText != "" || tr.PDFBase64 != "" {
+		t.Fatalf("empty manual section: %+v", tr)
+	}
+	raw, err := json.Marshal(tr)
+	if err != nil || !strings.Contains(string(raw), `"pdf_text":""`) || !strings.Contains(string(raw), `"retained_text":""`) {
+		t.Fatalf("the plugin must read explicit empty texts: %s %v", raw, err)
+	}
+	if !(injectAnswer{Transport: tr}).inserts() {
+		t.Fatal("the empty section is a message put in")
+	}
+}
+
+// 2.2 M-98 with the empty section kept: the secret-only turn's text beside it
+// is the whole block, its story date line included.
+func TestPDFTransportSecretOnlyDelegationKeepsDateLine(t *testing.T) {
+	const date, secret = "Current date: 2023/10/13", "- (T1) secret line (hide from: Doyun)"
+	d := store.Delivery{Block: store.BlockTitle + "0123456789abcdef]\n" + date + "\n" + secret + "\n", RetainedBlock: store.BlockTitle + "fedcba9876543210]\n" + secret + "\n"}
+	before := d
+	tr := selectedDeliveryTransport("provider_manager_pdf", d, nil)
+	if tr.Status != "delegated" || tr.PDFText != "" || tr.RetainedText != d.Block || !strings.Contains(tr.RetainedText, "\n"+date+"\n") || !strings.Contains(tr.RetainedText, secret) {
+		t.Fatalf("secret-only delegation: %+v", tr)
+	}
+	if !reflect.DeepEqual(d, before) {
+		t.Fatal("the delivery was changed")
+	}
+	// the text the plugin hands back is known by the block's own print
+	if got := (injectAnswer{Delivery: d, Transport: tr}).prints(); len(got) != 2 || !reflect.DeepEqual(got[0], got[1]) {
+		t.Fatalf("prints: %v", got)
 	}
 }
 
@@ -273,8 +301,12 @@ func TestPDFTransportSecretOnlyAndFailedNormal(t *testing.T) {
 		t.Fatalf("secret-only: %+v", tr)
 	}
 	tr = selectedDeliveryTransport("provider_manager_pdf", d, nil)
-	if tr.Status != "delegated" || tr.PDFText != "" || tr.RetainedText != d.Block {
-		t.Fatalf("empty manual range: %+v", tr)
+	if tr.Status != "delegated" || tr.PDFText != "" || tr.Text != d.Block || tr.RetainedText != d.Block {
+		t.Fatalf("secret-only manual range: %+v", tr)
+	}
+	mixed := store.Delivery{Block: "normal + secret", PDFBlock: "normal", RetainedBlock: "secret"}
+	if tr = selectedDeliveryTransport("provider_manager_pdf", mixed, nil); tr.Status != "delegated" || tr.PDFText != "normal" || tr.RetainedText != "secret" {
+		t.Fatalf("general text is still delegated: %+v", tr)
 	}
 	d.PDFBlock = "bad\x00normal"
 	tr = selectedDeliveryTransport("google_pdf", d, nil)

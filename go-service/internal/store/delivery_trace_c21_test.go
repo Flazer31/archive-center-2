@@ -203,10 +203,15 @@ func TestDeliveryTraceC21PageReadsOnlyProjectedRows(t *testing.T) {
 		if err != nil || len(page.Trace) != 3 || page.RowTotal != count {
 			t.Fatalf("page: %+v %v", page, err)
 		}
-		if meter.rows != 1+len(page.Trace) {
+		// the summary, and the page's elements in one row
+		if meter.rows != 2 || !reflect.DeepEqual(page.Trace, trace[:3]) {
 			t.Fatalf("read full trace: %+v", meter)
 		}
 		for _, q := range meter.queries {
+			// expanding every candidate to answer one page (M-145)
+			if strings.Contains(q, "JSON_TABLE") {
+				t.Fatalf("the page expands the whole array: %s", q)
+			}
 			if strings.Contains(q, "summary, block, trace") {
 				t.Fatal("legacy full reader used")
 			}

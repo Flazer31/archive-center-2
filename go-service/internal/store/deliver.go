@@ -151,7 +151,7 @@ type Delivery struct {
 	Window           int      `json:"window"`               // the latest turns the request holds
 	WindowFrom       string   `json:"window_from"`          // "payload" (their texts found in it) or why none was: see requestWindow
 	Ranked           string   `json:"ranked"`               // "similarity+recency" or "recency"
-	Candidates       int      `json:"candidates"`           // ranked records plus facts considered to complete delivered events
+	Candidates       int      `json:"candidates"`           // records chosen for the scene or pinned; not the facts attached to an event, nor records only anchors reached
 	RecentQueryUsed  bool     `json:"recent_query_used"`
 	RecentQueryError error    `json:"-"` // optional ranking failed; input ranking remains usable
 	// SecretIDs records the existing delivery lane decision for management
@@ -877,6 +877,8 @@ type DeliverySettings struct {
 	PlacementErr error
 	Transport    string
 	TransportErr error
+	UserRole     bool // the memory goes as user messages; off when not readable
+	Cache        CacheSettings
 }
 
 // DeliverySettings reads them in one statement. When that read fails, or a
@@ -885,8 +887,9 @@ type DeliverySettings struct {
 // MemoryTransport, whose result and error stand.
 func (d *DB) DeliverySettings() DeliverySettings {
 	values := map[string]string{}
-	readErr := d.each(`SELECT name, value FROM settings WHERE name IN (?,?,?,?,?,?,?,?)`,
-		[]any{ttlGuardSetting, ttlWindowSetting, "memory_chars", "secret_chars", "body_tracking", "memory_placement", "memory_anchor", "memory_transport_mode"},
+	readErr := d.each(`SELECT name, value FROM settings WHERE name IN (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		[]any{ttlGuardSetting, ttlWindowSetting, "memory_chars", "secret_chars", "body_tracking", "memory_placement", "memory_anchor", "memory_transport_mode", userRoleSetting,
+			shiftCachePointSetting, cacheInRateSetting, cacheOutRateSetting},
 		func(rows *sql.Rows) error {
 			var name, value string
 			if err := rows.Scan(&name, &value); err != nil {
@@ -906,7 +909,7 @@ func (d *DB) DeliverySettings() DeliverySettings {
 		}
 		return err == nil
 	}
-	s := DeliverySettings{Chars: DefaultMemoryChars, Secret: DefaultSecretChars}
+	s := DeliverySettings{Chars: DefaultMemoryChars, Secret: DefaultSecretChars, UserRole: values[userRoleSetting] == "true", Cache: cacheSettingsOf(values)}
 	if readErr != nil || !number(ttlGuardSetting, &s.TTL.Guard) || !number(ttlWindowSetting, &s.TTL.Window) {
 		s.TTL, s.TTLErr = d.CacheTTLSettings()
 	} else if s.TTL.Guard > 0 && s.TTL.Window == 0 {
@@ -922,6 +925,8 @@ func (d *DB) DeliverySettings() DeliverySettings {
 	if readErr != nil {
 		s.Placement, s.Anchor, s.PlacementErr = d.MemoryPlacement()
 		s.Transport, s.TransportErr = d.MemoryTransport()
+		s.UserRole, _ = d.UserRoleDelivery()
+		s.Cache, _ = d.CacheSettings()
 		return s
 	}
 	mode, saved := values["memory_placement"]
@@ -1168,7 +1173,6 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 					}
 					alone[c.id] = at
 				}
-				out.Candidates++
 			}
 			if req.Only != nil && !req.Only[c.id] && holds[c.id] != HoldPin && !pinnedChild[c.id] {
 				notChosen[c.id] = true

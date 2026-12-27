@@ -3,14 +3,226 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"archivecenter2/goservice/internal/packageupdate"
 	"archivecenter2/goservice/internal/store"
 )
+
+func TestManagedDBV2PlusBackupMigrateRestore(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	bin := filepath.Join(target, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := "ac2"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	// A subprocess verifies the real migration arguments and simulates a
+	// change to the data directory before the updater rolls back.
+	source := filepath.Join(root, "fixture.go")
+	if err := os.WriteFile(source, []byte(`package main
+import ("os"; "path/filepath"; "slices")
+func main() {
+	args := os.Args[1:]
+	if len(args) != 6 || !slices.Equal(args, []string{"-managed", "-migration-only", "-data", args[3], "-port", "12345"}) {
+		os.Exit(2)
+	}
+	if err := os.WriteFile(filepath.Join(args[3], "mariadb", "ac2", "gen_jobs.ibd"), []byte("migrated"), 0600); err != nil {
+		panic(err)
+	}
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, name), source).CombinedOutput(); err != nil {
+		t.Fatalf("build migration fixture: %v\n%s", err, out)
+	}
+	for _, next := range []string{"2.3.0", "3.0.0", "2.2.0-rc1"} {
+		t.Run(next, func(t *testing.T) {
+			root := t.TempDir()
+			data, backup := filepath.Join(root, "data"), filepath.Join(root, "backup")
+			schema := filepath.Join(data, "mariadb", "ac2")
+			for _, dir := range []string{schema, backup} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, file := range []string{"ac2_schema_meta.ibd", "gen_job_payloads.ibd", "delivery_trace_details.ibd", "gen_jobs.ibd"} {
+				if err := os.WriteFile(filepath.Join(schema, file), []byte(file), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.WriteManagedV20Ready(data); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(data, store.ManagedV20ReadyFile)
+			ready, err := os.ReadFile(marker)
+			if err != nil || !store.IsManagedV20ReadyOffline(data) {
+				t.Fatalf("fixture readiness: %v", err)
+			}
+			h := managedDBHooks{root: root, args: []string{"-port", "12345"}, timeout: 10 * time.Second}
+			c := packageupdate.DBCheckpoint{DataDir: data, BackupDir: backup, TargetDir: target, OldVersion: "2.2.0", NewVersion: next}
+			unlock, err := packageupdate.LockDatabaseOffline(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, backed, err := h.Backup(c)
+			unlock()
+			if err == nil || backed {
+				t.Fatalf("backup with held database lock: %t, %v", backed, err)
+			}
+			digest, backed, err := h.Backup(c)
+			if err != nil || !backed || digest == "" {
+				t.Fatalf("backup: %q %t %v", digest, backed, err)
+			}
+			c.Generation, c.HasBackup = digest, backed
+			if err := h.Migrate(c); err != nil {
+				t.Fatal(err)
+			}
+			job := filepath.Join(schema, "gen_jobs.ibd")
+			checkJob := func(want string) {
+				t.Helper()
+				if got, err := os.ReadFile(job); err != nil || string(got) != want {
+					t.Fatalf("database contents = %q, want %q: %v", got, want, err)
+				}
+			}
+			checkJob("migrated")
+			c.Generation = "wrong digest"
+			if err := h.Restore(c); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+				t.Fatalf("restore accepted the wrong digest: %v", err)
+			}
+			checkJob("migrated")
+			c.Generation = digest
+			for i := 0; i < 2; i++ {
+				if err := h.Restore(c); err != nil {
+					t.Fatal(err)
+				}
+				checkJob("gen_jobs.ibd")
+				if got, err := os.ReadFile(marker); err != nil || string(got) != string(ready) || !store.IsManagedV20ReadyOffline(data) {
+					t.Fatalf("restore changed readiness: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedDBV2PlusNoBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name, old, next, want string
+		args                  []string
+	}{
+		{name: "same", old: "2.2.0", next: "2.2.0", want: "unchanged"},
+		{name: "equivalent tag", old: "v2.2.0-rc1", next: "2.2.0-rc.1", want: "unchanged"},
+		{name: "external", old: "2.2.0", next: "2.3.0", want: "external", args: []string{"-mariadb-dsn=external"}},
+		{name: "fresh", old: "2.2.0", next: "2.3.0", want: "fresh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			h := managedDBHooks{root: root, args: tc.args}
+			c := packageupdate.DBCheckpoint{DataDir: filepath.Join(root, "data"), BackupDir: filepath.Join(root, "backup"), OldVersion: tc.old, NewVersion: tc.next}
+			generation, backed, err := h.Backup(c)
+			if err != nil || backed || generation != tc.want {
+				t.Fatalf("backup: %q %t %v", generation, backed, err)
+			}
+			c.Generation = generation
+			if err := h.Migrate(c); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Restore(c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(c.BackupDir); !os.IsNotExist(err) {
+				t.Fatalf("unexpected backup directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedDBV2PlusLinkedDatadir(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	relocated := filepath.Join(data, "relocated")
+	if err := os.MkdirAll(relocated, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		link := exec.Command("cmd.exe", "/d", "/c", "mklink /j mariadb relocated")
+		link.Dir = data
+		if out, err := link.CombinedOutput(); err != nil {
+			t.Fatalf("create datadir junction: %v\n%s", err, out)
+		}
+	} else if err := os.Symlink(relocated, filepath.Join(data, "mariadb")); err != nil {
+		t.Fatal(err)
+	}
+
+	h := managedDBHooks{root: root}
+	c := packageupdate.DBCheckpoint{DataDir: data, BackupDir: filepath.Join(root, "backup"), OldVersion: "2.2.0", NewVersion: "2.3.0"}
+	generation, backed, err := h.Backup(c)
+	if generation != "symlink" || backed || err != nil {
+		t.Fatalf("linked backup: %q %t %v", generation, backed, err)
+	}
+	c.Generation = generation
+	if err := h.Migrate(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Restore(c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(c.BackupDir); !os.IsNotExist(err) {
+		t.Fatalf("unexpected backup directory: %v", err)
+	}
+	if err := os.Mkdir(c.BackupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.OldVersion = "1.11.0"
+	if _, backed, err := h.Backup(c); backed || err == nil {
+		t.Fatalf("linked backup across v20: %t %v", backed, err)
+	}
+}
+
+func TestManagedDBV2PlusFreshRestoreRemovesReadiness(t *testing.T) {
+	for _, name := range []string{"owned datadir", "interrupted trash cleanup"} {
+		t.Run(name, func(t *testing.T) {
+			data := t.TempDir()
+			h := managedDBHooks{root: data}
+			c := packageupdate.DBCheckpoint{DataDir: data, OldVersion: "2.2.0", NewVersion: "2.3.0", Generation: "fresh", BackupID: "update-transaction"}
+			target := filepath.Join(data, "mariadb")
+			trash := target + ".v20-fresh-remove-" + c.BackupID
+			if err := os.MkdirAll(filepath.Join(target, "ac2"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteManagedFreshOwner(target, c.BackupID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteManagedV20Ready(data); err != nil {
+				t.Fatal(err)
+			}
+			if name == "interrupted trash cleanup" {
+				if err := os.Rename(target, trash); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if err := h.Restore(c); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{target, trash, filepath.Join(data, store.ManagedV20ReadyFile)} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("restore %d left %s: %v", i, path, err)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestManagedDBV20PhysicalBackupRestore(t *testing.T) {
 	root := t.TempDir()

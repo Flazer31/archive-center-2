@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -390,6 +391,14 @@ func TestMaintenanceResetAndFreshObservation(t *testing.T) {
 	if a := callMem(t, cold, "POST", "/memory/backfill", `{"chat_id":"cold"}`); a.Code != 200 || len(a.V["turns"].([]any)) == 0 {
 		t.Fatal("cold run fixture was not queued")
 	}
+	clock := filepath.Join(t.TempDir(), "cache-clock.json")
+	if err := f.m.status.requests.AttachClockFile(clock); err != nil {
+		t.Fatal(err)
+	}
+	f.m.status.requests.begin("A", []store.TextPrint{cachePrint("user", "input")}, nil, time.Now())
+	if _, err := os.Stat(clock); err != nil {
+		t.Fatal(err)
+	}
 	keysBefore, _ := f.m.db.SessionKeys()
 	for _, phrase := range []string{"", "전체 DB 초기화 ", " 전체 DB 초기화", "잘못된 문구"} {
 		body, _ := json.Marshal(map[string]string{"phrase": phrase})
@@ -402,6 +411,9 @@ func TestMaintenanceResetAndFreshObservation(t *testing.T) {
 	a := callMem(t, f.m.reset, "POST", "/maintenance/reset", `{"phrase":"전체 DB 초기화"}`)
 	if a.Code != 200 {
 		t.Fatal(a.Raw)
+	}
+	if _, err := os.Stat(clock); !os.IsNotExist(err) {
+		t.Fatalf("the reset kept the cache clock file: %v", err)
 	}
 	raw := dbSQL(t, f.m.db)
 	rows, err := raw.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()`)

@@ -77,8 +77,9 @@ func TestClaudeCachePrefixWire(t *testing.T) {
 			var content any = prompt
 			if tc.split {
 				content = []any{map[string]any{"type": "text", "text": prefix, "cache_control": cc}, map[string]any{"type": "text", "text": suffix}}
-				cc = nil
 			}
+			// Only an explicit reusable prefix is cached: the root never is.
+			cc = nil
 			want := []any{map[string]any{"role": "user", "content": content}}
 			if !reflect.DeepEqual(body["messages"], want) || !reflect.DeepEqual(body["cache_control"], cc) || body["system"] != nil {
 				t.Fatalf("wire messages = %#v, root cache = %#v", body["messages"], body["cache_control"])
@@ -93,6 +94,59 @@ func TestClaudeCachePrefixWire(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 2.2 C4: only Gemini, only when asked to, and then also for a request with a
+// reusable prefix.
+func TestGeminiCacheWriteOptOutWire(t *testing.T) {
+	off := map[string]any{"mode": "off"}
+	for _, tc := range []struct {
+		name, provider, hint, extra string
+		optOut                      bool
+		want                        any
+	}{
+		{name: "default", provider: "gemini"},
+		{name: "single shot", provider: "gemini", optOut: true, want: off},
+		{name: "reusable prefix", provider: "gemini", optOut: true, hint: "fixed", want: off},
+		{name: "reusable prefix, default", provider: "gemini", hint: "fixed"},
+		{name: "reusable prefix, own extra body", provider: "gemini", optOut: true, hint: "fixed", extra: `{"cache_control":{"mode":"auto"}}`, want: map[string]any{"mode": "auto"}},
+		{name: "own extra body", provider: "gemini", optOut: true, extra: `{"cache_control":{"mode":"auto"}}`, want: map[string]any{"mode": "auto"}},
+		{name: "claude", provider: "claude", optOut: true},
+		{name: "openai", provider: "openai", optOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]any
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}],"choices":[{"message":{"content":"ok"}}],"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`)
+			}))
+			defer s.Close()
+			c, err := New(Config{Provider: tc.provider, Model: "test", URL: s.URL, Key: "synthetic", Options: Options{GeminiCacheWriteOptOut: tc.optOut, ExtraBodyJSON: tc.extra}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			if tc.hint != "" {
+				ctx = WithCachePrefix(ctx, tc.hint)
+			}
+			if _, err := c.Chat(ctx, "fixed prompt"); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(body["cache_control"], tc.want) {
+				t.Fatalf("cache_control = %#v, want %#v", body["cache_control"], tc.want)
+			}
+		})
+	}
+	// Vertex AI sends the same request; other transports are left alone
+	for transport, want := range map[string]any{"gemini": off, "chat": nil} {
+		body := map[string]any{}
+		geminiCacheOptOut(Config{Provider: "vertex", Options: Options{GeminiCacheWriteOptOut: true}}, transport, body)
+		if !reflect.DeepEqual(body["cache_control"], want) {
+			t.Fatalf("vertex %s: %#v", transport, body)
+		}
 	}
 }
 

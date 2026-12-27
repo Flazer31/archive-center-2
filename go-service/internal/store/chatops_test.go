@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -12,6 +13,62 @@ import (
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
+
+func TestU2CopyClearsCacheSpendOnEveryJob(t *testing.T) {
+	db := testDB(t)
+	source := u2Session(t, db, "chat:cache-source", "same input")
+	dest := u2Session(t, db, "chat:cache-copy", "same input")
+	// Save two retired revisions and the current revision.
+	bodies := []string{"The lamp went out.", "The bridge collapsed.", "The courier arrived."}
+	payloads := make([]string, len(bodies))
+	for i, body := range bodies {
+		if i > 0 {
+			if err := db.RemakeGeneration(turnSource(source, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		payloads[i] = fmt.Sprintf(`{"memories":[{"id":"m1","kind":"fact","body":%q}]}`, body)
+		job, _ := u2Save(t, db, source, 0, payloads[i])
+		if _, err := db.sql.Exec(`UPDATE gen_jobs SET cache_read_tokens=12,cache_write_tokens=3,cache_model_mixed=1 WHERE job_id=?`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := db.CriticCacheUse(source.Key)
+	if err != nil || before.Jobs != 3 || before.Read != 36 || before.Write != 9 || !before.HasMixedModel {
+		t.Fatalf("source fixture cache use: %+v %v", before, err)
+	}
+	if _, err := db.ChatOperation("copy", source.Key, dest.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.CriticCacheUse(source.Key)
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("source cache use changed: %+v -> %+v: %v", before, after, err)
+	}
+	copied, err := db.CriticCacheUse(dest.Key)
+	if err != nil || copied.Jobs != 0 {
+		t.Fatalf("copied cache use: %+v %v", copied, err)
+	}
+	ids, err := db.CurrentJobs([]memory.Source{turnSource(dest, 0)})
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("copied active jobs: %v %v", ids, err)
+	}
+	id := ids[0]
+	for i := len(bodies) - 1; i >= 0; i-- {
+		var parent, read, write sql.NullInt64
+		var mixed int
+		var response, request, body string
+		err := db.sql.QueryRow(`SELECT j.parent_job,j.cache_read_tokens,j.cache_write_tokens,j.cache_model_mixed,p.response,p.request,m.body
+			FROM gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id JOIN memories m ON m.job_id=j.job_id
+			WHERE j.job_id=? AND j.session_key=?`, id, dest.Key).Scan(&parent, &read, &write, &mixed, &response, &request, &body)
+		if err != nil {
+			t.Fatalf("copied revision %d (job %d): %v", i, id, err)
+		}
+		if read.Valid || write.Valid || mixed != 0 || response != payloads[i] || request != "N1 is literal prose" || body != bodies[i] || parent.Valid != (i > 0) {
+			t.Fatalf("copied revision %d: parent=%v cache=%v/%v mixed=%d response=%q request=%q body=%q", i, parent, read, write, mixed, response, request, body)
+		}
+		id = parent.Int64
+	}
+}
 
 func u2Session(t *testing.T, db *DB, key string, texts ...string) *lifecycle.Session {
 	t.Helper()

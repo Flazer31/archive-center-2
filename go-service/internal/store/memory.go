@@ -32,8 +32,11 @@ type Job struct {
 	Response         string
 	PromptTokenDelta *int
 	OutputTokenDelta *int
-	Notes            string        // the notes kept with the job (JSON), e.g. why its last call failed
-	readSource       memory.Source // held only in the in-flight job, for late source scrubbing
+	// what the provider's prompt cache gave and took; nil = not reported
+	CacheReadTokenDelta  *int
+	CacheWriteTokenDelta *int
+	Notes                string        // the notes kept with the job (JSON), e.g. why its last call failed
+	readSource           memory.Source // held only in the in-flight job, for late source scrubbing
 }
 
 // JobFor returns the active job of a source, creating it once; a resent or
@@ -123,9 +126,9 @@ func sourceWithBodyDate(src memory.Source) memory.Source {
 func (d *DB) KeepUnreadable(j Job, model, request, readItems, response string, notes []string, retryAt time.Time) error {
 	defer d.invalidateKnown() // a late answer's dropped text may be cleared with it
 	n, _ := json.Marshal(notes)
-	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='unreadable', model=?, request=?, read_items=?, response=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?),
+	err := d.updateJobPayload(j, model, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='unreadable', model=?, request=?, read_items=?, response=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?), cache_read_tokens=IF(? IS NULL,cache_read_tokens,COALESCE(cache_read_tokens,0)+?), cache_write_tokens=IF(? IS NULL,cache_write_tokens,COALESCE(cache_write_tokens,0)+?),
 		unread_answers=JSON_ARRAY_APPEND(COALESCE(unread_answers,'[]'), '$', ?) WHERE j.job_id=? AND state<>'done'`,
-		model, request, readItems, response, string(n), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, response, j.ID)
+		model, request, readItems, response, string(n), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.CacheReadTokenDelta, j.CacheReadTokenDelta, j.CacheWriteTokenDelta, j.CacheWriteTokenDelta, response, j.ID)
 	return err
 }
 
@@ -153,8 +156,8 @@ func (d *DB) RearmFailedJobs() (int64, error) {
 // done is not touched.
 func (d *DB) KeepResponse(j Job, model, request, readItems, response string) error {
 	defer d.invalidateKnown() // as KeepUnreadable
-	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='received', model=?, request=?, read_items=?, response=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state<>'done'`,
-		model, request, readItems, response, request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
+	err := d.updateJobPayload(j, model, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='received', model=?, request=?, read_items=?, response=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?), cache_read_tokens=IF(? IS NULL,cache_read_tokens,COALESCE(cache_read_tokens,0)+?), cache_write_tokens=IF(? IS NULL,cache_write_tokens,COALESCE(cache_write_tokens,0)+?) WHERE j.job_id=? AND state<>'done'`,
+		model, request, readItems, response, request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.CacheReadTokenDelta, j.CacheReadTokenDelta, j.CacheWriteTokenDelta, j.CacheWriteTokenDelta, j.ID)
 	return err
 }
 
@@ -208,8 +211,8 @@ type Generation struct {
 func (d *DB) FailJob(j Job, model, request, readItems, reason string, retryAt time.Time) error {
 	defer d.invalidateKnown() // as KeepUnreadable
 	notes, _ := json.Marshal([]string{reason})
-	err := d.updateJobPayload(j, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='failed', model=?, request=?, read_items=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=? AND state NOT IN ('done','received')`,
-		model, request, readItems, string(notes), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID)
+	err := d.updateJobPayload(j, model, `UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='failed', model=?, request=?, read_items=?, notes=?, next_at=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?), cache_read_tokens=IF(? IS NULL,cache_read_tokens,COALESCE(cache_read_tokens,0)+?), cache_write_tokens=IF(? IS NULL,cache_write_tokens,COALESCE(cache_write_tokens,0)+?) WHERE j.job_id=? AND state NOT IN ('done','received')`,
+		model, request, readItems, string(notes), retryAt.UTC(), request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.CacheReadTokenDelta, j.CacheReadTokenDelta, j.CacheWriteTokenDelta, j.CacheWriteTokenDelta, j.ID)
 	return err
 }
 
@@ -720,8 +723,15 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	if err := ensureJobPayload(tx, j.ID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='done', model=?, request=?, read_items=?, response=?, notes=?, done_at=?, elapsed_days=?, story_date=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?) WHERE j.job_id=?`,
-		g.Model, g.Request, g.ReadItems, g.Response, strings.Join(notes, "\n"), time.Now().UTC(), int64(days), storyDate, g.Request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.ID); err != nil {
+	was, err := jobModel(tx, j.ID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id SET state='done', model=?, request=?, read_items=?, response=?, notes=?, done_at=?, elapsed_days=?, story_date=?, request_sha256=SHA2(?,256), prompt_tokens=IF(? IS NULL,prompt_tokens,COALESCE(prompt_tokens,0)+?), output_tokens=IF(? IS NULL,output_tokens,COALESCE(output_tokens,0)+?), cache_read_tokens=IF(? IS NULL,cache_read_tokens,COALESCE(cache_read_tokens,0)+?), cache_write_tokens=IF(? IS NULL,cache_write_tokens,COALESCE(cache_write_tokens,0)+?) WHERE j.job_id=?`,
+		g.Model, g.Request, g.ReadItems, g.Response, strings.Join(notes, "\n"), time.Now().UTC(), int64(days), storyDate, g.Request, j.PromptTokenDelta, j.PromptTokenDelta, j.OutputTokenDelta, j.OutputTokenDelta, j.CacheReadTokenDelta, j.CacheReadTokenDelta, j.CacheWriteTokenDelta, j.CacheWriteTokenDelta, j.ID); err != nil {
+		return nil, err
+	}
+	if err := markMixedModel(tx, j.ID, was, g.Model); err != nil {
 		return nil, err
 	}
 	// an answer that comes after its reply was dropped (a reroll or an edit

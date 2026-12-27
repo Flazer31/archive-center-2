@@ -46,7 +46,14 @@ func (b *memoryTransportBuilder) selected(mode string, d store.Delivery, setting
 		return t
 	}
 	if mode == "provider_manager_pdf" {
+		// Always delegated, also with no general text: the plugin then sends an
+		// explicit empty manual section, without which the provider manager
+		// converts the wider prompt by itself. The whole block (secrets, body,
+		// 2.2 M-98 its date line) stays beside it as text.
 		t.Status = "delegated"
+		if d.PDFBlock == "" {
+			t.RetainedText = block
+		}
 		return t
 	}
 	if block == "" {

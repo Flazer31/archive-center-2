@@ -174,7 +174,7 @@ func (s *status) traceHandler() http.HandlerFunc {
 			json.NewEncoder(w).Encode(map[string]any{"chat": chat, "deliveries": index})
 			return
 		}
-		traces, err := s.db.DeliveryTraces("chat:"+chat, limit)
+		traces, err := s.db.StoredDeliveryTraces("chat:"+chat, limit)
 		if err != nil {
 			storeFailed(w, http.StatusInternalServerError, err)
 			return

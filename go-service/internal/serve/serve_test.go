@@ -190,6 +190,10 @@ func TestServesHTTPOnEveryAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer servers[0].Close()
+	srv := servers[0]
+	if srv.IdleTimeout != 60*time.Second || srv.ReadHeaderTimeout != 10*time.Second || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Fatalf("timeouts: idle %v, header %v, read %v, write %v", srv.IdleTimeout, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout)
+	}
 	if got := get(t, http.DefaultClient, "http://127.0.0.1:"+strconv.Itoa(port)+"/"); got != "ok" {
 		t.Fatal(got)
 	}

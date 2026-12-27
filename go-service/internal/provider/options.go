@@ -24,6 +24,57 @@ type Options struct {
 	FlexFallbackStandard *bool    `json:"flex_fallback_standard"`
 	AllowPlugins         bool     `json:"allow_plugins"`
 	ClaudePromptCache    string   `json:"claude_prompt_cache"`
+	// GeminiCacheWriteOptOut (2.2) asks Gemini not to write a cache, on
+	// every request of the connection. Off by default.
+	GeminiCacheWriteOptOut bool `json:"gemini_cache_write_opt_out"`
+	// NumCtx (2.2) is Ollama's context size; 0 leaves the server's own.
+	NumCtx int `json:"num_ctx"`
+	// JSONFormatHint (2.2) asks a local server for JSON only. Off by default;
+	// a server that refuses the field is asked again without it.
+	JSONFormatHint bool `json:"json_format_hint"`
+}
+
+// JSONFormatHintProviders are the providers JSONFormatHint is offered for.
+var JSONFormatHintProviders = []string{"ollama", "custom"}
+
+// addLocalHints adds the context size and the JSON hint a local model was
+// given, never over a field the user's extra body set. It returns the body key
+// of the hint it added ("" for none), so a refused hint can be taken out.
+func addLocalHints(c Config, transport string, body map[string]any) string {
+	if transport == "ollama" && c.NumCtx > 0 {
+		if _, set := body["options"]; !set {
+			body["options"] = map[string]any{}
+		}
+		if options, ok := body["options"].(map[string]any); ok {
+			if _, set := options["num_ctx"]; !set {
+				options["num_ctx"] = c.NumCtx
+			}
+		}
+	}
+	if !c.JSONFormatHint {
+		return ""
+	}
+	key, value := "", any(nil)
+	switch {
+	case transport == "ollama":
+		key, value = "format", "json"
+	case transport == "chat" && (c.Provider == "ollama" || c.Provider == "custom" || c.Provider == "openai-compat"):
+		key, value = "response_format", map[string]any{"type": "json_object"}
+	default:
+		return ""
+	}
+	if _, set := body[key]; set {
+		return ""
+	}
+	body[key] = value
+	return key
+}
+
+var jsonHintNamed = regexp.MustCompile(`(?i)\bformat\b|response_format|json_object|json mode`)
+
+// refusesJSONHint reports a 400 that names the hint's field.
+func refusesJSONHint(status int, raw []byte) bool {
+	return status == http.StatusBadRequest && jsonHintNamed.Match(raw)
 }
 
 func objectJSON(raw, code string) (map[string]any, error) {
@@ -137,7 +188,19 @@ func requestJSON(ctx context.Context, c Config, transport, endpoint string, head
 	if err := applyOptions(c, transport, headers, body); err != nil {
 		return 0, nil, err
 	}
+	geminiCacheOptOut(c, transport, body)
+	hint := addLocalHints(c, transport, body)
 	keys = append(keys, extraHeaderSecrets(c.ExtraHeadersJSON)...)
+	status, raw, err := sendJSON(ctx, c, endpoint, headers, body, keys...)
+	if err != nil && hint != "" && refusesJSONHint(status, raw) {
+		delete(body, hint)
+		return sendJSON(ctx, c, endpoint, headers, body, keys...)
+	}
+	return status, raw, err
+}
+
+// sendJSON posts a finished body, with the Flex tier's one standard retry.
+func sendJSON(ctx context.Context, c Config, endpoint string, headers map[string]string, body map[string]any, keys ...string) (int, []byte, error) {
 	configured := *httpClient
 	if c.CallTimeout() > 0 {
 		configured.Timeout = c.CallTimeout()
@@ -405,14 +468,26 @@ func applyOptions(c Config, transport string, headers map[string]string, body ma
 	}
 	if c.Provider == "claude" {
 		// claudeChat uses block content only for the explicit prefix breakpoint.
-		// Remove automatic caching even if extra body supplied it.
+		// Remove automatic caching even if extra body supplied it. A request
+		// without a reusable prefix gets no breakpoint: a root cache_control
+		// would pay the cache write of a prompt that is never sent again.
 		if _, split := body["messages"].([]map[string]any); split && transport == "claude" {
 			delete(body, "cache_control")
-		} else if cc := claudeCacheControl(c.ClaudePromptCache); cc != nil {
-			body["cache_control"] = cc
 		}
 	}
 	return nil
+}
+
+// geminiCacheOptOut turns the cache write off when the user asked to, also for
+// a request with a reusable prefix (WithCachePrefix): the choice is explicit.
+// A cache_control of the user's own extra body stands.
+func geminiCacheOptOut(c Config, transport string, body map[string]any) {
+	if !c.GeminiCacheWriteOptOut || transport != "gemini" || c.Provider != "gemini" && c.Provider != "vertex" {
+		return
+	}
+	if _, set := body["cache_control"]; !set {
+		body["cache_control"] = map[string]any{"mode": "off"}
+	}
 }
 
 func claudeCacheControl(mode string) map[string]any {

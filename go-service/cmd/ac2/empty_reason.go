@@ -13,16 +13,19 @@ import (
 //     preprocessing mode)
 //   - no_history: the chat has no finished turn before this input
 //   - all_in_window: every finished turn is in the request already
-//   - no_candidates: turns outside the window have memory; none fits the
-//     scene
-//   - generation_pending: their memory is still to be made
-//   - generation_failed: their memory could not be made (yet)
+//   - generation_pending: the memory of a turn outside the window is still
+//     to be made
+//   - generation_failed: none is on the way, and the memory of a turn
+//     outside the window could not be made (yet)
+//   - no_candidates: the turns outside the window that were asked for have
+//     their memory; none fits the scene
 //   - no_stored_memory: they have no memory (never made, turned off)
 //   - reason_read_failed: reading the turns' state failed; the delivery
 //     itself went as chosen
 //
-// It reads the turns' latest job state, one query per chat in the scope,
-// only for a request that got nothing.
+// A turn counts by the job of the text it has now: a job of a text it no
+// longer has says nothing about it (2.2, M-143). It reads the states only
+// for a request that got nothing.
 func emptyReason(db *store.DB, scope []memory.ScopedTurn, d store.Delivery) string {
 	if len(d.IDs) > 0 {
 		return ""
@@ -38,35 +41,26 @@ func emptyReason(db *store.DB, scope []memory.ScopedTurn, d store.Delivery) stri
 		return "no_history"
 	}
 	outside := scope[:max(n-d.Window, 0)]
-	jobs := map[string]map[int]store.TurnJob{}
-	state := func(src memory.Source) (string, error) {
-		m, ok := jobs[src.Session]
-		if !ok {
-			var err error
-			if m, err = db.TurnJobs(src.Session); err != nil {
-				return "", err
-			}
-			jobs[src.Session] = m
-		}
-		return m[src.Turn].State, nil
+	if len(outside) == 0 {
+		return "all_in_window"
 	}
-	done, pending, failed, asked := false, false, false, false
+	var sources []memory.Source
 	for _, t := range outside {
 		if t.Off {
 			continue
 		}
-		asked = true
-		s, err := state(t.Source)
-		if err != nil {
-			return "reason_read_failed"
+		sources = append(sources, t.Source)
+		if t.Inherited {
+			sources = append(sources, t.OwnSource())
 		}
-		if t.Inherited && s != "done" {
-			// a branch's copy the parent has not made: made as the branch's
-			if s, err = state(t.OwnSource()); err != nil {
-				return "reason_read_failed"
-			}
-		}
-		switch s {
+	}
+	states, err := db.SourceStates(sources)
+	if err != nil {
+		return "reason_read_failed"
+	}
+	done, pending, failed := false, false, false
+	note := func(state string) {
+		switch state {
 		case "done":
 			done = true
 		case "failed", "unreadable":
@@ -76,15 +70,28 @@ func emptyReason(db *store.DB, scope []memory.ScopedTurn, d store.Delivery) stri
 			pending = true
 		}
 	}
+	for _, t := range outside {
+		if t.Off {
+			continue
+		}
+		state := states[t.Source.Key()]
+		if t.Inherited && state != "done" {
+			// a branch's copy the parent has not made: made as the branch's
+			own := states[t.OwnSource().Key()]
+			if own == "done" {
+				state = ""
+			}
+			note(own)
+		}
+		note(state)
+	}
 	switch {
-	case !asked && len(outside) == 0:
-		return "all_in_window"
-	case done:
-		return "no_candidates"
 	case pending:
 		return "generation_pending"
 	case failed:
 		return "generation_failed"
+	case done:
+		return "no_candidates"
 	}
 	return "no_stored_memory"
 }

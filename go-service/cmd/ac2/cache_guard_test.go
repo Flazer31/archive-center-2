@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,7 +49,10 @@ func TestWave2B2PocketRisuHoistDiagnostic(t *testing.T) {
 		if g.UsageStatus != "attributed" || g.MeasuredUsage == nil || *g.MeasuredUsage.CachedInputTokens != 0 {
 			t.Fatal(g)
 		}
+		pct := 40.0
+		messages[0].WireDiff = &memory.WireDiff{PrefixPct: &pct, FirstDiffRegion: "ac2_memory"}
 		clean := slices.Clone(messages)
+		clean[0].WireDiff = nil
 		clean[0].Host, clean[0].Provider, clean[0].CacheMonitor, clean[0].CacheUsage = "", "", false, nil
 		observedKey := replayRequestKey("input", nil, replayPlacement{Messages: messages}, nil, rewriteFingerprint{})
 		cleanKey := replayRequestKey("input", nil, replayPlacement{Messages: clean}, nil, rewriteFingerprint{})
@@ -132,6 +138,75 @@ func TestCacheGuardPersistentClock(t *testing.T) {
 	g = (injectAnswer{}).assessCache(nil, nil, memory.CachePlacement{LastCacheIndex: -1}, seen, false, false)
 	if g.DiffActor != "ttl_window" || g.TTLWindow != "1h" {
 		t.Fatalf("changed cache window: %+v", g)
+	}
+}
+
+// 2.2 M-96: a start written while the system clock was ahead is no baseline.
+func TestCacheGuardDropsFutureClock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache-clock.json")
+	now := time.Now()
+	payload := []store.TextPrint{cachePrint("user", "input")}
+	entry := func(chat string, started time.Time) cacheClockEntry {
+		return cacheClockEntry{Chat: chat, Started: started, TTLWindow: "5m", Payload: payload}
+	}
+	data, err := json.Marshal([]cacheClockEntry{entry("future", now.Add(24*time.Hour)), entry("skewed", now.Add(2*time.Second)), entry("past", now.Add(-time.Minute))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var h requestHistory
+	if err := h.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if h.chats["future"] != nil || h.chats["skewed"] == nil || h.chats["past"] == nil || len(h.order) != 2 {
+		t.Fatalf("loaded chats: %v", h.order)
+	}
+	// one that is in memory all the same (the clock went back after the load)
+	h.chats["future"] = &chatRequestHistory{started: now.Add(24 * time.Hour), ttlWindow: "5m", payload: payload}
+	if _, first := h.begin("future", payload, nil, now, "5m"); first.elapsed != nil || first.prefix != nil || first.ttlChanged {
+		t.Fatalf("a future start was compared: %+v", first)
+	}
+	if _, next := h.begin("future", payload, nil, now.Add(10*time.Second), "5m"); next.elapsed == nil || *next.elapsed != 10 || next.prefix == nil {
+		t.Fatalf("the baseline was not replaced: %+v", next)
+	}
+	// an older request that finishes late keeps the newer one's baseline
+	if _, late := h.begin("future", payload, nil, now.Add(-time.Minute), "5m"); late.prefix == nil || !h.chats["future"].started.Equal(now.Add(10*time.Second)) {
+		t.Fatalf("an overlapping request dropped the baseline: %+v", late)
+	}
+}
+
+// 2.2 M-96: a full reset takes the clock file too, so a restart does not
+// bring the old chats' baselines back; the next request writes a new one.
+func TestCacheGuardClearRemovesClockFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache-clock.json")
+	var h requestHistory
+	if err := h.clear(); err != nil {
+		t.Fatalf("without a clock file: %v", err)
+	}
+	if err := h.AttachClockFile(path); err != nil {
+		t.Fatal(err)
+	}
+	payload := []store.TextPrint{cachePrint("user", "input")}
+	for range 2 { // the same content is written again after a reset
+		h.begin("chat", payload, nil, time.Unix(500, 0), "5m")
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.clear(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) || len(h.chats) != 0 || len(h.order) != 0 {
+			t.Fatalf("after the reset: file %v, chats %d", err, len(h.chats))
+		}
+	}
+	if err := h.clear(); err != nil {
+		t.Fatalf("a missing file is no failure: %v", err)
+	}
+	var restarted requestHistory
+	if err := restarted.AttachClockFile(path); err != nil || len(restarted.chats) != 0 {
+		t.Fatalf("restart after a reset: %d chats, %v", len(restarted.chats), err)
 	}
 }
 
@@ -241,15 +316,22 @@ type cacheMsg struct {
 // cacheTurn sends one main request through the history and the placement as
 // injectHandler does, and assesses it with a memory block to insert.
 func cacheTurn(h *requestHistory, at time.Time, msgs ...cacheMsg) cacheGuard {
+	return cacheTurnAnchored(h, at, -1, msgs...)
+}
+
+// cacheTurnAnchored is cacheTurn with the anchor marker in message anchor
+// (-1 = none).
+func cacheTurnAnchored(h *requestHistory, at time.Time, anchor int, msgs ...cacheMsg) cacheGuard {
 	var payload []store.TextPrint
 	var place []memory.PayloadMessage
-	for _, m := range msgs {
+	for i, m := range msgs {
 		payload = append(payload, cachePrint(m.role, m.text))
-		place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache})
+		place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache, Marker: i == anchor})
 	}
+	place[0].Provider = "claude" // a cache point is a promise only for a known provider (2.2)
 	last := memory.LastCacheIndex(place)
 	_, seen := h.beginWithCache("chat", payload, nil, at, &last, "5m")
-	p, check := memory.ResolveCachePlacement(place, "auto", "")
+	p, check := memory.ResolveCachePlacement(place, "auto", "<anchor>")
 	a := injectAnswer{Delivery: store.Delivery{Block: "memory"}, Placement: p}
 	return a.assessCache(place, payload, check, seen, false, false)
 }
@@ -360,22 +442,90 @@ func TestCacheGuardImplicitPrefix(t *testing.T) {
 }
 
 func TestCacheGuardAvoidedMergeIsSafe(t *testing.T) {
-	for name, msgs := range map[string][]cacheMsg{
-		"leading system": {{"system", "preset", true}, {"user", "u1", false}, {"assistant", "prefill", false}},
-		"cached user":    {{"system", "preset", false}, {"user", "u1", true}, {"assistant", "a1", false}},
+	for name, tc := range map[string]struct {
+		anchor int
+		msgs   []cacheMsg
+	}{
+		// past a reply in the conversation, never past a trailing prefill
+		"leading system": {-1, []cacheMsg{{"system", "preset", true}, {"user", "u1", false}, {"assistant", "prefill", false}}},
+		"cached user":    {1, []cacheMsg{{"system", "preset", false}, {"user", "u1", true}, {"assistant", "a1", false}, {"user", "u2", false}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var place []memory.PayloadMessage
-			for _, m := range msgs {
-				place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache})
+			for i, m := range tc.msgs {
+				place = append(place, memory.PayloadMessage{Role: m.role, CachePoint: m.cache, Marker: i == tc.anchor})
 			}
-			if _, check := memory.ResolveCachePlacement(place, "auto", ""); !check.MergeAvoided || check.MergeRisk {
+			if _, check := memory.ResolveCachePlacement(place, "auto", "<anchor>"); !check.MergeAvoided || check.MergeRisk {
 				t.Fatalf("fixture does not avoid a merge: %+v", check)
 			}
 			var h requestHistory
-			cacheTurn(&h, time.Unix(500, 0), msgs...)
-			wantCacheGuard(t, cacheTurn(&h, time.Unix(560, 0), msgs...), "safe", "none")
+			cacheTurnAnchored(&h, time.Unix(500, 0), tc.anchor, tc.msgs...)
+			wantCacheGuard(t, cacheTurnAnchored(&h, time.Unix(560, 0), tc.anchor, tc.msgs...), "safe", "none")
 		})
+	}
+}
+
+// 2.2 M-144: an avoided merge says nothing, while a prefix that really broke
+// is still told on its own; neither hides the other.
+func TestCacheGuardAvoidedMergeAndDivergenceAreIndependent(t *testing.T) {
+	msgs := []cacheMsg{{"system", "preset", false}, {"user", "u1", true}, {"assistant", "a1", false}, {"user", "u2", false}}
+	merges := []string{"prev_user_merge_risk", "leading_system_cache_merge", "terminal_cached_user_merge"}
+	noMerge := func(g cacheGuard) {
+		t.Helper()
+		if slices.ContainsFunc(g.Reasons, func(r string) bool { return slices.Contains(merges, r) }) {
+			t.Fatalf("an avoided merge was reported: %v", g.Reasons)
+		}
+		if g.InsertionIndex != 3 {
+			t.Fatalf("the merge was not avoided: insertion %d", g.InsertionIndex)
+		}
+	}
+	var h requestHistory
+	noMerge(cacheTurnAnchored(&h, time.Unix(500, 0), 1, msgs...))
+	same := cacheTurnAnchored(&h, time.Unix(530, 0), 1, msgs...)
+	noMerge(same)
+	wantCacheGuard(t, same, "safe", "none")
+	msgs[0].text = "changed preset"
+	broken := cacheTurnAnchored(&h, time.Unix(560, 0), 1, msgs...)
+	noMerge(broken)
+	wantCacheGuard(t, broken, "risk", "host", divergedBefore, divergedCached)
+}
+
+// 2.2 B1: a merge only a trailing prefill could avoid stays reported; the
+// memory never goes after the prefill.
+func TestCacheGuardPrefillMergeStaysReported(t *testing.T) {
+	msgs := []cacheMsg{{"system", "preset", false}, {"user", "u1", true}, {"assistant", "prefill", false}}
+	var h requestHistory
+	cacheTurn(&h, time.Unix(500, 0), msgs...)
+	g := cacheTurn(&h, time.Unix(560, 0), msgs...)
+	if g.InsertionIndex != 2 {
+		t.Fatalf("insertion %d, want 2 (before the prefill)", g.InsertionIndex)
+	}
+	wantCacheGuard(t, g, "risk", "ac2", "prev_user_merge_risk", "terminal_cached_user_merge")
+}
+
+// 2.2 B1: guide.before_reply goes to the request's end, so after a prefill;
+// that is told without changing the verdict, and its merges stay judged.
+func TestCacheGuardTailGuideAfterPrefill(t *testing.T) {
+	const reason = "tail_guide_after_prefill"
+	prefilled := []memory.PayloadMessage{{Role: "system", CachePoint: true, Provider: "claude"}, {Role: "user"}, {Role: "assistant"}}
+	assess := func(messages []memory.PayloadMessage, guide *narrGuide) cacheGuard {
+		p, check := memory.ResolveCachePlacement(messages, "auto", "")
+		return injectAnswer{Placement: p, Guide: guide}.assessCache(messages, nil, check, cacheObservation{}, false, false)
+	}
+	tail := &narrGuide{BeforeReply: "guide"}
+	if g := assess(prefilled, tail); !slices.Contains(g.Reasons, reason) || g.Verdict != "safe" {
+		t.Fatalf("prefill: %+v", g)
+	}
+	if g := assess(prefilled, nil); slices.Contains(g.Reasons, reason) {
+		t.Fatalf("without a guide: %+v", g)
+	}
+	cachedUser := []memory.PayloadMessage{{Role: "system"}, {Role: "user", CachePoint: true}}
+	if g := assess(cachedUser, tail); slices.Contains(g.Reasons, reason) || !slices.Contains(g.Reasons, "tail_guide_cached_user_merge") {
+		t.Fatalf("without a prefill: %+v", g)
+	}
+	implicit := []memory.PayloadMessage{{Role: "system"}, {Role: "user"}, {Role: "assistant"}}
+	if g := assess(implicit, tail); !slices.Contains(g.Reasons, reason) || g.Verdict != "unknown" {
+		t.Fatalf("without a cache point: %+v", g)
 	}
 }
 
@@ -533,10 +683,10 @@ func TestCacheGuardPlacementRewriteAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	messages = append(messages, memory.PayloadMessage{Role: "assistant"})
+	messages = append(messages, memory.PayloadMessage{Role: "assistant"}, memory.PayloadMessage{Role: "user"})
 	p, check = memory.ResolveCachePlacement(messages, "auto", "anchor")
-	prefix.Same, prefix.Total, prefix.PrevTotal = 4, 5, 4
-	o.total = 5
+	prefix.Same, prefix.Total, prefix.PrevTotal = 4, 6, 4
+	o.total = 6
 	var got injectAnswer
 	replay := sentAnswer{body: body, rewriteRisk: true}
 	if err := json.Unmarshal(replay.again(p, "anchor", messages, check, o, true), &got); err != nil {
@@ -632,7 +782,7 @@ func TestCacheGuardReplaysRewriteRiskAfterPrefill(t *testing.T) {
 	replay := ask([]store.TextPrint{cachePrint("user", first.Input.To), cachePrint("assistant", "prefill")},
 		append(messages, memory.PayloadMessage{Role: "assistant"}), first.prints()[0])
 	if replay.DeliveryID == first.DeliveryID || replay.Window != first.Window || replay.Input != nil || replay.Block != first.Block || !slices.Contains(replay.CacheGuard.Reasons, "input_rewrite_before_cache_point") ||
-		slices.Contains(replay.CacheGuard.Reasons, "terminal_cached_user_merge") || len(fake.take()) != 0 {
+		!slices.Contains(replay.CacheGuard.Reasons, "terminal_cached_user_merge") || replay.Placement.Index != 1 || len(fake.take()) != 0 {
 		t.Fatalf("prefill did not recompute placement or retain the existing rewrite risk: %+v", replay)
 	}
 }
@@ -788,6 +938,435 @@ func TestW2C1LatestDeliverySurvivesLateCompletion(t *testing.T) {
 	if err := dbSQL(t, h.db).QueryRow("SELECT JSON_UNQUOTE(JSON_EXTRACT(summary,'$.input')) FROM delivery_traces WHERE session_key=? ORDER BY id DESC LIMIT 1", "chat:Epoch").Scan(&input); err != nil || input != "B" {
 		t.Fatalf("latest trace input %q, err %v", input, err)
 	}
+}
+
+func TestDeliveryTracePublicationAcrossChatsAndReset(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "PublishA")
+	narrSeed(t, h, "PublishB")
+	aWriting, release := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	releaseA := func() { unblock.Do(func() { close(release) }) }
+	var requests sync.WaitGroup
+	defer func() {
+		releaseA()
+		requests.Wait()
+	}()
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(session string, at time.Time, sum store.DeliverySummary, block string, trace []store.TraceRow) (int64, error) {
+			if session == "chat:PublishA" && sum.Input == "first A" {
+				close(aWriting)
+				<-release
+			}
+			return h.db.SaveDeliveryTrace(session, at, sum, block, trace)
+		})
+	start := func(chat, input string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		raw, _ := json.Marshal(map[string]string{"chat_id": chat, "current_input": input})
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest(http.MethodPost, "/memory/inject", bytes.NewReader(raw)))
+			done <- w
+		}()
+		return done
+	}
+	readID := func(done <-chan *httptest.ResponseRecorder) int64 {
+		t.Helper()
+		select {
+		case w := <-done:
+			var answer injectAnswer
+			if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != 200 || answer.DeliveryID == 0 {
+				t.Fatalf("delivery code %d, ID %d: %v\n%s", w.Code, answer.DeliveryID, err, w.Body)
+			}
+			return answer.DeliveryID
+		case <-time.After(5 * time.Second):
+			t.Fatal("delivery did not complete")
+			return 0
+		}
+	}
+	first := start("PublishA", "first A")
+	select {
+	case <-aWriting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first A did not reach the trace writer")
+	}
+	readID(start("PublishB", "B"))
+
+	history := &h.st.requests
+	if err := history.clear(); err != nil {
+		t.Fatal(err)
+	}
+	second := start("PublishA", "second A")
+	waitForDeliveryPublisherRefs(t, history, "PublishA", 2)
+	releaseA()
+	firstID, secondID := readID(first), readID(second)
+	if secondID <= firstID {
+		t.Fatalf("same-chat delivery IDs out of order: %d, %d", firstID, secondID)
+	}
+	h.st.mu.Lock()
+	last := h.st.last["PublishA"]
+	h.st.mu.Unlock()
+	if last == nil || last.DeliveryID != secondID {
+		t.Fatalf("latest injection = %+v, want trace %d", last, secondID)
+	}
+}
+
+func TestDeliveryTracePanicReleasesPublisher(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Panic")
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(session string, at time.Time, sum store.DeliverySummary, block string, trace []store.TraceRow) (int64, error) {
+			if sum.Input == "panic" {
+				panic("trace writer panic")
+			}
+			return h.db.SaveDeliveryTrace(session, at, sum, block, trace)
+		})
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/memory/inject",
+			strings.NewReader(`{"chat_id":"Panic","current_input":"panic"}`)))
+		return
+	}()
+	if recovered != "trace writer panic" {
+		t.Fatalf("recovered %v, want trace writer panic", recovered)
+	}
+	history := &h.st.requests
+	if !history.publishGate.TryLock() {
+		t.Fatal("trace panic leaked the reset gate")
+	}
+	history.publishGate.Unlock()
+
+	w := awaitPublicationRequest(t, startPublicationRequest(handler, "/memory/inject", `{"chat_id":"Panic","current_input":"retry"}`))
+	if answer := publicationAnswer(t, w); answer.DeliveryID == 0 {
+		t.Fatal("retry did not save a trace after the panic")
+	}
+	waitForDeliveryPublisherRefs(t, history, "Panic", 0)
+}
+
+func TestDeliveryTracePublicationWaitsForFullReset(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Reset")
+	writing, release := make(chan struct{}), make(chan struct{})
+	releaseTrace := sync.OnceFunc(func() { close(release) })
+	defer releaseTrace()
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(session string, at time.Time, sum store.DeliverySummary, block string, trace []store.TraceRow) (int64, error) {
+			close(writing)
+			<-release
+			return h.db.SaveDeliveryTrace(session, at, sum, block, trace)
+		})
+	delivery := startPublicationRequest(handler, "/memory/inject", `{"chat_id":"Reset","current_input":"before reset"}`)
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery did not reach the trace writer")
+	}
+
+	m := &maintenance{db: h.db, mods: h.st.mods, worker: h.worker, pipe: h.pipe, server: srv, status: h.st}
+	reset := startPublicationRequest(m.reset, "/maintenance/reset", `{"phrase":"전체 DB 초기화"}`)
+	history := &h.st.requests
+	// A new reader is excluded once reset is waiting for the active writer.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(5 * time.Second)
+	for history.publishGate.TryRLock() {
+		history.publishGate.RUnlock()
+		select {
+		case w := <-reset:
+			t.Fatalf("reset finished before the trace write: %d %s", w.Code, w.Body)
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal("reset did not wait on the publication gate")
+		}
+	}
+	releaseTrace()
+	if answer := publicationAnswer(t, awaitPublicationRequest(t, delivery)); answer.DeliveryID == 0 {
+		t.Fatal("delivery did not save its trace before reset")
+	}
+	if w := awaitPublicationRequest(t, reset); w.Code != http.StatusOK {
+		t.Fatalf("reset: %d %s", w.Code, w.Body)
+	}
+	var rows int
+	if err := dbSQL(t, h.db).QueryRow("SELECT COUNT(*) FROM delivery_traces").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("traces after reset: %d, %v", rows, err)
+	}
+	history.mu.Lock()
+	retained := len(history.chats)
+	history.mu.Unlock()
+	h.st.mu.Lock()
+	last := h.st.last["Reset"]
+	h.st.mu.Unlock()
+	h.mu.Lock()
+	hudChats := len(h.chats)
+	h.mu.Unlock()
+	if retained != 0 || last != nil || hudChats != 0 {
+		t.Fatalf("reset retained history, status or HUD: %d, %+v, %d", retained, last, hudChats)
+	}
+}
+
+func TestRequestHistoryDetachesStaleResetEpoch(t *testing.T) {
+	var history requestHistory
+	epoch := history.currentResetEpoch()
+	now := time.Now()
+	history.begin("before", nil, nil, now)
+	if err := history.withResetLock(history.clear); err != nil {
+		t.Fatal(err)
+	}
+	entry, seen := history.beginWithCacheEpoch(epoch, "stale", []store.TextPrint{cachePrint("user", "input")}, nil, now, nil, "5m")
+	if !entry.latestStarted.Equal(now) || seen != (cacheObservation{}) || len(history.chats) != 0 || len(history.order) != 0 {
+		t.Fatalf("stale begin: entry=%+v observation=%+v history=%v order=%v", entry, seen, history.chats, history.order)
+	}
+}
+
+type publicationBodyReader func([]byte) (int, error)
+
+func (read publicationBodyReader) Read(p []byte) (int, error) { return read(p) }
+
+func TestDeliveryTraceRejectsRequestStartedBeforeFullReset(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Reset")
+	m := &maintenance{db: h.db, mods: h.st.mods, worker: h.worker, pipe: h.pipe, server: srv, status: h.st}
+	var writes int
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(string, time.Time, store.DeliverySummary, string, []store.TraceRow) (int64, error) {
+			writes++
+			return 42, nil
+		})
+	const body = `{"chat_id":"Reset","current_input":"request input"}`
+	input := strings.NewReader(body)
+	reset := sync.OnceFunc(func() {
+		w := httptest.NewRecorder()
+		m.reset(w, httptest.NewRequest(http.MethodPost, "/maintenance/reset", strings.NewReader(`{"phrase":"전체 DB 초기화"}`)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("reset: %d %s", w.Code, w.Body)
+		}
+	})
+	// Reset on the first body read, after handler entry and before history begin.
+	req := httptest.NewRequest(http.MethodPost, "/memory/inject", publicationBodyReader(func(p []byte) (int, error) {
+		reset()
+		return input.Read(p)
+	}))
+	w := httptest.NewRecorder()
+	handler(w, req)
+	answer := publicationAnswer(t, w)
+	history := &h.st.requests
+	if answer.DeliveryID != 0 || writes != 0 || len(history.chats) != 0 || len(history.order) != 0 || h.st.last["Reset"] != nil {
+		t.Fatalf("stale request: delivery=%d writes=%d chats=%d order=%v status=%+v", answer.DeliveryID, writes, len(history.chats), history.order, h.st.last["Reset"])
+	}
+
+	w = httptest.NewRecorder()
+	handler(w, httptest.NewRequest(http.MethodPost, "/memory/inject", strings.NewReader(body)))
+	if answer := publicationAnswer(t, w); answer.DeliveryID != 42 || writes != 1 {
+		t.Fatalf("fresh request: delivery=%d writes=%d", answer.DeliveryID, writes)
+	}
+}
+
+func TestDeliveryTraceFinalizesStatusAfterHistoryEviction(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "A")
+	history := &h.st.requests
+	const traceID = 42
+	var beforeKeep int64
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(_ string, at time.Time, sum store.DeliverySummary, _ string, _ []store.TraceRow) (int64, error) {
+			beforeKeep = sum.TotalMS
+			for i := 0; i < injectionsKept; i++ {
+				history.begin(strconv.Itoa(i), nil, nil, at)
+			}
+			if history.chats["A"] != nil || len(history.chats) != injectionsKept {
+				t.Fatal("A was not evicted while saving its trace")
+			}
+			time.Sleep(2 * time.Millisecond) // Make the trace write visible in the final timing.
+			return traceID, nil
+		})
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest(http.MethodPost, "/memory/inject", strings.NewReader(`{"chat_id":"A","current_input":"A input"}`)))
+	answer := publicationAnswer(t, w)
+	final := h.st.last["A"]
+	if answer.DeliveryID != traceID || answer.TotalMS <= beforeKeep || final == nil || final.DeliveryID != traceID ||
+		final.TotalMS != answer.TotalMS || !slices.Equal(final.Stages, answer.Stages) {
+		t.Fatalf("A after eviction: status=%+v, want trace %d and %d ms (before save: %d ms)", final, traceID, answer.TotalMS, beforeKeep)
+	}
+}
+
+func TestDeliveryTraceFinalizesStatusAfterNewerReplay(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	srv := narrSeed(t, h, "Replay")
+	writing, release := make(chan struct{}), make(chan struct{})
+	releaseTrace := sync.OnceFunc(func() { close(release) })
+	defer releaseTrace()
+	handler := injectHandlerWithTrace(srv, h.pipe, h.db, func() *provider.Embedder { return nil }, h.st,
+		func(session string, at time.Time, sum store.DeliverySummary, block string, trace []store.TraceRow) (int64, error) {
+			if sum.Input == "pending" {
+				close(writing)
+				<-release
+			}
+			return h.db.SaveDeliveryTrace(session, at, sum, block, trace)
+		})
+	const seedInput = "리나의 약속과 생각"
+	replayBody := func(handedBack []string) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"chat_id":     "Replay",
+			"input":       seedInput,
+			"payload":     []store.TextPrint{cachePrint("user", seedInput)},
+			"handed_back": handedBack,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	seed := publicationAnswer(t, awaitPublicationRequest(t, startPublicationRequest(handler, "/memory/inject", replayBody(nil))))
+	fingerprints := seed.prints()[0]
+	if seed.DeliveryID == 0 || len(fingerprints) == 0 {
+		t.Fatal("seed delivery must have a trace and replay fingerprints")
+	}
+	a := startPublicationRequest(handler, "/memory/inject", `{"chat_id":"Replay","input":"pending","current_input":"pending"}`)
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A did not reach the trace writer")
+	}
+	h.st.mu.Lock()
+	initial := h.st.last["Replay"]
+	h.st.mu.Unlock()
+	if initial == nil || initial.DeliveryID != 0 {
+		t.Fatalf("A did not publish its initial status: %+v", initial)
+	}
+	history := &h.st.requests
+	history.mu.Lock()
+	aStarted := history.chats["Replay"].latestStarted
+	history.mu.Unlock()
+
+	b := startPublicationRequest(handler, "/memory/inject", replayBody(fingerprints))
+	if replay := publicationAnswer(t, awaitPublicationRequest(t, b)); replay.DeliveryID != seed.DeliveryID {
+		t.Fatalf("B returned trace %d, want replay of %d", replay.DeliveryID, seed.DeliveryID)
+	}
+	history.mu.Lock()
+	bStarted := history.chats["Replay"].latestStarted
+	history.mu.Unlock()
+	h.st.mu.Lock()
+	unchanged := h.st.last["Replay"] == initial
+	h.st.mu.Unlock()
+	if !bStarted.After(aStarted) || !unchanged {
+		t.Fatal("B replay must advance request history and leave A's status in place")
+	}
+	releaseTrace()
+	answer := publicationAnswer(t, awaitPublicationRequest(t, a))
+	h.st.mu.Lock()
+	final := h.st.last["Replay"]
+	h.st.mu.Unlock()
+	if answer.DeliveryID <= seed.DeliveryID || final == nil || final.DeliveryID != answer.DeliveryID ||
+		final.TotalMS != answer.TotalMS || !slices.Equal(final.Stages, answer.Stages) {
+		t.Fatalf("A did not finalize status after B replayed: %+v, want trace %d and %d ms", final, answer.DeliveryID, answer.TotalMS)
+	}
+	h.mu.Lock()
+	var shown *injection
+	if chat := h.chats["chat:Replay"]; chat != nil {
+		for _, turn := range chat.turns {
+			if turn.injection != nil && turn.injection.At.Equal(initial.At) {
+				shown = turn.injection
+				break
+			}
+		}
+	}
+	h.mu.Unlock()
+	if shown == nil || shown.TotalMS != answer.TotalMS || !slices.Equal(shown.Stages, answer.Stages) {
+		t.Fatalf("HUD did not receive A's final timing: %+v", shown)
+	}
+}
+
+func startPublicationRequest(handler http.HandlerFunc, path, body string) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		handler(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		done <- w
+	}()
+	return done
+}
+
+func awaitPublicationRequest(t *testing.T, done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	t.Helper()
+	select {
+	case w := <-done:
+		return w
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not complete")
+		return nil
+	}
+}
+
+func publicationAnswer(t *testing.T, w *httptest.ResponseRecorder) injectAnswer {
+	t.Helper()
+	var answer injectAnswer
+	if err := json.Unmarshal(w.Body.Bytes(), &answer); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("delivery: %d %s: %v", w.Code, w.Body, err)
+	}
+	return answer
+}
+
+func waitForDeliveryPublisherRefs(t *testing.T, h *requestHistory, chat string, want int) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		h.mu.Lock()
+		p := h.publishers[chat]
+		refs := 0
+		if p != nil {
+			refs = p.refs
+		}
+		h.mu.Unlock()
+		if refs == want {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("%s publisher refs = %d, want %d", chat, refs, want)
+		}
+	}
+}
+
+func TestDeliveryPublisherSurvivesHistoryEviction(t *testing.T) {
+	h := &requestHistory{}
+	now := time.Now()
+	h.begin("A", nil, nil, now)
+	releaseFirst := h.lockPublisher("A")
+	var unblock sync.Once
+	releaseA := func() { unblock.Do(releaseFirst) }
+	defer releaseA()
+	for i := 0; i < injectionsKept; i++ {
+		h.begin(strconv.Itoa(i), nil, nil, now)
+	}
+	h.mu.Lock()
+	_, retained := h.chats["A"]
+	h.mu.Unlock()
+	if retained {
+		t.Fatal("history fixture did not evict A")
+	}
+	h.begin("A", nil, nil, now.Add(time.Second))
+	done := make(chan struct{})
+	go func() {
+		release := h.lockPublisher("A")
+		release()
+		close(done)
+	}()
+	waitForDeliveryPublisherRefs(t, h, "A", 2)
+	releaseB := h.lockPublisher("B")
+	releaseB()
+	releaseA()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second A did not acquire the publisher")
+	}
+	waitForDeliveryPublisherRefs(t, h, "A", 0)
 }
 
 func TestW2C1SettingsMutationEpoch(t *testing.T) {

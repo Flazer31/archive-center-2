@@ -89,3 +89,94 @@ func TestInjectEmptyReason(t *testing.T) {
 	u3Save(t, db, own[0].Source, `{"entities":[{"id":"n1","name":"리나"}],"memories":[{"id":"m1","kind":"fact","about":"n1","slot":"직업","body":"리나는 약사다"}]}`)
 	check(ask(fp("둘째 응답이 길게 이어진다", false)), 1, "payload", "no_candidates")
 }
+
+// M-143: one turn's finished memory does not hide another turn's pending or
+// failed one, a job of a text the turn no longer has says nothing, and a
+// branch's copy tells the parent's state too.
+func TestEmptyReasonReadsEveryTurnsCurrentJob(t *testing.T) {
+	db := modelsDB(t)
+	turn := func(session string, n int, reply string) memory.ScopedTurn {
+		return memory.ScopedTurn{Confirmed: true, Source: memory.Source{Session: session, Turn: n,
+			Members: []memory.SourceMember{{Data: "입력"}}, Responses: []memory.SourceResponse{{Data: reply}}}}
+	}
+	made := func(src memory.Source) {
+		u3Save(t, db, src, `{"entities":[{"id":"n1","name":"리나"}],"memories":[{"id":"m1","kind":"fact","about":"n1","slot":"직업","body":"리나는 약사다"}]}`)
+	}
+	pending := func(src memory.Source) store.Job {
+		j, err := db.JobFor(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	fail := func(src memory.Source) {
+		j := pending(src)
+		db.StartAttempt(j)
+		if err := db.FailJob(j, "m", "p", "[]", "provider down", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name, want string, d store.Delivery, scope ...memory.ScopedTurn) {
+		t.Helper()
+		if got := emptyReason(db, scope, d); got != want {
+			t.Fatalf("%s: %q, want %q", name, got, want)
+		}
+	}
+	ok, wait, bad, none := turn("chat:M143", 1, "하나"), turn("chat:M143", 2, "둘"), turn("chat:M143", 3, "셋"), turn("chat:M143", 4, "넷")
+	made(ok.Source)
+	pending(wait.Source)
+	fail(bad.Source)
+	check("done alone", "no_candidates", store.Delivery{}, ok, none)
+	check("done and pending", "generation_pending", store.Delivery{}, ok, wait)
+	check("done and failed", "generation_failed", store.Delivery{}, ok, bad)
+	check("pending and failed", "generation_pending", store.Delivery{}, bad, wait)
+	check("candidates", "none_selected", store.Delivery{Candidates: 1}, ok, wait)
+	check("all shown", "all_in_window", store.Delivery{Window: 2}, ok, wait)
+
+	// the turn was rerolled: the old reply's finished job is not its state
+	old, now := turn("chat:M143", 5, "옛 답"), turn("chat:M143", 5, "새 답")
+	made(old.Source)
+	check("rerolled, not asked yet", "no_stored_memory", store.Delivery{}, now)
+	fail(now.Source)
+	check("rerolled, failed", "generation_failed", store.Delivery{}, now)
+
+	off := wait
+	off.Off = true
+	check("a turn turned off", "no_candidates", store.Delivery{}, ok, off)
+	check("only turned off", "no_stored_memory", store.Delivery{}, off)
+}
+
+// The parent's own memory on the way is told for a branch that has none.
+func TestEmptyReasonTellsTheParentsState(t *testing.T) {
+	db := modelsDB(t)
+	pipe := pipeline.New(db)
+	if _, err := pipe.Process([]observe.Record{memEvent(1, "load", "A", memRow(0, "user", "u1", "", "리나를 만났다"), memRow(1, "char", "a1", "g1", "첫째"))}); err != nil {
+		t.Fatal(err)
+	}
+	marker := `{"i":2,"role":"char","chat_id":"mk","is_comment":true,"disabled":true,"data":{"text":"{{specialcomment::branchedfrom::A::이름::a1::}}"}}`
+	if _, err := pipe.Process([]observe.Record{memEvent(2, "beforeRequest", "B", memRow(0, "user", "ub", "", "리나를 만났다"), memRow(1, "char", "ab", "g1", "첫째"), marker, memRow(3, "user", "next", "", "묻는다"))}); err != nil {
+		t.Fatal(err)
+	}
+	var scope []memory.ScopedTurn
+	pipe.WithSession("chat:B", func(s *lifecycle.Session) { scope = memory.ScopeOf(s) })
+	if len(scope) == 0 || !scope[0].Inherited || scope[0].OwnSource().Key() == scope[0].Source.Key() {
+		t.Fatalf("fixture: %+v", scope)
+	}
+	if _, err := db.JobFor(scope[0].Source); err != nil {
+		t.Fatal(err)
+	}
+	own, err := db.SourceJobState(scope[0].OwnSource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if own != "" {
+		t.Fatalf("fixture: the branch's own job is %q", own)
+	}
+	if got := emptyReason(db, scope, store.Delivery{}); got != "generation_pending" {
+		t.Fatalf("parent on the way: %q", got)
+	}
+	u3Save(t, db, scope[0].OwnSource(), `{"entities":[{"id":"n1","name":"리나"}],"memories":[{"id":"m1","kind":"fact","about":"n1","body":"리나는 약사다"}]}`)
+	if got := emptyReason(db, scope, store.Delivery{}); got != "no_candidates" {
+		t.Fatalf("the branch made its own: %q", got)
+	}
+}

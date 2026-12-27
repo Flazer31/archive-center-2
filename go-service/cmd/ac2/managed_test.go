@@ -177,7 +177,8 @@ func (r *managedPIDTestRow) Next(dest []driver.Value) error {
 func TestManagedMariaDBPacketConfiguration(t *testing.T) {
 	want := []string{
 		"--no-defaults", "--datadir=db", "--bind-address=127.0.0.1", "--port=3307",
-		"--skip-log-bin", "--innodb-buffer-pool-size=128M", "--max-connections=80",
+		"--skip-log-bin", "--innodb-buffer-pool-size=128M",
+		"--loose-aria-pagecache-buffer-size=8M", "--loose-key-buffer-size=4M", "--max-connections=80",
 		"--max-allowed-packet=256M", "--init-file=init.sql",
 	}
 	for _, tc := range []struct {

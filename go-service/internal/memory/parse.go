@@ -20,7 +20,35 @@ import (
 // a whole, or the response is cut off, it keeps the complete items and
 // notes what was lost. It never fills in missing content.
 func Parse(raw string) (Output, []string) {
-	out, notes := parseResponse(raw)
+	out, notes, _ := ParseWithDiagnostics(raw)
+	return out, notes
+}
+
+// ParseDiagnostics counts what reading one answer recovered or could not
+// keep. It only reports: nothing is refused, dropped or retried because of it.
+type ParseDiagnostics struct {
+	TruncatedRecovered   int // items read out of an answer that was cut off
+	MissingKindRecovered int // memories whose kind was read from their fields
+	DroppedNoBody        int // memories with no id, ref, kind or body (storing skips them)
+	DroppedBadShape      int // items cut off, with broken JSON, or not an object
+	ItemsKept            int // items of every list that were read and can be stored
+}
+
+// Any reports an answer that needed a recovery or lost an item.
+func (d ParseDiagnostics) Any() bool {
+	return d.TruncatedRecovered+d.MissingKindRecovered+d.DroppedNoBody+d.DroppedBadShape > 0
+}
+
+// String is one line of counts, with no text of the answer in it.
+func (d ParseDiagnostics) String() string {
+	return fmt.Sprintf("kept=%d truncated_recovered=%d missing_kind_recovered=%d dropped_no_body=%d dropped_bad_shape=%d",
+		d.ItemsKept, d.TruncatedRecovered, d.MissingKindRecovered, d.DroppedNoBody, d.DroppedBadShape)
+}
+
+// ParseWithDiagnostics is Parse with the counts of what it recovered.
+func ParseWithDiagnostics(raw string) (Output, []string, ParseDiagnostics) {
+	var diag ParseDiagnostics
+	out, notes := parseResponse(raw, &diag)
 	out.StoryDate = CleanDate(out.StoryDate)
 	for i := range out.Memories {
 		m := &out.Memories[i]
@@ -36,6 +64,7 @@ func Parse(raw string) (Output, []string) {
 			}
 			m.Kind = norm
 		} else if InferMemoryKind(m) {
+			diag.MissingKindRecovered++
 			notes = append(notes, fmt.Sprintf("memories: missing kind was read as %q from its fields", m.Kind))
 		}
 	}
@@ -49,7 +78,14 @@ func Parse(raw string) (Output, []string) {
 			sc.Change = norm
 		}
 	}
-	return out, notes
+	for _, m := range out.Memories {
+		// what storing skips: an item with nothing to store or to refer to
+		if m.ID == "" && m.Ref == "" && m.Kind == "" && m.Body == "" {
+			diag.DroppedNoBody++
+		}
+	}
+	diag.ItemsKept = len(out.Entities) + len(out.Memories) + len(out.Scenes) + len(out.Links) + len(out.BodyEvents) + len(out.Boundaries) + len(out.Closed) - diag.DroppedNoBody
+	return out, notes, diag
 }
 
 // NormalizeMemoryKind accepts only the memory kinds in the generation contract.
@@ -143,7 +179,7 @@ func NormalizeSceneChange(raw string) (string, bool) {
 	}
 }
 
-func parseResponse(raw string) (Output, []string) {
+func parseResponse(raw string, diag *ParseDiagnostics) (Output, []string) {
 	var notes []string
 	var obj []byte
 	end := 0         // where the last complete response object ended
@@ -214,12 +250,14 @@ func parseResponse(raw string) (Output, []string) {
 			return out, append(notes, unknownFields(obj)...)
 		}
 		notes = append(notes, "response object does not match the shape: "+err.Error())
-		out, notes = salvage(string(obj), notes)
+		out, notes, _ = salvage(string(obj), notes, diag)
 		return out, append(notes, unknownFields(obj)...)
 	case unfinished >= 0:
 		// the last response is cut off (after a complete draft, if any)
 		notes = append(notes, "response JSON is incomplete")
-		return salvage(raw[unfinished:], notes)
+		out, notes, kept := salvage(raw[unfinished:], notes, diag)
+		diag.TruncatedRecovered = kept
+		return out, notes
 	}
 	return Output{}, []string{NoResponse}
 }
@@ -367,7 +405,8 @@ var arrayKey = regexp.MustCompile(`[{,]\s*"(entities|memories|scenes|links|body_
 // holdsArray reports text that opens one of the response arrays.
 func holdsArray(s string) bool { return arrayKey.MatchString(s) }
 
-func salvage(text string, notes []string) (Output, []string) {
+// salvage reads the complete items of a broken response and reports how many.
+func salvage(text string, notes []string, diag *ParseDiagnostics) (Output, []string, int) {
 	var out Output
 	// Read complete top-level fields up to any cut-off. An unrelated item
 	// shape error must not lose the turn's already readable day delta.
@@ -421,9 +460,11 @@ func salvage(text string, notes []string) (Output, []string) {
 		}
 		items, broken, cut := arrayItems(text[at[1]:end])
 		if broken > 0 {
+			diag.DroppedBadShape += broken
 			notes = append(notes, fmt.Sprintf("%s: %d item(s) with broken JSON were skipped", name, broken))
 		}
 		if cut {
+			diag.DroppedBadShape++
 			notes = append(notes, fmt.Sprintf("%s: an incomplete item was dropped", name))
 		}
 		for _, item := range items {
@@ -491,6 +532,7 @@ func salvage(text string, notes []string) (Output, []string) {
 				}
 			}
 			if !ok {
+				diag.DroppedBadShape++
 				notes = append(notes, fmt.Sprintf("%s: a value that is not an item was not read: %s", name, string(item)))
 				continue
 			}
@@ -508,7 +550,7 @@ func salvage(text string, notes []string) (Output, []string) {
 		notes = append(notes, fmt.Sprintf("memories: %d place(s) written beside roles were read as roles.place", placed))
 	}
 	notes = append(notes, fmt.Sprintf("salvaged %d complete items", kept))
-	return out, notes
+	return out, notes, kept
 }
 
 // linkItem recognizes a link written in memories, without interpreting or

@@ -44,6 +44,15 @@ type Server struct {
 	assetLock    chan struct{}
 	verified     map[string]updateCacheMetadata // Accessed only while holding assetLock.
 	writePending func(string, pendingPackageUpdate) error
+	retryDelay   func(failed int) time.Duration // the wait after the n-th failed release check (n from 1)
+}
+
+// releaseCheckAttempts bounds the requests of one release check.
+const releaseCheckAttempts = 3
+
+// releaseRetryDelay waits half a second, then a second.
+func releaseRetryDelay(failed int) time.Duration {
+	return min(500*time.Millisecond<<max(failed-1, 0), 4*time.Second)
 }
 
 func New(cfg Config) *Server {
@@ -64,7 +73,7 @@ func newServer(cfg Config, idleTimeout time.Duration) *Server {
 	if strings.TrimSpace(cfg.APIBase) == "" {
 		cfg.APIBase = "https://api.github.com"
 	}
-	return &Server{Cfg: cfg, assetLock: make(chan struct{}, 1), writePending: writePendingPackageUpdate}
+	return &Server{Cfg: cfg, assetLock: make(chan struct{}, 1), writePending: writePendingPackageUpdate, retryDelay: releaseRetryDelay}
 }
 
 // Serialize the check and staging transactions so they can share a single download.
@@ -614,29 +623,83 @@ func (s *Server) fetchGitHubLatestRelease(ctx context.Context, repo string) (*gi
 		return nil, err
 	}
 	url := base + "/repos/" + repo + "/releases/latest"
+	for attempt := 1; ; attempt++ {
+		release, temporary, err := s.requestLatestRelease(ctx, url)
+		if err == nil {
+			return release, nil
+		}
+		if !temporary || attempt == releaseCheckAttempts || ctx.Err() != nil {
+			return nil, err
+		}
+		timer := time.NewTimer(s.retryDelay(attempt))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// requestLatestRelease asks once. temporary tells that asking again may help.
+func (s *Server) requestLatestRelease(ctx context.Context, url string) (release *githubReleaseResponse, temporary bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Archive-Center-2-Updater")
 	resp, err := s.Cfg.Client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, transientTransportError(err), err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("github latest release returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, temporaryStatus(resp.StatusCode), releaseStatusError(resp)
 	}
-	var release githubReleaseResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&release); err != nil {
-		return nil, err
+	release = &githubReleaseResponse{}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(release); err != nil {
+		return nil, transientTransportError(err), err
 	}
 	if strings.TrimSpace(release.TagName) == "" {
-		return nil, fmt.Errorf("github latest release response had no tag_name")
+		return nil, false, fmt.Errorf("github latest release response had no tag_name")
 	}
-	return &release, nil
+	return release, false, nil
+}
+
+func temporaryStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// transientTransportError: the connection failed on the way. A cancelled
+// request, an answer that stalled for the whole idle timeout and an address
+// the update policy refuses fail the same way again.
+func transientTransportError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var network net.Error
+	return errors.As(err, &network) && network.Timeout() || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.As(err, new(*net.OpError)) || errors.As(err, new(*net.DNSError))
+}
+
+// releaseStatusError names the status and, unless it is a web page, what the
+// answer said.
+func releaseStatusError(resp *http.Response) error {
+	message := fmt.Sprintf("github latest release returned HTTP %d", resp.StatusCode)
+	if temporaryStatus(resp.StatusCode) {
+		message += " (temporary upstream error)"
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff"))
+	if text != "" && !strings.HasPrefix(text, "<") && !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "html") {
+		message += ": " + text
+	}
+	return errors.New(message)
 }
 
 func selectUpdateAsset(platform string, assets []githubAssetRecord) *updateAssetInfo {

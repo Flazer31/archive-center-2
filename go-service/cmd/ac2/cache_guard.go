@@ -32,6 +32,16 @@ type cacheGuard struct {
 	GuardWindow    string                     `json:"guard_window,omitempty"`
 	MeasuredUsage  *memory.MeasuredCacheUsage `json:"measured_usage,omitempty"`
 	UsageStatus    string                     `json:"usage_status,omitempty"`
+	// How many messages hold an explicit cache point, and a rough count of the
+	// tokens this answer adds (2.2). The estimate is told, never acted on.
+	CachePointCount   int `json:"cache_point_count"`
+	InjectedTokensEst int `json:"injected_tokens_est"`
+	// The chat's last two request bodies compared as the host sent them,
+	// apart from prefix_match_pct, which reads the messages before the memory.
+	WirePrefixPct   *float64 `json:"wire_prefix_pct,omitempty"`
+	FirstDiffRegion string   `json:"first_diff_region,omitempty"`
+	// What the measured answer cost (2.2), only with an attributed usage.
+	CacheCost *CacheCostSummary `json:"cache_cost,omitempty"`
 }
 
 type cacheObservation struct {
@@ -42,9 +52,72 @@ type cacheObservation struct {
 	guardWindow   string
 	ttlChanged    bool
 	settingsEpoch uint64
-	prevLastCache *int // the previous request's last cache point; -1 = none, nil = unknown
-	prevStableEnd *int // where the previous request's trailing parts begin
+	prevLastCache *int  // the previous request's last cache point; -1 = none, nil = unknown
+	prevStableEnd *int  // where the previous request's trailing parts begin
+	lastDelivery  int64 // the chat's delivery before this request; 0 = none
+	settings      store.CacheSettings
+	shift         *memory.ShiftedPlacement // where memory goes once the last cache point is moved; nil = it is not
 }
+
+// cachePointShift is the opt-in's placement for a request (2.2), nil when it
+// is off or has nothing to move. Only the cache points of a request known to
+// go to Claude are moved.
+func cachePointShift(on bool, messages []memory.PayloadMessage, mode, marker string) *memory.ShiftedPlacement {
+	if !on || len(messages) == 0 || memory.NormalProvider(messages[0].Provider) != "claude" {
+		return nil
+	}
+	return memory.ShiftTerminalCachePoint(messages, mode, marker)
+}
+
+// pluginCapabilities is what the plugin that asks can do with an answer
+// (2.2). A plugin of an earlier version tells nothing and gets the answer it
+// knows: what it would not follow is not claimed in the diagnostics either.
+type pluginCapabilities struct {
+	CachePointShift bool `json:"cache_point_shift"`
+	DeliveryRole    bool `json:"delivery_role"`
+	TailIndex       bool `json:"tail_index"`
+}
+
+// place puts the answer where it goes: with the cache point moved when the
+// opt-in found a move and the answer adds a message at all. A TailIndex that
+// is there (the plugin reads it) becomes the place of the guide sent last.
+func (a *injectAnswer) place(p memory.Placement, messages []memory.PayloadMessage, check memory.CachePlacement, shift *memory.ShiftedPlacement) ([]memory.PayloadMessage, memory.CachePlacement) {
+	a.Placement, a.CachePointShift = p, nil
+	if shift != nil && (a.inserts() || a.tail()) {
+		a.Placement, a.CachePointShift = shift.Placement, &shift.Shift
+		messages, check = shift.Messages, shift.Check
+	}
+	if a.TailIndex != nil {
+		a.TailIndex = nil
+		if a.tail() {
+			// before a trailing prefill, which stays the request's end; the
+			// explicit "end" is the user's own choice and stays the end
+			at := memory.PrefillStart(messages)
+			if a.Placement.Requested == "end" {
+				at = len(messages)
+			}
+			a.TailIndex = &at
+		}
+	}
+	return messages, check
+}
+
+// tailAt is where the guide sent last goes: the request's end for a plugin
+// that reads no TailIndex.
+func (a injectAnswer) tailAt(messages []memory.PayloadMessage) int {
+	if a.TailIndex != nil {
+		return min(*a.TailIndex, len(messages))
+	}
+	return len(messages)
+}
+
+// inserts tells whether the answer adds a message at its placement, tail
+// whether it adds one last.
+func (a injectAnswer) inserts() bool {
+	return a.Block != "" || (a.Transport != nil && a.Transport.Mode == "provider_manager_pdf" && a.Transport.Status == "delegated") || (a.Guide != nil && a.Guide.AfterMemory != "")
+}
+
+func (a injectAnswer) tail() bool { return a.Guide != nil && a.Guide.BeforeReply != "" }
 
 func cloneInt(p *int) *int {
 	if p == nil {
@@ -104,6 +177,8 @@ type cacheClockEntry struct {
 	Payload   []store.TextPrint `json:"payload"`
 	// Absent in clocks of earlier versions; -1 = no explicit cache point.
 	LastCacheIndex *int `json:"last_cache_index,omitempty"`
+	// Absent when the host did not tell it.
+	Provider string `json:"provider,omitempty"`
 }
 
 func (h *requestHistory) AttachClockFile(path string) error {
@@ -127,8 +202,9 @@ func (h *requestHistory) AttachClockFile(path string) error {
 	h.lastSaved = data
 	h.chats = make(map[string]*chatRequestHistory)
 	h.order = nil
+	latest := time.Now().Add(clockSkew)
 	for _, saved := range entries[max(0, len(entries)-injectionsKept):] {
-		if saved.Chat == "" || saved.Started.IsZero() {
+		if saved.Chat == "" || saved.Started.IsZero() || saved.Started.After(latest) {
 			continue
 		}
 		if i := slices.Index(h.order, saved.Chat); i >= 0 {
@@ -137,8 +213,30 @@ func (h *requestHistory) AttachClockFile(path string) error {
 		h.order = append(h.order, saved.Chat)
 		h.chats[saved.Chat] = &chatRequestHistory{
 			started: saved.Started, ttlWindow: saved.TTLWindow, lastCache: cloneInt(saved.LastCacheIndex),
-			payload: cachePayload(saved.Payload, nil, nil, rewriteFingerprint{}),
+			payload: cachePayload(saved.Payload, nil, nil, rewriteFingerprint{}), provider: saved.Provider,
 		}
+	}
+	return nil
+}
+
+// clockSkew is how far ahead of now a kept start may be. A later one was
+// written while the system clock was wrong: it would read as "0 s ago" and
+// stop the baseline from being replaced until that time comes (2.2 M-96).
+const clockSkew = 5 * time.Second
+
+// clear forgets every chat and its clock file (a full data reset). A request
+// still under way finishes against its old entry, outside the new history.
+func (h *requestHistory) clear() error {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.chats, h.order, h.lastSaved = nil, nil, nil
+	if h.clockFile == "" {
+		return nil
+	}
+	if err := os.Remove(h.clockFile); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
@@ -154,7 +252,7 @@ func (h *requestHistory) saveClock() error {
 	for _, chat := range h.order {
 		entry := h.chats[chat]
 		if !entry.started.IsZero() {
-			entries = append(entries, cacheClockEntry{chat, entry.started, entry.ttlWindow, slices.Clone(entry.payload), cloneInt(entry.lastCache)})
+			entries = append(entries, cacheClockEntry{chat, entry.started, entry.ttlWindow, slices.Clone(entry.payload), cloneInt(entry.lastCache), entry.provider})
 		}
 	}
 	h.mu.Unlock()
@@ -226,6 +324,9 @@ func windowFingerprint(p store.TextPrint) windowPrint {
 
 type replayPlacement struct {
 	Mode, Anchor, Transport string
+	Role                    string // the messages' role; "" = system
+	Shift                   bool   // the last cache point may be moved
+	Tail                    bool   // the plugin reads the last guide's place
 	Messages                []memory.PayloadMessage
 	TTL                     store.CacheTTLSettings
 }
@@ -249,12 +350,12 @@ func replayRequestKey(input string, payload []store.TextPrint, placement replayP
 	}
 	if len(placement.Messages) == 0 {
 		placement.Messages = nil
-	} else if m := placement.Messages[0]; m.Host != "" || m.Provider != "" || m.CacheMonitor || m.CacheUsage != nil {
+	} else if m := placement.Messages[0]; m.Host != "" || m.Provider != "" || m.CacheMonitor || m.CacheUsage != nil || m.WireDiff != nil {
 		// Diagnostics are observations, not placement inputs or replay identity.
 		placement.Messages = slices.Clone(placement.Messages)
 		for i := range placement.Messages {
 			m := &placement.Messages[i]
-			m.Host, m.Provider, m.CacheMonitor, m.CacheUsage = "", "", false, nil
+			m.Host, m.Provider, m.CacheMonitor, m.CacheUsage, m.WireDiff = "", "", false, nil, nil
 		}
 	}
 	// Placement messages come from JSON. Encoding sorts cache flag object keys.
@@ -361,6 +462,62 @@ func cachePayload(payload []store.TextPrint, handedBack []string, prior []store.
 	return out
 }
 
+// cachePointsReach tells whether the host's explicit cache points get as far
+// as the provider. RisuAI strips them from OpenAI requests and its own Gemini
+// conversion ignores them; PocketRisu's does not. A provider not known may.
+func cachePointsReach(provider, host string) bool {
+	switch provider {
+	case "openai":
+		return false
+	case "gemini":
+		return strings.EqualFold(host, "PocketRisu")
+	}
+	return true
+}
+
+// messagePointsReach is cachePointsReach for what a request's first message
+// tells of its provider and host.
+func messagePointsReach(messages []memory.PayloadMessage) bool {
+	return len(messages) == 0 || cachePointsReach(memory.NormalProvider(messages[0].Provider), messages[0].Host)
+}
+
+// geminiTailDeadzone is the length of a request's end, in tokens, that Gemini
+// 4 is said to leave out of its cached prefix.
+const geminiTailDeadzone = 2049
+
+// geminiDeadzoneModel is false only when the chat's last answer told another
+// model than a Gemini 4 one.
+func geminiDeadzoneModel(usage *memory.MeasuredCacheUsage) bool {
+	if usage == nil {
+		return true
+	}
+	model := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(usage.ResponseModel)), "models/")
+	return model == "" || strings.HasPrefix(model, "gemini-4-")
+}
+
+// injectedTokens roughly counts the tokens of the texts this answer adds: one
+// for each character outside ASCII, a quarter for each ASCII one.
+func (a injectAnswer) injectedTokens() int {
+	texts := []string{a.Block}
+	if t := a.Transport; t != nil && t.PDFText != "" {
+		texts = []string{t.PDFText, t.RetainedText} // the block, in two parts
+	}
+	if a.Guide != nil {
+		texts = append(texts, a.Guide.AfterMemory, a.Guide.BeforeReply)
+	}
+	ascii, other := 0, 0
+	for _, text := range texts {
+		for _, r := range text {
+			if r < 0x80 {
+				ascii++
+			} else {
+				other++
+			}
+		}
+	}
+	return other + ascii/4
+}
+
 func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []store.TextPrint, placement memory.CachePlacement, o cacheObservation, near, bypass bool) (g cacheGuard) {
 	g = cacheGuard{Verdict: "unknown", Reasons: []string{}, TotalMessages: o.total, LastCacheIndex: placement.LastCacheIndex, InsertionIndex: a.Placement.Index, ElapsedSeconds: o.elapsed, TTLGuardBypass: bypass, TTLWindow: o.ttlWindow, GuardWindow: o.guardWindow}
 	defer func() { g.attribute(o, placement.MergeRisk) }()
@@ -370,13 +527,38 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		if usage := messages[0].CacheUsage; usage != nil && usage.CachedInputTokens != nil {
 			g.MeasuredUsage = usage
 			g.UsageStatus = "unattributed"
-			if usage.DeliveryID > 0 && usage.DeliveryID == a.DeliveryID {
+			// A request can only bring the usage of an answer already made:
+			// this chat's previous delivery, or this one when it is replayed.
+			if usage.DeliveryID > 0 && (usage.DeliveryID == a.DeliveryID || usage.DeliveryID == o.lastDelivery) {
 				g.UsageStatus = "attributed"
+				// only this chat's own answer has a cost to tell
+				g.CacheCost = EstimateCacheCost(usage, messages[0].Provider, time.Now().UTC(), o.settings.CacheInputRatePer1M, o.settings.CacheOutputRatePer1M)
 			}
 		}
 	}
-	if g.LastCacheIndex >= 0 {
+	provider, host := "", ""
+	if len(messages) > 0 {
+		provider, host = memory.NormalProvider(messages[0].Provider), messages[0].Host
+		if w := messages[0].WireDiff; w != nil && w.PrefixPct != nil {
+			g.WirePrefixPct, g.FirstDiffRegion = w.PrefixPct, w.FirstDiffRegion
+		}
+	}
+	g.CachePointCount = memory.CachePointCount(messages)
+	g.InjectedTokensEst = a.injectedTokens()
+	if a.CachePointShift != nil {
+		g.Reasons = append(g.Reasons, "terminal_cache_point_shifted") // a note, no warning
+	}
+	points := cachePointsReach(provider, host)
+	// A cache point is a promise only where the provider is known to get it. A
+	// measured hit is of the answer before and is told apart (MeasuredUsage).
+	if g.LastCacheIndex >= 0 && points && provider != "" {
 		g.Verdict = "safe"
+	}
+	prevLastCache, lastCache := o.prevLastCache, g.LastCacheIndex
+	if !points {
+		// what neither request's cache points could have cached
+		none := -1
+		prevLastCache, lastCache = &none, none
 	}
 	if o.prefix == nil {
 		if o.elapsed == nil {
@@ -399,10 +581,10 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 			if o.prevStableEnd != nil {
 				stableEnd = *o.prevStableEnd
 			}
-			if o.prevLastCache != nil && *o.prevLastCache >= 0 {
+			if prevLastCache != nil && *prevLastCache >= 0 {
 				// The previous request cached up to its last cache point: only
 				// a change inside that range breaks what it cached.
-				if i <= *o.prevLastCache {
+				if i <= *prevLastCache {
 					if i < g.InsertionIndex {
 						g.add("warn", "prefix_diverged_before_injection")
 					}
@@ -414,7 +596,7 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 				if i < min(g.InsertionIndex, stableEnd) {
 					g.add("warn", "prefix_diverged_before_injection")
 				}
-				if o.prevLastCache == nil && i <= min(g.LastCacheIndex, stableEnd-1) {
+				if prevLastCache == nil && i <= min(lastCache, stableEnd-1) {
 					g.add("risk", "prefix_diverged_in_cached_range")
 				}
 			}
@@ -427,16 +609,31 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		g.Reasons = append(g.Reasons, "ttl_guard_bypass")
 	}
 	at := a.Placement.Index
-	insert := a.Block != "" || (a.Transport != nil && a.Transport.Mode == "provider_manager_pdf" && a.Transport.Status == "delegated") || (a.Guide != nil && a.Guide.AfterMemory != "")
-	tail := a.Guide != nil && a.Guide.BeforeReply != ""
-	if insert && memory.SystemHoistRisk(messages, at) ||
-		tail && memory.SystemHoistRisk(messages, len(messages)) {
+	insert, tail, tailAt := a.inserts(), a.tail(), a.tailAt(messages)
+	asUser := a.DeliveryRole == "user"
+	if asUser {
+		// User messages stay where they are put, but a neighbouring user
+		// message with a cache point can be joined to them.
+		if points && (insert && memory.AdjacentCachedUser(messages, at) || tail && memory.AdjacentCachedUser(messages, tailAt)) {
+			g.add("warn", "non_hoist_adjacent_user_cache_risk")
+		}
+	} else if insert && memory.SystemHoistRisk(messages, at) ||
+		tail && memory.SystemHoistRisk(messages, tailAt) {
 		g.add("risk", "pocketrisu_system_hoisted")
+	}
+	if provider == "gemini" && g.InjectedTokensEst > geminiTailDeadzone && geminiDeadzoneModel(messages[0].CacheUsage) {
+		// For the user's own budget choice; nothing is trimmed for it.
+		g.Reasons = append(g.Reasons, "gemini_tail_deadzone_hint")
+	}
+	if tail && tailAt > memory.PrefillStart(messages) {
+		// The guide goes after the prefill (an earlier plugin, or the explicit
+		// end). Diagnostic only: it does not change the verdict.
+		g.Reasons = append(g.Reasons, "tail_guide_after_prefill")
 	}
 	if g.LastCacheIndex < 0 {
 		return g
 	}
-	if insert {
+	if insert && points {
 		if placement.AnchorBeforeCache && (a.Placement.Requested == "auto" || a.Placement.Requested == "after_anchor_marker") {
 			g.Reasons = append(g.Reasons, "anchor_before_cache_point")
 		}
@@ -445,20 +642,30 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 		}
 		// A merge that auto placement already avoided is not a warning.
 		if placement.MergeRisk {
-			if placement.LeadingSystemMerge {
-				g.add("risk", "leading_system_cache_merge")
-			} else {
+			if !placement.LeadingSystemMerge {
 				g.add("risk", "prev_user_merge_risk")
+			} else if !asUser { // a user message does not join the leading system
+				g.add("risk", "leading_system_cache_merge")
 			}
 		}
 		if placement.TerminalMerge {
 			g.Reasons = append(g.Reasons, "terminal_cached_user_merge")
+			if provider == "claude" && g.CachePointCount >= 2 {
+				// the earlier cache points still hit
+				g.Reasons = append(g.Reasons, "multi_cache_point_tail_only")
+			}
 		}
 	}
-	if tail && memory.SystemMergeTouchesCache(messages, len(messages), g.LastCacheIndex) {
-		g.add("risk", "tail_guide_cached_user_merge")
+	if tail && points {
+		if tailAt <= g.LastCacheIndex { // the prefill itself has the cache point
+			if !slices.Contains(g.Reasons, "explicit_before_cache_point") {
+				g.add("risk", "explicit_before_cache_point")
+			}
+		} else if memory.SystemMergeTouchesCache(messages, tailAt, g.LastCacheIndex) {
+			g.add("risk", "tail_guide_cached_user_merge")
+		}
 	}
-	if a.Input != nil && rewriteTouchesCache(messages, payload, a.Input.From, g.LastCacheIndex) {
+	if a.Input != nil && points && rewriteTouchesCache(messages, payload, a.Input.From, g.LastCacheIndex) {
 		g.add("risk", "input_rewrite_before_cache_point")
 	}
 	return g
@@ -467,7 +674,7 @@ func (a injectAnswer) assessCache(messages []memory.PayloadMessage, payload []st
 func (g *cacheGuard) attribute(o cacheObservation, mergeRisk bool) {
 	ac2 := slices.ContainsFunc(g.Reasons, func(reason string) bool {
 		switch reason {
-		case "explicit_before_cache_point", "leading_system_cache_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point", "pocketrisu_system_hoisted":
+		case "explicit_before_cache_point", "leading_system_cache_merge", "tail_guide_cached_user_merge", "input_rewrite_before_cache_point", "pocketrisu_system_hoisted", "non_hoist_adjacent_user_cache_risk":
 			return true
 		case "prev_user_merge_risk":
 			return mergeRisk

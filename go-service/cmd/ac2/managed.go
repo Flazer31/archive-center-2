@@ -137,6 +137,7 @@ func managedMariaDBArgs(port int, data, pool, initSQL, base, socket string) []st
 	args := []string{
 		"--no-defaults", "--datadir=" + data, "--bind-address=127.0.0.1",
 		"--port=" + strconv.Itoa(port), "--skip-log-bin", "--innodb-buffer-pool-size=" + pool,
+		"--loose-aria-pagecache-buffer-size=8M", "--loose-key-buffer-size=4M",
 		"--max-connections=80", "--max-allowed-packet=256M", "--init-file=" + initSQL,
 	}
 	if base != "" {

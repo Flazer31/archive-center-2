@@ -307,6 +307,8 @@ func TestDeliveryDateContrastAndSecretOnly(t *testing.T) {
 		withDate := budget == lineSize(date)
 		if !slices.Equal(secret.IDs, []string{"M1"}) || secret.SecretChars == 0 || secret.Chars > budget ||
 			strings.Contains(secret.Block, date) != withDate || secret.PDFBlock != "" ||
+			// 2.2 M-98: with no general text every PDF mode sends the block
+			// itself (memoryTransport "text_only"), which has the date
 			strings.Contains(secret.RetainedBlock, date) || (secret.Chars == lineSize(date)) != withDate {
 			t.Fatalf("secret-only budget %d, got %+v", budget, secret)
 		}

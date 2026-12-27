@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -92,6 +93,111 @@ func TestUpdateInterruptsIdleResponses(t *testing.T) {
 				t.Fatalf("stalled %s error=%v, want deadline exceeded", phase, err)
 			}
 		})
+	}
+}
+
+const htmlErrorPage = "<!DOCTYPE html>\n<html><head><title>Unicorn!</title></head><body>504</body></html>"
+
+// releaseFixture answers the release check with the given statuses in order
+// (the last one again after that); waits are recorded, not slept.
+func releaseFixture(t *testing.T, body, contentType string, statuses ...int) (s *Server, calls *atomic.Int32, waits *[]int) {
+	t.Helper()
+	calls, waits = &atomic.Int32{}, &[]int{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := int(calls.Add(1))
+		status := statuses[min(n, len(statuses))-1]
+		if status == http.StatusOK {
+			fmt.Fprint(w, `{"tag_name":"v9.9.9"}`)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(server.Close)
+	s = New(Config{APIBase: server.URL})
+	s.retryDelay = func(failed int) time.Duration { *waits = append(*waits, failed); return 0 }
+	return s, calls, waits
+}
+
+func TestReleaseCheckRetriesTemporaryStatus(t *testing.T) {
+	for _, status := range []int{429, 500, 502, 503, 504} {
+		s, calls, waits := releaseFixture(t, htmlErrorPage, "text/html", status, status, 200)
+		release, err := s.fetchGitHubLatestRelease(t.Context(), "fixture/project")
+		if err != nil || release.TagName != "v9.9.9" || calls.Load() != 3 || fmt.Sprint(*waits) != "[1 2]" {
+			t.Fatalf("%d: %+v after %d calls, waits %v: %v", status, release, calls.Load(), *waits, err)
+		}
+	}
+	if a, b := releaseRetryDelay(1), releaseRetryDelay(2); a <= 0 || b <= a || releaseRetryDelay(20) > 4*time.Second {
+		t.Fatalf("backoff %v, %v, %v", a, b, releaseRetryDelay(20))
+	}
+}
+
+func TestReleaseCheckErrorIsConcise(t *testing.T) {
+	const want = "github latest release returned HTTP 504 (temporary upstream error)"
+	for name, tc := range map[string]struct{ body, contentType, want string }{
+		"web page":              {htmlErrorPage, "text/html; charset=utf-8", want},
+		"web page without type": {"\n " + htmlErrorPage, "text/plain", want},
+		"typed as a web page":   {"Gateway", "text/html", want},
+		"empty":                 {"", "", want},
+		"API message":           {`{"message":"try later"}`, "application/json", want + `: {"message":"try later"}`},
+	} {
+		s, calls, _ := releaseFixture(t, tc.body, tc.contentType, 504)
+		_, err := s.fetchGitHubLatestRelease(t.Context(), "fixture/project")
+		if err == nil || err.Error() != tc.want || calls.Load() != 3 {
+			t.Errorf("%s: %d calls, error %q", name, calls.Load(), err)
+		}
+	}
+}
+
+func TestReleaseCheckDoesNotRetryOtherStatus(t *testing.T) {
+	for _, status := range []int{403, 404} {
+		s, calls, _ := releaseFixture(t, `{"message":"Not Found"}`, "application/json", status)
+		_, err := s.fetchGitHubLatestRelease(t.Context(), "fixture/project")
+		if err == nil || calls.Load() != 1 || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d: ", status)) || strings.Contains(err.Error(), "temporary") {
+			t.Errorf("%d: %d calls, error %v", status, calls.Load(), err)
+		}
+	}
+}
+
+func TestReleaseCheckRetriesTransportError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		calls int
+	}{
+		"dropped connection": {io.ErrUnexpectedEOF, 3},
+		"refused":            {&net.OpError{Op: "dial", Err: errors.New("connection refused")}, 3},
+		"other":              {errors.New("certificate is not trusted"), 1},
+	} {
+		calls := 0
+		s := New(Config{APIBase: "https://api.invalid", Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return nil, tc.err
+		})}})
+		s.retryDelay = func(int) time.Duration { return 0 }
+		if _, err := s.fetchGitHubLatestRelease(t.Context(), "fixture/project"); err == nil || calls != tc.calls {
+			t.Errorf("%s: %d calls, want %d: %v", name, calls, tc.calls, err)
+		}
+	}
+}
+
+func TestReleaseCheckCancelStopsRetries(t *testing.T) {
+	s, calls, _ := releaseFixture(t, "", "", 503)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.retryDelay = func(int) time.Duration { cancel(); return time.Hour }
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.fetchGitHubLatestRelease(ctx, "fixture/project")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
+			t.Fatalf("%d calls, error %v", calls.Load(), err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled check kept waiting for its retry")
 	}
 }
 

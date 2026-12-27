@@ -431,7 +431,7 @@ func TestNarrativeSettingsKeepOptions(t *testing.T) {
 		if path == "/settings/preprocess" {
 			hd = preprocessHandler(h.st.mods)
 		}
-		set := `{"ai_own":true,"ai":{"provider":"openai","model":"m","key":"sk-x-1234","timeout_ms":12345,"temperature":0,"max_tokens":4567,"extra_headers_json":"{\"X\":\"1\"}","extra_body_json":"{\"top_p\":1}","service_tier":"flex","claude_prompt_cache":"ephemeral_5m"}}`
+		set := `{"ai_own":true,"ai":{"provider":"openai","model":"m","key":"sk-x-1234","timeout_ms":12345,"temperature":0,"max_tokens":4567,"extra_headers_json":"{\"X\":\"1\"}","extra_body_json":"{\"top_p\":1}","service_tier":"flex","claude_prompt_cache":"ephemeral_5m","gemini_cache_write_opt_out":true,"num_ctx":8192,"json_format_hint":true}}`
 		if a := callMem(t, hd, "POST", path, set); a.Code != 200 {
 			t.Fatalf("%s: %s", path, a.Raw)
 		}
@@ -448,7 +448,7 @@ func TestNarrativeSettingsKeepOptions(t *testing.T) {
 		if view["deadline_s"] != bound || fmt.Sprint(view["service_tier_providers"]) != fmt.Sprint(tierProviders()) {
 			t.Fatalf("%s view: deadline %v tiers %v", path, view["deadline_s"], view["service_tier_providers"])
 		}
-		for k, want := range map[string]any{"timeout_ms": float64(12345), "temperature": float64(0), "max_tokens": float64(4567), "extra_headers_json": `{"X":"1"}`, "extra_body_json": `{"top_p":1}`, "service_tier": "flex", "claude_prompt_cache": "ephemeral_5m", "key_set": true} {
+		for k, want := range map[string]any{"timeout_ms": float64(12345), "temperature": float64(0), "max_tokens": float64(4567), "extra_headers_json": `{"X":"1"}`, "extra_body_json": `{"top_p":1}`, "service_tier": "flex", "claude_prompt_cache": "ephemeral_5m", "gemini_cache_write_opt_out": true, "num_ctx": float64(8192), "json_format_hint": true, "key_set": true} {
 			if got[k] != want {
 				t.Fatalf("%s %s: %v, want %v", path, k, got[k], want)
 			}

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -124,8 +125,22 @@ func RetryDelay(n int) time.Duration {
 
 // Answer is a received model answer with what was sent for it.
 type Answer struct {
-	Model, Request, ReadItems, Response string
-	PromptTokenDelta, OutputTokenDelta  *int
+	Model, Request, ReadItems, Response       string
+	PromptTokenDelta, OutputTokenDelta        *int
+	CacheReadTokenDelta, CacheWriteTokenDelta *int
+}
+
+// answerOf is the answer in hand of a job, with the usage not yet stored.
+func answerOf(job store.Job, model string, r Report) *Answer {
+	return &Answer{Model: model, Request: r.Prompt, ReadItems: r.Known, Response: r.Result.Content,
+		PromptTokenDelta: job.PromptTokenDelta, OutputTokenDelta: job.OutputTokenDelta,
+		CacheReadTokenDelta: job.CacheReadTokenDelta, CacheWriteTokenDelta: job.CacheWriteTokenDelta}
+}
+
+// clearUsage: the job's usage is stored, so the next write adds none again.
+func clearUsage(job *store.Job) {
+	job.PromptTokenDelta, job.OutputTokenDelta = nil, nil
+	job.CacheReadTokenDelta, job.CacheWriteTokenDelta = nil, nil
 }
 
 // PromptAssembler owns the critic's instructions, reminder and size budget.
@@ -244,10 +259,11 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 	} else if held != nil && job.State != "unreadable" {
 		// still not kept: keep it now, then store it
 		job.PromptTokenDelta, job.OutputTokenDelta = held.PromptTokenDelta, held.OutputTokenDelta
+		job.CacheReadTokenDelta, job.CacheWriteTokenDelta = held.CacheReadTokenDelta, held.CacheWriteTokenDelta
 		if err := st.KeepResponse(job, held.Model, held.Request, held.ReadItems, held.Response); err != nil {
 			keepNote = append(keepNote, "answer not kept before storing: "+err.Error())
 		} else {
-			job.PromptTokenDelta, job.OutputTokenDelta = nil, nil
+			clearUsage(&job)
 		}
 	}
 	if held != nil {
@@ -364,8 +380,11 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 						model = madeBy
 						r.Result = provider.Result{Content: resp}
 						r.Reused, reused = true, true
+						// no call: 0 tokens, and no cache count told (2.2), so
+						// it is not counted as a call that missed the cache
 						zero := 0
 						job.PromptTokenDelta, job.OutputTokenDelta = &zero, &zero
+						job.CacheReadTokenDelta, job.CacheWriteTokenDelta = nil, nil
 						keepNote = append(keepNote, "same request as an earlier job of this turn: its answer was stored, no call")
 					}
 				}
@@ -513,9 +532,15 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 					}
 					res.PromptTokens += got.PromptTokens
 					res.OutputTokens += got.OutputTokens
+					res.CacheReadTokens += got.CacheReadTokens
+					res.CacheWriteTokens += got.CacheWriteTokens
 					res.Seconds += got.Seconds
 					var notes []string
-					out, notes = memory.Parse(memory.FinalOutput(got.Content))
+					var diag memory.ParseDiagnostics
+					out, notes, diag = memory.ParseWithDiagnostics(memory.FinalOutput(got.Content))
+					if diag.Any() { // the merged answer no longer shows it
+						log.Printf("generation turn %d part %d: %s", r.Turn, k+1, diag)
+					}
 					raws = append(raws, partAnswer{k + 1, got.Content})
 					if !needsCall(out, notes, try > 0) {
 						break
@@ -548,12 +573,16 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		if err := st.KeepResponse(job, model, r.Prompt, r.Known, r.Result.Content); err != nil {
 			keepNote = append(keepNote, "answer not kept before storing: "+err.Error())
 		} else {
-			job.PromptTokenDelta, job.OutputTokenDelta = nil, nil
+			clearUsage(&job)
 		}
 	}
 	notes := keepNote
 	var parseNotes []string
-	r.Output, parseNotes = memory.Parse(memory.FinalOutput(r.Result.Content))
+	var diag memory.ParseDiagnostics
+	r.Output, parseNotes, diag = memory.ParseWithDiagnostics(memory.FinalOutput(r.Result.Content))
+	if diag.Any() { // counts only: no text of the chat or the answer
+		log.Printf("generation turn %d: %s", r.Turn, diag)
+	}
 	n := job.Attempts
 	if n < 1 {
 		n = 1
@@ -571,12 +600,12 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		if err := st.KeepUnreadable(job, model, r.Prompt, r.Known, r.Result.Content, r.Notes, time.Now().Add(RetryDelay(n))); err != nil {
 			// not recorded yet: the answer stays in hand and is recorded on
 			// the next run, without a call
-			r.Answer = &Answer{Model: model, Request: r.Prompt, ReadItems: r.Known, Response: r.Result.Content, PromptTokenDelta: job.PromptTokenDelta, OutputTokenDelta: job.OutputTokenDelta}
+			r.Answer = answerOf(job, model, r)
 			return r, err
 		}
 		return r, ErrUnreadable
 	}
-	r.Answer = &Answer{Model: model, Request: r.Prompt, ReadItems: r.Known, Response: r.Result.Content, PromptTokenDelta: job.PromptTokenDelta, OutputTokenDelta: job.OutputTokenDelta}
+	r.Answer = answerOf(job, model, r)
 	notes = append(notes, parseNotes...)
 	// the lists of their own are read into the stored items, and a new
 	// current state names the one it replaces (1.3)
@@ -2221,4 +2250,6 @@ func addUsage(job *store.Job, r provider.Result) {
 	}
 	add(&job.PromptTokenDelta, r.PromptTokenCount, r.PromptTokens)
 	add(&job.OutputTokenDelta, r.OutputTokenCount, r.OutputTokens)
+	add(&job.CacheReadTokenDelta, r.CacheReadTokenCount, r.CacheReadTokens)
+	add(&job.CacheWriteTokenDelta, r.CacheWriteTokenCount, r.CacheWriteTokens)
 }

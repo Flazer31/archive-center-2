@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -318,8 +319,8 @@ type DeliveryTracePage struct {
 }
 
 // DeliveryTraceRows reads one chat-owned delivery and only the requested
-// candidate JSON elements. DB JSON processing may scan the array; Go receives
-// at most one page, plus this delivery's existing snapshot and Block.
+// candidate JSON elements. The DB reads the stored array's text once; Go
+// receives at most one page, plus this delivery's existing snapshot and Block.
 func (d *DB) DeliveryTraceRows(session string, id int64, cursor, limit int) (*DeliveryTracePage, error) {
 	if cursor < 0 {
 		cursor = 0
@@ -337,28 +338,30 @@ func (d *DB) DeliveryTraceRows(session string, id int64, cursor, limit int) (*De
 	if cursor < end && limit < end-cursor {
 		end = cursor + limit
 	}
-	rows, err := d.sql.Query(`SELECT JSON_EXTRACT(x.trace, CONCAT('$[', j.n-1, ']'))
-		FROM delivery_traces AS d JOIN delivery_trace_details x ON x.trace_id=d.id,
-		JSON_TABLE(x.trace, '$[*]' COLUMNS (n FOR ORDINALITY)) AS j
-		WHERE d.session_key=? AND d.id=? AND j.n>? AND j.n<=? ORDER BY j.n`, session, id, cursor, end)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	page.Trace = []TraceRow{}
-	for rows.Next() {
-		var raw string
-		var row TraceRow
-		if err := rows.Scan(&raw); err != nil {
+	if cursor < end {
+		// One pass over the stored text takes the page's elements (2.2,
+		// M-145); JSON_TABLE made a row of every candidate for each page,
+		// then searched the text again for each element.
+		paths := make([]string, 0, end-cursor)
+		for i := cursor; i < end; i++ {
+			paths = append(paths, `'$[`+strconv.Itoa(i)+`]'`)
+		}
+		var raw sql.NullString
+		err := d.sql.QueryRow(`SELECT JSON_EXTRACT(x.trace, `+strings.Join(paths, ",")+`)
+			FROM delivery_traces d JOIN delivery_trace_details x ON x.trace_id=d.id WHERE d.session_key=? AND d.id=?`, session, id).Scan(&raw)
+		if err != nil && err != sql.ErrNoRows { // dropped since the summary was read: no rows
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(raw), &row); err != nil {
-			return nil, err
+		if raw.Valid {
+			text := raw.String
+			if len(paths) == 1 {
+				text = "[" + text + "]" // one path answers the element itself
+			}
+			if err := json.Unmarshal([]byte(text), &page.Trace); err != nil {
+				return nil, err
+			}
 		}
-		page.Trace = append(page.Trace, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	if end < page.RowTotal {
 		page.NextCursor = &end
@@ -387,14 +390,37 @@ func (d *DB) DeliveryTraceSummary(session string, id int64) (*DeliveryTracePage,
 
 // DeliveryTraces reads a chat's latest deliveries, the newest first.
 func (d *DB) DeliveryTraces(session string, limit int) ([]DeliveryTrace, error) {
-	out := []DeliveryTrace{}
+	stored, err := d.StoredDeliveryTraces(session, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DeliveryTrace, len(stored))
+	for i, t := range stored {
+		out[i] = t.DeliveryTrace
+		if err := json.Unmarshal(t.Trace, &out[i].Trace); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// StoredDeliveryTrace is a delivery with its candidate rows as stored text:
+// for a list that only passes them on (2.2, M-145).
+type StoredDeliveryTrace struct {
+	DeliveryTrace
+	Trace json.RawMessage `json:"trace"`
+}
+
+// StoredDeliveryTraces is DeliveryTraces without reading the candidate rows.
+func (d *DB) StoredDeliveryTraces(session string, limit int) ([]StoredDeliveryTrace, error) {
+	out := []StoredDeliveryTrace{}
 	rows, err := d.sql.Query(`SELECT d.id, d.at, JSON_REMOVE(d.summary,'$.candidate_outcomes'), x.block, x.trace FROM delivery_traces d JOIN delivery_trace_details x ON x.trace_id=d.id WHERE d.session_key=? ORDER BY d.id DESC LIMIT ?`, session, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var t DeliveryTrace
+		var t StoredDeliveryTrace
 		var s, tr string
 		if err := rows.Scan(&t.ID, &t.At, &s, &t.Block, &tr); err != nil {
 			return nil, err
@@ -402,9 +428,7 @@ func (d *DB) DeliveryTraces(session string, limit int) ([]DeliveryTrace, error) 
 		if err := json.Unmarshal([]byte(s), &t.Summary); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(tr), &t.Trace); err != nil {
-			return nil, err
-		}
+		t.Trace = json.RawMessage(tr)
 		out = append(out, t)
 	}
 	return out, rows.Err()

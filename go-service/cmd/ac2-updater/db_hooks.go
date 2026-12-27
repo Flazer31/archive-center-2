@@ -31,19 +31,31 @@ func crossesV20(c packageupdate.DBCheckpoint) bool {
 	return oldVersion[0] < 2 && newVersion[0] >= 2
 }
 
+func needsV2PlusBackup(c packageupdate.DBCheckpoint) bool {
+	oldVersion, _ := packageupdate.ParseVersion(c.OldVersion)
+	newVersion, _ := packageupdate.ParseVersion(c.NewVersion)
+	return oldVersion[0] >= 2 && newVersion[0] >= 2 && packageupdate.CompareVersions(c.OldVersion, c.NewVersion) != 0
+}
+
 func (h managedDBHooks) Backup(c packageupdate.DBCheckpoint) (string, bool, error) {
-	if !crossesV20(c) {
+	crossing := crossesV20(c)
+	if !crossing && !needsV2PlusBackup(c) {
 		return "unchanged", false, nil
 	}
-	pending, err := packageupdate.LegacyHandoffPending(h.root)
-	if err != nil {
-		return "", false, err
-	}
-	if pending {
-		return "", false, store.ErrLegacyMigrationPending
+	if crossing {
+		pending, err := packageupdate.LegacyHandoffPending(h.root)
+		if err != nil {
+			return "", false, err
+		}
+		if pending {
+			return "", false, store.ErrLegacyMigrationPending
+		}
 	}
 	if argumentValue(h.args, "mariadb-dsn", "") != "" {
-		return "", false, errors.New("managed migration requires the package-owned database")
+		if crossing {
+			return "", false, errors.New("managed migration requires the package-owned database")
+		}
+		return "external", false, nil
 	}
 	if err := os.MkdirAll(c.DataDir, 0700); err != nil {
 		return "", false, err
@@ -61,15 +73,18 @@ func (h managedDBHooks) Backup(c packageupdate.DBCheckpoint) (string, bool, erro
 	if err != nil {
 		return "", false, err
 	}
-	if info.IsDir() && info.Mode()&os.ModeSymlink == 0 && store.IsManagedV20ReadyOffline(c.DataDir) {
+	if crossing && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && store.IsManagedV20ReadyOffline(c.DataDir) {
 		return "already_v20", false, nil
+	}
+	if !crossing && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+		return "symlink", false, nil
 	}
 	digest, err := store.CopyOfflineMariaDB(source, filepath.Join(c.BackupDir, "mariadb-v20"))
 	return digest, err == nil, err
 }
 
 func (h managedDBHooks) Migrate(c packageupdate.DBCheckpoint) error {
-	if !crossesV20(c) || !c.HasBackup {
+	if !c.HasBackup || (!crossesV20(c) && !needsV2PlusBackup(c)) {
 		return nil
 	}
 	name := "ac2"
@@ -112,7 +127,8 @@ func (h managedDBHooks) Migrate(c packageupdate.DBCheckpoint) error {
 }
 
 func (h managedDBHooks) Restore(c packageupdate.DBCheckpoint) error {
-	if !crossesV20(c) {
+	crossing := crossesV20(c)
+	if !crossing && !needsV2PlusBackup(c) {
 		return nil
 	}
 	if !c.HasBackup && c.Generation != "fresh" {
@@ -195,8 +211,10 @@ func (h managedDBHooks) Restore(c packageupdate.DBCheckpoint) error {
 	if digest != c.Generation {
 		return fmt.Errorf("database restore backup digest mismatch")
 	}
-	if err := os.Remove(filepath.Join(c.DataDir, store.ManagedV20ReadyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if crossing {
+		if err := os.Remove(filepath.Join(c.DataDir, store.ManagedV20ReadyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	if err := store.SyncDatabaseDirectory(c.DataDir); err != nil {
 		return err

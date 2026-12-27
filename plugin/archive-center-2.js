@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 2.1.0
+//@display-name Archive Center 2 2.2.0
 //@api 3.0
-//@version 2.1.0
+//@version 2.2.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "2.1.0";
+  const PLUGIN_VERSION = "2.2.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -161,13 +161,63 @@
   // ---- 1.10 opt-in real cache monitor (this browser only) ----
   // Off by default: while off, api.getFetchLogs is never called (no
   // permission popup). On: the host's fetch logs are read here and only the
-  // token counts of the provider's usage are taken from them. Nothing of a
-  // log (body, response, address) is sent to the backend or anywhere else.
+  // token counts of the provider's usage are taken from them; the last ones
+  // go with the next memory request to this user's own backend (2.2).
+  // Nothing else of a log (body, response, address) is sent anywhere.
   const CACHE_MON_KEY = "ac2_cache_monitor_v1";
   const cacheMon = { on: false, scanning: false, timer: null, seen: new Set(), baseline: false, latest: null, lastPct: null, sessionCached: 0, sessionPrompt: 0,
-    measured: 0, unmeasured: 0, recent: [], excluded429: 0, drop: null, denied: false, error: "", at: null, listeners: new Set() };
+    sessionCacheWrite: 0, sessionOutput: 0, sessionReportedCost: 0, sessionReportedCount: 0, sessionMeasuredTurns: 0,
+    measured: 0, unmeasured: 0, recent: [], excluded429: 0, drop: null, denied: false, error: "", at: null, listeners: new Set(),
+    // for the backend's guard (2.2): host is told by the logs' shape; sent is
+    // the last main request's delivery ({ id, at, chat, request }), awaiting is
+    // it once its output came, until the logs are read
+    host: "", sent: null, awaiting: null, view: null,
+    // byChat: each chat's own last answer (as latest), the last 16 chats; only
+    // this goes to the backend, never another chat's
+    byChat: new Map(),
+    // meta: the main request whose answer's own usage is being read from the
+    // body hook (Gemini); harvested: counts taken that way, which the logs
+    // will show once more
+    // quietUntil: the main answer is on its way or just came (runtimeDelay)
+    meta: null, harvested: [], quietUntil: 0 };
+  const USAGE_CHATS = 16;
+  const HARVESTED_MS = 30000;
   async function restoreCacheMonitor() {
     try { cacheMon.on = (await api.safeLocalStorage.getItem(CACHE_MON_KEY)) === "1"; } catch (_) { cacheMon.on = false; }
+  }
+  // the settings part drawn from the monitor: one at a time, none (null) once
+  // its screen is left or closed (2.2)
+  function cacheMonWatch(fn) {
+    if (cacheMon.view) cacheMon.listeners.delete(cacheMon.view);
+    cacheMon.view = fn;
+    if (fn) cacheMon.listeners.add(fn);
+  }
+  // the anchor marker each backend told, by its address, kept on this device:
+  // the first request after loading is marked like the ones after it. A
+  // failed read or write only leaves that request unmarked.
+  const ANCHOR_KEY = "ac2_anchor_v1";
+  let anchors = null; // { address: marker }, once read
+  async function anchorsRead() {
+    let kept = null;
+    if (!anchors) try { kept = JSON.parse((await api.safeLocalStorage.getItem(ANCHOR_KEY)) || "null"); } catch (_) {}
+    if (!anchors) anchors = new Map(Object.entries(kept && typeof kept === "object" ? kept : {}).filter(([, v]) => typeof v === "string"));
+    return anchors;
+  }
+  // read once at load (with the address), so a memory request reads the marker
+  // without waiting: a wait there lets /observe take the request's own events
+  async function restoreAnchor() {
+    try { await anchorsRead(); await conn(); } catch (_) {}
+  }
+  const anchorNowSync = () => (anchors && connCache && anchors.get(connCache.url)) || "";
+  async function keepAnchor(anchor) {
+    try {
+      const url = (await conn()).url, all = await anchorsRead();
+      if ((all.get(url) || "") === anchor) return;
+      all.delete(url);
+      all.set(url, anchor);
+      if (all.size > 8) all.delete(all.keys().next().value);
+      await api.safeLocalStorage.setItem(ANCHOR_KEY, JSON.stringify(Object.fromEntries(all)));
+    } catch (_) {}
   }
   function cacheMonChanged() {
     for (const fn of [...cacheMon.listeners]) Promise.resolve().then(fn).catch(recordPluginError);
@@ -184,9 +234,18 @@
     if (on) { cacheMon.baseline = false; await scanFetchLogs(true); } else cacheMonChanged();
     return kept;
   }
-  // after an output (debounced): never in the request's way
-  function cacheMonitorSchedule() {
+  // whether a request's answer can be told apart: none ran beside it, and the
+  // output is of its chat (chat undefined: the host did not say)
+  const answerOf = (request, chat) => !request.mixed && (chat == null || !request.chat || String(chat) === request.chat);
+  // after an output (debounced): never in the request's way. retired: what that
+  // output ended (hostOutputCame; null: not known); a newer request sent
+  // meanwhile is not told its usage, nor any when it may be another's output
+  function cacheMonitorSchedule(chat, retired) {
+    commitMetaUsage(chat, retired);
+    cacheMon.quietUntil = Date.now() + 4000;
     if (!cacheMon.on || unloaded || typeof api.getFetchLogs !== "function") return;
+    const others = retired && (retired.ambiguous || !(cacheMon.sent && cacheMon.sent.request === retired.request.sent));
+    cacheMon.awaiting = !others && cacheMon.sent && answerOf(cacheMon.sent.request, chat) ? cacheMon.sent : null;
     if (cacheMon.timer) clearTimeout(cacheMon.timer);
     cacheMon.timer = setTimeout(() => { cacheMon.timer = null; scanFetchLogs(false).catch(recordPluginError); }, 400);
   }
@@ -218,21 +277,33 @@
     return out;
   }
   // numbers only: { kind, cached (null = not told), prompt } or null; a later
-  // chunk's value wins (a stream's last usage is its total)
+  // chunk's value wins (a stream's last usage is its total). Only when told
+  // (2.2): cacheWrite, cacheWriteTTL, output, reportedCost (USD), model, and
+  // input, Anthropic's count without the cached tokens.
   function measureUsage(objs) {
     const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
     let g = null, o = null;
-    const a = {};
+    const a = {}, more = {}, go = {};
+    const tell = (to, k, v) => { if (v !== undefined) to[k] = v; };
     const visit = (v, depth) => {
       if (!v || typeof v !== "object" || depth > 5) return;
       if (Array.isArray(v)) { for (const x of v) visit(x, depth + 1); return; }
+      for (const name of [v.message && v.message.model, v.modelVersion, v.model]) if (typeof name === "string" && name) more.model = name.slice(0, 120);
       const um = v.usageMetadata;
-      if (um && typeof um === "object" && num(um.promptTokenCount) !== undefined) {
-        const c = num(um.cachedContentTokenCount);
-        g = { prompt: um.promptTokenCount, cached: c !== undefined ? c : (um.cachedContentTokenCount === null ? null : (g ? g.cached : 0)) };
+      if (um && typeof um === "object") for (const k of ["candidatesTokenCount", "thoughtsTokenCount"]) tell(go, k, num(um[k]));
+      if (um && typeof um === "object") {
+        // a stream's chunk may tell only one of the two; a prompt told with
+        // no cached count at all means 0 (proto3 leaves a 0 out)
+        const p = num(um.promptTokenCount), c = num(um.cachedContentTokenCount);
+        if (p !== undefined || c !== undefined) g = { prompt: p ?? (g ? g.prompt : undefined), cached: c !== undefined ? c : (um.cachedContentTokenCount === null ? null : (g ? g.cached : 0)) };
       }
       for (const u of [v.usage, v.message && v.message.usage]) {
         if (!u || typeof u !== "object") continue;
+        const wrote = u.cache_creation;
+        tell(more, "output", num(u.completion_tokens) ?? num(u.output_tokens));
+        tell(more, "cacheWrite", num(u.prompt_tokens_details && u.prompt_tokens_details.cache_write_tokens) ?? num(u.cache_creation_input_tokens));
+        if (num(u.cost) >= 0) more.reportedCost = u.cost;
+        if (wrote && (wrote.ephemeral_5m_input_tokens > 0 || wrote.ephemeral_1h_input_tokens > 0)) more.cacheWriteTTL = !(wrote.ephemeral_1h_input_tokens > 0) ? "5m" : wrote.ephemeral_5m_input_tokens > 0 ? "mixed" : "1h";
         if (num(u.prompt_tokens) !== undefined) {
           const c = num(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) ?? num(u.prompt_cache_hit_tokens);
           o = { prompt: u.prompt_tokens, cached: c !== undefined ? c : (o && o.cached !== null ? o.cached : null) };
@@ -246,18 +317,127 @@
       if (v.response && typeof v.response === "object") visit(v.response, depth + 1);
     };
     for (const x of objs) visit(x, 0);
-    if (g) return { kind: "gemini", ...g };
+    if (g && g.prompt !== undefined) {
+      // Gemini bills its thoughts as output
+      if (Object.keys(go).length) more.output = (go.candidatesTokenCount ?? 0) + (go.thoughtsTokenCount ?? 0);
+      return { kind: "gemini", ...g, ...more };
+    }
     if (a.input_tokens !== undefined) {
       if (a.cache_read_input_tokens === undefined && a.cache_creation_input_tokens === undefined) {
-        return { kind: "anthropic", cached: null, prompt: a.input_tokens };
+        return { kind: "anthropic", cached: null, prompt: a.input_tokens, input: a.input_tokens, ...more };
       }
       const read = a.cache_read_input_tokens ?? 0;
-      return { kind: "anthropic", cached: read, prompt: a.input_tokens + read + (a.cache_creation_input_tokens ?? 0) };
+      return { kind: "anthropic", cached: read, prompt: a.input_tokens + read + (a.cache_creation_input_tokens ?? 0), input: a.input_tokens, ...more };
     }
-    if (o) return { kind: "openai", ...o };
+    if (o) return { kind: "openai", ...o, ...more };
     return null;
   }
   const LLM_RESPONSE = /"(choices|candidates|usageMetadata|stop_reason|finish_reason|usage)"/;
+  // the host's placeholder for a streamed answer whose text it did not keep;
+  // told as such only where the request itself is a model call
+  const STREAMED_FETCH = /^\s*"?Streamed Fetch"?\s*$/i;
+  const LLM_REQUEST = /"(messages|contents|input|prompt)"\s*:/;
+  const isStreamedCall = (log, text) => STREAMED_FETCH.test(text) &&
+    (log.body && typeof log.body === "object" ? ["messages", "contents", "input", "prompt"].some((k) => k in log.body) : LLM_REQUEST.test(String(log.body ?? "").slice(0, 20000)) ||
+      /generateContent|\/(chat\/completions|messages|responses|completions)\b/i.test(String(log.url || "")));
+  // each log's key by what tells it apart without reading it whole (its time,
+  // address, lengths and three short pieces), kept from the scan before: the
+  // host gives new objects each time. No text of a log is held.
+  let logKeys = new Map();
+  function logKey(log, text, used) {
+    const body = typeof log.body === "string" ? log.body : "";
+    const pieces = (s) => [s.length, s.slice(0, 64), s.slice(s.length >> 1, (s.length >> 1) + 64), s.slice(-64)];
+    const row = [log.timestamp ?? log.date, log.url, log.status ?? log.statusCode];
+    const short = relayKey(JSON.stringify([...row, pieces(text), pieces(body)]));
+    const key = logKeys.get(short) || JSON.stringify([...row, fingerprint(text), body ? fingerprint(body) : ""]);
+    used.set(short, key);
+    return key;
+  }
+  // a chat's own last answer, the chat used last kept last
+  function keepChatUsage(entry) {
+    if (!entry.chat) return;
+    cacheMon.byChat.delete(entry.chat);
+    cacheMon.byChat.set(entry.chat, entry);
+    if (cacheMon.byChat.size > USAGE_CHATS) cacheMon.byChat.delete(cacheMon.byChat.keys().next().value);
+  }
+  // one model call's usage into the counts; only: { delivery, chat } it
+  // belongs to, empty when that is not known
+  function countUsage(r, only) {
+    const previousTime = cacheMon.latest?.logTime;
+    const older = r.logTime != null && previousTime != null && r.logTime < previousTime;
+    if (r.u) {
+      cacheMon.sessionMeasuredTurns++;
+      cacheMon.sessionCacheWrite += r.u.cacheWrite ?? 0; cacheMon.sessionOutput += r.u.output ?? 0; cacheMon.sessionReportedCost += r.u.reportedCost ?? 0;
+      if (r.u.reportedCost != null && r.u.reportedCost >= 0) cacheMon.sessionReportedCount++; // a told $0 is told too
+    }
+    if (!r.u || r.u.cached == null) {
+      cacheMon.unmeasured++;
+      const entry = { measured: false, ...(r.reason ? { reason: r.reason } : {}), ...(r.meta ? { meta: true } : {}), ...(r.u || {}), logTime: r.logTime ?? previousTime, ...only };
+      keepChatUsage(entry);
+      if (older) return;
+      cacheMon.latest = entry;
+      cacheMon.recent.push(null);
+      return;
+    }
+    const pct = r.u.prompt > 0 ? (100 * r.u.cached) / r.u.prompt : 0;
+    cacheMon.sessionCached += r.u.cached; cacheMon.sessionPrompt += r.u.prompt; cacheMon.measured++;
+    const entry = { measured: true, ...(r.meta ? { meta: true } : {}), ...r.u, pct, logTime: r.logTime ?? previousTime, ...only };
+    keepChatUsage(entry);
+    if (older) return;
+    const before = cacheMon.lastPct;
+    cacheMon.latest = entry;
+    cacheMon.recent.push(pct);
+    if (before != null && before >= 70 && pct < 50) cacheMon.drop = { from: before, to: pct };
+    else if (pct >= 50) cacheMon.drop = null;
+    cacheMon.lastPct = pct;
+  }
+  // 2.2: the usage Gemini's own answer tells the body hook ("meta_gemini",
+  // and "meta_gemini_stream" chunk by chunk): read where the logs are not
+  // (no permission, "Streamed Fetch"). Only while the monitor is on.
+  function seeMetaUsage(value) {
+    const run = cacheMon.meta;
+    if (!run || !cacheMon.on) return;
+    if (hostOverlaps() || relay.inflight) { run.request.mixed = true; return; } // whose usage it is, is not known
+    const visit = (v, depth) => {
+      if (!v || typeof v !== "object" || depth > 5) return;
+      if (Array.isArray(v)) { for (const x of v) visit(x, depth + 1); return; }
+      const um = v.usageMetadata;
+      if (typeof v.modelVersion === "string" && v.modelVersion) run.model = v.modelVersion;
+      if (um && typeof um === "object") for (const k of ["promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount"]) if (typeof um[k] === "number" || um[k] === null) run.usage[k] = um[k];
+      if (v.response && typeof v.response === "object") visit(v.response, depth + 1);
+    };
+    for (const v of usageObjects(typeof value === "string" ? value : "", value)) visit(v, 0);
+  }
+  // the answer ended: its last told counts are one model call's
+  function commitMetaUsage(chat, retired) {
+    const run = cacheMon.meta;
+    if (retired && (retired.ambiguous || run && run.request !== retired.request.sent)) return; // maybe another request's, still on its way
+    cacheMon.meta = null;
+    const u = run && cacheMon.on && answerOf(run.request, chat) ? measureUsage([{ usageMetadata: run.usage, modelVersion: run.model }]) : null;
+    if (!u) return;
+    const now = Date.now();
+    countUsage({ u, logTime: now, meta: true }, run.delivery ? { delivery: run.delivery, chat: run.request.chat } : {});
+    cacheMon.recent = cacheMon.recent.slice(-10);
+    cacheMon.harvested = [...cacheMon.harvested, { prompt: u.prompt, cached: u.cached, at: now }].slice(-8);
+    cacheMon.sent = null; // counted: the logs' next call is not this request's
+    cacheMonChanged();
+  }
+  // Gemini's own endpoint, by the end of the address's path only: a query or
+  // another path may hold the same word
+  function isGeminiCall(url) {
+    try { return /:(?:stream)?generateContent$/i.test(new URL(String(url)).pathname); } catch (_) { return false; }
+  }
+  // a log of an answer already counted by commitMetaUsage; each once, only a
+  // call to Gemini, and only while its log is still about to come
+  function wasHarvested(u, streamed, url) {
+    const now = Date.now();
+    cacheMon.harvested = cacheMon.harvested.filter((h) => now - h.at <= HARVESTED_MS);
+    if (!isGeminiCall(url)) return false;
+    const i = streamed ? cacheMon.harvested.length - 1 : u && u.kind === "gemini" ? cacheMon.harvested.findIndex((h) => h.prompt === u.prompt && h.cached === u.cached) : -1;
+    if (i < 0) return false;
+    cacheMon.harvested.splice(i, 1);
+    return true;
+  }
   async function scanFetchLogs(asBaseline) {
     if (!cacheMon.on || cacheMon.scanning || unloaded || typeof api.getFetchLogs !== "function") return;
     cacheMon.scanning = true;
@@ -268,51 +448,49 @@
       if (logs == null) { cacheMon.denied = true; return; } // permission refused
       cacheMon.denied = false; cacheMon.error = ""; cacheMon.at = Date.now();
       if (!Array.isArray(logs)) return;
+      // only PocketRisu gives its log rows a time (both hosts call their
+      // server version "node"); without the logs a chat's own fields tell it
+      // (onBeforeRequest)
+      if (logs.some((l) => l && typeof l === "object" && typeof l.timestamp === "number")) cacheMon.host = "PocketRisu";
+      const answered = cacheMon.awaiting;
+      cacheMon.awaiting = null;
       let base = "";
       try { base = (await conn()).url; } catch (_) {}
       if (!cacheMon.on || unloaded) return;
       // the host keeps its newest log first: read from the oldest
-      const results = [];
+      const results = [], held = new Set(), used = new Map();
       for (const log of logs.slice().reverse()) {
         if (!log || typeof log !== "object") continue;
         const text = typeof log.response === "string" ? log.response : "";
-        const key = JSON.stringify([log.timestamp ?? log.date, log.url, log.status ?? log.statusCode, fingerprint(text), typeof log.body === "string" ? fingerprint(log.body) : ""]);
+        const key = logKey(log, text, used);
+        held.add(key);
         if (cacheMon.seen.has(key)) continue;
         cacheMon.seen.add(key);
         if (isAC2Url(log.url, base) || isRelayFetchLog(log)) continue;
         if (fetchLogIs429(log, text)) { results.push({ k429: true }); continue; }
         const raw = log.response && typeof log.response === "object" ? log.response : null;
         const u = measureUsage(usageObjects(text, raw));
-        if (!u && !(raw ? ["choices", "candidates", "content"].some((k) => k in raw) : LLM_RESPONSE.test(text.slice(0, 20000)))) continue; // not a model call
+        const streamed = !u && isStreamedCall(log, text);
+        if (!u && !streamed && !(raw ? ["choices", "candidates", "content"].some((k) => k in raw) : LLM_RESPONSE.test(text.slice(0, 20000)))) continue; // not a model call
+        if (wasHarvested(u, streamed, log.url)) continue;
         const logTime = typeof log.timestamp === "number" ? log.timestamp : Date.parse(log.timestamp ?? log.date);
-        results.push({ u, logTime: Number.isFinite(logTime) ? logTime : null });
+        results.push({ u, logTime: Number.isFinite(logTime) ? logTime : null, ...(streamed ? { reason: "streamed_fetch_unreadable" } : {}) });
       }
-      if (cacheMon.seen.size > 600) cacheMon.seen = new Set([...cacheMon.seen].slice(-300));
+      logKeys = used;
+      // a log the host still holds is never forgotten: it would be counted again
+      if (cacheMon.seen.size > 600) cacheMon.seen = new Set([...[...cacheMon.seen].filter((k) => !held.has(k)).slice(-300), ...held]);
       const first = !cacheMon.baseline;
       cacheMon.baseline = true;
       // turned on: what was there before is the baseline. The first read
       // after loading counts only the newest call
       const use = asBaseline ? [] : first ? results.slice(-1) : results;
+      // which delivery a count belongs to is known only when one model call
+      // was made since that request went; otherwise the count goes without it
+      const calls = results.filter((r) => !r.k429);
+      const only = !asBaseline && answered && answerOf(answered.request) && calls.length === 1 && (calls[0].logTime == null || calls[0].logTime >= answered.at) ? { delivery: answered.id, chat: answered.chat } : {};
       for (const r of use) {
-        if (r.k429) { cacheMon.excluded429++; continue; }
-        const previousTime = cacheMon.latest?.logTime;
-        const older = r.logTime != null && previousTime != null && r.logTime < previousTime;
-        if (!r.u || r.u.cached == null) {
-          cacheMon.unmeasured++;
-          if (older) continue;
-          cacheMon.latest = { measured: false, logTime: r.logTime ?? previousTime };
-          cacheMon.recent.push(null);
-          continue;
-        }
-        const pct = r.u.prompt > 0 ? (100 * r.u.cached) / r.u.prompt : 0;
-        cacheMon.sessionCached += r.u.cached; cacheMon.sessionPrompt += r.u.prompt; cacheMon.measured++;
-        if (older) continue;
-        const before = cacheMon.lastPct;
-        cacheMon.latest = { measured: true, cached: r.u.cached, prompt: r.u.prompt, pct, logTime: r.logTime ?? previousTime };
-        cacheMon.recent.push(pct);
-        if (before != null && before >= 70 && pct < 50) cacheMon.drop = { from: before, to: pct };
-        else if (pct >= 50) cacheMon.drop = null;
-        cacheMon.lastPct = pct;
+        if (r.k429) cacheMon.excluded429++;
+        else countUsage(r, only);
       }
       cacheMon.recent = cacheMon.recent.slice(-10);
     } finally {
@@ -1351,6 +1529,53 @@
   // fingerprint does not match is not this plugin's and is never taken out.
   const BLOCK_TITLE = "[Archive Center: records of earlier turns of this story | ";
   const GUIDE_TITLE = "[Archive Center: narrative guide | "; // the backend's narrative guide (E03)
+  // 2.2: what goes out as text has the same first line every turn (a cache
+  // plugin tells a card by its first line): the title without the
+  // fingerprint. Such a message is this plugin's only when its body is one of
+  // the last delivered here; the same words over another body are not.
+  const stableTitle = (title) => title.slice(0, -3) + "]";
+  // the part a PDF leaves out goes as text under a first line of its own, so
+  // two of this plugin's messages never open alike
+  const RETAINED_TITLE = "[Archive Center: records of earlier turns of this story (protected)]";
+  const STABLE_TITLES = [stableTitle(BLOCK_TITLE), stableTitle(GUIDE_TITLE), RETAINED_TITLE];
+  const EMPTY_PDF = "<pm-pdf>\n\n</pm-pdf>";
+  // chat: what was last delivered in it, the last used last. A body
+  // fingerprint for a text under a stable first line, "| " before it for one
+  // that went with its fingerprint (a PDF's), EMPTY_PDF for the empty wrapper
+  // (for a user message, isDelivered); a system message is known by the last
+  // 64 bodies of any chat
+  const recentDelivered = new Map(), recentBodies = new Set();
+  const RECENT_DELIVERED_CHATS = 16, RECENT_DELIVERED_MAX = 16, RECENT_BODIES_MAX = 64;
+  function rememberBody(h) {
+    recentBodies.delete(h);
+    recentBodies.add(h);
+    if (recentBodies.size > RECENT_BODIES_MAX) recentBodies.delete(recentBodies.values().next().value);
+  }
+  function rememberDelivered(chat, key) {
+    const own = recentDelivered.get(chat) || new Set();
+    recentDelivered.delete(chat);
+    recentDelivered.set(chat, own);
+    own.delete(key);
+    own.add(key);
+    if (own.size > RECENT_DELIVERED_MAX) own.delete(own.values().next().value);
+    if (recentDelivered.size > RECENT_DELIVERED_CHATS) recentDelivered.delete(recentDelivered.keys().next().value);
+  }
+  const wasDelivered = (key, chat) => (chat === undefined ? recentBodies.has(key) : !!recentDelivered.get(chat)?.has(key));
+  // a text of the backend as it goes out in this chat; kept: the part that
+  // stays text beside a PDF. The empty wrapper has no fingerprint: it is kept
+  // for the chat only when it goes out as a user message, else the user's own
+  // would be taken for it
+  function deliveredText(text, chat, kept, role) {
+    if (text === EMPTY_PDF) { if (role === "user") rememberDelivered(chat, EMPTY_PDF); return text; }
+    const h = deliveredFingerprint(text);
+    if (typeof h !== "string") return text;
+    const nl = text.indexOf("\n");
+    const title = [BLOCK_TITLE, GUIDE_TITLE].find((t) => text.startsWith(t));
+    if (!title || text.slice(0, nl + 1).match(PDF_TOKEN)) { rememberDelivered(chat, "| " + h); return text; } // the marker finds its PDF
+    rememberDelivered(chat, h);
+    rememberBody(h);
+    return (kept ? RETAINED_TITLE : stableTitle(title)) + text.slice(nl);
+  }
   const pdfRequests = new Map();
   // a marked request whose body never came (the request failed or went
   // another way) is not kept: entries end after 10 minutes (let go when one
@@ -1372,26 +1597,65 @@
   let pdfHook = null;
   const PDF_TOKEN = /(\[Archive Center: records of earlier turns of this story \| [0-9a-f]{16}) \| ac2-pdf:([a-z0-9-]+)(\]\n)/g;
   const deliveryText = (text) => text.replace(/[\u200B\u200C\u2060\uFEFF\u00AD]/g, "");
-  function isDelivered(m) {
-    if (!m || m.role !== "system" || typeof m.content !== "string") return false;
-    return deliveredFingerprint(m.content);
+  // A user message (the 2.2 opt-in, or a cache plugin after this one made it
+  // one) is this plugin's only when it went out in this very chat: the user
+  // may have pasted such a text. Without a chat no user message is, and never
+  // one the host marks as its chat's (removable) or that is one of the user's
+  // own texts (own: the host's rows): this plugin's are neither.
+  function isDelivered(m, chat, own) {
+    if (!m || typeof m.content !== "string") return false;
+    if (m.role === "system") return deliveredFingerprint(m.content);
+    if (m.role !== "user" || chat === undefined || m.removable === true) return false;
+    const h = deliveredFingerprint(m.content, chat);
+    if (!h) return false;
+    const text = deliveryText(m.content).trim();
+    return (own || []).some((t) => deliveryText(t).trim() === text) ? false : h;
+  }
+  // the user messages of the request's last user turn (after the reply before
+  // it; an assistant prefill at the end does not end it), without this
+  // plugin's own
+  function turnUsers(messages, chat, own) {
+    const user = (m) => !!m && m.role === "user" && !isDelivered(m, chat, own);
+    let i = messages.length - 1;
+    while (i >= 0 && !user(messages[i])) i--;
+    const turn = [];
+    for (; i >= 0 && !(messages[i] && messages[i].role === "assistant"); i--) if (user(messages[i])) turn.unshift(i);
+    return turn;
+  }
+  // where this turn's input is (-1: no user message). Only in the last user
+  // turn: the message that is the host's own row (hostInput), else one that
+  // holds it, else the last the host marks as a chat message (removable; one
+  // put in by a preset or another plugin is not), else the last
+  function inputAt(messages, hostInput, chat, rows) {
+    const turn = turnUsers(messages, chat, rows).reverse();
+    const own = typeof hostInput === "string" ? deliveryText(hostInput).trim() : "";
+    const text = (i) => (typeof messages[i].content === "string" ? deliveryText(messages[i].content) : "");
+    return (own ? turn.find((i) => text(i).trim() === own) ?? turn.find((i) => text(i).includes(own)) : undefined)
+      ?? turn.find((i) => messages[i].removable === true) ?? turn[0] ?? -1;
   }
   // A host regex may put invisible characters into the message: they are
   // ignored in its title line and wrapper, while the text after the title is
   // checked as it is first (it may hold invisible characters of its own) and
   // only then without them.
-  function deliveredFingerprint(text) {
-    if (deliveryText(text) === "<pm-pdf>\n\n</pm-pdf>") return true;
+  // With a chat (a user message) only what went out in it, in that form, is
+  // this plugin's; without one a true fingerprint is enough.
+  function deliveredFingerprint(text, chat) {
+    if (deliveryText(text) === EMPTY_PDF) return chat === undefined || wasDelivered(EMPTY_PDF, chat);
     const open = text.indexOf("\n"), close = text.lastIndexOf("\n");
     if (open >= 0 && close > open && deliveryText(text.slice(0, open)) === "<pm-pdf>" && deliveryText(text.slice(close + 1)) === "</pm-pdf>") text = text.slice(open + 1, close);
     const nl = text.indexOf("\n");
     if (nl < 0) return false;
     const header = deliveryText(text.slice(0, nl));
+    if (STABLE_TITLES.includes(header)) {
+      const own = [text.slice(nl + 1), deliveryText(text.slice(nl + 1))].map((s) => fingerprint(s).h).find((h) => wasDelivered(h, chat));
+      return own || false;
+    }
     const title = header.startsWith(BLOCK_TITLE) ? BLOCK_TITLE : header.startsWith(GUIDE_TITLE) ? GUIDE_TITLE : "";
     if (!title || !header.endsWith("]")) return false;
     // its fingerprint (truthy) when it is this plugin's message
     const h = header.slice(title.length, -1).replace(/ \| ac2-pdf:[a-z0-9-]+$/, "");
     const body = text.slice(nl + 1);
+    if (chat !== undefined && !wasDelivered("| " + h, chat)) return false;
     if (fingerprint(body).h === h) return h;
     return fingerprint(deliveryText(body)).h === h ? h : false;
   }
@@ -1399,8 +1663,240 @@
   // Only the provider body exposes the final parts (Google, or OpenAI-compatible
   // for llm_gateway_pdf). The header token
   // correlates it without using a chat/turn identity or the latest request.
+  const PDF_ROUTES = new Set(["gemini_base", "gemini_base_stream", "openai_basic", "openai_streaming"]);
+  // The provider each chat's last main request went to, by the tag of its body
+  // (none = not known). The hook has no request ID: a body or a usage is a
+  // main request's only while no other request of the host is on its way.
+  // awaitingOutputByChat: the chat's main requests whose output did not come,
+  // the oldest first; one sent meanwhile is a retry, maybe to another model, so
+  // the provider is not told for it. open: the requests that went and whose
+  // answer did not come yet, two of one chat too. An answer ends one of them.
+  // afterEnded: its afterRequest came (a stream may have none), its output not yet. A
+  // request whose end is never told (a failed or stopped one) is let go after
+  // 3 minutes.
+  const PROVIDER_TAGS = { anthropic: "claude", gemini: "gemini", openai: "openai" };
+  const tagProvider = (type) => PROVIDER_TAGS[String(type).split("_")[0]] || "";
+  const HOST_REQUEST_MS = 3 * 60 * 1000;
+  const PROVIDER_CHATS = 16;
+  const hostBody = { providerByChat: new Map(), awaitingOutputByChat: new Map(), open: [],
+    get mainInflight() { return this.open.filter((r) => !r.aux).length; },
+    get auxInflight() { return this.open.filter((r) => r.aux).length; },
+    // the one chat with a main request on its way ("" = none, or several)
+    get activeChat() { const chats = new Set(this.open.filter((r) => !r.aux).map((r) => r.sent.chat)); return chats.size === 1 ? [...chats][0] : ""; } };
+  // the chat used last kept last; tells the chat let go for it
+  function keepOfChat(map, chat, value) {
+    map.delete(chat);
+    map.set(chat, value);
+    if (map.size <= PROVIDER_CHATS) return undefined;
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+    return oldest;
+  }
+  function hostOverlaps() {
+    const now = Date.now();
+    hostBody.open = hostBody.open.filter((r) => now - r.at <= HOST_REQUEST_MS);
+    for (const [chat, waited] of hostBody.awaitingOutputByChat) {
+      const left = waited.filter((r) => now - r.at <= HOST_REQUEST_MS);
+      if (left.length === waited.length) continue;
+      hostBody.providerByChat.delete(chat); // how the one let go ended is not known
+      if (left.length) hostBody.awaitingOutputByChat.set(chat, left);
+      else hostBody.awaitingOutputByChat.delete(chat);
+    }
+    return hostBody.auxInflight > 0 || hostBody.mainInflight > 1;
+  }
+  function hostRequestGoes(type, sent) {
+    hostOverlaps(); // one let go in time does not compete with this one
+    const aux = !isMainType(type);
+    // the chat's request before it may still be on its way: it stays, so
+    // neither's body or answer is taken for the other's
+    const request = { aux, type: requestType(type), sent, at: Date.now(), bodySeen: false, afterEnded: false };
+    hostBody.open.push(request);
+    if (!aux && sent.chat) {
+      const list = [...(hostBody.awaitingOutputByChat.get(sent.chat) || []), request];
+      const gone = keepOfChat(hostBody.awaitingOutputByChat, sent.chat, list);
+      if (gone !== undefined) hostBody.providerByChat.delete(gone);
+      // the next output may be either's, also when the one before had its afterRequest
+      if (list.length > 1) for (const r of list) r.sent.mixed = true;
+    }
+    if (hostOverlaps()) for (const r of hostBody.open) r.sent.mixed = true; // no usage is told as theirs
+  }
+  // an answer came: chat is the output's, undefined when it is not told (an
+  // afterRequest). It ends one request; a main one whose chat is not told only
+  // when it is the only one, and its output is still waited for
+  function hostRequestEnds(aux, type, chat) {
+    const mains = hostBody.open.filter((r) => !r.aux);
+    const ended = aux ? hostBody.open.find((r) => r.aux && r.type === type)
+      : chat != null ? mains.filter((r) => r.sent.chat === String(chat)).pop() : mains.length === 1 ? mains[0] : undefined;
+    if (!ended) return;
+    if (!aux && chat == null) ended.afterEnded = true;
+    hostBody.open = hostBody.open.filter((r) => r !== ended);
+  }
+  // a chat's main request ended with an output (chat not told: the only one
+  // waited for): its provider holds for the next one, if its body was seen.
+  // It is the newest one if its body was seen and no afterRequest came (a
+  // streamed reply; a script's own call before it ended in afterRequest and has
+  // no output), else the newest one whose afterRequest came, else the newest: a
+  // stopped or failed one has neither event, so it stays the oldest and is let
+  // go in time. That very request ends, no other of the chat, and is given
+  // back. ambiguous: the newest one was taken while one whose afterRequest came
+  // still waited, so the output may be that one's: neither usage nor provider is
+  // told of it. Null: none was waited for
+  function hostOutputCame(chat) {
+    const waited = hostBody.awaitingOutputByChat;
+    const key = chat != null ? String(chat) : waited.size === 1 ? waited.keys().next().value : undefined;
+    const list = waited.get(key) || [];
+    const last = list[list.length - 1];
+    const request = last && !last.afterEnded && last.bodySeen ? last
+      : list.filter((r) => r.afterEnded).pop() || last;
+    if (!request) return null;
+    const competing = request === last && !last.afterEnded && last.bodySeen && list.some((r) => r !== request && r.afterEnded);
+    if (competing) {
+      request.sent.mixed = true;
+      // the output may be the earlier one's, `request` still on its way for its
+      // own 3 minutes: the one left waiting is kept as long, once only (else
+      // later turns would keep it for ever)
+      const other = list.filter((r) => r !== request && r.afterEnded && !r.stretched).pop();
+      if (other && request.at > other.at) { other.at = request.at; other.stretched = true; }
+    }
+    const left = list.filter((r) => r !== request);
+    if (left.length) waited.set(key, left);
+    else waited.delete(key);
+    hostBody.open = hostBody.open.filter((r) => r !== request);
+    if (competing || !request.bodySeen) hostBody.providerByChat.delete(key);
+    return { request, ambiguous: competing };
+  }
+  function seeBody(type) {
+    const overlaps = hostOverlaps() || !!relay.inflight, provider = tagProvider(type);
+    const mains = hostBody.open.filter((r) => !r.aux), waiting = mains.filter((r) => !r.bodySeen);
+    if (overlaps || waiting.length !== 1) { // whose body it is, is not known
+      // so none's counts as seen. It may be the main one's: another provider
+      // than the one seen before makes that one doubtful
+      for (const r of mains) if (hostBody.providerByChat.get(r.sent.chat) !== provider) hostBody.providerByChat.delete(r.sent.chat);
+      return null;
+    }
+    waiting[0].bodySeen = true;
+    const sent = waiting[0].sent;
+    // while another request of the chat is waited for, the next output may be its
+    const waited = sent.chat ? hostBody.awaitingOutputByChat.get(sent.chat) : null;
+    if (provider && sent.chat && !(waited && waited.length > 1)) keepOfChat(hostBody.providerByChat, sent.chat, provider);
+    else hostBody.providerByChat.delete(sent.chat);
+    return sent;
+  }
+  // 2.2: which part of the request as it really went differs from the chat's
+  // request before it. Only read: the body is neither changed nor kept, each
+  // region (a message, or its piece) leaves its part, the size up to it and
+  // the fingerprint of all of it so far, in memory, at most 256 of them, for
+  // the last 16 chats. Any other route is not looked into.
+  const WIRE_ROUTES = new Set(["anthropic_http", "anthropic_streaming", "openai_basic", "openai_streaming", "openai_response_api", "openai_response_api_streaming", "gemini_base", "gemini_base_stream"]);
+  const WIRE_CHATS = 16;
+  const WIRE_MARKS = 256;
+  const wires = new Map(); // chat: { provider, marks: [{ at, kind, sum, h }], total, diff }
+  // of a longer request: the first 64 regions, the last 128 and some between
+  function wireMarks(rows) {
+    if (rows.length <= WIRE_MARKS) return rows;
+    const end = rows.length - 128, step = Math.ceil((end - 64) / 64);
+    return rows.filter((r, i) => i < 64 || i >= end || (i - 64) % step === 0);
+  }
+  const OWN_OPENING = /^\s*(<pm-pdf>\s*)?\[Archive Center: (records of earlier turns of this story|narrative guide)/;
+  function wireRows(value, texts) {
+    const part = (p) => (typeof p === "string" ? p : p && typeof p.text === "string" ? p.text : JSON.stringify(p) || "");
+    const textOf = (v) => (v == null ? "" : Array.isArray(v) ? v.map(part).join("\n") : part(v));
+    const messages = [];
+    const head = value.system ?? value.instructions ?? (value.systemInstruction ?? value.system_instruction)?.parts;
+    if (head != null) messages.push({ role: "system", text: textOf(head) });
+    const list = [value.messages, value.contents, value.input].find((x) => Array.isArray(x)) || (typeof value.input === "string" ? [{ role: "user", content: value.input }] : []);
+    for (const m of list) if (m) messages.push({ role: String(m.role || m.type || ""), text: textOf(m.content ?? m.parts ?? m) });
+    // a message as [is it this plugin's, text] pieces: the host may join them
+    for (const m of messages) {
+      m.pieces = OWN_OPENING.test(m.text) && !texts.some((t) => m.text.includes(t)) ? [[true, m.text]] : [[false, m.text]];
+      for (const t of texts) if (t) m.pieces = m.pieces.flatMap(([own, s]) => {
+        const i = own ? -1 : s.indexOf(t);
+        return i < 0 ? [[own, s]] : [[false, s.slice(0, i)], [true, t], [false, s.slice(i + t.length)]];
+      });
+      m.pieces = m.pieces.filter(([, s]) => s.trim());
+    }
+    let leading = 0;
+    while (leading < messages.length && /^(system|developer)$/.test(messages[leading].role)) leading++;
+    let input = messages.length - 1;
+    while (input >= leading && !(messages[input].role === "user" && messages[input].pieces.some(([own]) => !own))) input--;
+    if (input < leading) input = messages.length;
+    let sum = 0, h = "";
+    return messages.flatMap((m, i) => m.pieces.map(([own, s]) => ({
+      kind: own ? "ac2_memory" : i < leading ? "leading_system" : i < input ? "history_prefix" : "tail_or_input",
+      sum: sum += utf8Bytes(s), h: h = fingerprint(h + "\n" + m.role + "\n" + s).h }))).map((r, at) => ({ at, ...r }));
+  }
+  function seeWire(body, type, sent, texts) {
+    if (!WIRE_ROUTES.has(type) || !sent.chat) return;
+    const value = typeof body === "string" ? JSON.parse(body) : body;
+    if (!value || typeof value !== "object") return;
+    const rows = wireRows(value, texts), provider = tagProvider(type);
+    if (!rows.length) return;
+    const total = rows[rows.length - 1].sum;
+    const before = wires.get(sent.chat);
+    let diff = null;
+    if (before && before.provider === provider) {
+      // the last kept place up to which the two are the same
+      let i = 0;
+      while (i < before.marks.length && rows[before.marks[i].at]?.h === before.marks[i].h) i++;
+      const last = before.marks[i - 1];
+      // the part the request before had where the two differ
+      const at = before.marks[i] || rows[last ? last.at + 1 : 0];
+      diff = { prefix_pct: total && last ? Math.round((1000 * last.sum) / total) / 10 : 0, first_diff_region: at ? at.kind : "", total_bytes: total, prev_bytes: before.total, provider };
+    }
+    wires.delete(sent.chat);
+    wires.set(sent.chat, { provider, marks: wireMarks(rows), total, diff });
+    if (wires.size > WIRE_CHATS) wires.delete(wires.keys().next().value);
+  }
+  // the PDF kept for a marker, null when there is none: such a marker may be
+  // anyone's words and is never touched. Waiting or applied last (kept for a
+  // raw retry), it is its own chat's only: with requests of another chat, of
+  // several or of none on their way the marker has none either.
+  function issuedPDF(id, activeChat) {
+    if (!activeChat) return null;
+    const pending = pdfRequests.get(id);
+    if (pending) return pending.chat === activeChat ? pending : null;
+    return lastAppliedPDF && lastAppliedPDF.id === id && lastAppliedPDF.chat === activeChat ? lastAppliedPDF.transport : null;
+  }
   function onPDFBody(body, type) {
-    if (String(type).startsWith("meta_")) return body;
+    if (String(type).startsWith("meta_")) {
+      if (type === "meta_gemini" || type === "meta_gemini_stream") try { seeMetaUsage(body); } catch (e) { recordPluginError(e); }
+      return body;
+    }
+    const sent = seeBody(String(type));
+    // whose answer comes next: only this main request's own usage is read
+    cacheMon.meta = sent && cacheMon.on && (type === "gemini_base" || type === "gemini_base_stream") ? { request: sent, delivery: cacheMon.sent && cacheMon.sent.request === sent ? cacheMon.sent.id : 0, usage: {} } : null;
+    // the wire is read as it goes out, with the PDF in it
+    const texts = sent ? [...sent.texts] : [];
+    const out = withPDF(body, type, sent, texts);
+    if (sent) try { seeWire(out, type, sent, texts); } catch (e) { recordPluginError(e); }
+    return out;
+  }
+  // is the text in one of the body's texts. Only read; a body that cannot be
+  // read holds none
+  function bodyHoldsText(body, needle) {
+    try {
+      if (typeof body === "string") return body.includes(needle) || bodyHoldsText(JSON.parse(body), needle);
+      const seen = new WeakSet(), left = [body];
+      while (left.length) {
+        const v = left.pop();
+        if (typeof v === "string") { if (v.includes(needle)) return true; continue; }
+        if (!v || typeof v !== "object" || ArrayBuffer.isView(v) || seen.has(v)) continue;
+        seen.add(v);
+        for (const key of Object.keys(v)) left.push(v[key]);
+      }
+    } catch (_) {}
+    return false;
+  }
+  // the body with each marked text replaced by its PDF, or the very same body
+  // when there is none; what is put in is added to texts
+  function withPDF(body, type, sent, texts) {
+    if (!PDF_ROUTES.has(type)) { // left exactly as it is
+      // no PDF will be asked for, if this is the marked request's own body and
+      // not one of another request
+      const transport = sent && sent.pdf ? pdfRequests.get(sent.pdf) : null;
+      if (transport && bodyHoldsText(body, transport.markedText)) pdfRequests.delete(sent.pdf);
+      return body;
+    }
     let value;
     try { value = JSON.parse(typeof body === "string" ? body : JSON.stringify(body)); }
     catch (_) { console.warn("[AC2] PDF body decode failed; text retained"); return body; }
@@ -1434,26 +1930,45 @@
       }
     };
     collect(value);
-    if (!ids.size) return body;
+    prunePdfRequests(Date.now());
+    // all looked up first: applying one takes the place of the last applied
+    const activeChat = hostBody.activeChat;
+    // and only with its whole marked text there: the token alone is just words
+    const issued = [...ids].map((id) => [id, issuedPDF(id, activeChat)])
+      .filter(([, transport]) => transport && allFields.some(([owner, key]) => owner[key].includes(transport.markedText)));
+    if (!issued.length) return body; // nothing of this plugin's: the host's own value
     const geminiRoute = type === "gemini_base" || type === "gemini_base_stream";
     const openaiRoute = type === "openai_basic" || type === "openai_streaming";
-    prunePdfRequests(Date.now());
-    for (const id of ids) {
-      const transport = pdfRequests.get(id) || (lastAppliedPDF && lastAppliedPDF.id === id ? lastAppliedPDF.transport : null);
+    for (const [id, transport] of issued) {
       pdfRequests.delete(id);
-      const openai = !!transport && transport.mode === "llm_gateway_pdf";
+      const openai = transport.mode === "llm_gateway_pdf";
       const route = openai ? openaiRoute : geminiRoute;
-      const user = [...(openai ? messages : contents)].reverse().find((c) => c && c.role === "user");
-      if (!transport || !route || !user) {
-        console.warn("[AC2] PDF text retained:", !transport ? "request unavailable" : !route ? "unsupported route" : "current user absent");
-        for (const [owner, key] of allFields) owner[key] = transport
-          ? owner[key].split(transport.markedText).join(transport.text)
-          : owner[key].replace(PDF_TOKEN, (whole, header, token, end) => token === id ? header + end : whole);
+      // the current user message, not one that holds only this plugin's texts
+      const own = [transport.markedText, ...transport.texts].filter(Boolean);
+      const ownOnly = (c) => {
+        const held = openai ? c.content : c.parts, list = Array.isArray(held) ? held : [{ text: held }];
+        return list.length > 0 && list.every((p) => {
+          if (!p || typeof p.text !== "string" || !p.text.trim()) return false;
+          return !!isDelivered({ role: "user", content: p.text }, transport.chat) || !own.reduce((s, t) => s.split(t).join(""), p.text).trim();
+        });
+      };
+      const users = [...(openai ? messages : contents)].reverse().filter((c) => c && c.role === "user");
+      const user = users.find((c) => !ownOnly(c)) || users[0];
+      texts.push(transport.text); // where the text stays
+      if (!route || !user) {
+        console.warn("[AC2] PDF text retained:", !route ? "unsupported route" : "current user absent");
+        for (const [owner, key] of allFields) owner[key] = owner[key].split(transport.markedText).join(transport.text);
         continue;
       }
       let found = false;
+      const cleared = new Set();
       for (const [owner, key] of fields) {
-        if (owner[key].includes(transport.markedText)) { owner[key] = owner[key].split(transport.markedText).join(""); found = true; }
+        if (owner[key].includes(transport.markedText)) { owner[key] = owner[key].split(transport.markedText).join(""); found = true; if (!owner[key].trim()) cleared.add(owner); }
+      }
+      // a user message that held only the memory (2.2 opt-in) goes with it
+      for (const [list, key] of [[contents, "parts"], [messages, "content"]]) for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (m && m !== user && m.role === "user" && (cleared.has(m) || Array.isArray(m[key]) && m[key].length && m[key].every((p) => cleared.has(p)))) list.splice(i, 1);
       }
       if (!found) {
         console.warn("[AC2] PDF text retained: selected text absent");
@@ -1472,9 +1987,10 @@
         user.parts = user.parts.filter((p) => !(p && p.inlineData && p.inlineData.mimeType === "application/pdf" && p.inlineData.data === transport.pdf_base64));
         user.parts.push({ inlineData: { mimeType: "application/pdf", data: transport.pdf_base64 } });
       }
+      texts.push(JSON.stringify((openai ? user.content : user.parts).at(-1)));
       // Body callbacks have no request ID. Keep only the last applied exact
       // marker for raw-body retries, independently of completed-turn identity.
-      lastAppliedPDF = { id, transport, at: Date.now() };
+      lastAppliedPDF = { id, chat: transport.chat, transport, at: Date.now() };
       console.info("[AC2] PDF transport", { mode: transport.mode, status: "applied", page_count: transport.page_count, pdf_bytes: transport.pdf_bytes, pdf_sha256: transport.pdf_sha256 });
     }
     return typeof body === "string" ? JSON.stringify(value) : value;
@@ -1517,10 +2033,9 @@
 
   // The anchor marker the backend places memory after (its setting, told
   // with each delivery and by the budget tab); each message is sent as
-  // whether it holds it, never as text. Until told (the first request after
-  // loading) no message is marked and the backend's fallback applies.
-  let placementAnchor = "";
-  let lastRewrite = null; // the last input rewrite applied here: { from, to, result }
+  // whether it holds it, never as text (anchorNowSync, keepAnchor). Until told
+  // once no message is marked and the backend's fallback applies.
+
   // each chat's last few input improvements applied here, newest last:
   // { from, to, result, at, back } (the improved message's place counted
   // from the request's start and from its end: a resent request keeps one
@@ -1534,26 +2049,60 @@
   // never turns it into null: NaN, a function)
   const isMainType = (t) => t == null || t === "" || t === "model";
   const requestType = (t) => (t == null ? null : typeof t === "string" ? t : "non_string:" + typeof t);
+  // one cache point moved as the backend chose, on copies: the host's own
+  // messages stay as they are, and a request that is not as told (a user
+  // message's cache point, to a reply with none, both with text) is left alone:
+  // the very same list comes back
+  function shiftCachePoint(messages, shift) {
+    const from = shift && messages[shift.from], to = shift && messages[shift.to];
+    const other = (m) => m.cache_control || m.isCache;
+    const hasText = (m) => typeof m.content === "string" && m.content.trim().length > 0;
+    if (!from || from.role !== "user" || !hasText(from) || !from.cachePoint || other(from)) return messages;
+    if (!to || to.role !== "assistant" || !hasText(to) || to.cachePoint || other(to)) return messages;
+    const out = messages.slice();
+    const { cachePoint, ...rest } = from;
+    out[shift.from] = rest;
+    out[shift.to] = { ...to, cachePoint: true };
+    return out;
+  }
+  // where a reply prefill begins (the first assistant message after the last
+  // user message, as the backend's PrefillStart); the end when there is none
+  function prefillStart(messages) {
+    let user = messages.length - 1;
+    while (user >= 0 && !(messages[user] && messages[user].role === "user")) user--;
+    const at = user < 0 ? -1 : messages.findIndex((m, i) => i > user && !!m && m.role === "assistant");
+    return at < 0 ? messages.length : at;
+  }
   // held: this plugin's input improvement the handed-back request holds,
   // with the message as it was before it ({ at, text, tag, entry });
   // hostInput: the host's own row of this turn (2.0 M-34)
-  async function deliver(messages, chatId, shape, capture, ev, type, handedBack, held, hostInput) {
+  // sent: told the chat, the texts put in and the marker of the PDF this
+  // request holds (onPDFBody)
+  async function deliver(messages, chatId, shape, capture, ev, type, handedBack, held, hostInput, sent) {
     if (!Array.isArray(messages) || chatId === null || chatId === undefined) return messages;
-    const anchor = placementAnchor;
     const sequence = ++cacheGuardSequence;
+    const anchor = anchorNowSync(); // no await before the observations are carried (carry)
+    // what was observed of the host, on the first message (older backends
+    // leave these fields unread): nothing is sent that was not seen
+    const chatKey = String(chatId);
+    const L = cacheMon.byChat.get(chatKey); // this chat's own last answer
+    const monitor = cacheMon.on && (!cacheMon.denied || !!cacheMon.latest?.meta);
+    const wireDiff = wires.get(chatKey)?.diff;
+    sent.chat = chatKey;
+    const host = cacheMon.host || sent.host, provider = hostBody.providerByChat.get(chatKey);
+    const seen = {
+      ...(wireDiff ? { wire_diff: wireDiff } : {}),
+      ...(host ? { host } : {}), ...(provider ? { provider } : {}),
+      ...(monitor ? { cache_monitor: true } : {}),
+      ...(monitor && L && typeof L.prompt === "number" ? { cache_usage: { ...(L.delivery ? { delivery_id: L.delivery } : {}), cached_input_tokens: L.cached ?? null, input_tokens: L.input ?? L.prompt,
+        ...Object.fromEntries([["cache_write_tokens", L.cacheWrite], ["cache_write_ttl", L.cacheWriteTTL], ["output_tokens", L.output], ["reported_cost_usd", L.reportedCost], ["response_model", L.model], ["usage_format", L.kind]].filter(([, v]) => v !== undefined)) } } : {}),
+    };
     // 2.0 M-17: the request as it was before this plugin's improvement,
     // for the backend to choose from (restored_payload)
     const restored = held ? messages.map((m, j) => (j === held.at ? { ...m, content: held.text } : m)) : null;
-    let at = messages.length;
-    let input = "";
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i] && messages[i].role === "user") {
-        at = i;
-        const from = (restored || messages)[i];
-        input = typeof from.content === "string" ? from.content : "";
-        break;
-      }
-    }
+    const asked = inputAt(restored || messages, hostInput, chatKey, sent.rows);
+    const at = asked < 0 ? messages.length : asked;
+    const input = asked >= 0 && typeof (restored || messages)[asked].content === "string" ? (restored || messages)[asked].content : "";
     const wire = (list) => shape.map((m) => ({ ...(list !== messages && m.i === held.at ? fingerprint(held.text) : m.content), role: m.role, ...(capture && list[m.i] && typeof list[m.i].content === "string" ? { text: wellFormed(list[m.i].content) } : {}) }));
     let carried = carriedWith(ev);
     // the backend known to be unreachable: the request goes on at once
@@ -1580,7 +2129,10 @@
         payload: wire(messages), ...(restored ? { restored_payload: wire(restored) } : {}),
         observation: carried.observation, ...(carried.current ? { current_observation: carried.current } : {}),
         ...(capture && typeof hostInput === "string" ? { current_input: wellFormed(hostInput) } : {}),
-        placement_messages: messages.map((m) => ({ role: m && m.role, marker: !!anchor && !!m && typeof m.content === "string" && m.content.includes(anchor), cachePoint: m && m.cachePoint, cache_control: m && m.cache_control, isCache: m && m.isCache })) }),
+        // what this version does with an answer (2.2): the backend tells an
+        // earlier one, which sends none of this, nothing it would not follow
+        plugin_capabilities: { cache_point_shift: true, delivery_role: true, tail_index: true },
+        placement_messages: messages.map((m, j) => ({ role: m && m.role, marker: !!anchor && !!m && typeof m.content === "string" && m.content.includes(anchor), cachePoint: m && m.cachePoint, cache_control: m && m.cache_control, isCache: m && m.isCache, ...(m && typeof m.content === "string" && m.content.trim() ? {} : { empty: true }), ...(j ? {} : seen) })) }),
     }); } finally { carriedDone(carriedSettled(res, carried)); }
     // 2.0 M-19: carried observations leave the outbox only when the backend
     // says it stored and applied them; otherwise /observe sends them again
@@ -1600,9 +2152,10 @@
       messages = restored;
       const own = chatRewrites.get(String(chatId));
       if (own) chatRewrites.set(String(chatId), own.filter((r) => r !== held.entry));
-      if (lastRewrite && lastRewrite.result === held.entry.result) lastRewrite = null;
     }
     const aux = !isMainType(type);
+    if (!aux) cacheMon.quietUntil = Date.now() + 180000;
+    if (!aux) cacheMon.sent = res.ok && res.json && res.json.delivery_id > 0 ? { id: res.json.delivery_id, at: Date.now(), chat: chatKey, request: sent } : null;
     // the last main memory request that failed (shown in the status tab;
     // the HUD shows each chat's own), cleared by the next main one that
     // arrives (an auxiliary request's answer tells nothing of it)
@@ -1619,7 +2172,7 @@
         cacheMonChanged();
       }
     }
-    if (res.ok && res.json && typeof res.json.anchor === "string") placementAnchor = res.json.anchor;
+    if (res.ok && res.json && typeof res.json.anchor === "string") keepAnchor(res.json.anchor);
     if (res.ok && res.json && res.json.resend_text) { forgetSent(); deltaBases.clear(); }
     const block = res.ok && res.json && typeof res.json.block === "string" ? res.json.block : "";
     const transport = res.ok && res.json && res.json.transport;
@@ -1639,87 +2192,119 @@
     // one that is the input itself first; a request handed back already holds
     // the improved text and is left as it is
     if (rw && typeof rw.from === "string" && rw.from && typeof rw.to === "string") {
-      let lastUser = -1;
-      for (let k = 0; k < messages.length; k++) if (messages[k] && messages[k].role === "user") lastUser = k;
-      let after = lastUser;
-      while (after > 0 && !(messages[after - 1] && messages[after - 1].role === "assistant")) after--;
-      const turn = [];
-      for (let i = after; i < messages.length; i++) if (messages[i] && messages[i].role === "user" && typeof messages[i].content === "string") turn.push(i);
+      // where the host marks its chat messages, no other one is changed
+      const users = turnUsers(messages, chatKey, sent.rows), marked = users.some((j) => messages[j].removable === true);
+      const turn = users.filter((j) => typeof messages[j].content === "string" && (!marked || j === asked || messages[j].removable === true));
       // 2.0 M-17: the backend's span names the place when it still holds `from`
       const sp = rw.span && typeof rw.span === "object" ? rw.span : null;
       const spanAt = sp && turn.includes(sp.message_index) && Number.isInteger(sp.start_utf16) && messages[sp.message_index].content.slice(sp.start_utf16, sp.start_utf16 + rw.from.length) === rw.from ? sp.message_index : undefined;
-      const i = spanAt ?? turn.find((j) => messages[j].content === rw.from) ?? [...turn].reverse().find((j) => messages[j].content.includes(rw.from));
-      // already applied: a message holds `to` (when `to` is a part of `from`, holding `from` is no sign of that)
+      const i = spanAt ?? turn.find((j) => messages[j].content === rw.from) ?? turn.find((j) => j === asked && messages[j].content.includes(rw.from)) ?? [...turn].reverse().find((j) => messages[j].content.includes(rw.from));
+      // already applied: the message to change holds `to` (when `to` is a part
+      // of `from`, holding `from` is no sign of that). Another message with the
+      // same words, a preset's own, tells nothing of it (2.2, M-115).
       const part = !!rw.to && rw.from.includes(rw.to);
-      const mine = lastRewrite && lastRewrite.from === rw.from && lastRewrite.to === rw.to; // handed back: a message is this plugin's own result
-      const altered = turn.some((j) => !messages[j].content.includes(rw.from) && deliveryText(messages[j].content).includes(deliveryText(rw.from)));
-      if (i !== undefined && !altered && !(mine && turn.some((j) => deliveryText(messages[j].content) === deliveryText(lastRewrite.result))) && !turn.some((j) => deliveryText(messages[j].content).includes(deliveryText(rw.to)) && !(part && messages[j].content.includes(rw.from)))) {
+      const applied = i !== undefined && deliveryText(messages[i].content).includes(deliveryText(rw.to)) && !(part && messages[i].content.includes(rw.from));
+      // without the backend's place, two more signs that `i` is not the input:
+      // a message is this plugin's own result, handed back; or it holds `from`
+      // with invisible characters put in
+      const unsure = spanAt === undefined && (turn.some((j) => !messages[j].content.includes(rw.from) && deliveryText(messages[j].content).includes(deliveryText(rw.from))) ||
+        (chatRewrites.get(String(chatId)) || []).some((r) => r.from === rw.from && r.to === rw.to && turn.some((j) => deliveryText(messages[j].content) === deliveryText(r.result))));
+      if (i !== undefined && !unsure && !applied) {
         const m = messages[i], k = i === spanAt ? sp.start_utf16 : m.content.lastIndexOf(rw.from);
         messages = messages.slice();
         messages[i] = { ...m, content: m.content.slice(0, k) + rw.to + m.content.slice(k + rw.from.length) };
-        lastRewrite = { from: rw.from, to: rw.to, result: messages[i].content };
         const own = chatRewrites.get(String(chatId)) || [];
         chatRewrites.delete(String(chatId));
         chatRewrites.set(String(chatId), [...own, { from: rw.from, to: rw.to, result: messages[i].content, at: i, back: messages.length - i, start: k }].slice(-4));
         if (chatRewrites.size > 50) chatRewrites.delete(chatRewrites.keys().next().value);
       }
     }
-    const tail = typeof guide.before_reply === "string" && guide.before_reply ? [{ role: "system", content: guide.before_reply }] : [];
-    if (!block && !(transport && transport.mode === "provider_manager_pdf" && transport.status === "delegated")) {
-      let out = messages;
-      if (typeof guide.after_memory === "string" && guide.after_memory) {
-        out = messages.slice();
-        out.splice(res.json.placement ? res.json.placement.index : at, 0, { role: "system", content: guide.after_memory });
-      }
-      return tail.length ? out.concat(tail) : out;
-    }
+    // the backend's one moved cache point (2.2 opt-in): the places are of the
+    // request as it was told, so before anything is put in
+    const shift = res.ok && res.json && res.json.cache_point_shift, asTold = messages;
+    messages = shiftCachePoint(messages, shift);
+    const declined = !!shift && messages === asTold;
+    // the role of every message put in: the backend's opt-in for PocketRisu
+    // (2.2), "system" otherwise and with an older backend
+    const role = res.ok && res.json && res.json.delivery_role === "user" ? "user" : "system";
+    const put = (text, kept) => {
+      const content = deliveredText(text, chatKey, kept, role);
+      sent.texts.push(content);
+      return { role, content };
+    };
+    // the empty PDF section goes too: the PDF provider reads it as "nothing
+    // this turn", and would send its last PDF again without it
+    const delegated = !!transport && transport.mode === "provider_manager_pdf" && transport.status === "delegated";
     let content = block;
     let retained = "";
-    if (transport && transport.mode === "provider_manager_pdf" && transport.status === "delegated") {
-      content = "<pm-pdf>\n" + transport.pdf_text + "\n</pm-pdf>";
+    if (delegated) {
+      content = "<pm-pdf>\n" + (transport.pdf_text || "") + "\n</pm-pdf>";
       retained = transport.retained_text || "";
     }
-    else if (transport && (transport.mode === "google_pdf" || transport.mode === "llm_gateway_pdf")) {
+    else if (block && transport && (transport.mode === "google_pdf" || transport.mode === "llm_gateway_pdf")) {
       if (transport.status === "ready" && pdfHook) {
         const id = BOOT_ID + "-" + (++pdfSequence).toString(36);
         const text = transport.pdf_text;
         const nl = text.indexOf("\n");
         content = text.slice(0, nl - 1) + " | ac2-pdf:" + id + text.slice(nl - 1);
         retained = transport.retained_text || "";
-        keepPDFRequest(id, { ...transport, text, markedText: content });
+        keepPDFRequest(id, { ...transport, text, markedText: content, chat: chatKey, texts: sent.texts });
+        sent.pdf = id;
       } else if (transport.status !== "text_only") console.warn("[AC2] PDF text retained:", transport.error || "body hook unavailable");
     }
+    const memory = [...(block || delegated ? [put(content), ...(retained ? [put(retained, true)] : [])] : []),
+      ...(typeof guide.after_memory === "string" && guide.after_memory ? [put(guide.after_memory)] : [])];
+    const tail = typeof guide.before_reply === "string" && guide.before_reply ? [put(guide.before_reply)] : [];
+    if (!memory.length && !tail.length) return messages;
+    // both places are of the request as it was told: the later one is filled
+    // first, and at the same place the memory comes before the guide. An older
+    // backend tells no place for the guide sent last: the request's end.
+    // The backend's place counts on the shift it told: where that was not
+    // applied the memory goes after the still cached message, not before it,
+    // and never past a prefill.
+    const index = declined && Number.isInteger(shift.from) && shift.from >= 0 ? Math.min(messages.length, shift.from + 1, prefillStart(messages))
+      : res.json.placement ? res.json.placement.index : at;
+    const last = Number.isInteger(res.json.tail_index) && res.json.tail_index >= 0 && res.json.tail_index <= messages.length ? res.json.tail_index : messages.length;
     const out = messages.slice();
-    out.splice(res.json.placement ? res.json.placement.index : at, 0, { role: "system", content }, ...(retained ? [{ role: "system", content: retained }] : []),
-      ...(typeof guide.after_memory === "string" && guide.after_memory ? [{ role: "system", content: guide.after_memory }] : []));
-    return out.concat(tail);
+    for (const [i, list] of last >= index ? [[last, tail], [index, memory]] : [[index, memory], [last, tail]]) out.splice(i, 0, ...list);
+    return out;
   }
 
   const onBeforeRequest = async (messages, type) => {
     // the host sends a request again (a provider retry) with this plugin's
     // messages still in it: their fingerprints go to the backend
-    const handedBack = [];
-    if (Array.isArray(messages) && messages.some(isDelivered)) messages = messages.filter((m) => {
-      const h = isDelivered(m);
-      if (!h) return true;
-      if (typeof h === "string") handedBack.push(h);
-      const header = deliveryText(m.content.slice(0, m.content.indexOf("\n") + 1));
-      for (const match of header.matchAll(PDF_TOKEN)) pdfRequests.delete(match[2]);
-      return false;
-    });
+    const given = messages, found = new Map(); // message: its fingerprint
+    const takeOut = (chat, own) => {
+      if (!Array.isArray(messages)) return;
+      const left = messages.filter((m) => {
+        const h = isDelivered(m, chat, own);
+        if (!h) return true;
+        found.set(m, h);
+        const header = deliveryText(m.content.slice(0, m.content.indexOf("\n") + 1));
+        for (const match of header.matchAll(PDF_TOKEN)) pdfRequests.delete(match[2]);
+        return false;
+      });
+      if (left.length < messages.length) messages = left;
+    };
+    takeOut(); // the system messages; a user message only once the chat is known
+    const main = isMainType(type);
     // and with an input this plugin improved: the improvement's fingerprint goes too
     let ev = null;
     let chatId = null;
     let shape = [];
     let capture = false;
     let hostInput = null, held = null;
-    try {
-      const c = await coords();
+    const sent = { pdf: "", chat: "", host: "", texts: [], rows: [], mixed: false }; // rows: the host's own of this turn
+    const seeShape = () => {
+      shape = [];
       for (let i = 0; i < (messages || []).length; i++) {
         const m = messages[i] || {};
         // the prompt itself is not stored; its shape and fingerprints are enough here
         shape.push({ i, role: m.role, name: m.name ?? null, keys: Object.keys(m), content: fingerprint(m.content) });
       }
+    };
+    try {
+      const c = await coords();
       const pending = { list: [], byKey: new Map() };
       capture = await captureText();
       let chat;
@@ -1731,13 +2316,24 @@
         stored = { error: String(e) };
       }
       chatId = chat ? chat.id ?? null : null;
-      hudChat = chatId;
       // 2.0 M-34: the host's own row of this turn (the user rows after the
       // last reply, as the backend reads its current input)
       const rows = chat && Array.isArray(chat.message) ? chat.message : [];
       const tail = [];
       for (let k = rows.length - 1; k >= 0 && rows[k] && rows[k].role === "user"; k--) if (typeof rows[k].data === "string" && rows[k].data.trim()) tail.unshift(rows[k].data);
       if (tail.length) hostInput = tail.join("\n");
+      sent.rows = tail.length > 1 ? [...tail, hostInput] : tail;
+      // known before anything is taken out: what the user wrote in this chat
+      // stays, whatever it holds
+      if (chatId !== null) takeOut(String(chatId), [...sent.rows, ...rows.filter((r) => r && r.role === "user" && typeof r.data === "string").map((r) => r.data)]);
+      seeShape();
+      // only PocketRisu's chats have these. Its model presets go past the
+      // body hook, so no provider seen before is this request's
+      if (chat && (typeof chat.useModelPreset === "boolean" || chat.modelBinding && typeof chat.modelBinding === "object")) sent.host = "PocketRisu";
+      // nor is it when the chat's request before did not end with an output:
+      // this one may be its retry with another model
+      if (main && chatId !== null && (hostBody.awaitingOutputByChat.has(String(chatId)) || chat.useModelPreset === true)) hostBody.providerByChat.delete(String(chatId));
+      hudChat = chatId;
       ev = await record("beforeRequest", {
         type: requestType(type),
         coords: c,
@@ -1747,6 +2343,9 @@
     } catch (e) { recordPluginError(e);
       console.warn("[AC2] beforeRequest observe failed", e);
     }
+    if (!shape.length) seeShape(); // the chat could not be read
+    // the fingerprints in the order the request held them
+    const handedBack = found.size ? given.map((m) => found.get(m)).filter((h) => typeof h === "string") : [];
     try {
       // and with this turn's input as this plugin improved it in this chat:
       // the improvement's fingerprint goes too (a message at the place it was
@@ -1759,8 +2358,7 @@
         }
         // (this turn only: no reply followed by another user message after it;
         // an assistant message at the end, a prefill, does not end the turn)
-        let lastUser = -1;
-        for (let k = 0; k < messages.length; k++) if (messages[k] && messages[k].role === "user") lastUser = k;
+        const lastUser = inputAt(messages, hostInput, String(chatId), sent.rows);
         let replyBefore = -1; // the last assistant message before the last user message
         for (let k = lastUser - 1; k >= 0; k--) if (messages[k] && messages[k].role === "assistant") { replyBefore = k; break; }
         const rewritten = [...(chatRewrites.get(String(chatId)) || [])].reverse().find((r) => {
@@ -1782,16 +2380,18 @@
           }
         }
       }
-      return await deliver(messages, chatId, shape, capture, ev, type, handedBack, held, hostInput);
+      return await deliver(messages, chatId, shape, capture, ev, type, handedBack, held, hostInput, sent);
     } catch (e) { recordPluginError(e);
       console.warn("[AC2] memory delivery failed", e);
       return messages;
     } finally {
+      hostRequestGoes(type, sent); // its body comes next (seeBody)
       if (chatId) hudSee(chatId); else refreshChip();
     }
   };
 
   const onAfterRequest = async (content, type) => {
+    hostRequestEnds(!isMainType(type), requestType(type));
     try {
       const c = await coords();
       await record("afterRequest", { type: requestType(type), coords: c, content: textField(content, await captureText()) });
@@ -1821,7 +2421,10 @@
       console.warn("[AC2] output observe failed", e);
     }
     // the opt-in cache monitor reads the host's logs shortly after (never while off)
-    try { cacheMonitorSchedule(); } catch (_) {}
+    const answered = arg0 && arg0.chat ? arg0.chat.id : undefined;
+    const retired = hostOutputCame(answered);
+    if (!retired) hostRequestEnds(false, null, answered);
+    try { cacheMonitorSchedule(answered, retired); } catch (_) {}
   };
 
   async function register(name, fn, undo) {
@@ -1834,6 +2437,7 @@
     }
   }
 
+  await restoreAnchor(); // before the hooks: the first request is marked too
   await register("input", () => api.addRisuScriptHandler("input", onInput), () => api.removeRisuScriptHandler("input", onInput));
   await register("pdfBody", async () => {
     if (typeof api.registerBodyIntercepter !== "function") return;
@@ -1850,9 +2454,13 @@
     relay.recent.length = 0;
     if (cacheMon.timer) clearTimeout(cacheMon.timer);
     cacheMon.timer = null;
+    cacheMon.listeners.clear();
     for (const undo of cleanups) { try { await undo(); } catch (_) {} }
+    hostBody.providerByChat.clear(); hostBody.awaitingOutputByChat.clear(); hostBody.open = [];
     pdfRequests.clear();
     lastAppliedPDF = null;
+    recentDelivered.clear(); recentBodies.clear(); wires.clear(); logKeys = new Map();
+    cacheMon.meta = cacheMon.sent = cacheMon.awaiting = null; cacheMon.harvested = []; cacheMon.byChat.clear();
     offlineReset();
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = null;
@@ -3084,14 +3692,35 @@
     };
     transport.addEventListener("change", () => { status.clear(); drawMethods(); });
     // 1.10 TTL survival guard: the backend's seconds (0 = off)
-    const ttlGuard = el("input", { id: "ac2-ttl-guard", type: "number", step: "10", "aria-label": "캐시 TTL 가드 (초)" });
-    const ttlWindow = el("input", { id: "ac2-ttl-window", type: "number", step: "10", "aria-label": "캐시 TTL 창 (초)" });
+    const ttlGuard = el("input", { id: "ac2-ttl-guard", type: "number", step: "10", "aria-label": "몇 초 지나면 바로 보내기 (0 = 끔)" });
+    const ttlWindow = el("input", { id: "ac2-ttl-window", type: "number", step: "10", "aria-label": "캐시 유지 시간 (초)" });
     let savedTTL = [];
     // body and tendency ceilings: independent, 0 = section off. An older
     // backend that does not send them keeps its fixed budgets and is only sent
     // the two fields once they are edited.
     let fixedBudgets = null, savedBody = [3000, 3000], hasBodyBudgetFields = false;
-    const controls = [mem, sec, placement, anchor, transport, ttlGuard, ttlWindow, bodyBudget, tendencyBudget];
+    const cacheModes = {
+      auto: ["기본 (추천)", "안쨩, Jevcache, Dusk 같은 캐시 플러그인을 쓰거나, 잘 모르면 이걸로 두세요. 알림이 겹치면 화면 설정에서 AC2 캐시 경고만 끄고, PDF 모드일 때는 안쨩 캐시 보정을 끄는 편이 좋아요."],
+      risuai_claude: ["순정 RisuAI + Claude (캐시 플러그인 없음)", "다른 캐시 플러그인 없이 RisuAI 기본 Claude 캐싱을 쓸 때 고르세요. 매 턴 바뀌는 AC2 기억 때문에 앞부분 캐시가 깨지지 않게 마지막 캐시 지점만 1칸 앞으로 맞춰 줍니다."],
+      pocketrisu_preset: ["PocketRisu 모델 프리셋 (Claude / Gemini)", "PocketRisu에서 모델 프리셋으로 Claude나 Gemini를 쓸 때만 고르세요. system 역할 기억이 맨 앞으로 밀려 캐시가 깨지는 일을 막아 줍니다."],
+      both: ["기존 설정 (둘 다 켜짐, 위 셋 중 하나를 골라 저장하세요)", "현재 순정 RisuAI용과 PocketRisu용 설정이 동시에 켜져 있어요. 실제로 쓰는 환경 하나만 골라 저장해 주세요."],
+    };
+    const cacheMode = el("select", { id: "ac2-cache-mode", "aria-label": "내 캐시 환경" });
+    const cacheModeHelp = el("div", { class: "ac2-help", "aria-live": "polite" });
+    const drawCacheModeHelp = () => { cacheModeHelp.textContent = (cacheModes[cacheMode.value] || cacheModes.auto)[1]; };
+    cacheMode.addEventListener("change", drawCacheModeHelp);
+    const cacheModeField = el("div", { class: "ac2-field" },
+      el("label", { class: "ac2-label", for: "ac2-cache-mode" }, "내 캐시 환경"), cacheMode, cacheModeHelp);
+    cacheModeField.hidden = true;
+    let hasUserRole = false, hasShift = false, hasRates = false;
+    // the main model's prices, for the cost estimate only (blank: looked up)
+    const rateInput = (id, label) => el("input", { id, type: "number", min: "0", step: "any", placeholder: "자동", "aria-label": label });
+    const rateIn = rateInput("ac2-rate-in", "입력 단가 ($/1M 토큰)"), rateOut = rateInput("ac2-rate-out", "출력 단가 ($/1M 토큰)");
+    const ratesField = el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-rate-in" }, "모델 단가 직접 입력 ($/1M 토큰, 비우면 자동)"),
+      el("div", { class: "ac2-grid" }, rateIn, rateOut),
+      el("div", { class: "ac2-help" }, "Claude 공식 모델과 OpenRouter는 자동 계산해요. 다른 모델의 달러 비용까지 보고 싶을 때만 적으세요. 공식 정가 기준 추정이며 저장을 눌러야 적용돼요."));
+    ratesField.hidden = true;
+    const controls = [mem, sec, placement, anchor, transport, ttlGuard, ttlWindow, bodyBudget, tendencyBudget, cacheMode, rateIn, rateOut];
     const draft = () => controls.map((i) => i.value);
     // the values last read or saved (the empty form's until then), and the ones a save under way has sent
     let clean = null, sending = null;
@@ -3105,9 +3734,26 @@
         const labels = { auto: "자동", before_latest_user: "최신 사용자 입력 앞", after_anchor_marker: "앵커 마커 뒤", after_last_cache_point: "마지막 캐시 지점 뒤", after_first_system: "첫 system 뒤", end: "요청 메시지 끝" };
         placement.replaceChildren(...(j.placements || []).map((p) => el("option", { value: p }, labels[p] || p)));
       }
-      const values = [j.memory_chars, j.secret_chars, j.placement, j.anchor, j.transport_mode || policy.transport_modes[0], ...savedTTL, ...savedBody.map(String)];
+      hasUserRole = typeof j.non_hoist_user_delivery === "boolean";
+      hasShift = typeof j.shift_terminal_cache_point === "boolean";
+      cacheModeField.hidden = !(hasUserRole || hasShift);
+      const userOn = j.non_hoist_user_delivery === true, shiftOn = j.shift_terminal_cache_point === true;
+      const modes = ["auto"];
+      if (hasShift) modes.push("risuai_claude");
+      if (hasUserRole) modes.push("pocketrisu_preset");
+      if (userOn && shiftOn) modes.push("both");
+      // A save can remove the legacy option while the selector is being edited.
+      const modeIndex = controls.indexOf(cacheMode);
+      if (!modes.includes(before[modeIndex])) before[modeIndex] = sent[modeIndex];
+      cacheMode.replaceChildren(...modes.map((mode) => el("option", { value: mode }, cacheModes[mode][0])));
+      const mode = userOn && shiftOn ? "both" : userOn ? "pocketrisu_preset" : shiftOn ? "risuai_claude" : "auto";
+      const values = [j.memory_chars, j.secret_chars, j.placement, j.anchor, j.transport_mode || policy.transport_modes[0], ...savedTTL, ...savedBody.map(String), mode,
+        j.cache_input_rate_per_1m > 0 ? String(j.cache_input_rate_per_1m) : "", j.cache_output_rate_per_1m > 0 ? String(j.cache_output_rate_per_1m) : ""];
+      hasRates = typeof j.cache_input_rate_per_1m === "number" && typeof j.cache_output_rate_per_1m === "number";
+      ratesField.hidden = !hasRates;
       controls.forEach((input, i) => { input.value = before[i] === sent[i] ? values[i] : before[i]; });
       clean = controls.map((input, i) => (before[i] === sent[i] ? input.value : String(values[i] ?? "")));
+      drawCacheModeHelp();
       for (const c of ceilings) c.sync(); // the sliders follow the fields just filled
       showAnchor(); drawDiagram(); drawMethods();
       return before.some((v, i) => v !== sent[i]);
@@ -3123,15 +3769,19 @@
       const tg = ttlGuard.value.trim() || String(policy.ttl_guard_default_seconds), tw = ttlWindow.value.trim() || String(ttlPolicy.default_window_when_enabled_seconds);
       if (!/^\d+$/.test(tg) || !/^\d+$/.test(tw) || Number(tg) < ttlPolicy.min_seconds || Number(tg) >= (Number(tw) || ttlPolicy.default_window_when_enabled_seconds)) return status.show(ERR_TEXT.invalid_cache_ttl, false);
       const sent = draft(), mine = ++saves;
+      const mode = cacheMode.value;
       sending = sent;
       const res = await bridge("/v2/settings/memory", { method: "POST", body: JSON.stringify({ memory_chars: Number(m), secret_chars: Number(s), placement: placement.value, anchor: anchor.value, transport_mode: transport.value,
         ...(Number(tg) === savedTTL[0] ? {} : { cache_ttl_guard_seconds: Number(tg) }),
         ...(Number(tw) === savedTTL[1] ? {} : { cache_ttl_window_seconds: Number(tw) }),
-        ...(sendBody ? { body_chars: Number(b), tendency_chars: Number(t) } : {}) }) });
+        ...(sendBody ? { body_chars: Number(b), tendency_chars: Number(t) } : {}),
+        ...(hasUserRole ? { non_hoist_user_delivery: mode === "pocketrisu_preset" || mode === "both" } : {}),
+        ...(hasShift ? { shift_terminal_cache_point: mode === "risuai_claude" || mode === "both" } : {}),
+        ...(hasRates ? { cache_input_rate_per_1m: Number(rateIn.value) || 0, cache_output_rate_per_1m: Number(rateOut.value) || 0 } : {}) }) });
       if (mine !== saves) return;
       sending = null;
       if (!res.ok) return status.show(errText(res), false);
-      placementAnchor = res.json.anchor || "";
+      keepAnchor(res.json.anchor || "");
       if (!current()) return;
       const dirty = fill(res.json, sent);
       clearLeave();
@@ -3141,13 +3791,14 @@
     // 1.10 opt-in real cache monitor: this browser only, off by default
     const monNote = msgBox();
     const monView = el("div", { class: "ac2-field" });
-    const estimateView = el("div", { class: "ac2-field" });
+    const estimateView = el("div", { class: "ac2-field" }), costView = el("div", { class: "ac2-field" });
     let estimateRead = 0;
     const monDraw = async () => {
-      if (!monView.isConnected && monView.dataset.drawn) { cacheMon.listeners.delete(monDraw); return; }
+      if (!monView.isConnected && monView.dataset.drawn) { if (cacheMon.view === monDraw) cacheMonWatch(null); return; }
       monView.dataset.drawn = "1";
       const s = cacheMonSummary();
-      monView.replaceChildren(...(cacheMon.on ? [...s.lines, s.alert].filter(Boolean).map((t) => el("div", { class: "ac2-help" }, t)) : [el("div", { class: "ac2-help" }, "꺼져 있어요. 꺼져 있는 동안은 fetchLogs를 전혀 읽지 않아요.")]));
+      const lines = cacheMon.on ? [...s.lines, s.alert].filter(Boolean) : ["꺼져 있어요. 꺼져 있는 동안은 브라우저 요청 기록을 전혀 읽지 않아요."];
+      monView.replaceChildren(...lines.map((t, i) => el("div", { class: "ac2-help" }, cacheMon.on && i === 0 ? CACHE_MEASURE_TITLE + " — " + t : t)));
       const read = ++estimateRead;
       const chat = await currentChatId();
       if (read !== estimateRead || !estimateView.isConnected) return;
@@ -3156,6 +3807,7 @@
       lastKnownPrefixPct = Number.isFinite(pfx) ? pfx : null;
       drawStab();
       const t = guard && cacheGuardText(guard);
+      costView.replaceChildren(...cacheCostText(guard && guard.cache_cost).map((l, i) => el("div", { class: "ac2-help" }, i ? l : CACHE_COST_TITLE + ": " + l)));
       estimateView.replaceChildren(...(t ? [t.label, t.detail, t.bypass ? "TTL 우회" : "", ...t.reasons].filter(Boolean) : ["아직 배치 추정이 없어요."])
         .map((line) => el("div", { class: "ac2-help" }, line)));
       // TTL 타임라인: the gap before the last request against its cache window
@@ -3163,31 +3815,31 @@
       const win = guard && guard.ttl_window === "1h" ? 3600 : guard && guard.ttl_window === "5m" ? 300 : Number(ttlWindow.value) || 0;
       const gap = guard && guard.elapsed_seconds != null ? Number(guard.elapsed_seconds) : null;
       const gsec = Number(ttlGuard.value) || 0;
-      if (!win || gap == null) { ttlView.replaceChildren(el("div", { class: "ac2-help" }, "직전 요청과의 간격이 기록되면 캐시 창 안의 위치를 막대로 보여 줘요.")); return; }
+      if (!win || gap == null) { ttlView.replaceChildren(el("div", { class: "ac2-help" }, "직전 요청과의 간격이 기록되면 캐시 유지 시간 중 얼마나 지났는지 막대로 보여 줘요.")); return; }
       const pct = Math.min(100, Math.round((100 * gap) / win));
       const tone = gap >= win ? "var(--bad)" : gsec && gap >= gsec ? "var(--warn)" : "var(--ok)";
       ttlView.replaceChildren(...nodes(
-        el("div", { class: "ac2-kv" }, el("b", {}, "TTL 타임라인"), tag(secondsText(win) + " 캐시 창", "ok")),
-        el("div", { class: "ac2-ttl", role: "img", "aria-label": "직전 요청 뒤 " + secondsText(gap) + ", 캐시 창 " + secondsText(win) },
+        el("div", { class: "ac2-kv" }, el("b", {}, "캐시 유지 시간"), tag(secondsText(win), "ok")),
+        el("div", { class: "ac2-ttl", role: "img", "aria-label": "직전 요청 뒤 " + secondsText(gap) + ", 캐시 유지 시간 " + secondsText(win) },
           el("i", { style: "width:" + pct + "%;background:" + tone }), gsec > 0 && gsec < win ? el("b", { style: "left:" + (100 * gsec / win) + "%" }) : null),
         el("div", { class: "ac2-kv" }, el("small", { class: "ac2-help" }, "0초"), el("small", { class: "ac2-help" }, "직전 요청 뒤 " + secondsText(gap)), el("small", { class: "ac2-help" }, secondsText(win))),
-        gsec > 0 && gsec < win ? el("div", { class: "ac2-help" }, "세로 선은 TTL 가드 " + secondsText(gsec) + " 지점이에요.") : null));
+        gsec > 0 && gsec < win ? el("div", { class: "ac2-help" }, "세로 선은 빠른 전달 시작 " + secondsText(gsec) + " 지점이에요.") : null));
     };
     const ttlView = el("div", { class: "ac2-field" });
-    cacheMon.listeners.add(monDraw);
+    cacheMonWatch(monDraw);
     const monScan = sbtn("실측 스캔", async () => {
       monNote.clear();
-      if (!cacheMon.on) return monNote.show("먼저 실측 캐시 적중률 모니터링을 켜 주세요.", false);
+      if (!cacheMon.on) return monNote.show("먼저 실제 캐시 적중률과 비용 측정을 켜 주세요.", false);
       await scanFetchLogs(false);
-      if (cacheMon.denied) monNote.show("RisuAI가 fetchLogs 권한을 주지 않았어요. 채팅은 그대로 이어져요.", false);
+      if (cacheMon.denied) monNote.show("RisuAI가 요청 기록 읽기 권한을 주지 않았어요. 채팅은 그대로 이어져요.", false);
     });
-    const monSwitch = toggle("ac2-cache-mon", "실측 캐시 적중률 모니터링 (RisuAI fetchLogs 권한 필요)", cacheMon.on, async (v) => {
+    const monSwitch = toggle("ac2-cache-mon", "실제 캐시 적중률과 비용 보기", cacheMon.on, async (v) => {
       monNote.clear();
-      if (v && typeof api.getFetchLogs !== "function") { monNote.show("이 RisuAI 버전은 fetchLogs를 제공하지 않아요.", false); return false; }
+      if (v && typeof api.getFetchLogs !== "function") { monNote.show("이 RisuAI 버전에서는 요청 기록을 읽을 수 없어요.", false); return false; }
       const kept = await setCacheMonitor(v);
-      if (v && cacheMon.denied) monNote.show("fetchLogs 권한이 거부됐어요. 켜 둔 상태에서 ‘실측 스캔’을 누르면 다시 물어봐요.", false);
+      if (v && cacheMon.denied) monNote.show("요청 기록 읽기 권한을 받지 못했어요. 켜 둔 상태에서 ‘실측 스캔’을 누르면 다시 물어봐요.", false);
       else if (!kept) monNote.show("이 브라우저에 저장하지 못했어요. 다시 열면 꺼진 상태로 돌아가요.", false);
-      else monNote.show(v ? "켰어요. 지금까지의 기록은 기준으로만 두고 다음 응답부터 셉니다." : "껐어요. fetchLogs를 더 읽지 않아요.", true);
+      else monNote.show(v ? "켰어요. 다음 답변부터 실제 캐시 적중률과 비용을 측정해요." : "꺼져 있어요. 꺼져 있는 동안은 브라우저 요청 기록을 전혀 읽지 않아요.", true);
     });
     // the four ceilings by characters, all four set here and drawn live
     const stack = el("div", { class: "ac2-field" });
@@ -3235,19 +3887,21 @@
       diagram,
       sb1("어떤 모양으로 보낼까", "", el("label", { class: "ac2-label", for: "ac2-transport" }, "기억 전달 방식"), methods, transport,
         el("div", { class: "ac2-help" }, "이미 선택된 기억의 전달 형식만 바꿔요. Google PDF는 최신 사용자 메시지에 첨부되며, 변환할 수 없으면 텍스트를 유지해요. Yumi 실험 모드는 모델별 ‘텍스트 변환: Gemini PDF’와 전체 설정의 ‘수동 지정 기능 사용’을 모두 켜야 해요. 수동 지정이 꺼져 있으면 Yumi가 프롬프트 전체를 변환할 수 있으며 AC2가 제어할 수 없어요. PDF 생성과 오류 처리는 Yumi에 맡겨요.")),
-      // the cache in one block: the TTL guard (saved with the rest), the
-      // placement estimate and the measured monitor (this browser)
-      sb1("캐시", "넣는 자리가 캐시에 주는 영향을 지키고, 추정하고, 실제로 재요.",
-        cachePart("캐시 TTL 생존 가드",
-          el("div", { class: "ac2-grid" },
-            el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-guard" }, "가드 (초, 0 = 끔)"), ttlGuard),
-            el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-window" }, "캐시 창 (초)"), ttlWindow)),
-          el("div", { class: "ac2-help" }, "만료 임박 시 느린 전처리/가이드를 건너뛰고 즉시 Go 전달. 예: 가드 210초, 창 300초(5분 캐시)면 직전 요청 뒤 210초가 지나면 이번 요청은 바로 보내요."),
-          ttlView),
-        cachePart(CACHE_ESTIMATE_TITLE, estimateView),
-        cachePart(CACHE_MEASURE_TITLE, monSwitch,
-          el("div", { class: "ac2-help" }, "켜면 응답이 끝난 뒤 RisuAI의 요청 기록(fetchLogs)에서 토큰 숫자만 이 브라우저 안에서 읽어요. 요청/응답 내용은 백엔드나 다른 곳으로 보내지 않아요. AC2 백엔드 요청과 429 응답은 적중률에서 뺍니다. 처음 켤 때 RisuAI가 권한을 물어요."),
-          monView, el("div", { class: "ac2-acts" }, monScan), monNote.node)),
+      sb1("캐시", "캐시가 깨지지 않게 지키고, 실제 캐시 적중률과 절감 비용을 확인해요.",
+        cacheModeField,
+        cachePart("실제 캐시 적중률과 비용 보기", monSwitch,
+          el("div", { class: "ac2-help" }, "답변이 끝난 뒤 토큰 숫자만 읽어 실제 캐시 적중률과 절감 비용을 보여 줘요. 대화 원문은 보내지 않아요. 처음 켤 때 RisuAI가 기록 읽기 권한을 물어봅니다."),
+          monView, costView, el("div", { class: "ac2-acts" }, monScan), monNote.node),
+        el("details", { class: "ac2-panel" },
+          el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "세부 캐시 설정과 위치 진단 (필요할 때만)"),
+          cachePart("캐시가 사라지기 전에 바로 보내기",
+            el("div", { class: "ac2-grid" },
+              el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-guard" }, "몇 초 지나면 바로 보내기 (0 = 끔)"), ttlGuard),
+              el("div", { class: "ac2-field" }, el("label", { class: "ac2-label", for: "ac2-ttl-window" }, "캐시 유지 시간 (초)"), ttlWindow)),
+            el("div", { class: "ac2-help" }, "답변 간격이 길어 캐시가 곧 끊길 때, 전처리와 서사 가이드를 잠깐 건너뛰고 기억을 바로 보내 캐시를 지킵니다. 예: 5분(300초) 캐시에서 210초."),
+            ttlView),
+          ratesField,
+          cachePart(CACHE_ESTIMATE_TITLE, estimateView))),
       status.node,
       el("div", { class: "ac2-row" }, el("button", { class: "ac2-btn ac2-primary", on: { click: save } }, "저장")));
     monDraw().catch(recordPluginError);
@@ -3274,7 +3928,7 @@
       resetBtn.disabled = !defaults.some((v) => v !== null && v !== undefined);
     }
     fill(res.json, initial, true);
-    placementAnchor = res.json.anchor || "";
+    keepAnchor(res.json.anchor || "");
     drawStack();
     monDraw().catch(recordPluginError); // the TTL timeline with the saved window and guard
     // what the last answer took of each ceiling, as a tick on its slider
@@ -3543,6 +4197,8 @@
     const cache = el("select", { id: "ac2-claude-cache", "aria-label": "Claude 프롬프트 캐시" }, ...cacheOptions(view.policy));
     cache.value = view.critic.claude_prompt_cache || "";
     const flex = flexExtra("ac2-tier", cd ? cd.flex : view.critic.flex_fallback_standard);
+    const local = localExtra("ac2", "평론가", view.critic, view.policy);
+    const gemini = geminiExtra("ac2", "평론가", view.critic);
     const notes = connectionNotes();
     const tierField = field("ac2-tier", "Service Tier", tier, flex.node, notes.tiers);
     const cacheField = field("ac2-claude-cache", "Claude 프롬프트 캐시", cache);
@@ -3552,7 +4208,7 @@
       model.value = cd.model; keyIn.value = cd.key; keyJson.value = cd.keyJson;
       retries.value = cd.retries; knownChars.value = cd.knownChars; timeout.value = cd.timeout; temperature.value = cd.temperature; maxTokens.value = cd.maxTokens;
       headers.value = cd.headers; extra.value = cd.extra; tier.value = cd.tier; cache.value = cd.cache;
-      criticLanes.value = cd.lanes;
+      criticLanes.value = cd.lanes; local.ctx.value = cd.numCtx; local.hint.value = cd.jsonHint; gemini.box.checked = cd.geminiCacheOff;
     }
     const urlHelp = el("div", { class: "ac2-help" });
     const keyHelp = el("div", { class: "ac2-help" });
@@ -3573,7 +4229,7 @@
       el("details", { class: "ac2-panel" }, el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "고급 설정, 비워 두면 기본값"),
         el("div", { class: "ac2-grid" },
           field("ac2-timeout", "응답 대기 시간(초)", timeout, el("div", { class: "ac2-help" }, "비우면 600초(10분)")), field("ac2-temperature", "Temperature", temperature), field("ac2-max-tokens", "Max Tokens", maxTokens),
-          tierField, cacheField),
+          tierField, cacheField, gemini.node, ...local.nodes),
         field("ac2-extra-headers", "Extra Headers (JSON)", headers), field("ac2-extra-body", "Extra Body (JSON)", extra)));
     let chosenReasoning = cd ? cd.reasoning : view.critic.reasoning || "";
     // the saved role's capabilities fit the saved provider and model only;
@@ -3588,6 +4244,8 @@
       tierField.hidden = !tiered;
       flex.none.hidden = !p || tiered;
       cacheField.hidden = true;
+      local.sync(provider);
+      gemini.sync(provider);
       host.node.hidden = !isHost;
       modelField.hidden = urlField.hidden = reasonField.hidden = isHost;
       lanesField.hidden = !lanesSupported || !p || isHost; // the host relay has no lanes of its own
@@ -3675,7 +4333,7 @@
     if (kept.concurrency) concurrency.value = kept.concurrency;
     const criticDraftObj = () => ({ provider, model: model.value, url: url.value, key: keyIn.value, keyJson: keyJson.value, reasoning: reasoning.value, retries: retries.value,
       knownChars: knownChars.value, timeout: timeout.value, temperature: temperature.value, maxTokens: maxTokens.value, headers: headers.value, extra: extra.value,
-      tier: tier.value, cache: cache.value, flex: flex.get(), hostMode: host.mode(), hostPlugins: host.plugins(), lanes: criticLanes.value });
+      tier: tier.value, cache: cache.value, flex: flex.get(), hostMode: host.mode(), hostPlugins: host.plugins(), lanes: criticLanes.value, numCtx: local.ctx.value, jsonHint: local.hint.value, geminiCacheOff: gemini.box.checked });
     // lanesOf beside the raw values: a number field shows unreadable text as ""
     const criticDraft = () => JSON.stringify([...Object.values(criticDraftObj()), lanesOf(criticLanes)]);
     const embedDraftSig = () => JSON.stringify([eprovider, emodel.value, eurl.value, ekey.value, ekeyJson.value, lanesOf(embedLanes)]);
@@ -3715,6 +4373,7 @@
         critic.extra_headers_json = headers.value; critic.extra_body_json = extra.value;
         critic.service_tier = tierSupported(view.policy.tier_support, provider) ? tier.value : "";
         critic.claude_prompt_cache = cache.value;
+        Object.assign(critic, gemini.get(), local.get(provider));
         critic.flex_fallback_standard = flex.get();
         critic.allow_plugins = provider === HOST_PROVIDER && host.plugins();
         if (provider === HOST_PROVIDER) delete critic.key;
@@ -4389,6 +5048,34 @@
     s.value = cur || "";
     return s;
   }
+  // 2.2: a local model's own two options, shown and sent only for a provider
+  // the backend names for them (an older backend names none)
+  function localExtra(id, title, ai, policy) {
+    const takes = (list, provider) => !!provider && ((policy && policy[list]) || []).includes(provider);
+    const ctx = el("input", { id: id + "-num-ctx", type: "number", min: "0", step: "1024", placeholder: "0", "aria-label": title + " 컨텍스트 크기 (num_ctx)" });
+    ctx.value = ai.num_ctx > 0 ? String(ai.num_ctx) : "";
+    const hint = el("select", { id: id + "-json-hint", "aria-label": title + " JSON 형식 힌트" }, el("option", { value: "0" }, "끔 (기본값)"), el("option", { value: "1" }, "켬"));
+    hint.value = ai.json_format_hint === true ? "1" : "0";
+    const ctxField = setField(id + "-num-ctx", "컨텍스트 크기 (num_ctx, Ollama 전용, 0=기본)", ctx, setHelp("Extra Body에 직접 적은 num_ctx가 있으면 그 값을 써요. 주소가 /v1로 끝나면 적용되지 않아요."));
+    const hintField = setField(id + "-json-hint", "JSON 형식 힌트 (로컬 모델용)", hint, setHelp("작은 로컬 모델이 JSON 형식을 자주 틀릴 때만 켜세요. 서버가 이 옵션을 거절하면 빼고 한 번 더 보내요."));
+    return { nodes: [ctxField, hintField], ctx, hint,
+      sync: (provider) => { ctxField.hidden = !takes("num_ctx_providers", provider); hintField.hidden = !takes("json_format_hint_providers", provider); },
+      get: (provider) => ({ ...(takes("num_ctx_providers", provider) ? { num_ctx: Math.max(0, Math.floor(Number(ctx.value) || 0)) } : {}),
+        ...(takes("json_format_hint_providers", provider) ? { json_format_hint: hint.value === "1" } : {}) }) };
+  }
+  // 2.2: Gemini's cache write turned off, shown only for Gemini and Vertex.
+  // get() tells the box as it is, off too; a backend that does not tell the
+  // field (2.1 and older) is neither shown nor sent it
+  function geminiExtra(id, title, ai) {
+    const known = Object.prototype.hasOwnProperty.call(ai, "gemini_cache_write_opt_out");
+    const box = el("input", { type: "checkbox", id: id + "-gemini-cache-off", class: "ac2-check", "aria-label": title + " Gemini 캐시 쓰기 끄기" });
+    box.checked = ai.gemini_cache_write_opt_out === true;
+    const node = el("div", { class: "ac2-field" },
+      el("div", { class: "ac2-top", style: "align-items:center" }, box, el("label", { class: "ac2-label", for: id + "-gemini-cache-off" }, "Gemini 캐시 쓰기 끄기")),
+      setHelp("기본 꺼짐. 2027-01-12 Gemini 4 캐시 쓰기 과금 도입 뒤, 1회성 호출이나 긴 프롬프트에서 캐시 쓰기 할증을 피하고 싶을 때만 켜세요."));
+    return { node, box, sync: (provider) => { node.hidden = !known || !["gemini", "vertex"].includes(provider); },
+      get: () => (known ? { gemini_cache_write_opt_out: box.checked } : {}) };
+  }
   // tiers: the providers that take a service tier; limit: the seconds the
   // whole call may take at most, told beside the wait time
   // ext (1.10): the view's host_provider, host_modes and service_tier_support
@@ -4400,6 +5087,8 @@
     const prov = setSelect(id + "-prov", title + " 제공자", [{ id: "", label: "선택" }].concat(providers || []), ai.provider);
     const host = hostFields(id + "-host", title, x.host_modes, ai.provider === HOST_PROVIDER ? ai.model : "", ai.provider === HOST_PROVIDER && ai.allow_plugins);
     const flex = flexExtra(id + "-tier", ai.flex_fallback_standard);
+    const local = localExtra(id, title, ai, x.policy);
+    const gemini = geminiExtra(id, title, ai);
     const form = roleConnectionForm(ai, { ids: { model: id + "-model", url: id + "-url", key: id + "-key" },
       labels: { model: title + " 모델", url: title + " 주소", key: title + " API 키" }, provider: () => prov.value, providers, host: true, urlPlaceholder: "비워 두면 기본 주소" });
     const { model, url, key, syncKeyOrigin } = form;
@@ -4415,11 +5104,8 @@
     headers.value = ai.extra_headers_json || ""; extra.value = ai.extra_body_json || "";
     const tier = el("select", { id: id + "-tier", "aria-label": title + " Service Tier" }, ...tierOptions());
     tier.value = ai.service_tier || "";
-    const cache = el("select", { id: id + "-cache", "aria-label": title + " Claude 프롬프트 캐시" }, ...cacheOptions(x.policy));
-    cache.value = ai.claude_prompt_cache || "";
     const notes = connectionNotes();
     const tierField = setField(id + "-tier", "Service Tier", tier, flex.node, notes.tiers);
-    const cacheField = setField(id + "-cache", "Claude 프롬프트 캐시", cache);
     const modelF = setField(id + "-model", "모델", model), urlF = setField(id + "-url", "주소", url, notes.address), reasonF = setField(id + "-reason", "추론", reasoning), keyF = setField(id + "-key", "API 키", key, keyHelp);
     const fields = el("div", { class: "ac2-field", style: "gap:12px" },
       el("div", { class: "ac2-grid" }, setField(id + "-prov", "제공자", prov), modelF, urlF, reasonF, keyF),
@@ -4427,7 +5113,7 @@
       el("details", { class: "ac2-panel" }, el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "고급 설정, 비워 두면 기본값"),
         el("div", { class: "ac2-grid" },
           setField(id + "-timeout", "응답 대기 시간(초)", timeout, ...(limit ? [setHelp("한 요청은 길어도 " + limit + "초에서 끊겨요.")] : [])),
-          setField(id + "-temperature", "Temperature", temperature), setField(id + "-max-tokens", "Max Tokens", maxTokens), tierField, cacheField),
+          setField(id + "-temperature", "Temperature", temperature), setField(id + "-max-tokens", "Max Tokens", maxTokens), tierField, gemini.node, ...local.nodes),
         setField(id + "-headers", "Extra Headers (JSON)", headers), setField(id + "-body", "Extra Body (JSON)", extra)));
     let chosen = ai.reasoning || "";
     const readCapabilities = capabilityReader(reasoning, x.capabilities, ai.provider || "", model.value, chosen, url.value);
@@ -4436,7 +5122,8 @@
       const tiered = tierSupported(x.policy.tier_support, prov.value);
       tierField.hidden = !tiered;
       flex.none.hidden = !prov.value || tiered;
-      cacheField.hidden = true;
+      local.sync(prov.value);
+      gemini.sync(prov.value);
       const isHost = prov.value === HOST_PROVIDER;
       host.node.hidden = !isHost;
       modelF.hidden = urlF.hidden = reasonF.hidden = keyF.hidden = isHost;
@@ -4445,7 +5132,7 @@
       const asked = prov.value;
       notes.keep(asked);
       if (isHost || !asked) { readCapabilities.skip(); return; }
-      return readCapabilities(asked, model.value, chosen, (caps) => { chosen = reasoning.value; cacheField.hidden = !caps.claude_cache_supported; notes.show(caps, asked); }, url.value);
+      return readCapabilities(asked, model.value, chosen, (caps) => { chosen = reasoning.value; notes.show(caps, asked); }, url.value);
     };
     on.addEventListener("change", draw);
     reasoning.addEventListener("change", () => { chosen = reasoning.value; });
@@ -4464,8 +5151,10 @@
         if (isHost) delete connection.key;
         return { ...connection, timeout_ms: timeout.value.trim() === "" ? null : Math.round(Number(timeout.value) * 1000), temperature: temperature.value.trim() === "" ? null : Number(temperature.value),
           max_tokens: maxTokens.value.trim() === "" ? null : Number(maxTokens.value), extra_headers_json: headers.value, extra_body_json: extra.value,
-          service_tier: tierSupported(x.policy.tier_support, prov.value) ? tier.value : "", claude_prompt_cache: cache.value,
+          // no reusable prefix here: the Claude cache is not offered, a saved value is kept as it is
+          service_tier: tierSupported(x.policy.tier_support, prov.value) ? tier.value : "", claude_prompt_cache: ai.claude_prompt_cache || "",
           flex_fallback_standard: flex.get(), allow_plugins: isHost && host.plugins(),
+          ...gemini.get(), ...local.get(prov.value),
           model: isHost ? host.mode() : connection.model, url: isHost ? "" : connection.url, reasoning: isHost ? "" : reasoning.value || "" };
       },
     };
@@ -5174,14 +5863,14 @@
 
   // UI v2.2 dashboard cards, all read from the one /v2/runtime answer: Go's
   // five delivery stages and what is left over, the processes' memory against
-  // the 1 GB product target, the cache monitor, and turns waiting or failed.
+  // the 1,024 MiB product target, the cache monitor, and turns waiting or failed.
   const TIMING_TEXT = { observation: "관찰", retrieval: "고르기", preprocessing: "전처리", narrative: "서사 가이드", delivery: "주입" };
   // the floating HUD's five-column strip has about 50px per cell, so it uses
   // short labels and shows long times in seconds
   const HUD_TIMING_TEXT = { observation: "관찰", retrieval: "고르기", preprocessing: "전처리", narrative: "서사", delivery: "주입" };
   const hudStageTime = (ms) => { if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "-"; const n = Math.round(ms); return n >= 10000 ? (n / 1000).toFixed(1) + "s" : n + "ms"; };
-  const RAM_TARGET_BYTES = 1000000000;
-  const USAGE_STATUS_TEXT = { off: "꺼짐", unavailable: "이 요청의 기록 없음", unreported: "응답에 사용량 없음 (0과 다름)", attributed: "측정됨" };
+  const RAM_TARGET_BYTES = 1073741824; // 1,024 MiB
+  const USAGE_STATUS_TEXT = { off: "꺼짐", unavailable: "이 요청의 기록 없음", unreported: "응답에 사용량 없음 (0과 다름)", unattributed: "측정됨 (어느 요청인지 확인 못 함)", attributed: "측정됨 (직전 응답)" };
   function dashboardWaiting(hud) {
     return (hud?.turns || []).filter((x) => x && (x.stages || []).some((s) => s && s.key === "generation" && (s.state === "waiting" || s.state === "running"))).length;
   }
@@ -5311,10 +6000,10 @@
     const v = json.status || {}, g = v.generation || {}, hud = json.hud || {};
     const kpi = (title, big, sub, chart, act) => el("section", { class: "ac2-kpi" }, el("div", {}, el("h3", {}, title), big, sub, act ? el("div", {}, act) : null), chart);
     const big = (text, tone, ...more) => el("div", { class: "ac2-big" + (tone ? " ac2-t-" + tone : "") }, text, ...more);
-    // 1. connection, and the processes' RAM against the 1 GB target (patched in place)
+    // 1. connection, and the processes' RAM against the 1,024 MiB target (patched in place)
     const ramOf = (j) => j.memory && j.memory.combined_working_set_bytes;
     const k1 = kpi("연결 상태", big("정상", "ok"),
-      bind(el("small", {}), (n, j) => { const b = ramOf(j); n.textContent = b == null ? "RAM 미측정" : "RAM " + Math.round(b / 1048576) + " MiB / 1 GB"; }),
+      bind(el("small", {}), (n, j) => { const b = ramOf(j); n.textContent = b == null ? "RAM 미측정" : "RAM " + Math.round(b / 1048576) + " MiB / 1,024 MiB"; }),
       bind(ringSvg(0, "ok"), (n, j) => { const b = ramOf(j); const p = b == null ? 0 : 100 * b / RAM_TARGET_BYTES; ringSet(n, p, p > 85 ? "warn" : "ok"); }));
     // 2. this chat's memory generation
     const c = v.chat ? g.chat || {} : null;
@@ -5334,7 +6023,7 @@
     const k2 = kpi("기억 반영", big(gBig, gTone), el("small", {}, gSub + ", 이번 실행 " + (g.made || 0) + "턴 만듦"), ringSvg(c ? 100 : 0, gTone), gLabel ? sbtn(gLabel, () => gGo()) : null);
     // 3. the measured cache hit (the opt-in monitor; off by default)
     const L = cacheMon.latest, recent = cacheMon.recent || [];
-    const k3 = !cacheMon.on ? kpi("실측 캐시 적중", big("꺼짐", "mute"), el("small", {}, "전달과 예산에서 켜요"), sparkSvg([], true))
+    const k3 = !cacheMon.on ? kpi("실측 캐시 적중", big("꺼짐", "mute"), el("small", {}, "분량과 자리에서 켜요"), sparkSvg([], true))
       : L && L.measured ? kpi("실측 캐시 적중", big(cachePct(L.pct) + "%", L.pct >= 70 ? "ok" : L.pct >= 30 ? "warn" : "bad"), el("small", {}, "마지막 응답 실측, 막대는 최근 " + Math.min(12, recent.length) + "회"), sparkSvg(recent))
       : kpi("실측 캐시 적중", big("측정 전", "mute"), el("small", {}, cacheMonSummary().latest), sparkSvg(recent, !recent.length));
     // 4. turns waiting and failed
@@ -5468,7 +6157,7 @@
       ramBar.setAttribute("data-tone", pct >= 90 ? "warn" : "");
     });
     out.ram = el("div", { class: "ac2-field" },
-      el("div", { class: "ac2-kv" }, el("span", { class: "ac2-help" }, "합산 작업 메모리"), value("b", { class: "ac2-num" }, (j) => { const n = j.memory?.combined_working_set_bytes; return mib(n) + (n != null ? " / 1 GB" : ""); })),
+      el("div", { class: "ac2-kv" }, el("span", { class: "ac2-help" }, "합산 작업 메모리"), value("b", { class: "ac2-num" }, (j) => { const n = j.memory?.combined_working_set_bytes; return mib(n) + (n != null ? " / 1,024 MiB" : ""); })),
       ramMeter,
       el("div", { class: "ac2-kv" }, el("span", { class: "ac2-help" }, "합산 Private 메모리"), value("span", { class: "ac2-num" }, (j) => mib(j.memory?.combined_private_bytes))),
       ...((mem && mem.processes) || []).map((p, i) => el("div", { class: "ac2-kv" },
@@ -5479,13 +6168,26 @@
     const guard = cacheGuardFor(chatId);
     const est = guard && cacheGuardText(guard);
     const mon = cacheMonSummary();
+    const costLines = (title, cost) => cacheCostText(cost).map((l, i) => el("div", { class: "ac2-help" }, i ? l : title + ": " + l));
     out.cache = el("div", { class: "ac2-field" },
-      line(CACHE_MEASURE_TITLE, cacheMon.on ? mon.latest : "꺼짐 (기본값, 전달과 예산에서 켜요)"),
+      line(CACHE_MEASURE_TITLE, cacheMon.on ? mon.latest : "꺼짐 (기본값, 분량과 자리에서 켜요)"),
       ...(cacheMon.on ? mon.lines.slice(1).map((l) => el("div", { class: "ac2-help" }, l)) : []),
       mon.alert && cacheMon.on ? el("div", { class: "ac2-warn" }, mon.alert) : null,
       line(CACHE_ESTIMATE_TITLE, est ? est.label : "아직 없음"),
       guard && (guard.reasons || []).includes("pocketrisu_system_hoisted") ? el("div", { class: "ac2-warn" }, CACHE_REASON.pocketrisu_system_hoisted) : null,
-      el("div", { class: "ac2-help" }, "배치 추정은 기억을 넣은 자리만 보고 판단해요. 캐시가 실제로 맞았는지는 실측 숫자로만 알 수 있어요."));
+      ...costLines(CACHE_COST_TITLE, guard && guard.cache_cost),
+      ...costLines("기억 만들기 모델 (이 채팅 누적)", json.critic_cache && json.critic_cache.cost),
+      // the memory maker's own cache, of a backend that tells it
+      json.critic_cache_read_tokens > 0 || json.critic_cache_write_tokens > 0 ? value("div", { class: "ac2-help" }, (j) => {
+        const n = (v) => (Number(v) || 0).toLocaleString("en-US");
+        // a provider's own input count may leave the cached tokens out: only
+        // the backend's total is the whole
+        const cost = j.critic_cache?.cost, total = cost?.total_input_tokens;
+        // a read count that one of the jobs did not tell is no 0
+        const readMissing = !!j.critic_cache_read_missing || !!cost && cost.cached_input_tokens == null;
+        return "기억 만들기 캐시 (이 채팅): " + (readMissing ? "읽음 미제공" : "읽음 " + n(j.critic_cache_read_tokens)) + ", 씀 " + n(j.critic_cache_write_tokens) + (total != null ? " / 전체 입력 " + n(total) : "") + " 토큰";
+      }) : null,
+      el("div", { class: "ac2-help" }, "위치 안전도는 기억을 넣은 자리만 본 예상치예요. 캐시가 실제로 적용됐는지는 위의 실제 적중률 숫자로 확인하세요."));
     // turns waiting and failed, with Go's retry where Go offers one
     const failures = hud.failures || [];
     const waiting = dashboardWaiting(hud);
@@ -5662,7 +6364,7 @@
       dashboardKpis(res.json, bind),
       dashboardFlow(res.json, bind),
       el("div", { class: "ac2-split" }, dashboardActivity(v.activity || []), dashboardComposition(v.chat ? statusChat : "", onChats)),
-      dashFold("ram", "메모리 상세 (목표 1 GB 이하)", cards.ram),
+      dashFold("ram", "메모리 상세 (목표 1,024 MiB 이하)", cards.ram),
       dashFold("generation", "기억 생성, 마지막 기억 넣기, 임베딩", el("div", { class: "ac2-grid" }, gen, injBox, vec)),
       dashFold("cache", "캐시 모니터와 배치 추정", cards.cache),
       dashFold("backend", "백엔드와 시스템 정보", head),
@@ -6570,8 +7272,12 @@
     const usage = cm && cm.usage;
     const cacheBox = cm ? el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "이 요청의 캐시"),
       line("실측 사용량", USAGE_STATUS_TEXT[cm.usage_status] || cm.usage_status || "꺼짐"),
-      line("캐시된 입력 / 전체 입력", (usage?.cached_input_tokens ?? "미제공") + " / " + (usage?.input_tokens ?? "미제공") + " 토큰"),
+      line("캐시된 입력 / 전체 입력", usageTokensText(usage, cm.cache_cost)),
+      ...cacheCostText(cm.cache_cost).slice(1).map((l) => el("div", { class: "ac2-help" }, l)),
       cm.guard ? line(CACHE_ESTIMATE_TITLE, cacheGuardText(cm.guard).label) : null,
+      cm.guard && cm.guard.prefix_match_pct != null ? line("기억을 넣기 전 앞부분 일치율", Math.round(cm.guard.prefix_match_pct) + "%") : null,
+      ...wireLines(cm.guard).map(([label, text]) => line(label, text)),
+      cm.guard && cm.guard.wire_prefix_pct != null ? el("div", { class: "ac2-help" }, "실제 전송 값은 이 요청 바로 앞에 보낸 요청에서 잰 거예요.") : null,
       cm.system_hoist_risk ? el("div", { class: "ac2-warn" }, CACHE_REASON.pocketrisu_system_hoisted) : null,
       el("div", { class: "ac2-help" }, "넣은 자리만으로 캐시 적중을 판단하지 않아요.")) : null;
     // UI v2.2: the ceilings as cards (used / ceiling, what is left), then the
@@ -10209,9 +10915,9 @@
   // why no memory went (the backend's empty_reason; a normal result, not a
   // warning) and a window not found by the turns' texts (window_from)
   const HUD_REASON = { none_selected: "후보 중 고른 기억 없음", no_history: "아직 지난 턴 없음", all_in_window: "지난 턴이 모두 대화 창 안에 있음", no_candidates: "이번 장면에 맞는 기억 없음",
-    generation_pending: "기억 만드는 중", generation_failed: "기억 만들기 실패한 턴만 있음", no_stored_memory: "저장된 기억 없음", reason_read_failed: "0개 이유를 읽지 못함",
+    generation_pending: "기억 만드는 중", generation_failed: "기억 만들기 실패한 턴이 있음", no_stored_memory: "저장된 기억 없음", reason_read_failed: "0개 이유를 읽지 못함",
     history_unmatched: "지난 턴 원문을 찾지 못해 창 0턴", hash_only_unmatched: "원문 없이 지문만 와서 창 0턴" };
-  const HUD_LINK = { offline: "백엔드에 연결되지 않아 잠시 건너뜀", timeout: "응답 시간 초과", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
+  const HUD_LINK = { offline: "백엔드에 연결되지 않아 잠시 건너뜀", timeout: "응답 시간 초과 (휴대폰/Termux는 화면이 꺼지면 백엔드가 잠들 수 있어요. 절전 예외나 wake lock을 켜 주세요)", connect_failed: "연결할 수 없음", http_error: "백엔드 오류", decode_failed: "응답을 읽지 못함", body_read_failed: "응답을 읽지 못함" };
   const secs = (ms) => (ms / 1000).toFixed(1) + "초";
   const hudTurnLabel = (row) => (row.display_turn || row.turn) + "턴";
   // 1.10 cache guard: the backend's estimate of where memory went against
@@ -10223,15 +10929,25 @@
     anchor_before_cache_point: "앵커 마커가 캐시 지점보다 앞에 있어요", explicit_before_cache_point: "기억이 캐시 지점 앞에 들어갔어요",
     leading_system_cache_merge: "앞쪽 system 메시지와 합쳐져 캐시에 닿을 수 있어요", prev_user_merge_risk: "앞 사용자 메시지와 합쳐질 수 있어요",
     terminal_cached_user_merge: "캐시된 마지막 사용자 메시지와 합쳐져요", tail_guide_cached_user_merge: "끝에 붙인 가이드가 캐시된 메시지와 합쳐져요",
+    tail_guide_after_prefill: "끝에 붙인 가이드가 응답 프리필 뒤에 들어가요",
     input_rewrite_before_cache_point: "입력 개선이 캐시 지점 앞 메시지를 바꿔요", request_type: "보조 요청이라 판단하지 않아요",
-    pocketrisu_system_hoisted: "PocketRisu가 Claude나 Gemini 요청으로 바꿀 때 system 자리의 기억을 맨 앞으로 올려 캐시 앞부분이 바뀔 수 있어요. 기억 주입 위치를 system이 아닌 자리로 두면 피할 수 있어요.",
+    pocketrisu_system_hoisted: "PocketRisu가 Claude나 Gemini 요청으로 바꿀 때 system 역할의 기억을 맨 앞으로 올려 캐시 앞부분이 바뀔 수 있어요. 분량과 자리 → 캐시의 ‘내 캐시 환경’에서 ‘PocketRisu 모델 프리셋’을 고르면 제자리에 남아요.",
+    non_hoist_adjacent_user_cache_risk: "user 역할로 보낸 기억 바로 옆에 캐시된 사용자 메시지가 있어 하나로 합쳐질 수 있어요. 주입 위치를 옮기면 피할 수 있어요.",
+    terminal_cache_point_shifted: "캐시된 마지막 사용자 메시지와 합쳐지지 않도록 캐시 지점 하나를 바로 앞 답변으로 옮겼어요. 캐시 지점 개수는 그대로예요.",
+    multi_cache_point_tail_only: "캐시 지점이 여러 개라 마지막 지점 뒤만 다시 쓰고, 앞쪽 지점까지는 캐시에 남아요",
+    gemini_tail_deadzone_hint: "참고: 이번에 넣은 기억이 약 2,049토큰을 넘어요. Gemini 4는 끝의 2,049토큰 안쪽 변화만 앞부분 캐시를 지키는 것으로 알려져 있어요. 안쨩/Jevcache와 함께 쓴다면 예산을 직접 조절해 보세요. AC2가 줄이지는 않아요.",
   };
-  const CACHE_DIFF_ACTOR = { host: "호스트", ac2: "AC2", "host+ac2": "호스트/AC2" };
+  const CACHE_DIFF_ACTOR = { host: "호스트", ac2: "AC2", "host+ac2": "호스트/AC2", cold: "첫 요청", none: "없음", ttl_window: "TTL 창" };
+  const WIRE_REGION = { leading_system: "앞쪽 system", history_prefix: "지난 대화", ac2_memory: "AC2 기억", tail_or_input: "최신 입력/끝부분" };
   const CACHE_TTL_WINDOW = { "5m": "5분", "1h": "1시간" };
+  const wireLines = (g) => (!g || g.wire_prefix_pct == null ? [] : [["실제 전송 앞부분 일치율", Math.round(g.wire_prefix_pct) + "%"],
+    ...(g.first_diff_region ? [["첫 달라진 구간", WIRE_REGION[g.first_diff_region] || g.first_diff_region]] : [])]);
   function cacheGuardText(g) {
     const [label, tone] = CACHE_VERDICT[g && g.verdict] || CACHE_VERDICT.unknown;
     const parts = [];
     if (g && g.prefix_match_pct != null) parts.push("프리픽스 일치 " + Math.round(g.prefix_match_pct) + "%");
+    // 2.2: the request as it really went (the one before this), apart from the host's part above
+    parts.push(...wireLines(g).map(([label, text]) => label + " " + text));
     if (g && g.elapsed_seconds != null) parts.push("직전 요청 뒤 " + Math.round(g.elapsed_seconds) + "초");
     // 1.11 (optional): who changed the request before memory, and the cache window it was judged against
     if (g && typeof g.diff_actor === "string" && g.diff_actor) parts.push("바꾼 쪽 " + (CACHE_DIFF_ACTOR[g.diff_actor] || g.diff_actor));
@@ -10239,16 +10955,49 @@
     const reasons = ((g && g.reasons) || []).map((r) => CACHE_REASON[r] || r);
     return { label, tone, detail: parts.join(", "), reasons, bypass: !!(g && g.ttl_guard_bypass) };
   }
-  const CACHE_MEASURE_TITLE = "실측 캐시 적중률 (브라우저 전체 fetch 로그 기준)";
-  const CACHE_ESTIMATE_TITLE = "최근 AC2 배치 추정 (현재 채팅 기준)";
+  // 2.2: what the last measured answer cost, in the backend's numbers (none
+  // from an older backend: no line)
+  const CACHE_COST_TITLE = "직전 응답의 토큰과 비용";
+  const usdText = (v) => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(Math.abs(v) >= 1 ? 2 : v !== 0 && Math.abs(v) < 0.0001 ? 6 : 4);
+  function cacheCostText(c) {
+    if (!c || typeof c !== "object" || c.total_input_tokens == null && c.cached_input_tokens == null && c.cache_write_tokens == null) return [];
+    const n = (v) => (Number(v) || 0).toLocaleString("en-US"), pct = (v) => Math.round(v * 10) / 10 + "%";
+    const whole = c.total_input_tokens != null ? " / 전체 입력 " + n(c.total_input_tokens) : "";
+    // a read count that was told is shown, also when what it is a part of is not known
+    const read = c.cached_input_tokens == null ? "캐시 읽음 미제공" + (whole && whole + " 토큰")
+      : (c.hit_pct != null && whole ? "적중 " + pct(c.hit_pct) : "적중률 미확정") + ", 읽음 " + n(c.cached_input_tokens) + whole + " 토큰";
+    const lines = [read + ", 쓰기 " + n(c.cache_write_tokens) +
+      (c.output_tokens != null ? ", 출력 " + n(c.output_tokens) : "") + " 토큰"];
+    if (c.cost_source === "provider_reported" && c.actual_cost_usd != null) lines.push("실청구 " + usdText(c.actual_cost_usd));
+    else if (c.cost_source === "estimated" && c.actual_cost_usd != null) lines.push("추정 " + (c.upper_bound ? "최대 " : "") + usdText(c.actual_cost_usd) + (c.output_excluded ? " (출력 제외)" : ""));
+    else lines.push("단가 미확인" + (c.model ? " (" + c.model + ")" : "") + ", 토큰 수만 보여요");
+    if (c.net_savings_usd > 0) lines.push("캐시로 " + (c.upper_bound ? "최소 " : "") + usdText(c.net_savings_usd) + " 절감" + (c.net_savings_pct != null ? " (" + pct(c.net_savings_pct) + ")" : ""));
+    else if (c.net_savings_usd < 0) lines.push("캐시 쓰기 때문에 " + (c.upper_bound ? "최대 " : "") + usdText(-c.net_savings_usd) + " 더 나왔어요");
+    if (c.calls_estimated) lines.push("호출 수는 작업 수로 어림한 값이에요");
+    return lines;
+  }
+  // cached / whole input. Some providers' input count leaves the cached tokens
+  // out: without the backend's total it is no whole to show them against
+  function usageTokensText(usage, cost) {
+    const cached = usage?.cached_input_tokens, input = usage?.input_tokens;
+    // a 2.1 backend tells neither the total nor the format: whose way of
+    // counting the input is in is not known, however the two numbers compare
+    if (cost?.total_input_tokens == null && cached != null && (usage.usage_format == null || input != null && cached > input)) return "캐시 읽음 " + cached + " 토큰";
+    const whole = usage?.usage_format === "anthropic" && input != null ? input + (cached ?? 0) + (usage.cache_write_tokens ?? 0) : input;
+    return (cached ?? "미제공") + " / " + (cost?.total_input_tokens ?? whole ?? "미제공") + " 토큰";
+  }
+  const CACHE_MEASURE_TITLE = "실제 캐시 적중률 (브라우저 기록 기준)";
+  const CACHE_ESTIMATE_TITLE = "기억 위치 기준 캐시 안전도 (예상)";
   function cacheMonSummary() {
     const L = cacheMon.latest;
-    const latest = cacheMon.denied ? "fetchLogs 권한이 없어 실측을 읽지 못했어요"
+    const latest = cacheMon.denied && !(L && L.meta) ? "fetchLogs 권한이 없어 실측을 읽지 못했어요"
       : !L ? (cacheMon.baseline ? "다음 응답부터 집계해요" : "아직 읽은 기록이 없어요")
       : L.measured ? "실측 적중 " + cachePct(L.pct) + "% (" + L.cached + "/" + L.prompt + ")"
-      : "실측 미제공";
+      : "실측 미제공" + (L.reason === "streamed_fetch_unreadable" ? " (RisuAI가 스트리밍 응답 내용을 남기지 않아 읽을 수 없어요)" : "");
     const lines = [latest];
     if (cacheMon.measured) lines.push("세션 누적 캐시 " + cacheMon.sessionCached + " 토큰 / 입력 " + cacheMon.sessionPrompt + " 토큰 (" + (cacheMon.sessionPrompt ? Math.round((1000 * cacheMon.sessionCached) / cacheMon.sessionPrompt) / 10 : 0) + "%)");
+    if (cacheMon.sessionCacheWrite || cacheMon.sessionOutput || cacheMon.sessionReportedCount > 0) lines.push("세션 누적 캐시 쓰기 " + cacheMon.sessionCacheWrite + " 토큰, 출력 " + cacheMon.sessionOutput + " 토큰" +
+      (cacheMon.sessionReportedCount > 0 ? ", 실청구 " + usdText(cacheMon.sessionReportedCost) : "") + " (응답 " + cacheMon.sessionMeasuredTurns + "건)");
     if (cacheMon.excluded429) lines.push("429 응답 " + cacheMon.excluded429 + "건은 적중률에서 뺐어요");
     if (cacheMon.error) lines.push("읽기 오류: " + cacheMon.error);
     const alert = cacheMon.drop ? "실측 적중 " + cachePct(cacheMon.drop.from) + "% → " + cachePct(cacheMon.drop.to) + "% 급락" : null;
@@ -10393,6 +11142,9 @@
         if (t.bypass) await add(row, "span", "TTL 우회", "border-radius:4px;padding:1px 8px;color:" + pal.acctx + ";background:" + pal.accbg);
         if (t.detail) await add(row, "span", t.detail, "color:" + pal.mute);
         for (const r of t.reasons) await add(card, "div", r, "color:" + pal.ink2);
+        const cost = showMonitor ? cacheCostText(cg.cache_cost) : [];
+        if (cost.length) await add(card, "div", CACHE_COST_TITLE, "color:" + pal.mute + ";font-size:11px");
+        for (const l of cost) await add(card, "div", l, "color:" + pal.ink2);
       }
       if (!showMonitor || !cacheMon.on) return;
       const s = cacheMonSummary();
@@ -10684,9 +11436,13 @@
       }
       await render();
     };
+    // PocketRisu keeps only its last 20 requests, this plugin's own among
+    // them: while the main answer is on its way the status is asked less
+    // often. A closed HUD is still asked for: its chip shows the same state
     runtimeDelay = () => {
       const last = ui.view;
-      return !ui.stopped && last && last.settings && last.settings.enabled && (last.active || flushing) ? 2000 : null;
+      if (ui.stopped || !settingsShown && ui.denied) return null;
+      return last && last.settings && last.settings.enabled && (last.active || flushing) ? (cacheMon.host === "PocketRisu" && Date.now() < cacheMon.quietUntil ? 8000 : 2000) : null;
     };
     const poll = safe(async () => {
       if (ui.stopped || unloaded || !ui.chat) return;
@@ -12570,7 +13326,7 @@
         line("기다리는 턴", waiting + "개" + (failed ? ", 실패 " + failed + "개" : "")),
         line("임베딩", VECTOR_TEXT[e.state] || e.state || "미확인"),
         line("대화 원문 저장", obs ? "실패 " + obs.count + "회" + (obs.queued > 0 ? ", 대기 " + obs.queued + "건" : "") : "정상"),
-        line("백엔드 메모리", mem && mem.combined_working_set_bytes != null ? mib(mem.combined_working_set_bytes) + " / 1 GB" : "미측정"),
+        line("백엔드 메모리", mem && mem.combined_working_set_bytes != null ? mib(mem.combined_working_set_bytes) + " / 1,024 MiB" : "미측정"),
         g.last_error ? el("div", { class: "ac2-help" }, "마지막 오류: " + g.last_error) : null));
       const s = sys.ok ? sys.json || {} : null;
       detail.replaceChildren(...nodes(
@@ -13048,6 +13804,7 @@
       settingsMenu = null;
       dashboardRuntime = null;
       stopLoading(); // the screen left
+      cacheMonWatch(null);
       stopConnCheck();
       popClose();
       leaveSlot.replaceChildren();
@@ -13081,7 +13838,7 @@
     const reload = el("button", { type: "button", class: "ac2-v3-icon", title: "새로고침", "aria-label": "새로고침", on: { click: () => leave(() => { readChats().catch(recordPluginError); return draw(); }) } }, iconSvg("refresh"));
     // 닫기 never asks: what the screen was doing ends with it
     const close = el("button", { type: "button", class: "ac2-v3-icon", title: "닫기", "aria-label": "닫기", on: { click: () => {
-      dashboardRuntime = null; settingsOpening++; settingsGeneration++; stopLoading(); stopConnCheck(); leaveSlot.replaceChildren(); popClose(); toastClear(); settingsVisible(false);
+      dashboardRuntime = null; settingsOpening++; settingsGeneration++; stopLoading(); cacheMonWatch(null); stopConnCheck(); leaveSlot.replaceChildren(); popClose(); toastClear(); settingsVisible(false);
       settingsMenu = null; sideStatus = () => {}; // a later state writes nothing on the closed page
       return api.hideContainer();
     } } }, iconSvg("close"));

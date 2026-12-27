@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,8 +74,90 @@ func (d *DB) SaveMemorySettings(chars, secret int, mode, marker string, transpor
 	return d.SaveMemorySettingsWithBody(chars, secret, nil, nil, mode, marker, transport, guard, window)
 }
 
-// SaveMemorySettingsWithBody saves all supplied ceilings in the same transaction.
-func (d *DB) SaveMemorySettingsWithBody(chars, secret int, bodyChars, tendencyChars *int, mode, marker string, transport *string, guard, window *int) error {
+// userRoleSetting is the opt-in (2.2) to send the memory as user messages.
+const userRoleSetting = "non_hoist_user_delivery"
+
+// UserRoleDelivery is that opt-in; never saved = off.
+func (d *DB) UserRoleDelivery() (bool, error) {
+	var value string
+	err := d.sql.QueryRow(`SELECT value FROM settings WHERE name=?`, userRoleSetting).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return value == "true", err
+}
+
+// The 2.2 cache choices of the memory settings; never saved = off, and 0 for
+// a rate (the backend looks the model up).
+const (
+	shiftCachePointSetting = "shift_terminal_cache_point"
+	cacheInRateSetting     = "cache_input_rate_per_1m"
+	cacheOutRateSetting    = "cache_output_rate_per_1m"
+)
+
+// CacheSettings are those choices. ShiftTerminalCachePoint lets the plugin
+// move the last cache point to an earlier reply; the rates are the main
+// model's USD per 1M tokens, for the cost shown only.
+type CacheSettings struct {
+	ShiftTerminalCachePoint bool    `json:"shift_terminal_cache_point"`
+	CacheInputRatePer1M     float64 `json:"cache_input_rate_per_1m"`
+	CacheOutputRatePer1M    float64 `json:"cache_output_rate_per_1m"`
+}
+
+// cacheSettingsOf reads them from the settings' rows; a rate that is no
+// number of 0 or more counts as not set.
+func cacheSettingsOf(values map[string]string) CacheSettings {
+	return CacheSettings{values[shiftCachePointSetting] == "true", rateOf(values[cacheInRateSetting]), rateOf(values[cacheOutRateSetting])}
+}
+
+func rateOf(value string) float64 {
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil || !(n > 0) || math.IsInf(n, 0) {
+		return 0
+	}
+	return n
+}
+
+func (d *DB) CacheSettings() (CacheSettings, error) {
+	values := map[string]string{}
+	err := d.each(`SELECT name, value FROM settings WHERE name IN (?,?,?)`, []any{shiftCachePointSetting, cacheInRateSetting, cacheOutRateSetting}, func(rows *sql.Rows) error {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return err
+		}
+		values[name] = value
+		return nil
+	})
+	if err != nil {
+		return CacheSettings{}, err
+	}
+	return cacheSettingsOf(values), nil
+}
+
+// MemoryChoices are the optional choices saved with the memory settings; a
+// nil one stays as it is.
+type MemoryChoices struct {
+	UserRole             *bool
+	ShiftCachePoint      *bool
+	CacheInRate, OutRate *float64
+}
+
+func (c MemoryChoices) put(values map[string]string) {
+	for name, on := range map[string]*bool{userRoleSetting: c.UserRole, shiftCachePointSetting: c.ShiftCachePoint} {
+		if on != nil {
+			values[name] = strconv.FormatBool(*on)
+		}
+	}
+	for name, rate := range map[string]*float64{cacheInRateSetting: c.CacheInRate, cacheOutRateSetting: c.OutRate} {
+		if rate != nil {
+			values[name] = strconv.FormatFloat(max(0, *rate), 'g', -1, 64)
+		}
+	}
+}
+
+// SaveMemorySettingsWithBody saves all supplied ceilings in the same
+// transaction, and the choices given.
+func (d *DB) SaveMemorySettingsWithBody(chars, secret int, bodyChars, tendencyChars *int, mode, marker string, transport *string, guard, window *int, choices ...MemoryChoices) error {
 	if chars < 0 || secret < 0 {
 		return ErrNegativeBudget
 	}
@@ -89,6 +172,9 @@ func (d *DB) SaveMemorySettingsWithBody(chars, secret int, bodyChars, tendencyCh
 	}
 	if transport != nil {
 		values["memory_transport_mode"] = MemoryTransportMode(*transport)
+	}
+	for _, c := range choices {
+		c.put(values)
 	}
 	for name, value := range map[string]*int{ttlGuardSetting: guard, ttlWindowSetting: window} {
 		if value != nil {

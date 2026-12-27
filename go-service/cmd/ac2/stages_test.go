@@ -56,11 +56,21 @@ func TestDeliveryStagesSplitTotal(t *testing.T) {
 		t.Fatalf("narrative step %d ms (two 300 ms calls at once)", narrative)
 	}
 	rec := lastTrace(t, h, "S").Summary
-	if len(rec.Stages) != len(want) || rec.TotalMS != total || rec.Narrative == nil || rec.Narrative.GuideMS < 300 || rec.Narrative.InputMS < 300 {
+	// The kept trace ends before its own writing; the answer counts that in
+	// its last step (2.2, M-145). Nothing else differs.
+	last, _ := raw[len(raw)-1].(map[string]any)
+	var keep int64 = -1
+	if len(rec.Stages) == len(want) {
+		keep = int64(last["ms"].(float64)) - rec.Stages[len(want)-1].MS
+	}
+	if len(rec.Stages) != len(want) || keep < 0 || rec.TotalMS+keep != total || rec.Narrative == nil || rec.Narrative.GuideMS < 300 || rec.Narrative.InputMS < 300 {
 		t.Fatalf("trace: stages %+v total %d narrative %+v", rec.Stages, rec.TotalMS, rec.Narrative)
 	}
 	got := injectionGet(t, h, "S")
 	if v, _ := got.V["stages"].([]any); len(v) != len(want) {
 		t.Fatalf("last-delivery view stages: %v", got.V["stages"])
+	}
+	if !reflect.DeepEqual(got.V["stages"], a.V["stages"]) || got.V["total_ms"] != a.V["total_ms"] {
+		t.Fatalf("last-delivery view: %v %v, answer %v %v", got.V["total_ms"], got.V["stages"], a.V["total_ms"], a.V["stages"])
 	}
 }
