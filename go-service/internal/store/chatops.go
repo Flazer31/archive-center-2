@@ -216,7 +216,12 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 		}
 		if !dry {
 			// what the user set in the chat's body screen goes with its memory
-			if err := copyBodyOwned(tx, from, to, r, op == "move"); err != nil {
+			if err := lifecycleRegistry().each(func(e Extension) error {
+				if e.copyChatOwned == nil {
+					return nil
+				}
+				return e.copyChatOwned(tx, from, to, r, op == "move")
+			}); err != nil {
 				return out, err
 			}
 		}
@@ -327,7 +332,7 @@ func (d *DB) chatReadSource(t memory.ScopedTurn) (memory.Source, error) {
 
 // These are all session-owned tables in schema.go, memory_schema.go,
 // search_index.go and chats.go. Child rows without session_key go first.
-var chatSessionTables = []string{"memory_user_marks", "name_merges", "name_ref_changes", "search_words", "search_refs", "names", "name_relations", "memories", "mentions", "awareness", "scenes", "scene_marks", "links", "gen_grants", "gen_jobs", "turn_members", "response_rows", "revisions", "logical_turns", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events", "chat_labels", "delivery_traces", "body_events", "body_settings"}
+var coreChatSessionTables = []string{"memory_user_marks", "name_merges", "name_ref_changes", "search_words", "search_refs", "names", "name_relations", "memories", "mentions", "awareness", "scenes", "scene_marks", "links", "gen_grants", "gen_jobs", "turn_members", "response_rows", "revisions", "logical_turns", "session_branch", "branch_copies", "session_past", "session_progress", "lifecycle_events", "chat_labels", "delivery_traces"}
 
 func deleteChatRows(tx *sql.Tx, key string) error {
 	var hashes []string
@@ -353,7 +358,7 @@ func deleteChatRows(tx *sql.Tx, key string) error {
 	if _, err := tx.Exec(`DELETE FROM gen_items WHERE job_id IN (SELECT job_id FROM gen_jobs WHERE session_key=?)`, key); err != nil {
 		return err
 	}
-	for _, table := range chatSessionTables {
+	for _, table := range lifecycleRegistry().ownedTables(coreChatSessionTables) {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE session_key=?`, key); err != nil {
 			return fmt.Errorf("delete %s: %w", table, err)
 		}
@@ -518,17 +523,18 @@ func chatColumnRef(r *resolver, col, v string) string {
 type chatTable struct {
 	name, prefix string
 	refs         []string
+	detailRefs   func(string) []string
+	remapDetail  func(string, *resolver) string
 }
 
-var chatItemTables = []chatTable{
-	{"names", "N", nil}, {"name_relations", "R", []string{"name_ref", "same_as"}},
-	{"memories", "M", []string{"about", "owner", "scene"}}, {"scenes", "S", nil},
-	{"links", "L", []string{"from_ref", "to_ref"}},
-	{"mentions", "", []string{"target"}}, {"awareness", "", []string{"target", "who", "from_who", "ref"}},
-	{"scene_marks", "", []string{"scene"}},
-	{"search_words", "", []string{"item"}}, {"search_refs", "", []string{"item", "ref"}},
-	{"gen_items", "", []string{"item_id"}},
-	{"body_events", "", []string{"who"}},
+var coreChatItemTables = []chatTable{
+	{name: "names", prefix: "N", refs: nil}, {name: "name_relations", prefix: "R", refs: []string{"name_ref", "same_as"}},
+	{name: "memories", prefix: "M", refs: []string{"about", "owner", "scene"}}, {name: "scenes", prefix: "S", refs: nil},
+	{name: "links", prefix: "L", refs: []string{"from_ref", "to_ref"}},
+	{name: "mentions", prefix: "", refs: []string{"target"}}, {name: "awareness", prefix: "", refs: []string{"target", "who", "from_who", "ref"}},
+	{name: "scene_marks", prefix: "", refs: []string{"scene"}},
+	{name: "search_words", prefix: "", refs: []string{"item"}}, {name: "search_refs", prefix: "", refs: []string{"item", "ref"}},
+	{name: "gen_items", prefix: "", refs: []string{"item_id"}},
 }
 
 type copyChatContext struct {
@@ -652,7 +658,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	// cross-turn references. Same-named source entities stay distinct.
 	rowsByTable := map[string][]chatRow{}
 	rowIDs := map[string]int64{}
-	for _, spec := range chatItemTables {
+	for _, spec := range lifecycleRegistry().chatJobTables() {
 		order := ""
 		if spec.name != "gen_items" && spec.name != "search_words" && spec.name != "search_refs" {
 			order = "id"
@@ -696,25 +702,13 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	needed := map[string]bool{}
 	if len(context) > 0 && context[0].manualOwner != "" {
 		owner := context[0].manualOwner
-		facts, err := chatRows(tx, "body_events", `session_key=? AND job_id=0`, owner)
-		if err != nil {
-			return 0, 0, nil, err
-		}
-		for _, fact := range facts {
-			for _, ref := range bodyEventRefs(rowString(fact["detail"])) {
-				if strings.HasPrefix(ref, "N") {
-					needed[ref] = true
-				}
+		if err := lifecycleRegistry().each(func(e Extension) error {
+			if e.copyOwnedNameRefs == nil {
+				return nil
 			}
-		}
-		settings, err := findTexts(tx, `SELECT who FROM body_settings WHERE session_key=? AND who<>''`, owner)
-		if err != nil {
+			return e.copyOwnedNameRefs(tx, owner, needed)
+		}); err != nil {
 			return 0, 0, nil, err
-		}
-		for _, who := range settings {
-			if strings.HasPrefix(who, "N") {
-				needed[who] = true
-			}
 		}
 	}
 	// A derived record whose source was excluded from a selective copy
@@ -818,7 +812,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	for _, row := range operations {
 		needed[rowString(row["keep_ref"])], needed[rowString(row["merge_ref"])] = true, true
 	}
-	for _, spec := range chatItemTables {
+	for _, spec := range lifecycleRegistry().chatJobTables() {
 		for _, row := range rowsByTable[spec.name] {
 			if spec.name == "search_refs" || (spec.name == "search_words" && rowString(row["field"]) != "mention") {
 				continue // these derived rows are rebuilt from typed detail below
@@ -841,8 +835,8 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 					}
 				})
 			}
-			if spec.name == "body_events" {
-				for _, ref := range bodyEventRefs(rowString(row["detail"])) {
+			if spec.detailRefs != nil {
+				for _, ref := range spec.detailRefs(rowString(row["detail"])) {
 					if strings.HasPrefix(ref, "N") {
 						needed[ref] = true
 					}
@@ -1002,7 +996,7 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			return 0, 0, nil, err
 		}
 	}
-	for _, spec := range chatItemTables {
+	for _, spec := range lifecycleRegistry().chatJobTables() {
 		for _, row := range rowsByTable[spec.name] {
 			if spec.name == "search_refs" || (spec.name == "search_words" && rowString(row["field"]) != "mention") {
 				continue
@@ -1020,8 +1014,8 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 				}
 				continue
 			}
-			if spec.name == "body_events" {
-				row["detail"] = remapBodyEvent(rowString(row["detail"]), &r)
+			if spec.remapDetail != nil {
+				row["detail"] = spec.remapDetail(rowString(row["detail"]), &r)
 			}
 			if spec.prefix != "" {
 				if err := updateChatRow(tx, spec.name, row, "id"); err != nil {
@@ -1093,7 +1087,7 @@ func deleteChatJob(tx *sql.Tx, job int64) error {
 			return err
 		}
 	}
-	for _, spec := range chatItemTables {
+	for _, spec := range lifecycleRegistry().chatJobTables() {
 		if _, err := tx.Exec(`DELETE FROM `+spec.name+` WHERE job_id=?`, job); err != nil {
 			return err
 		}
@@ -1110,7 +1104,7 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 		return err
 	}
 	subjectKeys := map[string]string{}
-	for _, spec := range chatItemTables {
+	for _, spec := range lifecycleRegistry().chatJobTables() {
 		if len(spec.refs) == 0 || spec.name == "gen_items" {
 			continue
 		}
@@ -1144,8 +1138,8 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 					row["part"] = subject
 				}
 			}
-			if spec.name == "body_events" {
-				row["detail"] = remapBodyEvent(rowString(row["detail"]), r)
+			if spec.remapDetail != nil {
+				row["detail"] = spec.remapDetail(rowString(row["detail"]), r)
 			}
 			if err := updateChatRow(tx, spec.name, row, "id"); err != nil {
 				return err
@@ -1157,116 +1151,6 @@ func remapChatReferences(tx *sql.Tx, key string, r *resolver) error {
 			if _, err := tx.Exec(q, newID, key, old); err != nil {
 				return err
 			}
-		}
-	}
-	return nil
-}
-
-// bodyEventRefs are the name ids a stored body event's detail uses.
-func bodyEventRefs(detail string) []string {
-	var e memory.BodyEvent
-	json.Unmarshal([]byte(detail), &e)
-	var refs []string
-	memory.BodyReferenceSlots(&e, func(_ string, p *string) {
-		if *p != "" {
-			refs = append(refs, *p)
-		}
-	})
-	return refs
-}
-
-// remapBodyEvent maps a copied body event's name ids to the copy's.
-func remapBodyEvent(detail string, r *resolver) string {
-	var e memory.BodyEvent
-	if json.Unmarshal([]byte(detail), &e) != nil {
-		return detail
-	}
-	memory.BodyReferenceSlots(&e, func(_ string, p *string) { *p = mapStoredReference(r, *p) })
-	b, _ := json.Marshal(e)
-	return string(b)
-}
-
-// copyBodyOwned copies what the user set on the body screen of chat from to
-// chat to: the facts recorded there, the model seed (kept when to has one)
-// and each person's settings (kept when to has them), with the copy's
-// person ids. On a move a fact or setting of a person no copied turn names
-// is left out: its person goes with the source.
-func copyBodyOwned(tx *sql.Tx, from, to string, r *resolver, move bool) error {
-	if r == nil {
-		r = &resolver{ids: map[string]string{}}
-	}
-	// Previously copied names retain person_uid. Reuse their established
-	// destination IDs on a repeat, including a copy with zero new turns.
-	if err := eachOn(tx, `SELECT a.id,MIN(b.id) FROM names a JOIN names b ON b.person_uid=a.person_uid WHERE a.session_key=? AND b.session_key=? AND a.person_uid<>'' GROUP BY a.id`, []any{from, to}, func(rows *sql.Rows) error {
-		var old, next int64
-		if err := rows.Scan(&old, &next); err != nil {
-			return err
-		}
-		key := fmt.Sprintf("N%d", old)
-		if r.ids[key] == "" {
-			r.ids[key] = fmt.Sprintf("N%d", next)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	mapped := func(who string) (string, bool) {
-		if v, ok := r.ids[who]; ok && v != "" {
-			return v, true
-		}
-		if _, persistent := detailID(who, 'N'); persistent {
-			return who, false
-		}
-		return who, !move
-	}
-	facts, err := chatRows(tx, "body_events", `session_key=? AND job_id=0 ORDER BY id`, from)
-	if err != nil {
-		return err
-	}
-	for _, row := range facts {
-		who, ok := mapped(rowString(row["who"]))
-		if !ok {
-			continue
-		}
-		unmapped := false
-		for _, ref := range bodyEventRefs(rowString(row["detail"])) {
-			if _, persistent := detailID(ref, 'N'); persistent && r.ids[ref] == "" {
-				unmapped = true
-				break
-			}
-		}
-		if unmapped {
-			continue
-		}
-		row["session_key"], row["who"] = to, who
-		row["detail"] = remapBodyEvent(rowString(row["detail"]), r)
-		// Repeating a partial copy must not create another copy of the same
-		// user event when the destination already has it.
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM body_events WHERE session_key=? AND job_id=0 AND who=? AND kind=? AND detail=? AND day_text=?)`, to, who, row["kind"], row["detail"], row["day_text"]).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		if _, err := insertChatRow(tx, "body_events", row, "id"); err != nil {
-			return err
-		}
-	}
-	settings, err := chatRows(tx, "body_settings", `session_key=?`, from)
-	if err != nil {
-		return err
-	}
-	for _, row := range settings {
-		who := rowString(row["who"])
-		if who != "" {
-			var ok bool
-			if who, ok = mapped(who); !ok {
-				continue
-			}
-		}
-		if _, err := tx.Exec(`INSERT IGNORE INTO body_settings (session_key, who, spec) VALUES (?,?,?)`, to, who, rowString(row["spec"])); err != nil {
-			return err
 		}
 	}
 	return nil

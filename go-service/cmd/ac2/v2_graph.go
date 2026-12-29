@@ -52,7 +52,7 @@ type graphEdge struct {
 	MaskDetail  bool     `json:"mask_detail"`
 }
 
-func graphView(k memory.Known, query url.Values) map[string]any {
+func graphView(k memory.Known, query url.Values, turnIDs map[int64]int) map[string]any {
 	places := query.Get("include_places") == "1" || query.Get("places") == "true"
 	other := query.Get("include_other") == "1"
 	book := store.NewAwarenessBook(k)
@@ -183,7 +183,11 @@ func graphView(k memory.Known, query url.Values) map[string]any {
 		if !p.Protected() {
 			preview = graphPreview(m.Body)
 		}
-		records = append(records, graphRecord{ID: m.ID, Turn: m.Turn, Preview: preview, Kind: m.Kind, Participants: participants, EntityRefs: entityRefs, PersonAwareness: status,
+		turn, ok := turnIDs[m.Job]
+		if !ok {
+			turn = m.Turn
+		}
+		records = append(records, graphRecord{ID: m.ID, Turn: turn, Preview: preview, Kind: m.Kind, Participants: participants, EntityRefs: entityRefs, PersonAwareness: status,
 			FullPeople: fullPeople, PartialPeople: partialPeople, HiddenPeople: hiddenPeople, HiddenFrom: hidden,
 			Protected: p.Protected(), Inherited: inherited, MaskTitle: p.Protected(), MaskEditor: p.Protected(),
 			MaskDetail: p.Protected(), PartialAwareness: partial, Boundaries: boundaries, Scene: m.Scene})
@@ -210,8 +214,9 @@ func v2Graph(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			return
 		}
 		var k memory.Known
+		var turnIDs map[int64]int
 		var readErr error
-		err := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { k, readErr = db.CurrentKnown(s) })
+		err := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { k, turnIDs, readErr = db.CurrentKnownWithTurnIDs(s) })
 		if err == nil {
 			err = readErr
 		}
@@ -219,6 +224,6 @@ func v2Graph(pipe *pipeline.Pipeline, db *store.DB) http.HandlerFunc {
 			storeFailed(w, 500, err)
 			return
 		}
-		v2JSON(w, graphView(k, r.URL.Query()))
+		v2JSON(w, graphView(k, r.URL.Query(), turnIDs))
 	}
 }

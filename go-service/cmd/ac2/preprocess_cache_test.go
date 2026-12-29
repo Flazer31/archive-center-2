@@ -103,7 +103,7 @@ func (s *decisionScript) serve(w http.ResponseWriter, r *http.Request) {
 			Criteria           map[string]string
 		}
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.Model != "clef:cloud" || body.State != s.state {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.Model != "clef-2:cloud" || body.State != s.state {
 		s.t.Errorf("unexpected decision envelope: %s %s model %q state %q err %v", r.Method, r.URL.Path, body.Model, body.State, err)
 		http.Error(w, "bad envelope", 400)
 		return

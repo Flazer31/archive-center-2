@@ -298,29 +298,10 @@ func (d *DB) previewOtherReferenceJobs(ref string, scope map[referenceJob]bool) 
 	}); err != nil {
 		return err
 	}
-	var after int64
-	for {
-		count := 0
-		err := d.each("SELECT id,session_key,job_id,detail FROM body_events WHERE id>? ORDER BY id LIMIT 100", []any{after}, func(rows *sql.Rows) error {
-			var item referenceJob
-			var raw string
-			if err := rows.Scan(&after, &item.session, &item.job, &raw); err != nil {
-				return err
-			}
-			count++
-			var e memory.BodyEvent
-			if err := json.Unmarshal([]byte(raw), &e); err != nil {
-				return err
-			}
-			memory.BodyReferenceSlots(&e, func(_ string, p *string) {
-				if *p == ref {
-					scope[item] = true
-				}
-			})
+	return lifecycleRegistry().each(func(e Extension) error {
+		if e.previewNameReferences == nil {
 			return nil
-		})
-		if err != nil || count < 100 {
-			return err
 		}
-	}
+		return e.previewNameReferences(d, ref, scope)
+	})
 }

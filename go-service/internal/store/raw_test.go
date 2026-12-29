@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,81 @@ import (
 
 	"archivecenter2/goservice/internal/observe"
 )
+
+func TestMaxStatementTimeRuntimeVsDDL(t *testing.T) {
+	for _, tc := range []struct {
+		params, want string
+	}{
+		{"readTimeout=30s&writeTimeout=30s", "25"},
+		{"readTimeout=1s", "0.8"},
+		{"readTimeout=250ms", "0.2"},
+		{"readTimeout=30s&max_statement_time=7.5", "7.5"},
+		{"readTimeout=30s&max_statement_time=0", "0"},
+		{"writeTimeout=30s", ""},
+	} {
+		t.Run(tc.params, func(t *testing.T) {
+			cfg, err := connConfig("root@tcp(127.0.0.1:1)/example?" + tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ddl, err := mysql.ParseDSN(maintenanceDSN(cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ddl.ReadTimeout != 0 || ddl.WriteTimeout != 0 || ddl.Params["max_statement_time"] != "0" || ddl.Params["innodb_snapshot_isolation"] != "ON" {
+				t.Fatalf("DDL timeout settings: read=%v write=%v params=%v", ddl.ReadTimeout, ddl.WriteTimeout, ddl.Params)
+			}
+			runtime, err := mysql.ParseDSN(cfg.FormatDSN())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := runtime.Params["max_statement_time"]; got != tc.want {
+				t.Fatalf("runtime max_statement_time = %q, want %q", got, tc.want)
+			} else if got != "" {
+				limit, err := strconv.ParseFloat(got, 64)
+				if err != nil || limit >= runtime.ReadTimeout.Seconds() {
+					t.Fatalf("runtime limit %q is not below %s", got, runtime.ReadTimeout)
+				}
+			}
+		})
+	}
+	t.Run("MariaDB sessions", func(t *testing.T) {
+		testDB(t) // owns the schema for the reopened runtime and maintenance pools
+		cfg, err := mysql.ParseDSN(dbDSNForTest(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(cfg.Params, "max_statement_time")
+		for _, tc := range []struct {
+			timeout time.Duration
+			want    float64
+		}{{30 * time.Second, 25}, {time.Second, 0.8}} {
+			t.Run(tc.timeout.String(), func(t *testing.T) {
+				cfg.ReadTimeout = tc.timeout
+				db, err := Open(cfg.FormatDSN())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				ddl, err := sql.Open("mysql", db.ddlDSN)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ddl.Close()
+				var runtime, maintenance float64
+				if err := db.sql.QueryRow("SELECT @@SESSION.max_statement_time").Scan(&runtime); err != nil {
+					t.Fatal(err)
+				}
+				if err := ddl.QueryRow("SELECT @@SESSION.max_statement_time").Scan(&maintenance); err != nil {
+					t.Fatal(err)
+				}
+				if runtime != tc.want || maintenance != 0 {
+					t.Fatalf("statement limits runtime=%v DDL=%v, want %v and 0", runtime, maintenance, tc.want)
+				}
+			})
+		}
+	})
+}
 
 func TestConnConfigPacketLimit(t *testing.T) {
 	for _, tc := range []struct {
@@ -247,7 +323,7 @@ func TestOpenReadsWithSnapshotIsolation(t *testing.T) {
 
 func TestW2C1BoundedPoolConcurrentReads(t *testing.T) {
 	db := testDB(t)
-	if got := db.sql.(*sql.DB).Stats().MaxOpenConnections; got != 8 {
+	if got := db.sql.(*sql.DB).Stats().MaxOpenConnections; got != 12 {
 		t.Fatalf("pool limit=%d", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -20,7 +21,11 @@ import (
 // source: a turn rerolled or edited since has a new source, so its earlier
 // job is not current (its rows stay as history).
 func (d *DB) CurrentJobs(sources []memory.Source) ([]int64, error) {
-	ids, err := d.jobsForSources(sources)
+	return d.CurrentJobsContext(context.Background(), sources)
+}
+
+func (d *DB) CurrentJobsContext(ctx context.Context, sources []memory.Source) ([]int64, error) {
+	ids, err := jobsForSourcesOn(queryWithContext{ctx, d.sql}, sources)
 	if err != nil {
 		return nil, err
 	}
@@ -38,11 +43,14 @@ func (d *DB) jobsForSources(sources []memory.Source) ([]int64, error) {
 	return jobsForSourcesOn(d.sql, sources)
 }
 
+const sourceTupleBatch = 250
+
 func jobsForSourcesOn(db querier, sources []memory.Source) ([]int64, error) {
 	keys := make([]string, len(sources))
 	byKey := map[string]int64{}
-	for start := 0; start < len(sources); start += 250 {
-		end := min(start+250, len(sources))
+	size := min(inBatch, sourceTupleBatch)
+	for start := 0; start < len(sources); start += size {
+		end := min(start+size, len(sources))
 		args := make([]any, 0, (end-start)*3)
 		for i := start; i < end; i++ {
 			s := sources[i]
@@ -59,7 +67,7 @@ func jobsForSourcesOn(db querier, sources []memory.Source) ([]int64, error) {
 			byKey[key] = id
 			return nil
 		}); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("jobsForSources: %w", err)
 		}
 	}
 	out := make([]int64, len(keys))
@@ -73,8 +81,8 @@ func jobsForSourcesOn(db querier, sources []memory.Source) ([]int64, error) {
 // source key. A turn's jobs for texts it no longer has are not among them.
 func (d *DB) SourceStates(sources []memory.Source) (map[string]string, error) {
 	out := map[string]string{}
-	for start := 0; start < len(sources); start += 250 {
-		end := min(start+250, len(sources))
+	for start := 0; start < len(sources); start += sourceTupleBatch {
+		end := min(start+sourceTupleBatch, len(sources))
 		args := make([]any, 0, (end-start)*3)
 		for _, s := range sources[start:end] {
 			args = append(args, s.Session, s.Turn, s.Key())
@@ -88,7 +96,7 @@ func (d *DB) SourceStates(sources []memory.Source) (map[string]string, error) {
 			out[key] = state
 			return nil
 		}); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sourceStates: %w", err)
 		}
 	}
 	return out, nil
@@ -139,9 +147,13 @@ func turnJobsOn(db querier, scope []memory.ScopedTurn) ([]int64, []memory.Source
 
 // JobSources reads the source each job read.
 func (d *DB) JobSources(jobs []int64) (map[int64]memory.Source, error) {
+	return d.JobSourcesContext(context.Background(), jobs)
+}
+
+func (d *DB) JobSourcesContext(ctx context.Context, jobs []int64) (map[int64]memory.Source, error) {
 	out := map[int64]memory.Source{}
-	err := inJobChunks(jobs, func(in string, args []any) error {
-		return d.each(`SELECT job_id, source FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+	err := inJobChunksOf(jobs, min(largeBatch, inBatch, sourceReadBatch), func(in string, args []any) error {
+		return eachOnContext(ctx, d.sql, `SELECT job_id, source FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
 			var j int64
 			var src string
 			if err := rows.Scan(&j, &src); err != nil {
@@ -155,13 +167,20 @@ func (d *DB) JobSources(jobs []int64) (map[int64]memory.Source, error) {
 			return nil
 		})
 	})
-	return out, err
+	if err != nil {
+		return out, fmt.Errorf("jobSources: %w", err)
+	}
+	return out, nil
 }
 
 // DoneKeys returns the source keys of the chat's done jobs.
 func (d *DB) DoneKeys(session string) (map[string]bool, error) {
+	return d.DoneKeysContext(context.Background(), session)
+}
+
+func (d *DB) DoneKeysContext(ctx context.Context, session string) (map[string]bool, error) {
 	out := map[string]bool{}
-	err := d.each(`SELECT source_key FROM gen_jobs WHERE session_key=? AND state='done'`, []any{session}, func(rows *sql.Rows) error {
+	err := eachOnContext(ctx, d.sql, `SELECT source_key FROM gen_jobs WHERE session_key=? AND state='done'`, []any{session}, func(rows *sql.Rows) error {
 		var k string
 		if err := rows.Scan(&k); err != nil {
 			return err
@@ -230,15 +249,28 @@ func inJobs(jobs []int64) (string, []any) {
 
 // ItemsOf reads everything the given jobs stored, in insertion order.
 func (d *DB) ItemsOf(jobs []int64) (Items, error) {
-	return d.itemsOf(jobs, true)
+	return (knownRows{d.sql}).itemsOf(jobs, true, nil)
 }
 
 func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
+	return (knownRows{d.sql}).itemsOf(jobs, mentions, nil)
+}
+
+// knownRows shares the canonical row decoding and ordering between full and
+// indexed readers. The latter use a single repeatable-read transaction.
+type knownRows struct{ db querier }
+
+func (d knownRows) each(q string, args []any, scan func(*sql.Rows) error) error {
+	return eachOn(d.db, q, args, scan)
+}
+
+func (d knownRows) itemsOf(jobs []int64, mentions bool, selected []int64) (Items, error) {
 	var it Items
 	// Each table's row ids, to restore the insertion order when the jobs take
 	// more than one statement. The rows given out without their own id are
 	// read with it only then.
-	many := len(jobs) > inBatch
+	chunkSize := min(largeBatch, inBatch)
+	many := len(jobs) > chunkSize
 	idColumn := ""
 	if many {
 		idColumn = ", id"
@@ -256,7 +288,7 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 	}
 
 	var nameIDs []int64
-	err := inJobChunks(jobs, func(in string, args []any) error {
+	err := inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 		return d.each(`SELECT id, job_id, name, type, q, person_uid FROM names WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var n StoredName
 			var id int64
@@ -270,12 +302,12 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(names): %w", err)
 	}
 	sortByID(nameIDs, it.Names)
 
 	var relationIDs []int64
-	err = inJobChunks(jobs, func(in string, args []any) error {
+	err = inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 		return d.each(`SELECT id, job_id, name_ref, same_as, how, q FROM name_relations WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var r StoredRelation
 			var id int64
@@ -289,13 +321,17 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(relations): %w", err)
 	}
 	sortByID(relationIDs, it.Relations)
 
 	var memoryIDs []int64
-	err = inJobChunks(jobs, func(in string, args []any) error {
-		return d.each(`SELECT id, job_id, detail, read_words, logical_id, origin_job, revision_seq, doc_revision FROM memories WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+	batch, column := jobs, "job_id"
+	if selected != nil {
+		batch, column = selected, "id"
+	}
+	err = inJobChunksOf(batch, chunkSize, func(in string, args []any) error {
+		return d.each(`SELECT id, job_id, detail, read_words, logical_id, origin_job, revision_seq, doc_revision FROM memories WHERE `+column+` IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var m StoredMemory
 			var id int64
 			var detail string
@@ -326,13 +362,13 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(memories): %w", err)
 	}
 	sortByID(memoryIDs, it.Memories)
 
 	if mentions {
 		var ids []int64
-		err = inJobChunks(jobs, func(in string, args []any) error {
+		err = inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 			return d.each(`SELECT job_id, target, q`+idColumn+` FROM mentions WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 				var m StoredMention
 				if err := scanWithID(rows, &ids, &m.Job, &m.Target, &m.Q); err != nil {
@@ -343,13 +379,13 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 			})
 		})
 		if err != nil {
-			return it, err
+			return it, fmt.Errorf("itemsOf(mentions): %w", err)
 		}
 		sortByID(ids, it.Mentions)
 	}
 
 	var awarenessIDs []int64
-	err = inJobChunks(jobs, func(in string, args []any) error {
+	err = inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 		return d.each(`SELECT job_id, target, kind, who, via, from_who, extent, part, ref, q`+idColumn+` FROM awareness WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var a StoredAwareness
 			if err := scanWithID(rows, &awarenessIDs, &a.Job, &a.Target, &a.Kind, &a.Who, &a.Via, &a.From, &a.Extent, &a.Part, &a.Ref, &a.Q); err != nil {
@@ -360,12 +396,12 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(awareness): %w", err)
 	}
 	sortByID(awarenessIDs, it.Awareness)
 
 	var linkIDs []int64
-	err = inJobChunks(jobs, func(in string, args []any) error {
+	err = inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 		return d.each(`SELECT id, job_id, from_ref, rel, to_ref, q FROM links WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var l StoredLink
 			var id int64
@@ -379,12 +415,12 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(links): %w", err)
 	}
 	sortByID(linkIDs, it.Links)
 
 	var markIDs []int64
-	err = inJobChunks(jobs, func(in string, args []any) error {
+	err = inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 		return d.each(`SELECT job_id, scene, change_kind, q`+idColumn+` FROM scene_marks WHERE job_id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
 			var sc StoredSceneMark
 			if err := scanWithID(rows, &markIDs, &sc.Job, &sc.Ref, &sc.Change, &sc.Q); err != nil {
@@ -395,7 +431,7 @@ func (d *DB) itemsOf(jobs []int64, mentions bool) (Items, error) {
 		})
 	})
 	if err != nil {
-		return it, err
+		return it, fmt.Errorf("itemsOf(scenes): %w", err)
 	}
 	sortByID(markIDs, it.Scenes)
 	return it, nil
@@ -418,22 +454,27 @@ type StoredLink struct {
 // with the turn its job read. An arbitrary job subset has no story origin,
 // so only calendar dates are hydrated here; scoped readers also compute Day.
 func (d *DB) KnownOf(jobs []int64) (memory.Known, error) {
-	return d.knownOfAt(jobs, nil, nil, 0, body.Day{})
+	return d.KnownOfContext(context.Background(), jobs)
+}
+
+func (d *DB) KnownOfContext(ctx context.Context, jobs []int64) (memory.Known, error) {
+	return d.knownOfAtContext(ctx, jobs, nil, nil, 0, body.Day{})
 }
 
 // knownOfAt is KnownOf with each job's turn given by at when at is set (a
 // read scope's story order, where a branch's copied parent turns keep the
 // parent's turn numbers).
 func (d *DB) knownOfAt(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64, pendingDay body.Day) (memory.Known, error) {
-	turn, date, err := d.jobDates(jobs, at, scopeDates, first)
+	return d.knownOfAtContext(context.Background(), jobs, at, scopeDates, first, pendingDay)
+}
+
+func (d *DB) knownOfAtContext(ctx context.Context, jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64, pendingDay body.Day) (memory.Known, error) {
+	q := knownRows{queryWithContext{ctx, d.sql}}
+	turn, date, err := q.jobDates(jobs, at, scopeDates, first)
 	if err != nil {
 		return memory.Known{}, err
 	}
-	return d.knownOfWithDates(jobs, turn, date, pendingDay)
-}
-
-func (d *DB) knownOfWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day) (memory.Known, error) {
-	return d.readKnownWithDates(jobs, turn, date, pendingDay, false)
+	return d.readKnownRows(q, jobs, turn, date, pendingDay, false)
 }
 
 // readKnownWithDates gives the stored items of the jobs with their turns and
@@ -441,15 +482,19 @@ func (d *DB) knownOfWithDates(jobs []int64, turn map[int64]int, date map[int64]s
 // cache (known_cache.go) where the handle keeps one; the epoch is noted
 // before the first query, so what a write overtook is not kept.
 func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool) (memory.Known, error) {
+	return d.readKnownRows(knownRows{d.sql}, jobs, turn, date, pendingDay, mentions)
+}
+
+func (d *DB) readKnownRows(q knownRows, jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool) (memory.Known, error) {
 	epoch, on := d.known.enabled()
 	if !on {
-		return d.hydrateKnown(jobs, turn, date, pendingDay, mentions)
+		return q.hydrateKnown(jobs, turn, date, pendingDay, mentions, nil)
 	}
 	key := knownKeyOf(jobs, turn, date, pendingDay, mentions)
 	if k, ok := d.known.get(key); ok {
 		return k, nil
 	}
-	k, err := d.hydrateKnown(jobs, turn, date, pendingDay, mentions)
+	k, err := q.hydrateKnown(jobs, turn, date, pendingDay, mentions, nil)
 	if err != nil {
 		return k, err
 	}
@@ -457,10 +502,9 @@ func (d *DB) readKnownWithDates(jobs []int64, turn map[int64]int, date map[int64
 	return k, nil
 }
 
-// hydrateKnown is readKnownWithDates from the database.
-func (d *DB) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool) (memory.Known, error) {
+func (d knownRows) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]string, pendingDay body.Day, mentions bool, selected []int64, additionalAliasRefs ...string) (memory.Known, error) {
 	var k memory.Known
-	it, err := d.itemsOf(jobs, mentions)
+	it, err := d.itemsOf(jobs, mentions, selected)
 	if err != nil {
 		return k, err
 	}
@@ -494,11 +538,7 @@ func (d *DB) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]strin
 		k.Scenes = append(k.Scenes, memory.KnownScene{ID: sc.Ref, Change: sc.Change, Turn: turn[sc.Job]})
 	}
 	sort.SliceStable(k.Scenes, func(i, j int) bool { return k.Scenes[i].Turn < k.Scenes[j].Turn })
-	ownNames, ownRelations := len(k.Names), len(k.Relations)
-	if err := d.hydrateUserAliases(&k, jobs); err != nil {
-		return k, err
-	}
-	if err := d.keepScopedNames(&k, jobs, ownNames, ownRelations); err != nil {
+	if err := d.hydrateUserAliases(&k, jobs, additionalAliasRefs); err != nil {
 		return k, err
 	}
 	// Pregnancy audiences can protect views, obligations and pregnancy records.
@@ -521,7 +561,8 @@ func (d *DB) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]strin
 			who, episode, detail string
 		}
 		var events []episodeEvent
-		err := inJobChunks(jobs, func(in string, args []any) error {
+		chunkSize := min(largeBatch, inBatch)
+		err := inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
 			return d.each(`SELECT id,job_id,who,episode_id,detail FROM body_events WHERE kind IN ('pregnancy_confirmed','pregnancy_ended') AND job_id IN `+in+` ORDER BY job_id,pos,id`, args, func(rows *sql.Rows) error {
 				var e episodeEvent
 				if err := rows.Scan(&e.id, &e.job, &e.who, &e.episode, &e.detail); err != nil {
@@ -537,7 +578,7 @@ func (d *DB) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]strin
 		if len(events) == 0 {
 			return k, nil
 		}
-		if len(jobs) > inBatch {
+		if len(jobs) > chunkSize {
 			// one job's events come from one statement, in their order
 			sort.SliceStable(events, func(i, j int) bool { return events[i].job < events[j].job })
 		}
@@ -619,20 +660,26 @@ func (d *DB) hydrateKnown(jobs []int64, turn map[int64]int, date map[int64]strin
 // job), the Day counted from the scope's start. knownOfAt and the memory
 // list (ChatMemories) read dates through it.
 func (d *DB) jobDates(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64) (map[int64]int, map[int64]string, error) {
-	var err error
+	return (knownRows{d.sql}).jobDates(jobs, at, scopeDates, first)
+}
+
+func (d knownRows) jobDates(jobs []int64, at map[int64]int, scopeDates map[int64]string, first int64) (map[int64]int, map[int64]string, error) {
 	turn := map[int64]int{}
 	// the story date of each job's turn as the turn holds it now (a date seen
 	// after the memory was made is read here, not made again)
 	date := map[int64]string{}
 	deltas := map[int64]sql.NullInt64{}
 	legacy := map[int64]bool{}
-	err = inJobChunks(jobs, func(in string, args []any) error {
-		return d.each(`SELECT g.job_id, g.turn_id, t.dates, JSON_UNQUOTE(JSON_EXTRACT(g.source, '$.dates.body')), g.elapsed_days, g.state, g.story_date FROM gen_jobs g LEFT JOIN logical_turns t ON t.session_key=g.session_key AND t.turn_id=g.turn_id WHERE g.job_id IN `+in, args, func(rows *sql.Rows) error {
+	critic := map[int64]string{}
+	var missing []int64
+	chunkSize := min(largeBatch, inBatch)
+	err := inJobChunksOf(jobs, chunkSize, func(in string, args []any) error {
+		return d.each(`SELECT g.job_id, g.turn_id, t.dates, g.elapsed_days, g.state, g.story_date FROM gen_jobs g LEFT JOIN logical_turns t ON t.session_key=g.session_key AND t.turn_id=g.turn_id WHERE g.job_id IN `+in, args, func(rows *sql.Rows) error {
 			var j int64
 			var t int
-			var dates, bodyDate, state, criticDate sql.NullString
+			var dates, state, criticDate sql.NullString
 			var delta sql.NullInt64
-			if err := rows.Scan(&j, &t, &dates, &bodyDate, &delta, &state, &criticDate); err != nil {
+			if err := rows.Scan(&j, &t, &dates, &delta, &state, &criticDate); err != nil {
 				return err
 			}
 			deltas[j] = delta
@@ -642,26 +689,47 @@ func (d *DB) jobDates(jobs []int64, at map[int64]int, scopeDates map[int64]strin
 			if at != nil {
 				turn[j] = at[j]
 			}
-			if dates.Valid {
+			if scopeDates != nil {
+				date[j] = scopeDates[j]
+			} else if dates.Valid {
 				var m map[string]string
 				json.Unmarshal([]byte(dates.String), &m)
 				date[j] = memory.DateText(m)
 			}
-			if scopeDates != nil {
-				date[j] = scopeDates[j]
-			}
-			if date[j] == "" && bodyDate.Valid && bodyDate.String != "" {
-				date[j] = memory.DateText(map[string]string{"body": bodyDate.String})
-			}
-			// last, the date the critic read in the turn's text
-			if date[j] == "" && criticDate.Valid && criticDate.String != "" {
-				date[j] = memory.DateText(map[string]string{"story": criticDate.String})
+			if date[j] == "" {
+				missing = append(missing, j)
+				if criticDate.String != "" {
+					critic[j] = criticDate.String
+				}
 			}
 			return nil
 		})
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("jobDates: %w", err)
+	}
+	if len(missing) != 0 {
+		err = inJobChunksOf(missing, min(chunkSize, sourceReadBatch), func(in string, args []any) error {
+			return d.each(`SELECT job_id, JSON_UNQUOTE(JSON_EXTRACT(source, '$.dates.body')) FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+				var j int64
+				var bodyDate sql.NullString
+				if err := rows.Scan(&j, &bodyDate); err != nil {
+					return err
+				}
+				if bodyDate.String != "" {
+					date[j] = memory.DateText(map[string]string{"body": bodyDate.String})
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("jobDates: %w", err)
+		}
+		for _, j := range missing {
+			if date[j] == "" && critic[j] != "" {
+				date[j] = memory.DateText(map[string]string{"story": critic[j]})
+			}
+		}
 	}
 	if scopeDates != nil {
 		// Scoped jobs are in canonical story order, including jobs with no
@@ -747,49 +815,19 @@ func turnSceneDay(text string) body.Day {
 // branch point). It is the read later steps (search, injection, the admin
 // screen) start from, the same range generation reads.
 func (d *DB) CurrentKnown(s *lifecycle.Session) (memory.Known, error) {
-	k, _, err := d.knownScope(memory.ScopeOf(s), false)
+	k, _, err := d.knownScope(memory.ScopeOf(s), true)
 	return k, err
 }
 
-// keepScopedNames drops from k the names (and the merge relations naming
-// them) that reading the user's merges brought in from a chat outside the
-// read scope (M-03): only names of the chats whose jobs are read (the chat
-// itself, its branch parent, an attached past) are known to it. Names the
-// read jobs wrote themselves (k.Names[:own]) always stay.
-func (d *DB) keepScopedNames(k *memory.Known, jobs []int64, own, ownRelations int) error {
-	if len(k.Names) <= own || len(jobs) == 0 {
-		return nil
-	}
-	sessions := map[string]bool{}
-	if err := inJobChunks(jobs, func(in string, args []any) error {
-		return d.each(`SELECT DISTINCT session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				return err
-			}
-			sessions[s] = true
-			return nil
-		})
-	}); err != nil {
-		return err
-	}
-	foreign, err := d.foreignNames(k.Names[own:], sessions)
-	if err != nil || len(foreign) == 0 {
-		return err
-	}
-	k.Names = slices.DeleteFunc(k.Names, func(n memory.KnownName) bool { return foreign[n.ID] })
-	kept := k.Relations[:ownRelations:ownRelations]
-	for _, r := range k.Relations[ownRelations:] {
-		if !foreign[r.Name] && !foreign[r.SameAs] {
-			kept = append(kept, r)
-		}
-	}
-	k.Relations = kept
-	return nil
+// CurrentKnownWithTurnIDs also returns each job's stored turn ID for detail lookups.
+func (d *DB) CurrentKnownWithTurnIDs(s *lifecycle.Session) (memory.Known, map[int64]int, error) {
+	ids := make(map[int64]int)
+	k, _, err := d.readKnownScopeClock(memory.ScopeOf(s), true, true, nil, ids)
+	return k, ids, err
 }
 
 // foreignNames are the names of the list written in no chat of sessions.
-func (d *DB) foreignNames(names []memory.KnownName, sessions map[string]bool) (map[string]bool, error) {
+func (d knownRows) foreignNames(names []memory.KnownName, sessions map[string]bool) (map[string]bool, error) {
 	var nums []any
 	for _, n := range names {
 		if num, ok := detailID(n.ID, 'N'); ok {
@@ -841,7 +879,7 @@ func (d *DB) scopedNamesAndTypes(ids []string, chat string, scope []memory.Scope
 	for id := range names {
 		refs = append(refs, memory.KnownName{ID: id})
 	}
-	foreign, err := d.foreignNames(refs, sessions)
+	foreign, err := (knownRows{d.sql}).foreignNames(refs, sessions)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -908,7 +946,11 @@ func (d *DB) Candidates(s *lifecycle.Session, text string, window int) (memory.S
 // holds them (for a branch, the dates it saw on its copy of a parent turn,
 // not the parent's later ones).
 func (d *DB) KnownFor(sources []memory.Source) (memory.Known, error) {
-	ids, err := d.jobsForSources(sources)
+	return d.KnownForContext(context.Background(), sources)
+}
+
+func (d *DB) KnownForContext(ctx context.Context, sources []memory.Source) (memory.Known, error) {
+	ids, err := jobsForSourcesOn(queryWithContext{ctx, d.sql}, sources)
 	if err != nil {
 		return memory.Known{}, err
 	}
@@ -924,11 +966,11 @@ func (d *DB) KnownFor(sources []memory.Source) (memory.Known, error) {
 			dates[id] = memory.DateText(s.Dates)
 		}
 	}
-	k, err := d.knownOfAt(jobs, nil, dates, first, body.Day{})
+	k, err := d.knownOfAtContext(ctx, jobs, nil, dates, first, body.Day{})
 	if err != nil {
 		return k, err
 	}
-	return d.knownProfiles(k, jobs)
+	return d.knownProfilesContext(ctx, k, jobs)
 }
 
 // KnownForStory is KnownFor for a chat with an attached past (C22): the
@@ -936,7 +978,11 @@ func (d *DB) KnownFor(sources []memory.Source) (memory.Known, error) {
 // order, and the chat's own turns come after them (their turn + past), so
 // the past's turns read as earlier than the chat's own.
 func (d *DB) KnownForStory(sources []memory.Source, past int) (memory.Known, error) {
-	ids, err := d.jobsForSources(sources)
+	return d.KnownForStoryContext(context.Background(), sources, past)
+}
+
+func (d *DB) KnownForStoryContext(ctx context.Context, sources []memory.Source, past int) (memory.Known, error) {
+	ids, err := jobsForSourcesOn(queryWithContext{ctx, d.sql}, sources)
 	if err != nil {
 		return memory.Known{}, err
 	}
@@ -957,11 +1003,11 @@ func (d *DB) KnownForStory(sources []memory.Source, past int) (memory.Known, err
 			}
 		}
 	}
-	k, err := d.knownOfAt(jobs, at, dates, first, body.Day{})
+	k, err := d.knownOfAtContext(ctx, jobs, at, dates, first, body.Day{})
 	if err != nil {
 		return k, err
 	}
-	return d.knownProfiles(k, jobs)
+	return d.knownProfilesContext(ctx, k, jobs)
 }
 
 // ItemIDs gives the persistent id each new item of a job's answer got, by
@@ -1015,8 +1061,12 @@ func (d *DB) Grant(session string, srcs []memory.Source) error {
 
 // Grants gives the history turns of a chat still asked for.
 func (d *DB) Grants(session string) (map[int]bool, error) {
+	return d.GrantsContext(context.Background(), session)
+}
+
+func (d *DB) GrantsContext(ctx context.Context, session string) (map[int]bool, error) {
 	out := map[int]bool{}
-	err := d.each(`SELECT turn_id FROM gen_grants WHERE session_key=?`, []any{session}, func(rows *sql.Rows) error {
+	err := eachOnContext(ctx, d.sql, `SELECT turn_id FROM gen_grants WHERE session_key=?`, []any{session}, func(rows *sql.Rows) error {
 		var t int
 		if err := rows.Scan(&t); err != nil {
 			return err
@@ -1034,7 +1084,11 @@ func (d *DB) Grants(session string) (map[int]bool, error) {
 // remake gives the same text a new job (the retired one renamed): the grant
 // goes when that new job is made, not the retired one.
 func (d *DB) Ungrant(session string, src memory.Source) error {
-	_, err := d.sql.Exec(`DELETE FROM gen_grants WHERE session_key=? AND turn_id=? AND (source_key IS NULL OR source_key=?)
+	return d.UngrantContext(context.Background(), session, src)
+}
+
+func (d *DB) UngrantContext(ctx context.Context, session string, src memory.Source) error {
+	_, err := d.sql.ExecContext(ctx, `DELETE FROM gen_grants WHERE session_key=? AND turn_id=? AND (source_key IS NULL OR source_key=?)
 		AND EXISTS (SELECT 1 FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=? AND state='done')`,
 		session, src.Turn, src.Key(), session, src.Turn, src.Key())
 	return err
@@ -1042,8 +1096,12 @@ func (d *DB) Ungrant(session string, src memory.Source) error {
 
 // SessionKeys gives every stored chat.
 func (d *DB) SessionKeys() ([]string, error) {
+	return d.SessionKeysContext(context.Background())
+}
+
+func (d *DB) SessionKeysContext(ctx context.Context) ([]string, error) {
 	var out []string
-	err := d.each(`SELECT DISTINCT session_key FROM logical_turns ORDER BY session_key`, nil, func(rows *sql.Rows) error {
+	err := eachOnContext(ctx, d.sql, `SELECT DISTINCT session_key FROM logical_turns ORDER BY session_key`, nil, func(rows *sql.Rows) error {
 		var k string
 		if err := rows.Scan(&k); err != nil {
 			return err

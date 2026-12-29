@@ -40,9 +40,13 @@ func TestPruneRemovesOnlyLauncherLogsWithoutTheirStartLog(t *testing.T) {
 		"start-20261224-010203-4567.log.1",     // start.sh
 		"start-20261224-010203-089-4567.log.1", // start.ps1
 		"start-0-32767.log.1",                  // start.cmd
+		"start-32767-0.log.1",
 	}
 	kept := []string{
 		"start-notes.log.1",
+		"start-99999-99999.log.1",
+		"start-32768-0.log.1",
+		"start-0-32768.log.1",
 		"start-2026.log.1",
 		"start-2026-07.log.1",
 		"start-20261224.log.1",
@@ -81,6 +85,17 @@ func TestPruneRemovesOnlyLauncherLogsWithoutTheirStartLog(t *testing.T) {
 	slices.Sort(kept)
 	if got := rotateNames(t, dir); !slices.Equal(got, kept) {
 		t.Fatalf("left:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(kept, "\n"))
+	}
+}
+
+func TestRegularLogModeRejectsLinksAndOtherNonRegularFiles(t *testing.T) {
+	for _, mode := range []os.FileMode{os.ModeSymlink | 0o600, os.ModeIrregular, os.ModeDir, os.ModeNamedPipe, os.ModeDevice} {
+		if err := regularLogMode(mode); err != errNotLogFile {
+			t.Errorf("mode %v: got %v, want %v", mode, err, errNotLogFile)
+		}
+	}
+	if err := regularLogMode(0o600); err != nil {
+		t.Fatalf("regular file refused: %v", err)
 	}
 }
 
@@ -154,7 +169,7 @@ func TestRotationNeverReplacesAForeignPreviousFile(t *testing.T) {
 				rotateWriteFile(t, target, "my notes\n")
 			}
 			if err := os.Symlink(target, previous); err != nil {
-				t.Skipf("no symbolic links here (the folder case covers the refusal): %v", err)
+				t.Skipf("filesystem symlink unavailable (the mode and folder tests cover refusal): %v", err)
 			}
 			rotateRefused(t, name)
 			if err := copyLogTail(name, previous, 1000); err == nil {

@@ -24,7 +24,9 @@ const startLogLimit = 4 << 20
 //	start.ps1  start-yyyyMMdd-HHmmss-fff-<pid>.log
 //
 // and the time alone. Any other start-*.log is a file someone else made.
-var launcherLog = regexp.MustCompile(`^start-(?:(?:0|[1-9]\d{0,4})-(?:0|[1-9]\d{0,4})|\d{8}-\d{6}(?:-\d{3})?(?:-\d+)?)\.log$`)
+const launcherRandom = `(?:0|[1-9]\d{0,3}|[12]\d{4}|3[01]\d{3}|32[0-6]\d{2}|327[0-5]\d|3276[0-7])`
+
+var launcherLog = regexp.MustCompile(`^start-(?:` + launcherRandom + `-` + launcherRandom + `|\d{8}-\d{6}(?:-\d{3})?(?:-\d+)?)\.log$`)
 
 var errNotLogFile = errors.New("not a regular log file")
 
@@ -142,10 +144,14 @@ func freeOrRegular(name string) (exists bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() {
-		return true, errNotLogFile
+	return true, regularLogMode(info.Mode())
+}
+
+func regularLogMode(mode os.FileMode) error {
+	if !mode.IsRegular() {
+		return errNotLogFile
 	}
-	return true, nil
+	return nil
 }
 
 // copyLogTail puts at most the last limit bytes of from, starting at a
@@ -207,8 +213,8 @@ func writeLogInPlace(name string, content io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if !expected.Mode().IsRegular() {
-		return errNotLogFile
+	if err := regularLogMode(expected.Mode()); err != nil {
+		return err
 	}
 	f, err := os.OpenFile(name, os.O_WRONLY, 0o600)
 	if err != nil {
@@ -264,7 +270,7 @@ func pruneRotatedLogs(name string) {
 			continue
 		}
 		// another running start may be between its rename and its new file
-		if info, err := entry.Info(); err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) < time.Minute {
+		if info, err := entry.Info(); err != nil || regularLogMode(info.Mode()) != nil || time.Since(info.ModTime()) < time.Minute {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(dir, current)); errors.Is(err, os.ErrNotExist) {

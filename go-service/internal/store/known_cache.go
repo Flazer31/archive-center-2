@@ -327,7 +327,7 @@ func knownSize(k memory.Known) int {
 		n += allocationBytes(cap(m.Effects) * int(unsafe.Sizeof(memory.Effect{})))
 		for j := range m.Effects {
 			e := &m.Effects[j]
-			text(e.About, e.Slot, e.Before, e.Value, e.Delta, e.Status)
+			text(e.About, e.Slot, e.Before, e.Value, e.Delta, e.Status, e.How)
 			texts(e.Was)
 		}
 		if b := m.Basis; b != nil {

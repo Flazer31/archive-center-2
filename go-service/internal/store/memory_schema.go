@@ -252,7 +252,49 @@ var memorySchema = []string{
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 }
 
-func init() { schemaV20 = append(schemaV20, memorySchema...) }
+func init() {
+	schemaV20 = append(schemaV20, memorySchema...)
+	schemaV20 = append(schemaV20, ltmSchema...)
+}
+
+var ltmSchema = []string{
+	`CREATE TABLE IF NOT EXISTS scene_index (
+		session_key VARCHAR(191) NOT NULL,
+		visibility VARCHAR(6) NOT NULL,
+		segment_id BIGINT NOT NULL,
+		start_job BIGINT NOT NULL,
+		end_job BIGINT NOT NULL,
+		start_turn INT NOT NULL,
+		end_turn INT NOT NULL,
+		date_from VARCHAR(32) NOT NULL,
+		date_to VARCHAR(32) NOT NULL,
+		topic_key VARCHAR(64) NOT NULL,
+		title_memory_id VARCHAR(64) NOT NULL,
+		source_rev CHAR(64) NOT NULL,
+		updated_at DATETIME(6) NOT NULL,
+		PRIMARY KEY (session_key, visibility, segment_id)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	`CREATE INDEX IF NOT EXISTS scene_index_by_turn ON scene_index (session_key, visibility, start_turn)`,
+	`CREATE INDEX IF NOT EXISTS scene_index_by_topic ON scene_index (session_key, visibility, topic_key, start_turn)`,
+	`CREATE TABLE IF NOT EXISTS ltm_sources (
+		session_key VARCHAR(191) NOT NULL,
+		source_kind VARCHAR(16) NOT NULL,
+		source_id BIGINT NOT NULL,
+		source_slot VARCHAR(8) NOT NULL,
+		projection_kind VARCHAR(16) NOT NULL,
+		projection_id BIGINT NOT NULL,
+		PRIMARY KEY (session_key, source_kind, source_id, source_slot, projection_kind, projection_id)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	`CREATE INDEX IF NOT EXISTS ltm_sources_by_projection ON ltm_sources (session_key, projection_kind, projection_id)`,
+	`CREATE INDEX IF NOT EXISTS ltm_sources_by_source ON ltm_sources (source_kind, source_id, session_key)`,
+	`CREATE TABLE IF NOT EXISTS ltm_projection_meta (
+		session_key VARCHAR(191) NOT NULL,
+		projection_kind VARCHAR(16) NOT NULL,
+		canonical_rev CHAR(64) NOT NULL,
+		updated_at DATETIME(6) NOT NULL,
+		PRIMARY KEY (session_key, projection_kind)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+}
 
 const grantOriginDDL = `ALTER TABLE gen_grants ADD COLUMN IF NOT EXISTS origin VARCHAR(32) NOT NULL DEFAULT ''`
 

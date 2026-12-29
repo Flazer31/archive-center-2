@@ -1,12 +1,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -358,30 +359,86 @@ func canonicalAliasMemo(aliases, memo map[string]string, id string) string {
 // already refer to a merged id even when the kept name's creation job is
 // outside its read scope. Hydrate only the connected user-managed names
 // and aliases, never that job's memories or model identity assertions.
-func (d *DB) hydrateUserAliases(k *memory.Known, jobs []int64) error {
+func (d knownRows) hydrateUserAliases(k *memory.Known, jobs []int64, additional []string) (resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			resultErr = fmt.Errorf("hydrateUserAliases: %w", resultErr)
+		}
+	}()
 	if len(jobs) == 0 {
 		return nil
 	}
-	// Both names of an alias are of the chats whose jobs are read. A list of
-	// jobs too long for one statement cannot be repeated beside the names: its
-	// chats are read first and compared here.
-	in, jobArgs := inJobs(jobs)
-	columns, inChats := "", " AND a.session_key IN (SELECT session_key FROM gen_jobs WHERE job_id IN "+in+") AND b.session_key IN (SELECT session_key FROM gen_jobs WHERE job_id IN "+in+")"
-	var chats map[string]bool
-	if len(jobs) > inBatch {
-		columns, inChats, jobArgs = ",a.session_key,b.session_key", "", nil
-		chats = map[string]bool{}
-		if err := inJobChunks(jobs, func(in string, args []any) error {
-			return d.each(`SELECT DISTINCT session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
-				var s string
-				if err := rows.Scan(&s); err != nil {
-					return err
-				}
-				chats[s] = true
-				return nil
-			})
-		}); err != nil {
+	ctx := context.Background()
+	if q, ok := d.db.(queryWithContext); ok {
+		ctx = q.ctx
+	}
+	// Both endpoints must belong to chats represented by the read scope.
+	chats := map[string]bool{}
+	if err := inJobChunksOf(jobs, min(largeBatch, inBatch), func(in string, args []any) error {
+		return d.each(`SELECT DISTINCT session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				return err
+			}
+			chats[s] = true
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	type edge struct {
+		relation memory.KnownRelation
+		from, to int64
+	}
+	var edges []edge
+	candidates := map[int64]bool{}
+	endpoint := func(ref string) (int64, bool) {
+		ref = strings.TrimRight(ref, " ")
+		id, ok := detailID(ref, 'N')
+		return id, ok && ref == fmt.Sprintf("N%d", id)
+	}
+	if err := d.each(`SELECT id, name_ref, same_as FROM name_relations WHERE how='user_alias' ORDER BY id`, nil, func(rows *sql.Rows) error {
+		var id int64
+		var e edge
+		if err := rows.Scan(&id, &e.relation.Name, &e.relation.SameAs); err != nil {
 			return err
+		}
+		from, validFrom := endpoint(e.relation.Name)
+		to, validTo := endpoint(e.relation.SameAs)
+		if validFrom && validTo {
+			e.from, e.to = from, to
+			e.relation.ID, e.relation.How = fmt.Sprintf("R%d", id), "alias"
+			edges = append(edges, e)
+			candidates[from], candidates[to] = true, true
+		}
+		return nil
+	}); err != nil || len(edges) == 0 {
+		return err
+	}
+	ids := slices.Sorted(maps.Keys(candidates))
+	scoped := map[int64]memory.KnownName{}
+	if err := inJobChunksOf(ids, min(inBatch, 500), func(in string, args []any) error {
+		return d.each(`SELECT id, session_key, name, type FROM names WHERE id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
+			var id int64
+			var chat string
+			var n memory.KnownName
+			if err := rows.Scan(&id, &chat, &n.Name, &n.Type); err != nil {
+				return err
+			}
+			if chats[chat] {
+				n.ID = fmt.Sprintf("N%d", id)
+				scoped[id] = n
+			}
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	adjacent := map[int64][]int{}
+	for i, e := range edges {
+		if scoped[e.from].ID != "" && scoped[e.to].ID != "" {
+			adjacent[e.from] = append(adjacent[e.from], i)
+			adjacent[e.to] = append(adjacent[e.to], i)
 		}
 	}
 	refs := []string{}
@@ -399,83 +456,111 @@ func (d *DB) hydrateUserAliases(k *memory.Known, jobs []int64) error {
 	for _, a := range k.Awareness {
 		refs = append(refs, a.Who, a.From)
 	}
-	seen, endpoints := map[string]bool{}, map[string]bool{}
-	for len(refs) > 0 {
-		args := []any{}
-		for _, id := range refs {
-			if strings.HasPrefix(id, "N") && !seen[id] {
-				seen[id] = true
-				args = append(args, id)
-			}
-		}
-		refs = nil
-		for start := 0; start < len(args); start += 250 {
-			part := args[start:min(start+250, len(args))]
-			in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + ")"
-			both := append(append([]any{}, part...), part...)
-			both = append(append(both, jobArgs...), jobArgs...)
-			err := d.each(`SELECT r.id,r.name_ref,r.same_as`+columns+` FROM name_relations r JOIN names a ON r.name_ref=CONCAT('N',a.id) JOIN names b ON r.same_as=CONCAT('N',b.id) WHERE r.how='user_alias' AND (r.name_ref IN `+in+` OR r.same_as IN `+in+`)`+inChats+` ORDER BY r.id`, both, func(rows *sql.Rows) error {
-				var n int64
-				var from, to, fromChat, toChat string
-				dest := []any{&n, &from, &to}
-				if chats != nil {
-					dest = append(dest, &fromChat, &toChat)
-				}
-				if err := rows.Scan(dest...); err != nil {
-					return err
-				}
-				if chats != nil && (!chats[fromChat] || !chats[toChat]) {
-					return nil
-				}
-				id := fmt.Sprintf("R%d", n)
-				if !relations[id] {
-					relations[id] = true
-					k.Relations = append(k.Relations, memory.KnownRelation{ID: id, Name: from, SameAs: to, How: "alias"})
-				}
-				endpoints[from], endpoints[to] = true, true
-				refs = append(refs, from, to)
-				return nil
-			})
-			if err != nil {
-				return err
-			}
+	refs = append(refs, additional...)
+	seen := map[int64]bool{}
+	reached := make([]bool, len(edges))
+	var queue []int64
+	visit := func(id int64) {
+		if !seen[id] {
+			seen[id] = true
+			queue = append(queue, id)
 		}
 	}
-	var ids []int64
-	for id := range endpoints {
-		if !names[id] {
-			if n, e := strconv.ParseInt(strings.TrimPrefix(id, "N"), 10, 64); e == nil {
-				ids = append(ids, n)
-			}
+	for _, ref := range refs {
+		if id, ok := endpoint(ref); ok && len(adjacent[id]) != 0 {
+			visit(id)
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for start := 0; start < len(ids); start += 500 {
-		in, args := inJobs(ids[start:min(start+500, len(ids))])
-		if err := d.each(`SELECT id,name,type FROM names WHERE id IN `+in+` ORDER BY id`, args, func(rows *sql.Rows) error {
-			var id int64
-			var n memory.KnownName
-			if err := rows.Scan(&id, &n.Name, &n.Type); err != nil {
-				return err
-			}
-			n.ID = fmt.Sprintf("N%d", id)
-			k.Names = append(k.Names, n)
-			return nil
-		}); err != nil {
+	for i := 0; i < len(queue); i++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		for _, at := range adjacent[queue[i]] {
+			reached[at] = true
+			visit(edges[at].from)
+			visit(edges[at].to)
+		}
 	}
-	return nil
+	for i, edge := range edges {
+		if reached[i] && !relations[edge.relation.ID] {
+			k.Relations = append(k.Relations, edge.relation)
+		}
+	}
+	for _, id := range ids {
+		if n := scoped[id]; seen[id] && !names[n.ID] {
+			k.Names = append(k.Names, n)
+		}
+	}
+	return ctx.Err()
 }
 
 // DocumentNames uses the memory's own chat scope, including inherited and
 // attached history, even when an embedding batch includes unrelated chats.
 func (d *DB) DocumentNames(job int64, refs []string) (map[string]string, error) {
+	return d.DocumentNamesContext(context.Background(), job, refs)
+}
+
+func (d *DB) DocumentNamesContext(ctx context.Context, job int64, refs []string) (map[string]string, error) {
 	var chat string
-	if err := d.sql.QueryRow(`SELECT session_key FROM gen_jobs WHERE job_id=?`, job).Scan(&chat); err != nil {
+	if err := d.sql.QueryRowContext(ctx, `SELECT session_key FROM gen_jobs WHERE job_id=?`, job).Scan(&chat); err != nil {
 		return nil, err
 	}
-	return scopedDocumentNamesOn(d.sql, chat, refs)
+	return scopedDocumentNamesOnContext(ctx, d.sql, chat, refs)
+}
+
+// DocumentNamesBatchContext resolves each chat's names together and gives
+// each job only its own requested references.
+func (d *DB) DocumentNamesBatchContext(ctx context.Context, refsByJob map[int64][]string) (map[int64]map[string]string, error) {
+	out := make(map[int64]map[string]string, len(refsByJob))
+	if len(refsByJob) == 0 {
+		return out, nil
+	}
+	jobs := slices.Sorted(maps.Keys(refsByJob))
+	byChat := map[string][]int64{}
+	found := 0
+	err := inJobChunksOf(jobs, largeBatch, func(in string, args []any) error {
+		return eachOnContext(ctx, d.sql, `SELECT job_id, session_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var job int64
+			var chat string
+			if err := rows.Scan(&job, &chat); err != nil {
+				return err
+			}
+			byChat[chat] = append(byChat[chat], job)
+			found++
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if found != len(jobs) {
+		return nil, sql.ErrNoRows
+	}
+	for chat, chatJobs := range byChat {
+		refs := map[string]bool{}
+		for _, job := range chatJobs {
+			for _, ref := range refsByJob[job] {
+				refs[ref] = true
+			}
+		}
+		names, err := scopedDocumentNamesOnContext(ctx, d.sql, chat, slices.Collect(maps.Keys(refs)))
+		if err != nil {
+			return nil, err
+		}
+		for _, job := range chatJobs {
+			out[job] = map[string]string{}
+			for _, ref := range refsByJob[job] {
+				if name, ok := names[ref]; ok {
+					out[job][ref] = name
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func scopedDocumentNamesOnContext(ctx context.Context, db contextQuerier, chat string, refs []string) (map[string]string, error) {
+	return scopedDocumentNamesOn(queryWithContext{ctx, db}, chat, refs)
 }
 
 // Resolve labels under the same current branch and attached-past scope used

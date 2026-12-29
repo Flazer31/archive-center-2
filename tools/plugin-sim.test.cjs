@@ -6700,6 +6700,53 @@ test("2.1 lanes: another provider starts automatic, and going back shows the sav
   assert.strictEqual(lanes.value, "8");
 });
 
+test("2.3 lanes: a number typed and not saved stays through provider switches, an emptied one too, until it is saved", async () => {
+  const s = await u5Screen();
+  s.view.embed_providers = [{ id: "voyageai", label: "Voyage" }, { id: "other", label: "Other" }];
+  s.view.critic.concurrency = 8; s.view.embedding.concurrency = 6;
+  await s.models();
+  const type = (id, value) => { const e = s.f(id); e.value = value; e.listeners.input(); };
+  const to = async (id, value) => { const e = s.f(id); e.value = value; await e.listeners.change(); };
+  const roles = [["ac2-critic-lanes", "ac2-cprov", "openai", "custom", "8", "12"], ["ac2-embed-lanes", "ac2-eprov", "voyageai", "other", "6", "5"]];
+  for (const [lanes, prov, own, other, saved, typed] of roles) {
+    assert.strictEqual(s.f(lanes).value, saved);
+    // emptied (automatic) is a choice of its own
+    for (const value of ["", typed]) {
+      type(lanes, value);
+      await to(prov, other);
+      assert.strictEqual(s.f(lanes).value, value, lanes + ": kept for another provider");
+      await to(prov, own);
+      assert.strictEqual(s.f(lanes).value, value, lanes + ": kept on the way back");
+    }
+  }
+  await s.click("평론가/임베딩 저장");
+  assert.deepStrictEqual([s.posts.at(-1).body.critic.concurrency, s.posts.at(-1).body.embedding.concurrency], [12, 5]);
+  // saved: another provider starts automatic again (this fixture stores the critic's part only)
+  for (const [lanes, prov, own, other, now] of [["ac2-critic-lanes", "ac2-cprov", "openai", "custom", "12"], ["ac2-embed-lanes", "ac2-eprov", "voyageai", "other", "6"]]) {
+    await to(prov, other);
+    assert.strictEqual(s.f(lanes).value, "", lanes + ": no draft left");
+    await to(prov, own);
+    assert.strictEqual(s.f(lanes).value, now);
+  }
+});
+
+test("2.3 lanes: a number typed for one role still stays through a provider switch after a preset was applied to the other", async () => {
+  const chat = { id: "a", kind: "chat", name: "Day", provider: "openai", model: "gpt-x", url: "", origin: "https://api.openai.com", has_key: true, supported_targets: TYPED_TARGETS.chat };
+  const vec = { id: "c", kind: "embedding", name: "Vec", provider: "voyageai", model: "voyage-3", url: "", origin: "https://api.voyageai.com", has_key: true, supported_targets: TYPED_TARGETS.embedding };
+  for (const [preset, role, lanes, prov, other] of [[chat, "평론가", "ac2-embed-lanes", "ac2-eprov", "other"], [vec, "임베딩", "ac2-critic-lanes", "ac2-cprov", "custom"]]) {
+    const s = await typedPresetScreen([preset]);
+    s.view.embed_providers = [{ id: "voyageai", label: "Voyage", default_url: "https://api.voyageai.com/v1", default_model: "voyage-3" }, { id: "other", label: "Other" }];
+    await s.models();
+    s.f(lanes).value = "3"; s.f(lanes).listeners.input();
+    await s.click(role);
+    await s.click("적용");
+    assert.strictEqual(s.posts.at(-1).url, "/v2/models/presets/apply");
+    assert.strictEqual(s.f(lanes).value, "3", role + " applied");
+    s.f(prov).value = other; await s.f(prov).listeners.change();
+    assert.strictEqual(s.f(lanes).value, "3", role + " applied, then another provider");
+  }
+});
+
 test("2.1 lanes: a preset carries its number to the role it is applied to, and an unsaved number of the other role stays", async () => {
   const s = await typedPresetScreen();
   s.view.embed_providers = [{ id: "voyageai", label: "Voyage", default_url: "https://api.voyageai.com/v1", default_model: "voyage-3" }];
@@ -9693,7 +9740,7 @@ test("maintenance: the HUD setting saves at once; reindex shows the targets and 
   let embeddingOn = true;
   const s = uiSim([["/v2/settings/hud", (b) => OK(b || { enabled: true, compact: true })], ["/v2/runtime", OK({ embedding: { waiting_vectors: 5, failures: 1 } })],
     ["/v2/system/reindex", (b, path) => (!embeddingOn ? { ok: false, status: 400, code: "embedding_off" } : b ? OK({ count: 7 }) : OK({ count: 7, chats: path.includes("chat_id") ? 1 : 3, model: "voyage-context-4" }))],
-    ["/v2/system/reset", (b) => (b.phrase === "전체 DB 초기화" ? OK({ status: "ok" }) : { ok: false, status: 400, code: "reset_phrase_mismatch" })]], { id: "A", name: "리나 / 첫 채팅", open: "A", isOpen: true });
+    ["/v2/system/reset", (b) => (b.phrase === "전체 DB 초기화" ? { ...OK({ status: "ok" }), status: 200 } : { ok: false, status: 400, code: "reset_phrase_mismatch" })]], { id: "A", name: "리나 / 첫 채팅", open: "A", isOpen: true });
   s.body.append(s.ctx.maintenanceBox());
   await tick(5);
   const on = uiAll(s.body).find((e) => e.id === "ac2-hud-on");
@@ -10423,6 +10470,28 @@ test("Issue 7: the status tab tells a failing raw observation save, with the max
   await d.btn("지금 다시 보내기").listeners.click();
   assert.strictEqual(d.ctx.flushed.length, 1, "not sent now");
   assert.strictEqual(d.calls.filter((c) => c.path.startsWith("/v2/runtime?")).length, asked + 1, "the tab was not read again");
+});
+
+test("2.3.0 hotfix: a count of waiting vectors the backend could not read is told as 확인 불가, not 0, in 관리 and in the status tab", async () => {
+  for (const [embedding, shown] of [
+    [{ waiting_vectors: 0, vectors_waiting_unknown: true }, "확인 불가"],
+    [{ waiting_vectors: 0, vectors_waiting_unknown: false }, "0"],
+    [{ waiting_vectors: 7 }, "7"],
+  ]) {
+    const status = { chip: "done", version: "fixture", chat: "A",
+      generation: { critic: {}, chat: { given_up: 0 }, waiting_chats: 0, retry_waiting_chats: 0, given_up_turns: 0, made: 0, failures: 0 },
+      embedding: { state: "ok", failures: 0, backlog_chats: 0, ...embedding }, activity: [] };
+    for (const [label, draw] of [
+      ["벡터를 기다리는 기억", (s) => { s.body.append(s.ctx.maintenanceBox(null, { hud: false })); }],
+      ["벡터 저장을 기다리는 기억", (s) => s.ctx.statusTab(s.body)],
+    ]) {
+      const s = uiSim([["/v2/runtime", OK(status)], ["/v2/settings/hud", OK({ enabled: false })]]);
+      await draw(s); await tick(5);
+      const rows = uiAll(s.body).filter((e) => ["ac2-stat", "ac2-kv"].includes(e.className) && uiText(e).startsWith(label));
+      assert.deepStrictEqual(rows.map(uiText), [label + shown], JSON.stringify(embedding));
+      uiNoNull(s.body);
+    }
+  }
 });
 
 test("Issue 7: cold start tells a raw chat that is not saved or still on its way, never that there is nothing to make", async () => {
@@ -14840,8 +14909,438 @@ test("관리 drawn again while a full reset is on its way keeps its button off, 
   assert.strictEqual(button().disabled, true, "with the phrase typed too");
   await button().listeners.click();
   assert.strictEqual(held.length, 1);
-  held[0].answer({ ok: false, code: "store_failed" }); await pending;
+  held[0].answer({ ok: false, status: 500, code: "store_failed" }); await pending;
   assert.strictEqual(button().disabled, false, "the phrase is typed and nothing is on its way");
+});
+
+// 2.3.0 hotfix: the full reset on the real conn, bridge, bridgeOnce and offline
+// circuit; only the host's storage, nativeFetch and the clock are the test's.
+// Each reset sent waits in held; eightSeconds() runs the usual requests' timers.
+const RESETTING = "전체 DB를 초기화하고 있어요", RESET_DONE = "모든 채팅의 기록을 지웠어요", RESET_UNCONFIRMED = "초기화가 끝났는지 확인하지 못했어요";
+async function resetOnRealConnection() {
+  const s = uiSim([]);
+  const held = [], reindexes = [], runtimeReads = [], stored = [];
+  let chips = 0;
+  const outbox = [{ boot_id: "b", seq: 1, hook: "output" }, { boot_id: "b", seq: 2, hook: "input" }];
+  Object.assign(s.ctx, {
+    AbortController, FETCH_TIMEOUT_MS: 8000, arg: async (k, fallback) => fallback, queue: [...outbox],
+    store: { getItem: async () => null, setItem: async (k, v) => { stored.push([k, v]); } }, refreshChip() { chips++; },
+  });
+  Object.assign(s.ctx.api, {
+    safeLocalStorage: { getItem: async () => null, setItem: async () => {} },
+    nativeFetch: async (url, init) => {
+      const { pathname, search } = new URL(url);
+      if (pathname === "/v2/system/reset") return new Promise((resolve, reject) => { held.push({ init, resolve, reject }); });
+      if (pathname === "/v2/system/reindex") return new Promise((resolve, reject) => { reindexes.push({ search, init, resolve, reject }); });
+      if (pathname === "/v2/runtime") { runtimeReads.push(url); return httpReply({ status: { embedding: { waiting_vectors: held.length ? 0 : 5, failures: 0 } } }); }
+      if (pathname === "/v2/slow") return new Promise(() => {});
+      throw new Error("unexpected request " + url);
+    },
+  });
+  vm.runInContext("(() => {\n" + SRC.slice(SRC.indexOf("  const CONN_KEY"), SRC.indexOf("  // Short content fingerprint")) +
+    SRC.slice(SRC.indexOf("  async function bridge("), SRC.indexOf("  // Sending never blocks")) +
+    "\nObject.assign(globalThis, { conn, bridge, offline, offlineState, offlineWait });\n})();", s.ctx);
+  const draw = async () => { s.body.replaceChildren(s.ctx.maintenanceBox(null, { hud: false })); await tick(5); };
+  await draw();
+  const phrase = () => uiLabelled(s.body, "초기화 확인 문구");
+  const type = () => { phrase().value = "전체 DB 초기화"; phrase().listeners.input(); };
+  return { s, held, reindexes, runtimeReads, stored, outbox, draw, phrase, type, chips: () => chips,
+    button: () => s.btn("전체 DB 초기화"), press: async () => { type(); const pending = s.btn("전체 DB 초기화").click(); await tick(5); return { pending }; },
+    eightSeconds: () => { const due = s.timers.filter((t) => t.ms === 8000 && !t.cleared); due.forEach((t) => t.fn()); return due.length; },
+    outboxKept: () => { assert.deepStrictEqual([...s.ctx.queue], outbox, "the outbox stays"); assert.deepStrictEqual(stored, [], "nothing stored is changed"); } };
+}
+
+test("2.3.0 hotfix: a full reset longer than 8 seconds is waited for and told, while other requests still time out at 8 seconds", async () => {
+  const t = await resetOnRealConnection();
+  assert.ok(uiText(t.s.body).includes("벡터를 기다리는 기억5"));
+  const reads = t.runtimeReads.length;
+  const { pending } = await t.press();
+  assert.strictEqual(t.held.length, 1);
+  assert.deepStrictEqual([t.held[0].init.method, JSON.parse(t.held[0].init.body)], ["POST", { phrase: "전체 DB 초기화" }]);
+  assert.ok(!Object.hasOwn(t.held[0].init, "timeoutMs"));
+  assert.ok(uiText(t.s.body).includes(RESETTING), "told at once");
+  const slow = t.s.ctx.bridge("/v2/slow", { method: "GET" }); await tick(1);
+  assert.strictEqual(t.eightSeconds(), 1, "only the other request has a timer");
+  assert.strictEqual((await slow).kind, "timeout");
+  assert.ok(!t.held[0].init.signal.aborted, "the reset goes on");
+  assert.ok(t.button().disabled && uiText(t.s.body).includes(RESETTING));
+  assert.strictEqual(t.chips(), 0);
+  t.held[0].resolve(httpReply({ status: "ok", settings_preserved: true })); await pending; await tick(5);
+  const text = uiText(t.s.body);
+  assert.ok(text.includes(RESET_DONE) && !text.includes(RESETTING), text);
+  assert.strictEqual(t.phrase().value, "");
+  assert.strictEqual(t.button().disabled, true, "off until the phrase is typed again");
+  assert.strictEqual(t.chips(), 1);
+  assert.strictEqual(t.runtimeReads.length, reads + 1);
+  assert.ok(text.includes("벡터를 기다리는 기억0"), "the counts are read again");
+  t.outboxKept();
+  assert.strictEqual(t.held.length, 1);
+  uiNoNull(t.s.body);
+});
+
+test("2.3.0 hotfix: the maintenance box drawn again during a reset says it is under way, sends no second one, and tells how it ended", async () => {
+  for (const ok of [true, false]) {
+    const t = await resetOnRealConnection();
+    const { pending } = await t.press();
+    const old = t.button();
+    await t.draw();
+    assert.ok(t.button() !== old && t.button().disabled);
+    assert.ok(uiText(t.s.body).includes(RESETTING), "drawn again, still told");
+    t.type();
+    assert.strictEqual(t.button().disabled, true, "with the phrase typed too");
+    t.button().click(); await t.button().listeners.click(); await old.listeners.click(); await tick(5);
+    assert.strictEqual(t.held.length, 1);
+    if (ok) t.held[0].resolve(httpReply({ status: "ok" })); else t.held[0].reject(new Error("signal is aborted without reason"));
+    await pending; await tick(5);
+    const text = uiText(t.s.body);
+    assert.ok(text.includes(ok ? RESET_DONE : RESET_UNCONFIRMED) && !text.includes(RESETTING), text);
+    // done or not confirmed, the phrase typed meanwhile cannot send another at a press
+    assert.deepStrictEqual([t.phrase().value, t.button().disabled], ["", true]);
+    assert.strictEqual(t.held.length, 1);
+    t.outboxKept();
+  }
+});
+
+test("2.3.0 hotfix: a reset goes out while the backend counts as offline, and one whose answer is lost is told as unconfirmed and never sent again", async () => {
+  const page = (status) => ({ ok: status < 300, status, text: async () => "<html>gateway</html>" });
+  for (const [how, lose] of [
+    ["the host ends or refuses it", (h) => h.reject(new Error("signal is aborted without reason"))],
+    ["the body is lost", (h) => h.resolve({ ok: true, status: 200, text: async () => { throw new Error("network lost"); } })],
+    ["a gateway's page", (h) => h.resolve(page(504))],
+    ["an answer cut short", (h) => h.resolve({ ok: true, status: 200, text: async () => '{"status":' })],
+    ["an empty 200", (h) => h.resolve({ ok: true, status: 200, text: async () => "" })],
+    ["a 200 that is not the backend's", (h) => h.resolve(httpReply({}))],
+    ["a 200 of another status", (h) => h.resolve(httpReply({ status: "error" }))],
+    ["a 202 that says ok", (h) => h.resolve(httpReply({ status: "ok" }, 202))],
+    ["a 204 that says ok", (h) => h.resolve({ ok: true, status: 204, text: async () => '{"status":"ok"}' })],
+    ["an empty 204", (h) => h.resolve(httpReply(null, 204))],
+    ["a 502 with the backend's no-database code", (h) => h.resolve(httpReply({ code: "database_not_ready" }, 502))],
+    ["a 504 with the backend's no-database code", (h) => h.resolve(httpReply({ code: "database_not_ready" }, 504))],
+    ["a gateway's JSON 502", (h) => h.resolve(httpReply({ error: "bad gateway" }, 502))],
+    ["a gateway's JSON 503", (h) => h.resolve(httpReply({ message: "unavailable" }, 503))],
+    ["a gateway's JSON 504", (h) => h.resolve(httpReply({ code: "gateway_timeout" }, 504))],
+  ]) {
+    const t = await resetOnRealConnection();
+    t.s.ctx.offlineWait();
+    assert.strictEqual(t.s.ctx.offlineState(), "open", how);
+    const { pending } = await t.press();
+    assert.strictEqual(t.held.length, 1, how + ": sent though offline");
+    const chips = t.chips();
+    lose(t.held[0]); await pending; await tick(5);
+    const text = uiText(t.s.body);
+    assert.ok(text.includes(RESET_UNCONFIRMED) && !text.includes(RESET_DONE) && !text.includes(RESETTING), how + ": " + text);
+    assert.strictEqual(t.chips(), chips, how);
+    t.eightSeconds(); await tick(5);
+    assert.strictEqual(t.held.length, 1, how + ": no retry");
+    t.outboxKept();
+    // nothing is on its way any more: only the phrase typed again and the
+    // user's own press send another
+    assert.deepStrictEqual([t.phrase().value, t.button().disabled], ["", true], how);
+    await t.button().click(); await tick(5);
+    assert.strictEqual(t.held.length, 1, how + ": a second press sends nothing");
+    assert.ok(uiText(t.s.body).includes(RESET_UNCONFIRMED), how + ": still told");
+    t.type();
+    assert.strictEqual(t.button().disabled, false, how);
+    const again = await t.press();
+    assert.strictEqual(t.held.length, 2, how);
+    t.held[1].resolve(httpReply({ status: "ok" })); await again.pending; await tick(5);
+    assert.ok(uiText(t.s.body).includes(RESET_DONE), how);
+  }
+});
+
+test("2.3.0 hotfix: a reset the backend answered with an error tells that error, not an unconfirmed end", async () => {
+  for (const [reply, said] of [
+    [httpReply({ code: "reset_phrase_mismatch" }, 400), "정확히 입력해 주세요"],
+    [httpReply({ code: "bad_request" }, 400), "보낸 값을 읽지 못했어요."],
+    [httpReply({ code: "store_failed" }, 500), "백엔드가 값을 저장하지 못했어요."],
+    [{ ok: false, status: 404, text: async () => "404 page not found" }, "요청이 실패했어요 (404)"],
+    // the backend itself, running without its database: the reset never began
+    [httpReply({ status: "error", code: "database_not_ready", detail: "데이터베이스에 연결되지 않았습니다" }, 503), "데이터베이스에 연결되지 않았습니다"],
+  ]) {
+    const t = await resetOnRealConnection();
+    const { pending } = await t.press();
+    t.held[0].resolve(reply); await pending; await tick(5);
+    const text = uiText(t.s.body);
+    assert.ok(text.includes(said), said + " in " + text);
+    assert.ok(!text.includes(RESET_UNCONFIRMED) && !text.includes(RESET_DONE) && !text.includes(RESETTING), text);
+    assert.deepStrictEqual([t.held.length, t.button().disabled], [1, false]);
+    assert.strictEqual(t.phrase().value, "전체 DB 초기화");
+    t.outboxKept();
+  }
+});
+
+const REINDEX_COUNTING = "임베딩 대상을 확인하고 있어요", REINDEX_SENDING = "임베딩 재색인을 예약하고 있어요";
+// a note taken away is hidden with its text still in it: only what is shown counts
+const uiTold = (root, said) => uiAll(root).some((e) => (e.textContent || "").includes(said) && uiShown(e));
+test("2.3.0 hotfix: the reindex's count and its request are both waited for past 8 seconds, told while they run, and sent once", async () => {
+  const t = await resetOnRealConnection(), body = t.s.body;
+  const starts = () => [t.s.btn("빠진 벡터 채우기"), t.s.btn("벡터 전부 다시 만들기")];
+  const off = () => starts().map((b) => b.disabled);
+  const pressAll = async () => { for (const b of starts()) { b.click(); b.listeners.click(); } await tick(5); };
+  assert.deepStrictEqual(off(), [false, false]);
+  const asked = t.s.btn("빠진 벡터 채우기").click(); t.s.btn("빠진 벡터 채우기").listeners.click(); await tick(5);
+  assert.strictEqual(t.reindexes.length, 1, "a double press asks once");
+  assert.deepStrictEqual([t.reindexes[0].init.method, t.reindexes[0].search], ["GET", "?mode=missing&chat_id=A"]);
+  assert.deepStrictEqual(off(), [true, true]);
+  assert.ok(uiAll(uiLabelled(body, "정비 대상")).filter((e) => e.tag === "button").every((b) => b.disabled), "the target is not changed meanwhile");
+  assert.ok(uiTold(body, REINDEX_COUNTING));
+  assert.strictEqual(t.eightSeconds(), 0, "no timer of its own");
+  await pressAll();
+  assert.ok(!t.reindexes[0].init.signal.aborted && t.reindexes.length === 1);
+  t.reindexes[0].resolve(httpReply({ count: 7, chats: 1, model: "synthetic" })); await asked; await tick(5);
+  assert.ok(uiText(t.s.confirm()).includes("7개 기억") && !uiTold(body, REINDEX_COUNTING), uiText(body));
+  assert.deepStrictEqual(off(), [false, false]);
+  const sent = t.s.btn("채우기", t.s.confirm()).click(); await tick(5);
+  assert.deepStrictEqual([t.reindexes[1].init.method, JSON.parse(t.reindexes[1].init.body)], ["POST", { mode: "missing", chat_id: "A" }]);
+  assert.deepStrictEqual(off(), [true, true]);
+  assert.ok(uiTold(body, REINDEX_SENDING));
+  assert.strictEqual(t.eightSeconds(), 0);
+  for (const b of starts()) b.click();
+  t.s.btn("처리 중…", t.s.confirm()).click(); await tick(5);
+  assert.ok(!t.reindexes[1].init.signal.aborted && t.reindexes.length === 2);
+  t.reindexes[1].resolve(httpReply({ count: 7, queued: true })); await sent; await tick(5);
+  assert.ok(uiText(body).includes("7개 기억의 벡터 작업을 맡겼어요") && !uiTold(body, REINDEX_SENDING), uiText(body));
+  assert.deepStrictEqual([off(), t.s.confirm(), t.reindexes.length], [[false, false], undefined, 2]);
+  uiNoNull(body);
+});
+
+test("2.3.0 hotfix: a reindex that fails tells why, turns its buttons on again and is never sent again by itself", async () => {
+  const t = await resetOnRealConnection(), body = t.s.body;
+  const off = () => ["빠진 벡터 채우기", "벡터 전부 다시 만들기"].map((label) => t.s.btn(label).disabled);
+  let asking = t.s.btn("벡터 전부 다시 만들기").click(); await tick(5);
+  t.reindexes[0].reject(new Error("network lost")); await asking; await tick(5);
+  assert.ok(uiText(body).includes("백엔드에 연결할 수 없어요") && !uiTold(body, REINDEX_COUNTING), uiText(body));
+  assert.deepStrictEqual([off(), t.reindexes.length], [[false, false], 1]);
+  asking = t.s.btn("벡터 전부 다시 만들기").click(); await tick(5);
+  t.reindexes[1].resolve(httpReply({ count: 3, chats: 1, model: "synthetic" })); await asking; await tick(5);
+  const sent = t.s.btn("다시 만들기", t.s.confirm()).click(); await tick(5);
+  t.reindexes[2].reject(new Error("network lost")); await sent; await tick(5);
+  assert.ok(uiText(t.s.confirm()).includes("백엔드에 연결할 수 없어요") && !uiTold(body, REINDEX_SENDING), uiText(body));
+  t.eightSeconds(); await tick(5);
+  assert.deepStrictEqual([off(), t.reindexes.length], [[false, false], 3]);
+});
+
+test("2.3.0 hotfix: the maintenance box drawn again during a reindex says it is under way, sends no second one, and shows its answer", async () => {
+  const t = await resetOnRealConnection(), body = t.s.body;
+  const start = () => t.s.btn("빠진 벡터 채우기");
+  const old = start(), asked = old.click(); await tick(5);
+  await t.draw();
+  assert.ok(start() !== old && start().disabled && uiTold(body, REINDEX_COUNTING));
+  start().click(); await start().listeners.click(); await old.listeners.click(); await tick(5);
+  assert.strictEqual(t.reindexes.length, 1);
+  t.reindexes[0].resolve(httpReply({ count: 7, chats: 1, model: "synthetic" })); await asked; await tick(5);
+  assert.ok(uiText(t.s.confirm()).includes("7개 기억") && !uiTold(body, REINDEX_COUNTING), "asked in the box shown now");
+  assert.strictEqual(start().disabled, false);
+  const sent = t.s.btn("채우기", t.s.confirm()).click(); await tick(5);
+  await t.draw();
+  assert.ok(start().disabled && uiTold(body, REINDEX_SENDING));
+  start().click(); await tick(5);
+  t.reindexes[1].resolve(httpReply({ count: 7, queued: true })); await sent; await tick(5);
+  assert.ok(uiText(body).includes("7개 기억의 벡터 작업을 맡겼어요") && !uiTold(body, REINDEX_SENDING), uiText(body));
+  assert.deepStrictEqual([start().disabled, t.reindexes.length], [false, 2]);
+});
+
+// ---- 2.3: Go's budget summary and the manual storage cleanup
+// the total is no sum of the rows here, so a total added up by the plugin shows
+const budgetSummary23 = () => ({ total_configured_injection_chars: 98765, features: [
+  { feature: "preprocess_output", configured_chars: 5000, active: false, priority: 5, last_used_chars: null, shared_ceiling: true },
+  { feature: "general_memory", configured_chars: 3000, active: true, priority: 1, last_used_chars: 1234 },
+  { feature: "secret_memory", configured_chars: 2000, active: true, priority: 2, last_used_chars: 0 },
+  { feature: "body_tracking", configured_chars: 800, component_ceilings: { body: 500, tendency: 300 }, active: true, priority: 3, last_used_chars: null },
+  { feature: "narrative_guide", configured_chars: 700, active: false, priority: 4, last_used_chars: null },
+] });
+const budgetSim23 = (summary) => {
+  const memory = { memory_chars: 3000, secret_chars: 2000, body_chars: 500, tendency_chars: 300, placement: "auto", anchor: "", placements: ["auto"] };
+  return setSim([["/v2/settings", () => OK(settingsFixture({ models: LEAVE_MODELS, memory, ...(summary() ? { budget_summary: summary() } : {}) }))],
+    ["/v2/settings/memory", OK(memory)]]);
+};
+const budgetCard23 = (root) => uiAll(root).find((e) => e.className === "ac2-v3-sb1" && uiText(e.children[0]) === "기능별 상한 합계");
+const settingsReads = (s) => s.calls.filter((c) => c.path === "/v2/settings" && c.method === "GET").length;
+
+test("2.3 분량과 자리: the ceilings card shows Go's total, order, state and usage, and follows a save", async () => {
+  let summary = budgetSummary23();
+  const s = budgetSim23(() => summary);
+  s.ctx.setTab("delivery"); await s.ctx.openSettings(); await tick(10);
+  const root = s.ctx.document.body, card = budgetCard23(root);
+  assert.ok(card && uiShown(card));
+  assert.ok(uiText(card).includes("켜진 기능의 상한 합계98,765자"), uiText(card));
+  assert.ok(uiText(card).includes("채워야 하는 목표가 아니에요"));
+  const rows = uiAll(card).filter((e) => e.role === "listitem").map(uiText);
+  assert.deepStrictEqual(rows, [
+    "일반 기억 사용 중상한 3,000자최근 사용 1,234자",
+    "비밀 기억 사용 중상한 2,000자최근 사용 0자",
+    "몸 상태 사용 중상한 800자",
+    "서사 가이드 꺼짐상한 700자",
+    "전처리 출력 꺼짐상한 5,000자일반 기억과 비밀 기억의 상한을 함께 써요. 합계에 두 번 더하지 않아요.",
+  ]);
+  uiNoNull(card);
+  assert.ok(!uiAll(card).some((e) => ["input", "button", "select"].includes(e.tag)), "read only");
+  // a save sends no part of the summary, and the card is read from Go again
+  summary = { ...budgetSummary23(), total_configured_injection_chars: 43210 };
+  await uiButton(root, "저장").click(); await tick(10);
+  const [sent] = s.posts("/v2/settings/memory");
+  assert.ok(sent && !("budget_summary" in sent) && sent.memory_chars === 3000);
+  assert.ok(uiText(budgetCard23(root)).includes("43,210자"), uiText(budgetCard23(root)));
+});
+
+test("2.3 분량과 자리: a backend without budget_summary has no ceilings card, and a save reads nothing more", async () => {
+  const s = budgetSim23(() => null);
+  s.ctx.setTab("delivery"); await s.ctx.openSettings(); await tick(10);
+  const root = s.ctx.document.body;
+  assert.ok(uiField(root, "ac2-mem"), "the form is drawn");
+  assert.ok(!budgetCard23(root) && !uiText(root).includes("기능별 상한 합계"));
+  const before = settingsReads(s);
+  await uiButton(root, "저장").click(); await tick(10);
+  assert.strictEqual(s.posts("/v2/settings/memory").length, 1);
+  assert.strictEqual(settingsReads(s), before);
+});
+
+const CLEAN_PATH = "/v2/system/storage/cleanup";
+const storageFold = (root) => uiAll(root).find((e) => e.tag === "details" && uiText(e.children[0]) === "저장 공간 수동 정리");
+const storageSim = async (more) => {
+  const s = setSim(more);
+  s.ctx.setTab("update"); await s.ctx.openSettings(); await tick(10);
+  const root = s.ctx.document.body;
+  return { s, root, box: () => storageFold(root), reads: () => s.calls.filter((c) => c.path === "/v2/system/storage").length };
+};
+
+test("2.3 관리: the storage cleanup reads when opened, sends only the ticked choices once confirmed, and shows every result", async () => {
+  let left = { legacy_backup_tables: ["ac16bak_a", "ac16bak_b"], completed_requests: 12, completed_request_bytes: 3 * 1048576, notice: "n" };
+  let reply;
+  const { s, root, box, reads } = await storageSim([["/v2/system/storage", () => OK(left)], [CLEAN_PATH, () => reply()]]);
+  assert.ok(box(), "on 관리");
+  assert.ok(!uiAll(box()).includes(uiButton(root, "전체 DB 초기화")), "apart from the full reset");
+  assert.strictEqual(reads(), 0, "folded, it asks nothing");
+  assert.ok(!uiButton(box(), "선택 항목 정리"));
+  await uiOpenFold(root, "저장 공간 수동 정리");
+  assert.strictEqual(reads(), 1);
+  assert.ok(uiText(box()).includes("1.6 이전 백업 테이블2개") && uiText(box()).includes("완료된 요청 원문12건, 3.0 MiB"), uiText(box()));
+  assert.ok(uiText(box()).includes("재사용하지 못해요") && uiText(box()).includes("InnoDB"));
+  const legacy = uiField(root, "ac2-clean-legacy"), completed = uiField(root, "ac2-clean-completed");
+  assert.deepStrictEqual([legacy.checked, completed.checked], [false, false]);
+  const label = (text) => uiAll(box()).find((e) => e.tag === "label" && uiText(e) === text);
+  const confirm = () => uiAll(box()).find((e) => e.className === "ac2-confirm");
+  const start = () => uiButton(box(), "선택 항목 정리").click();
+  // nothing ticked: told, nothing asked or sent
+  await start();
+  assert.ok(uiText(box()).includes("정리할 항목을 하나 이상 골라 주세요.") && !confirm());
+  // a choice changed closes the question; one cancelled sends nothing
+  await label("이전 백업 테이블 삭제").click();
+  await start();
+  assert.ok(uiText(confirm()).includes("이전 백업 테이블 삭제") && !uiText(confirm()).includes("완료된 요청 원문 비우기"));
+  await label("완료된 요청 원문 비우기").click();
+  assert.ok(!confirm());
+  await start();
+  await uiButton(confirm(), "취소").click();
+  assert.ok(!confirm());
+  assert.strictEqual(s.posts(CLEAN_PATH).length, 0);
+  // both, with a failure of each told beside what was done
+  reply = () => {
+    left = { ...left, legacy_backup_tables: ["ac16bak_b"], completed_requests: 5, completed_request_bytes: 2048 };
+    return OK({ backups: [{ table: "ac16bak_a", dropped: true }, { table: "ac16bak_b", dropped: false, error: "table is locked" }],
+      completed_requests_cleared: 7, completed_requests_error: "batch stopped", notice: "n" });
+  };
+  await start();
+  await uiButton(confirm(), "정리하기").click(); await tick(5);
+  assert.deepStrictEqual(s.posts(CLEAN_PATH), [{ legacy_backups: true, completed_requests: true }]);
+  for (const said of ["이전 백업 테이블 2개 중 1개를 삭제했어요.", "ac16bak_b 삭제 실패: table is locked", "완료된 요청 원문 7건을 비웠어요.", "완료된 요청 원문 비우기 실패: batch stopped",
+    "1.6 이전 백업 테이블1개", "완료된 요청 원문5건, 2.0 KiB"]) assert.ok(uiText(box()).includes(said), said + " in " + uiText(box()));
+  assert.strictEqual(reads(), 2, "the counts are read again");
+  assert.deepStrictEqual([legacy.checked, completed.checked], [false, false]);
+  assert.ok(!confirm());
+  // one alone: the other goes as false, and only its own result is told
+  reply = () => OK({ backups: [], completed_requests_cleared: 5, notice: "n" });
+  await label("완료된 요청 원문 비우기").click();
+  await start();
+  await uiButton(confirm(), "정리하기").click(); await tick(5);
+  assert.deepStrictEqual(s.posts(CLEAN_PATH)[1], { legacy_backups: false, completed_requests: true });
+  assert.ok(uiText(box()).includes("5건을 비웠어요.") && !uiText(box()).includes("삭제했어요."), uiText(box()));
+  // a request that failed stays in its question, the choice kept
+  reply = () => ({ ok: false, status: 500, code: "store_failed" });
+  await label("이전 백업 테이블 삭제").click();
+  await start();
+  await uiButton(confirm(), "정리하기").click(); await tick(5);
+  assert.ok(confirm() && legacy.checked);
+  assert.strictEqual(reads(), 4);
+  uiNoNull(box());
+});
+
+test("2.3 관리: a cleanup that failed is never sent again with a choice taken back since", async () => {
+  const left = { legacy_backup_tables: ["ac16bak_a"], completed_requests: 3, completed_request_bytes: 10, notice: "n" };
+  let answer;
+  const { s, root, box } = await storageSim([["/v2/system/storage", () => OK(left)], [CLEAN_PATH, () => new Promise((r) => { answer = r; })]]);
+  await uiOpenFold(root, "저장 공간 수동 정리");
+  const legacy = uiField(root, "ac2-clean-legacy"), completed = uiField(root, "ac2-clean-completed");
+  const label = (text) => uiAll(box()).find((e) => e.tag === "label" && uiText(e) === text);
+  const confirm = () => uiAll(box()).find((e) => e.className === "ac2-confirm");
+  const start = () => uiButton(box(), "선택 항목 정리").click();
+  const off = () => [legacy.disabled, completed.disabled, uiButton(box(), "선택 항목 정리").disabled];
+  const fail = async () => {
+    const sending = uiButton(confirm(), "정리하기").click(); await tick(5);
+    assert.deepStrictEqual(off(), [true, true, true], "nothing is chosen while it is on its way");
+    await label("이전 백업 테이블 삭제").click();
+    assert.strictEqual(legacy.checked, true);
+    answer({ ok: false, status: 500, code: "store_failed" });
+    await sending; await tick(5);
+    assert.deepStrictEqual(off(), [false, false, false]);
+    assert.ok(confirm(), "the failure is told in its question");
+  };
+  assert.deepStrictEqual(off(), [false, false, false]);
+  await label("이전 백업 테이블 삭제").click();
+  await label("완료된 요청 원문 비우기").click();
+  await start();
+  await fail();
+  // the choice taken back: the old question closes, also for a button still held
+  const held = uiButton(confirm(), "정리하기");
+  await label("이전 백업 테이블 삭제").click();
+  assert.ok(!legacy.checked && !confirm());
+  await held.click(); await tick(5);
+  assert.strictEqual(s.posts(CLEAN_PATH).length, 1, "the old choice is not sent");
+  // asked again, only what is ticked now goes
+  await start();
+  const sending = uiButton(confirm(), "정리하기").click(); await tick(5);
+  answer(OK({ backups: [], completed_requests_cleared: 3, notice: "n" }));
+  await sending; await tick(5);
+  assert.deepStrictEqual(s.posts(CLEAN_PATH), [{ legacy_backups: true, completed_requests: true }, { legacy_backups: false, completed_requests: true }]);
+  // a box changed without its event: the question sends nothing and closes
+  await label("이전 백업 테이블 삭제").click();
+  await start();
+  legacy.checked = false;
+  await uiButton(confirm(), "정리하기").click(); await tick(5);
+  assert.strictEqual(s.posts(CLEAN_PATH).length, 2);
+  assert.ok(!confirm() && uiText(box()).includes("고른 항목이 바뀌었어요."), uiText(box()));
+});
+
+test("2.3 관리: a storage answer that is no object is told as an error, with nothing to clean until a good one", async () => {
+  let body = null;
+  const { s, root, box } = await storageSim([["/v2/system/storage", () => OK(body)]]);
+  const errors = () => uiAll(box()).filter((e) => e.className === "ac2-msg ac2-err" && uiShown(e)).map(uiText);
+  const legacy = () => uiField(root, "ac2-clean-legacy"), completed = () => uiField(root, "ac2-clean-completed");
+  await uiOpenFold(root, "저장 공간 수동 정리");
+  for (const next of [null, [], "x", 3]) {
+    body = next;
+    await uiButton(box(), "정리 대상 확인").click(); await tick(5);
+    assert.ok(errors().some((t) => t.includes("정리 대상을 읽지 못했어요.")), JSON.stringify(next) + ": " + uiText(box()));
+    assert.ok(legacy().disabled && completed().disabled && !uiShown(legacy()) && !uiButton(box(), "선택 항목 정리"));
+  }
+  // a table list that is no list counts as none
+  body = { legacy_backup_tables: null, completed_requests: 1, completed_request_bytes: 5, notice: "n" };
+  await uiButton(box(), "정리 대상 확인").click(); await tick(5);
+  assert.deepStrictEqual(errors(), []);
+  assert.ok(uiText(box()).includes("1.6 이전 백업 테이블0개"), uiText(box()));
+  assert.ok(!legacy().disabled && !completed().disabled && !uiButton(box(), "선택 항목 정리").disabled);
+  assert.strictEqual(s.posts(CLEAN_PATH).length, 0);
+});
+
+for (const status of [404, 405]) test("2.3 관리: a backend without the storage routes (" + status + ") is told quietly, with nothing to clean", async () => {
+  const { s, root, box, reads } = await storageSim([["/v2/system/storage", { ok: false, status }]]);
+  await uiOpenFold(root, "저장 공간 수동 정리");
+  assert.ok(uiText(box()).includes("2.3 이상 백엔드에서 지원해요."), uiText(box()));
+  assert.ok(!uiButton(box(), "선택 항목 정리") && !uiShown(uiField(root, "ac2-clean-legacy")));
+  assert.ok(!uiAll(box()).some((e) => e.className === "ac2-msg ac2-err" && uiShown(e)), "no error");
+  await uiButton(box(), "정리 대상 확인").click();
+  assert.strictEqual(reads(), 2);
+  assert.ok(s.calls.every((c) => c.method === "GET"));
 });
 
 // ---- test.14 and test.15: the redrawn HUD, the quick fixes, the search by
@@ -15088,6 +15587,159 @@ test("기억: 보기 sits once beside the heading, not among the filters, and it
   assert.deepStrictEqual(ids(), ["M2", "M1"]);
   assert.match(SRC, /\.ac2-v3-memtools\{display:flex;flex-wrap:wrap;/);
   uiNoNull(root);
+});
+
+// The 기억 screen over a chat of n memories (M<n> the newest), some held.
+// told: a 2.3 backend, which narrows by hold= and tells holds; else a 2.2
+// one, which knows neither.
+const holdScreen = async (n, held, told) => {
+  const rows = Array.from({ length: n }, (_, i) => ({ id: "M" + (n - i), turn: n - i, kind: "fact", body: "사실 " + (n - i), ...(held["M" + (n - i)] ? { hold: held["M" + (n - i)] } : {}) }));
+  const count = (hold) => rows.filter((m) => m.hold === hold).length;
+  const s = uiSim([["/v2/memories", (_, path) => {
+    const q = new URL("http://x" + path).searchParams, hold = told ? q.get("hold") : "", at = Number(q.get("offset"));
+    const found = rows.filter((m) => (!hold || m.hold === hold) && m.body.includes(q.get("q") || ""));
+    return OK({ total: found.length, kinds: { event: 0, fact: n, view: 0 }, ...(told ? { holds: { pin: count("pin"), mute: count("mute") } } : {}), memories: found.slice(at, at + Number(q.get("limit"))).map((m) => ({ ...m })) });
+  }], ["/v2/memories/hold", (b) => { rows.find((m) => m.id === b.id).hold = b.hold; return OK({ status: "ok", hold: b.hold, changed: true }); }],
+  ["/v2/names", OK({ names: [], merges: [] })], ["/v2/chats/turns", OK({ total: 0, turns: [] })]]);
+  s.ctx.setTab("memories"); s.ctx.setSub("list");
+  await s.ctx.openSettings(); await tick(10);
+  const root = s.ctx.document.body;
+  const filter = (label, cls = "ac2-v3-chip") => uiAll(root).find((e) => e.className === cls && uiText(e).startsWith(label));
+  return { s, root, filter, press: async (label, cls) => { await filter(label, cls).click(); await tick(10); },
+    row: (id) => uiMemRows(root).find((e) => e["data-memory-id"] === id),
+    ids: () => uiMemRows(root).map((e) => e["data-memory-id"]),
+    count: () => uiText(uiAll(root).find((e) => e.role === "status" && e.parent && e.parent.parent && e.parent.parent.className === "ac2-v3-pagehead")),
+    empty: () => uiAll(root).filter((e) => e.className === "ac2-v3-empty").map(uiText),
+    reads: () => s.calls.filter((c) => c.path.startsWith("/v2/memories?")).map((c) => new URL("http://x" + c.path).searchParams) };
+};
+
+test("2.3 기억: 늘 넣기 and 넣지 않기 ask Go for the memories held so, with its counts and their own empty text", async () => {
+  const h = await holdScreen(35, { M2: "pin", M1: "pin" }, true);
+  assert.strictEqual(h.reads().at(-1).get("hold"), null, "전체 asks for no hold");
+  for (const cls of ["ac2-v3-chip", "ac2-v3-sideitem"]) {
+    assert.deepStrictEqual([uiText(h.filter("늘 넣기", cls)), uiText(h.filter("넣지 않기", cls))], ["늘 넣기2", "넣지 않기0"], cls);
+    let before = h.reads().length;
+    await h.press("늘 넣기", cls);
+    assert.strictEqual(h.reads().length, before + 1, "one page, no more");
+    assert.deepStrictEqual([h.reads().at(-1).get("hold"), h.reads().at(-1).get("kind")], ["pin", null]);
+    assert.strictEqual(h.filter("늘 넣기", cls).getAttribute("aria-pressed"), "true");
+    assert.deepStrictEqual([h.ids(), h.count()], [["M2", "M1"], "늘 넣기 기억 2개"]);
+    before = h.reads().length;
+    await h.press("넣지 않기", cls);
+    assert.strictEqual(h.reads().length, before + 1);
+    assert.strictEqual(h.reads().at(-1).get("hold"), "mute");
+    assert.deepStrictEqual([h.ids(), h.count(), h.empty()], [[], "넣지 않기 기억 0개", ["넣지 않기로 뺀 기억이 없어요."]]);
+  }
+  // oldest first, its count read first, is narrowed too
+  await h.press("늘 넣기");
+  await uiButton(h.root, "첫 턴부터").click(); await tick(10);
+  assert.deepStrictEqual(h.ids(), ["M1", "M2"]);
+  assert.deepStrictEqual(h.reads().slice(-2).map((q) => [q.get("hold"), q.get("limit")]), [["pin", "1"], ["pin", "2"]]);
+  await h.press("사실");
+  assert.deepStrictEqual([h.reads().at(-1).get("hold"), h.reads().at(-1).get("kind")], [null, "fact"]);
+  // none pinned, and one pinned from 전체: the count on the filter follows without a read
+  const none = await holdScreen(3, {}, true);
+  await none.press("늘 넣기");
+  assert.deepStrictEqual([none.count(), none.empty()], ["늘 넣기 기억 0개", ["늘 넣기로 고정한 기억이 없어요."]]);
+  await none.press("전체");
+  await uiMemOpen(none.row("M3"));
+  const before = none.reads().length;
+  await uiButton(none.row("M3"), "늘 넣기").click(); await tick(10);
+  assert.strictEqual(uiText(none.filter("늘 넣기")), "늘 넣기1");
+  assert.strictEqual(none.reads().length, before);
+  uiNoNull(h.root); uiNoNull(none.root);
+});
+
+test("2.3 기억: over a 2.2 backend (no holds) 늘 넣기 and 넣지 않기 are narrowed here, reading on over the pages, at most ten more", async () => {
+  const h = await holdScreen(70, { M40: "pin", M1: "pin", M65: "mute" }, false);
+  assert.deepStrictEqual([uiText(h.filter("늘 넣기")), uiText(h.filter("넣지 않기"))], ["늘 넣기", "넣지 않기"], "no count is made up");
+  let before = h.reads().length;
+  await h.press("늘 넣기");
+  assert.deepStrictEqual(h.reads().slice(before).map((q) => q.get("offset")), ["0", "30", "60"]);
+  assert.deepStrictEqual([h.ids(), h.count()], [["M40", "M1"], "늘 넣기 기억 2개"]);
+  await h.press("넣지 않기");
+  assert.deepStrictEqual([h.ids(), h.count()], [["M65"], "넣지 않기 기억 1개"]);
+  const none = await holdScreen(400, {}, false);
+  before = none.reads().length;
+  await none.press("늘 넣기"); await tick(20);
+  assert.strictEqual(none.reads().length - before, 11, "the first page and ten more");
+  assert.strictEqual(none.count(), "늘 넣기 기억 0개 (읽은 330개 가운데)");
+  assert.ok(uiButton(none.root, "더 보기") && !none.empty().length, "not told as none while pages are left");
+  const few = await holdScreen(3, {}, false);
+  await few.press("늘 넣기");
+  assert.deepStrictEqual(few.empty(), ["늘 넣기로 고정한 기억이 없어요."]);
+  await few.press("넣지 않기");
+  assert.deepStrictEqual(few.empty(), ["넣지 않기로 뺀 기억이 없어요."]);
+});
+
+test("2.3 기억: a memory let go inside 늘 넣기 or 넣지 않기 leaves the list, 되돌리기 brings it back, and an open edit is never lost", async () => {
+  for (const told of [true, false]) for (const [hold, label, release] of [["pin", "늘 넣기", "고정 풀기"], ["mute", "넣지 않기", "다시 넣기"]]) {
+    const why = (told ? "2.3 " : "2.2 ") + hold;
+    const h = await holdScreen(35, { M20: hold, M1: hold }, told);
+    await h.press(label);
+    assert.deepStrictEqual(h.ids(), ["M20", "M1"], why);
+    await uiMemOpen(h.row("M20"));
+    await uiButton(h.row("M20"), release).click(); await tick(10);
+    assert.deepStrictEqual(h.s.posts("/v2/memories/hold"), [{ chat_id: "A", id: "M20", hold: "" }]);
+    assert.deepStrictEqual([h.ids(), h.count()], [["M1"], label + " 기억 1개"], why);
+    if (told) assert.strictEqual(uiText(h.filter(label)), label + "1");
+    await uiButton(h.root, "되돌리기").click(); await tick(10);
+    assert.deepStrictEqual(h.s.posts("/v2/memories/hold").at(-1), { chat_id: "A", id: "M20", hold });
+    assert.deepStrictEqual([h.ids(), h.count()], [["M20", "M1"], label + " 기억 2개"], why);
+    if (told) assert.strictEqual(uiText(h.filter(label)), label + "2");
+    // another row's unsaved words: the list is not read again over them
+    await uiMemOpen(h.row("M1"));
+    await uiButton(h.row("M1"), "고치기").click();
+    const field = uiLabelled(h.row("M1"), "기억 내용");
+    field.value = "고치던 말";
+    const before = h.reads().length;
+    await uiMemOpen(h.row("M20"));
+    await uiButton(h.row("M20"), release).click(); await tick(10);
+    assert.ok(field.isConnected && field.value === "고치던 말", why + ": the edit stays");
+    assert.deepStrictEqual([h.reads().length, h.count()], [before, label + " 기억 1개"], why);
+    uiNoNull(h.root);
+  }
+});
+
+test("2.3 기억: a held memory deleted from a turn that keeps another leaves the filters' counts at once, without a read", async () => {
+  for (const [hold, label] of [["pin", "늘 넣기"], ["mute", "넣지 않기"]]) {
+    let rows = [{ id: "M2", turn: 1, kind: "fact", body: "지울 사실", hold }, { id: "M1", turn: 1, kind: "event", body: "남는 사건" }];
+    const n = (key, value) => rows.filter((m) => m[key] === value).length;
+    const s = uiSim([["/v2/memories", () => OK({ total: rows.length, kinds: { event: n("kind", "event"), fact: n("kind", "fact"), view: 0 }, holds: { pin: n("hold", "pin"), mute: n("hold", "mute") }, memories: rows.map((m) => ({ ...m })) })],
+      ["/v2/memories/delete", (b) => { rows = rows.filter((m) => m.id !== b.id); return OK({ remade: [] }); }],
+      ["/v2/names", OK({ names: [], merges: [] })], ["/v2/chats/turns", OK({ total: 0, turns: [] })]]);
+    s.ctx.setTab("memories"); s.ctx.setSub("list");
+    await s.ctx.openSettings(); await tick(10);
+    const root = s.ctx.document.body;
+    const row = uiMemRows(root).find((e) => e["data-memory-id"] === "M2");
+    const counts = () => ["ac2-v3-chip", "ac2-v3-sideitem"].map((cls) => [label, "사실", "사건", "전체"].map((name) => uiText(uiAll(root).find((e) => e.className === cls && uiText(e).startsWith(name)))));
+    const both = (...texts) => [texts, texts];
+    const reads = () => s.calls.filter((c) => c.path.startsWith("/v2/memories?")).length;
+    assert.deepStrictEqual(counts(), both(label + "1", "사실1", "사건1", "전체2"), hold);
+    const before = reads();
+    await uiMemOpen(row);
+    await uiButton(row, "지우기").click();
+    await uiButton(uiAll(row).find((e) => e.className === "ac2-confirm"), "지우기").click(); await tick(10);
+    assert.deepStrictEqual(s.posts("/v2/memories/delete"), [{ chat_id: "A", id: "M2" }]);
+    assert.deepStrictEqual(counts(), both(label + "0", "사실0", "사건1", "전체1"), hold);
+    assert.strictEqual(reads(), before, hold + ": the list is not read again");
+    uiNoNull(root);
+  }
+});
+
+test("2.3 기억: 늘 넣기, 넣지 않기, 고정 and 억제 typed in the top search lead to the memories held so", async () => {
+  const h = await holdScreen(5, { M2: "pin", M1: "mute" }, true);
+  const jumps = () => uiAll(h.root).filter((e) => e.className === "ac2-v3-ent ac2-v3-setjump" && uiShown(e));
+  for (const [words, label, hold, id] of [["늘 넣기", "늘 넣기", "pin", "M2"], ["넣지 않기", "넣지 않기", "mute", "M1"], ["고정", "늘 넣기", "pin", "M2"], ["억제", "넣지 않기", "mute", "M1"]]) {
+    const find = uiLabelled(h.root, "기억, 인물, 대화 찾기"); // the top bar's
+    find.value = words; find.listeners.input();
+    await h.s.timers.filter((t) => t.ms === 300 && !t.cleared).at(-1).fn(); await tick(10);
+    assert.deepStrictEqual(jumps().map(uiText), [label], words);
+    await jumps()[0].click(); await tick(10);
+    assert.deepStrictEqual([h.reads().at(-1).get("hold"), h.reads().at(-1).get("q")], [hold, ""], words);
+    assert.deepStrictEqual([h.ids(), h.filter(label).getAttribute("aria-pressed")], [[id], "true"], words);
+    assert.ok(uiAll(h.root).filter((e) => e["aria-label"] === "기억, 인물, 대화 찾기").every((e) => e.value === ""), words + ": the words are let go");
+  }
 });
 
 test("인물: 목록 and 이름 정리 show the ticked kinds of name (인물, 장소, 물건), each with its count", async () => {

@@ -1,7 +1,7 @@
 //@name archive_center_2
-//@display-name Archive Center 2 2.2.0
+//@display-name Archive Center 2 2.3.0
 //@api 3.0
-//@version 2.2.0
+//@version 2.3.0
 //@update-url https://raw.githubusercontent.com/Flazer31/archive-center-2/main/plugin/archive-center-2.js
 //@arg ac2_url string Backend URL until this device saves its own in the settings screen (default http://127.0.0.1:28190)
 //@arg ac2_token string Access token until this device saves its own (token.txt in the backend's shared data directory)
@@ -11,7 +11,7 @@
 // the backend chooses into the request. It never changes the response or
 // the chat. Decisions belong to the backend.
 (async () => {
-  const PLUGIN_VERSION = "2.2.0";
+  const PLUGIN_VERSION = "2.3.0";
   const CONTRACT = "observation.v1";
   const FETCH_TIMEOUT_MS = 8000;
   const api = Risuai;
@@ -3758,6 +3758,14 @@
       showAnchor(); drawDiagram(); drawMethods();
       return before.some((v, i) => v !== sent[i]);
     };
+    // Go's ceilings side by side, read only; none on a backend without them
+    const summaryBox = el("div");
+    const drawSummary = (summary) => {
+      const card = budgetSummaryCard(summary);
+      summaryBox.hidden = !card;
+      summaryBox.replaceChildren(...nodes(card));
+    };
+    drawSummary(null);
     let saves = 0;
     const save = async () => {
       status.clear();
@@ -3787,6 +3795,9 @@
       clearLeave();
       drawStack();
       status.show(dirty ? "저장했어요. 새로 바꾼 값은 아직 저장하지 않았어요." : "저장했어요. 다음 응답부터 적용돼요.", true);
+      if (summaryBox.hidden) return;
+      const next = await settingsView(); // the ceilings as Go now adds them up
+      if (current() && mine === saves) drawSummary(next.ok ? next.json.budget_summary : null);
     };
     // 1.10 opt-in real cache monitor: this browser only, off by default
     const monNote = msgBox();
@@ -3884,6 +3895,7 @@
           ceilField("ac2-tendency-chars", "몸 변화 성향 예산 (글자)", tendencyCtl, "몸 변화 경향을 넣는 독립 상한이에요. 0이면 넣지 않아요.")),
         stack,
         el("div", { class: "ac2-acts" }, resetBtn, el("span", { class: "ac2-help" }, "기본값은 칸에만 채워요. 저장을 눌러야 적용돼요."))),
+      summaryBox,
       diagram,
       sb1("어떤 모양으로 보낼까", "", el("label", { class: "ac2-label", for: "ac2-transport" }, "기억 전달 방식"), methods, transport,
         el("div", { class: "ac2-help" }, "이미 선택된 기억의 전달 형식만 바꿔요. Google PDF는 최신 사용자 메시지에 첨부되며, 변환할 수 없으면 텍스트를 유지해요. Yumi 실험 모드는 모델별 ‘텍스트 변환: Gemini PDF’와 전체 설정의 ‘수동 지정 기능 사용’을 모두 켜야 해요. 수동 지정이 꺼져 있으면 Yumi가 프롬프트 전체를 변환할 수 있으며 AC2가 제어할 수 없어요. PDF 생성과 오류 처리는 Yumi에 맡겨요.")),
@@ -3930,6 +3942,7 @@
     fill(res.json, initial, true);
     keepAnchor(res.json.anchor || "");
     drawStack();
+    drawSummary(snapshot.json.budget_summary);
     monDraw().catch(recordPluginError); // the TTL timeline with the saved window and guard
     // what the last answer took of each ceiling, as a tick on its slider
     currentChatId().then((chat) => bridge(statusPath(chat), { method: "GET" })).then((run) => {
@@ -4173,8 +4186,8 @@
       keyIn.value = ""; keyJson.value = ""; // a key typed for another provider never goes to this one
       syncKeyOrigin();
       chosenReasoning = view.critic.provider === provider ? view.critic.reasoning || "" : "";
-      // the number fits the service it was set for
-      criticLanes.value = view.critic.provider === provider && view.critic.concurrency > 0 ? String(view.critic.concurrency) : "";
+      // the number fits the service it was set for; one typed and not saved stays
+      if (!criticLanesEdited) criticLanes.value = view.critic.provider === provider && view.critic.concurrency > 0 ? String(view.critic.concurrency) : "";
       return draw();
     });
     const criticForm = roleConnectionForm(cd ? { ...view.critic, provider: cd.provider, model: cd.model, url: cd.url } : view.critic, { ids: { model: "ac2-model", url: "ac2-curl", key: "ac2-ckey", keyJson: "ac2-ckeyjson" },
@@ -4185,6 +4198,9 @@
     const knownChars = el("input", { id: "ac2-known-chars", type: "number", min: "0", step: "1000", value: String(view.critic.known_chars ?? 50000), "aria-label": "평론가 요청 최대 크기" });
     const lanesSupported = backendHasLanes(view);
     const criticLanes = lanesInput("ac2-critic-lanes", "평론가 동시 요청 수", view.critic.concurrency, "자동 (현재 " + (view.critic.effective_concurrency || 4) + "개)");
+    // a number the user typed since the last save (drawn again, the form starts without one)
+    let criticLanesEdited = !!cd && !!kept.criticLanesEdited;
+    criticLanes.addEventListener("input", () => { criticLanesEdited = true; });
     const number = (id, name, value, step) => el("input", { id, type: "number", step, value: value ?? "", placeholder: "기존 기본값", "aria-label": name });
     const timeout = number("ac2-timeout", "응답 대기 시간(초)", view.critic.timeout_ms == null ? "" : view.critic.timeout_ms / 1000, "1");
     const temperature = number("ac2-temperature", "Temperature", view.critic.temperature, "0.1");
@@ -4279,7 +4295,7 @@
       const back = ev.provider === id;
       emodel.value = back ? ev.model || "" : p.default_model || "";
       eurl.value = back ? ev.url || "" : "";
-      embedLanes.value = back && ev.concurrency > 0 ? String(ev.concurrency) : "";
+      if (!embedLanesEdited) embedLanes.value = back && ev.concurrency > 0 ? String(ev.concurrency) : "";
       syncEmbedKeyOrigin();
       edraw();
     });
@@ -4291,6 +4307,8 @@
       labels: { model: "임베딩 모델 이름", url: "임베딩 주소", key: "임베딩 API 키", keyJson: "임베딩 서비스 계정 JSON" }, provider: () => eprovider, providers: eproviders, json: true, modelPlaceholder: "모델 이름" });
     const { model: emodel, url: eurl, key: ekey, keyJson: ekeyJson, syncKeyOrigin: syncEmbedKeyOrigin } = embeddingForm;
     const embedLanes = lanesInput("ac2-embed-lanes", "임베딩 동시 요청 수", ev.concurrency, "자동 (현재 " + (ev.effective_concurrency || 4) + "개)");
+    let embedLanesEdited = !!embedDraft && !!embedDraft.lanesEdited; // as the critic's
+    embedLanes.addEventListener("input", () => { embedLanesEdited = true; });
     const emodelPick = el("select", { id: "ac2-emodelpick", "aria-label": "임베딩 모델", on: { change: () => {
       if (emodelPick.value !== OWN) emodel.value = emodelPick.value;
       emodel.hidden = emodelPick.value !== OWN;
@@ -4427,7 +4445,7 @@
           if (narrative && narrative.stale) narrative.stale(); // the critic it may borrow was just replaced
           return;
         }
-        const draft = { provider: eprovider, model: emodel.value, url: eurl.value, key: ekey.value, keyJson: ekeyJson.value, concurrency: concurrency.value, lanes: embedLanes.value };
+        const draft = { provider: eprovider, model: emodel.value, url: eurl.value, key: ekey.value, keyJson: ekeyJson.value, concurrency: concurrency.value, lanes: embedLanes.value, lanesEdited: embedLanesEdited };
         const boxes = keepers();
         const unsaved = embedDraftSig() !== cleanEmbed || concurrency.value !== cleanConcurrency;
         body.replaceChildren();
@@ -4438,7 +4456,7 @@
         // the embedding form shows the applied preset; unsaved critic,
         // publisher and prompt edits and the concurrency stay
         const boxes = keepers();
-        const carryOn = { selectedPresetId, criticDraft: criticChanged() ? criticDraftObj() : null, concurrency: concurrency.value, embeddingOnly: true,
+        const carryOn = { selectedPresetId, criticDraft: criticChanged() ? criticDraftObj() : null, criticLanesEdited, concurrency: concurrency.value, embeddingOnly: true,
           unsaved: criticDraft() !== cleanCritic || concurrency.value !== cleanConcurrency };
         body.replaceChildren();
         await modelsTab(body, boxes, message, undefined, carryOn);
@@ -4973,6 +4991,23 @@
   function sb1(title, note, ...kids) {
     return el("section", { class: "ac2-v3-sb1" }, el("h2", { class: "ac2-v3-sbh" }, title), note ? el("div", { class: "ac2-help" }, note) : null, ...kids);
   }
+  // 2.3 기능별 상한 합계: Go's budget_summary as it is told, its total, order and
+  // shared ceilings with it; nothing is added up here. null without one.
+  const BUDGET_FEATURE_TEXT = { general_memory: "일반 기억", secret_memory: "비밀 기억", body_tracking: "몸 상태", narrative_guide: "서사 가이드", preprocess_output: "전처리 출력" };
+  function budgetSummaryCard(summary) {
+    if (!summary || !Array.isArray(summary.features)) return null;
+    const chars = (n) => Number(n).toLocaleString("en-US") + "자";
+    const known = (n) => n !== null && n !== undefined;
+    const rows = summary.features.slice().sort((a, b) => a.priority - b.priority).map((f) => el("div", { class: "ac2-field", role: "listitem" },
+      el("div", { class: "ac2-kv" }, el("span", {}, (BUDGET_FEATURE_TEXT[f.feature] || f.feature) + " ", tag(f.active ? "사용 중" : "꺼짐", f.active ? "ok" : "")),
+        el("b", { class: "ac2-num" }, "상한 " + chars(f.configured_chars))),
+      ...nodes(known(f.last_used_chars) ? setHelp("최근 사용 " + chars(f.last_used_chars)) : null,
+        f.shared_ceiling ? setHelp("일반 기억과 비밀 기억의 상한을 함께 써요. 합계에 두 번 더하지 않아요.") : null)));
+    return sb1("기능별 상한 합계", "기능마다 따로 정해진 상한이에요. 채워야 하는 목표가 아니에요. 꺼진 기능은 합계에 넣지 않아요.", ...nodes(
+      el("div", { class: "ac2-kv" }, el("span", { class: "ac2-label" }, "켜진 기능의 상한 합계"), el("b", { class: "ac2-num" }, chars(summary.total_configured_injection_chars))),
+      el("div", { class: "ac2-field", role: "list", "aria-label": "기능별 상한" }, ...rows),
+      summary.features.some((f) => known(f.last_used_chars)) ? setHelp("최근 사용은 모든 채팅에서 가장 최근에 전달한 기억 기준이에요.") : null));
+  }
   // a segmented choice of [value, label] pairs: pressed, it tells
   // onPick(value); set(value) shows the one chosen
   function v3Seg(label, options, value, onPick) {
@@ -5453,7 +5488,7 @@
     const prepTest = modelTest("preprocess", () => prepConnection() !== savedConnection, current, prepConnection);
     prepTest.follow(prepAI.node);
     const aiBox = el("div", { class: "ac2-box", id: "ac2-prep-ai-box" }, el("div", { class: "ac2-label" }, "AI 설정, 관계없는 줄을 고르는 AI"), prepAI.node, prepTest);
-    const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정, Ollama(clef 등), TypeSafe Jev, Gemini Decision, OpenRouter, Vercel AI Gateway 중 하나"),
+    const jevBox = el("div", { class: "ac2-box", id: "ac2-prep-jev-box" }, el("div", { class: "ac2-label" }, "판정 모델 설정, Ollama(clef-2 등), TypeSafe Jev, Gemini Decision, OpenRouter, Vercel AI Gateway 중 하나"),
       field("ac2-dec-prov", "서비스", dprov),
       dgrid, dhost.node,
       el("div", { class: "ac2-row" }, sbtn("연결 시험 (저장된 설정으로 1회 호출)", test)), dtest.node);
@@ -5488,7 +5523,7 @@
     };
     mode.addEventListener("change", drawPipeline);
     const modeField = field("ac2-prep-mode", "방식", mode,
-          help("판정 모델: 관계없는 기억을 빼고 이어진 기억을 더해요(턴마다 판정 요청 평균 3~4개). 판정 모델은 Ollama(clef 등), TypeSafe Jev, Gemini Decision(Google AI Studio 키), OpenRouter(Gemini Decision 등), Vercel AI Gateway(Microsoft Decision, 실제 호환 미확인) 중 고를 수 있어요. AI: AI가 관계없는 줄을 빼요(턴마다 1회). AI + 판정 모델: 둘 다 관계없다고 한 줄만 빼요."),
+          help("판정 모델: 관계없는 기억을 빼고 이어진 기억을 더해요(턴마다 판정 요청 평균 3~4개). 판정 모델은 Ollama(clef-2 등), TypeSafe Jev, Gemini Decision(Google AI Studio 키), OpenRouter(Gemini Decision 등), Vercel AI Gateway(Microsoft Decision, 실제 호환 미확인) 중 고를 수 있어요. AI: AI가 관계없는 줄을 빼요(턴마다 1회). AI + 판정 모델: 둘 다 관계없다고 한 줄만 빼요."),
           help("판정 모델은 지금 입력과 최근 대화 2턴을, AI는 요청에 든 최근 대화 전체를 읽고 판단해요."),
           help("넣는 기억은 저장된 원문 그대로예요. 실패하면 Go가 고른 그대로 넣고 응답은 막지 않아요."));
     drawPipeline();
@@ -6354,7 +6389,7 @@
     });
     const injBox = el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "이 채팅의 마지막 기억 넣기"), injBody);
     const vec = el("div", { class: "ac2-box" }, el("div", { class: "ac2-label" }, "임베딩"),
-      line("상태", VECTOR_TEXT[e.state] || e.state || "미확인"), line("모델", e.model || "없음"), line("지금 벡터를 만드는 채팅", e.running_chats || 0), line("벡터 저장을 기다리는 기억", e.waiting_vectors ?? 0), line("벡터를 다시 만들 채팅", e.backlog_chats ?? 0),
+      line("상태", VECTOR_TEXT[e.state] || e.state || "미확인"), line("모델", e.model || "없음"), line("지금 벡터를 만드는 채팅", e.running_chats || 0), line("벡터 저장을 기다리는 기억", e.vectors_waiting_unknown ? "확인 불가" : e.waiting_vectors ?? 0), line("벡터를 다시 만들 채팅", e.backlog_chats ?? 0),
       e.index_failing ? el("div", { class: "ac2-msg ac2-err" }, (e.index_rejected ? "임베딩 서비스가 기억 임베딩 요청을 거절하고 있어요. 연결 문제가 아니라 키/모델 설정이나 요청 문제예요." : "기억 임베딩이 실패하고 있어요. 다시 연결되면 빠진 벡터를 자동으로 채워요.") + (e.index_detail ? " (" + e.index_detail + ")" : "")) : null,
       e.query_failing ? el("div", { class: "ac2-msg ac2-err" }, "입력 임베딩이 실패하고 있어요. 그동안 기억은 최근 순서로 골라요." + (e.query_detail ? " (" + e.query_detail + ")" : "")) : null);
     // UI v2.2 order: alerts (only when something failed), four KPI cards, the
@@ -10733,8 +10768,22 @@
     return done;
   }
   // a full reset on its way, kept when the screen is drawn again, and what
-  // sets the button of the box drawn last
-  let resettingDb = false, armResetShown = () => {};
+  // sets the button of the box drawn last and tells it how the reset goes
+  let resettingDb = false, armResetShown = () => {}, tellResetShown = () => {};
+  const RESETTING_TEXT = "전체 DB를 초기화하고 있어요. 데이터가 많으면 시간이 걸릴 수 있어요…";
+  const RESET_UNCONFIRMED_TEXT = "응답이 중간에 끊겨 초기화가 끝났는지 확인하지 못했어요. 백엔드에서 아직 진행 중이거나 이미 끝났을 수 있어요. 바로 다시 누르지 말고, 잠시 기다린 뒤 새로고침해서 기록이 남아 있는지 확인해 주세요.";
+  // no answer that says how the reset ended: none came, its body was lost or is
+  // not the backend's 200 {"status":"ok"}, or something between here and the
+  // backend answered (a gateway's error, as a page or as JSON). A backend running
+  // without its database answers 503, with its own code: that reset never began
+  const resetUnconfirmed = (r) => (r.ok ? !(r.status === 200 && r.json && r.json.status === "ok")
+    : !r.status || r.kind === "body_read_failed" || (r.kind === "decode_failed" && !(r.status >= 400 && r.status < 500)) ||
+      r.status === 502 || r.status === 504 || (r.status === 503 && r.code !== "database_not_ready"));
+  // what a reindex on its way says ("" = none), kept when the screen is drawn
+  // again, and the box drawn last, where its answer is shown
+  let reindexing = "", reindexShown = null;
+  const REINDEX_COUNT_TEXT = "임베딩 대상을 확인하고 있어요. 채팅이 많으면 시간이 걸릴 수 있어요…";
+  const REINDEX_SEND_TEXT = "임베딩 재색인을 예약하고 있어요…";
   // the turn HUD on the chat screen: on/off and compact, kept in the backend
   // (one serialized write, hudSaveTail). o.brief: the on/off switch alone
   // (설정 > 자주 바꾸는 것); o.preview: a small picture of the mark as the
@@ -10822,31 +10871,50 @@
       if (mine !== reads) return;
       if (!r.ok) return note.show(error(r), false);
       const e = r.json.status.embedding;
-      progress.replaceChildren(el("div", { class: "ac2-stat" }, "벡터를 기다리는 기억", el("b", {}, String(e.waiting_vectors ?? "미제공"))),
+      progress.replaceChildren(el("div", { class: "ac2-stat" }, "벡터를 기다리는 기억", el("b", {}, e.vectors_waiting_unknown ? "확인 불가" : String(e.waiting_vectors ?? "미제공"))),
         el("div", { class: "ac2-stat" }, "임베딩 실패", el("b", {}, String(e.failures ?? 0))));
       if (e.index_failing) progress.append(el("div", { class: "ac2-warn", style: "grid-column:1/-1" }, (e.index_rejected ? "임베딩 거절, " : "임베딩 실패, ") + (e.index_detail || "다시 시도를 기다려요.")));
     };
+    const missingBtn = sbtn("빠진 벡터 채우기", () => ask("missing")), allBtn = sbtn("벡터 전부 다시 만들기", () => ask("all"));
+    // what the reindex says now; nothing is chosen while one is on its way
+    const drawReindex = (text, ok) => {
+      for (const b of [missingBtn, allBtn, ...scope.children]) b.disabled = !!reindexing;
+      if (reindexing) note.show(reindexing, true); else if (text) note.show(text, ok); else note.clear();
+    };
+    const here = { draw: drawReindex, slot };
+    reindexShown = here;
+    if (reindexing) drawReindex();
+    // told here and, when the screen was drawn again meanwhile, there
+    const tellReindex = (...said) => { drawReindex(...said); if (reindexShown !== here) reindexShown.draw(...said); };
+    // run: a request without a time limit (many chats take minutes), never sent again by itself
+    const whileReindexing = async (text, run) => {
+      reindexing = text;
+      tellReindex();
+      try { return await run(); } finally { reindexing = ""; tellReindex(); }
+    };
     const ask = async (mode) => {
       if (writing) return note.show(BUSY_TEXT, false); // nothing is read or sent again
-      note.clear();
+      if (reindexing) return undefined;
       slot.replaceChildren();
       const req = { mode };
       let target = "모든 채팅";
-      if (scopeValue !== "all") {
-        const chat = await chatInView();
-        if (!chat.id) return note.show(ERR_TEXT.chat_required, false);
-        req.chat_id = chat.id;
-        target = chat.name || chat.id.slice(0, 8);
-      }
-      const r = await bridge("/v2/system/reindex?mode=" + mode + (req.chat_id ? "&chat_id=" + encodeURIComponent(req.chat_id) : ""), { method: "GET" });
-      if (!r.ok) return note.show(error(r), false);
+      const r = await whileReindexing(REINDEX_COUNT_TEXT, async () => {
+        if (scopeValue !== "all") {
+          const chat = await chatInView();
+          if (!chat.id) return { ok: false, code: "chat_required" };
+          req.chat_id = chat.id;
+          target = chat.name || chat.id.slice(0, 8);
+        }
+        return bridge("/v2/system/reindex?mode=" + mode + (req.chat_id ? "&chat_id=" + encodeURIComponent(req.chat_id) : ""), { method: "GET", timeoutMs: 0 });
+      });
+      if (!r.ok) return tellReindex(error(r), false);
       const p = r.json;
-      if (!p.count) return note.show("대상 기억이 없어요.", true);
-      askHere(slot, "대상: " + target + ", " + p.chats + "개 채팅, " + p.count + "개 기억, " + p.model + ". " + (mode === "all" ? "지금 벡터를 지우고 새로 만들어요. " : "") + "임베딩 호출 비용이 들어요.",
+      if (!p.count) return tellReindex("대상 기억이 없어요.", true);
+      return askHere(reindexShown.slot, "대상: " + target + ", " + p.chats + "개 채팅, " + p.count + "개 기억, " + p.model + ". " + (mode === "all" ? "지금 벡터를 지우고 새로 만들어요. " : "") + "임베딩 호출 비용이 들어요.",
         mode === "all" ? "다시 만들기" : "채우기", async () => {
-          const done = await bridge("/v2/system/reindex", { method: "POST", body: JSON.stringify(req) });
+          const done = await whileReindexing(REINDEX_SEND_TEXT, () => bridge("/v2/system/reindex", { method: "POST", timeoutMs: 0, body: JSON.stringify(req) }));
           if (!done.ok) return { ...done, code: done.code };
-          note.show(done.json.count + "개 기억의 벡터 작업을 맡겼어요. 아래 숫자로 진행을 확인하세요.", true);
+          tellReindex(done.json.count + "개 기억의 벡터 작업을 맡겼어요. 아래 숫자로 진행을 확인하세요.", true);
           refreshChip();
           await refreshShown();
           return { ok: true };
@@ -10854,7 +10922,7 @@
     };
     vec.append(el("div", { class: "ac2-help" }, "임베딩 모델을 바꿨거나 실패한 벡터가 쌓였을 때 써요. 벡터가 없는 동안 기억은 단어와 연결로 골라요."),
       scope,
-      el("div", { class: "ac2-acts" }, sbtn("빠진 벡터 채우기", () => ask("missing")), sbtn("벡터 전부 다시 만들기", () => ask("all")), sbtn("새로고침", () => showProgress())),
+      el("div", { class: "ac2-acts" }, missingBtn, allBtn, sbtn("새로고침", () => showProgress())),
       slot, note.node, progress);
     box.runtimeProgress = showProgress;
     showProgress();
@@ -10868,33 +10936,144 @@
     // and while a reset is on its way, whatever is typed meanwhile
     const phraseTyped = () => phrase.value === "전체 DB 초기화";
     const armReset = () => { resetBtn.disabled = resettingDb || !phraseTyped(); };
+    // retype: done or not confirmed, so another press needs the phrase typed
+    // again; done: the data is gone, so the counts are read again
+    const tellReset = (text, ok, retype, done) => {
+      if (retype) { phrase.value = ""; armReset(); }
+      if (text) rnote.show(text, ok); else rnote.clear();
+      return done ? showProgress() : undefined;
+    };
     armResetShown = armReset;
+    tellResetShown = tellReset;
     phrase.addEventListener("input", armReset);
     armReset();
+    if (resettingDb) tellReset(RESETTING_TEXT, true);
     const doReset = async () => {
       if (resettingDb) return;
       rnote.clear();
       if (!phraseTyped()) return rnote.show(error({ code: "reset_phrase_mismatch" }), false);
+      // told here and, when the screen was drawn again meanwhile, there
+      const tell = (...said) => Promise.all([tellReset(...said), tellResetShown === tellReset ? undefined : tellResetShown(...said)]);
       resettingDb = true;
       armReset();
+      tell(RESETTING_TEXT, true);
+      let r;
       try {
-        const r = await bridge("/v2/system/reset", { method: "POST", body: JSON.stringify({ phrase: phrase.value }) });
-        if (!r.ok) return rnote.show(error(r), false);
-        phrase.value = "";
+        // no time limit (a large database takes minutes), and never sent again by itself
+        r = await bridge("/v2/system/reset", { method: "POST", timeoutMs: 0, body: JSON.stringify({ phrase: phrase.value }) });
       } finally {
         resettingDb = false;
         armReset();
         armResetShown(); // the box drawn again meanwhile
+        tell("");
       }
-      rnote.show("모든 채팅의 기록을 지웠어요. 설정과 접속 토큰, 보낼 상자는 그대로예요.", true);
+      if (resetUnconfirmed(r)) return tell(RESET_UNCONFIRMED_TEXT, false, true);
+      if (!r.ok) return tell(error(r), false);
       refreshChip();
-      await showProgress();
+      await tell("모든 채팅의 기록을 지웠어요. 설정과 접속 토큰, 보낼 상자는 그대로예요.", true, true, true);
     };
     reset.append(el("div", { class: "ac2-help" }, "모든 채팅의 관찰/기억/이름/벡터를 지워요. 되돌릴 수 없어요. 설정과 접속 토큰은 남아요. 지우려면 아래에 ‘전체 DB 초기화’를 그대로 입력하세요."),
       el("div", { class: "ac2-acts" }, phrase, resetBtn), rnote.node);
 
     box.append(...nodes(hudBox, vec, parts && parts.between ? parts.between : null, reset));
     liveView(box, showProgress);
+    return box;
+  }
+
+  // 2.3 저장 공간 수동 정리: what Go counts as left over (/v2/system/storage),
+  // cleaned only when ticked and confirmed; apart from 전체 DB 초기화. Folded, it asks nothing.
+  function storageCleanupBox() {
+    const note = msgBox(), slot = el("div");
+    const counts = el("div", { class: "ac2-field" }), result = el("div", { class: "ac2-field", role: "status" });
+    const sizeText = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MiB" : n >= 1024 ? (n / 1024).toFixed(1) + " KiB" : n + " B");
+    // a choice changed is asked about again, whatever other write runs
+    const pick = (id) => el("input", { id, type: "checkbox", class: "ac2-check", on: { change: () => { if (!cleaning) slot.replaceChildren(); } } });
+    const legacy = pick("ac2-clean-legacy"), completed = pick("ac2-clean-completed");
+    const cleanBtn = sbtn("선택 항목 정리", () => clean());
+    // nothing is chosen while a cleanup is on its way, or before the counts were read
+    let cleaning = false, readable = false;
+    const arm = () => { legacy.disabled = completed.disabled = cleanBtn.disabled = cleaning || !readable; };
+    arm();
+    const pickRow = (input, label, help) => el("div", { class: "ac2-field" },
+      el("div", { style: "display:flex;align-items:center;gap:8px;min-height:32px" }, input, el("label", { class: "ac2-label", for: input.id }, label)), setHelp(help));
+    let reads = 0; // only the latest read draws
+    const inspect = async () => {
+      const mine = ++reads;
+      note.clear();
+      const r = await bridge("/v2/system/storage", { method: "GET", timeoutMs: 30000 });
+      if (mine !== reads) return;
+      const s = r.json;
+      readable = r.ok && !!s && typeof s === "object" && !Array.isArray(s);
+      picks.hidden = !readable;
+      arm();
+      if (!readable && !cleaning) slot.replaceChildren(); // no question left open over choices not shown
+      counts.replaceChildren();
+      if (r.status === 404 || r.status === 405) return counts.append(setHelp("2.3 이상 백엔드에서 지원해요."));
+      if (!r.ok) return note.show(errText(r), false);
+      if (!readable) return note.show("정리 대상을 읽지 못했어요. 백엔드 응답이 올바르지 않아요. ‘정리 대상 확인’을 다시 눌러 주세요.", false);
+      const tables = Array.isArray(s.legacy_backup_tables) ? s.legacy_backup_tables : [];
+      counts.append(el("div", { class: "ac2-stats" },
+        el("div", { class: "ac2-stat" }, "1.6 이전 백업 테이블", el("b", {}, tables.length + "개")),
+        el("div", { class: "ac2-stat" }, "완료된 요청 원문", el("b", {}, s.completed_requests + "건, " + sizeText(s.completed_request_bytes)))));
+    };
+    const showResult = (done, sent) => {
+      const lines = [];
+      if (sent.legacy_backups) {
+        const tables = done.backups || [];
+        lines.push("이전 백업 테이블 " + tables.length + "개 중 " + tables.filter((t) => t.dropped).length + "개를 삭제했어요.");
+        for (const t of tables) if (t.error) lines.push(t.table + " 삭제 실패: " + maskCredentials(t.error, ""));
+      }
+      if (sent.completed_requests) {
+        lines.push("완료된 요청 원문 " + (done.completed_requests_cleared || 0) + "건을 비웠어요.");
+        if (done.completed_requests_error) lines.push("완료된 요청 원문 비우기 실패: " + maskCredentials(done.completed_requests_error, ""));
+      }
+      result.replaceChildren(...lines.map((t) => setHelp(t)));
+    };
+    const clean = () => {
+      if (writing) return note.show(BUSY_TEXT, false);
+      note.clear();
+      result.replaceChildren();
+      const sent = { legacy_backups: !!legacy.checked, completed_requests: !!completed.checked };
+      if (!sent.legacy_backups && !sent.completed_requests) { slot.replaceChildren(); return note.show("정리할 항목을 하나 이상 골라 주세요.", false); }
+      const what = [sent.legacy_backups ? "이전 백업 테이블 삭제" : "", sent.completed_requests ? "완료된 요청 원문 비우기" : ""].filter(Boolean).join(", ");
+      askHere(slot, "정리할 항목: " + what + ". 되돌릴 수 없어요. 진행할까요?", "정리하기", async () => {
+        // only what was confirmed and is still ticked is sent
+        if (!!legacy.checked !== sent.legacy_backups || !!completed.checked !== sent.completed_requests) {
+          note.show("고른 항목이 바뀌었어요. ‘선택 항목 정리’를 다시 눌러 확인해 주세요.", false);
+          return { ok: true }; // nothing sent; the old question closes
+        }
+        cleaning = true;
+        arm();
+        try {
+          const r = await bridge("/v2/system/storage/cleanup", { method: "POST", timeoutMs: 0, body: JSON.stringify(sent) });
+          if (r.ok) {
+            showResult(r.json, sent);
+            legacy.checked = completed.checked = false;
+          }
+          await inspect(); // what is left now, after a failure too
+          return r;
+        } finally {
+          cleaning = false;
+          arm();
+        }
+      });
+    };
+    const picks = el("div", { class: "ac2-field" },
+      pickRow(legacy, "이전 백업 테이블 삭제", "1.6으로 올릴 때 만든 옛 자료의 복사본(ac16bak_)이에요. 지우면 그 복사본으로는 되돌릴 수 없어요."),
+      pickRow(completed, "완료된 요청 원문 비우기", "비운 요청은 같은 요청이 다시 와도 저장된 결과를 재사용하지 못해요."),
+      setHelp("비워도 디스크 사용량이 바로 줄지 않을 수 있어요. 실제 공간은 데이터베이스(InnoDB)가 테이블을 다시 만들 때 돌아와요."),
+      el("div", { class: "ac2-acts" }, cleanBtn));
+    picks.hidden = true;
+    const box = el("details", { class: "ac2-box" },
+      el("summary", { class: "ac2-label", style: "cursor:pointer;min-height:32px" }, "저장 공간 수동 정리"),
+      setHelp("기억과 대화 기록은 지우지 않아요. 남아 있는 옛 백업과 끝난 요청의 원문만 골라 정리해요."),
+      el("div", { class: "ac2-acts" }, sbtn("정리 대상 확인", inspect)), counts, picks, slot, result, note.node);
+    let opened = false;
+    box.addEventListener("toggle", () => {
+      if (!box.open || opened) return undefined;
+      opened = true;
+      return inspect();
+    });
     return box;
   }
 
@@ -12225,8 +12404,11 @@
 
   // ---- UI v3 (2.0) slice 2: 기억 (rows that open in place, one search) and 인물 ----
   const KIND_V3 = { event: "사건", fact: "사실", view: "속마음" };
-  // 비밀 is not one of Go's kinds: the rows read are narrowed here by what Go says of each
-  const MEM_KINDS_V3 = [["", "전체"], ["event", "사건"], ["fact", "사실"], ["view", "속마음"], ["secret", "비밀"]];
+  // 비밀 is not one of Go's kinds: the rows read are narrowed here by what Go says of each.
+  // 늘 넣기 and 넣지 않기 are the memories held so (m.hold): Go narrows them (hold=) and
+  // counts them (holds); a 2.2 backend tells no holds, so its rows are narrowed here too
+  const HOLD_V3 = { pin: "늘 넣기", mute: "넣지 않기" };
+  const MEM_KINDS_V3 = [["", "전체"], ["event", "사건"], ["fact", "사실"], ["view", "속마음"], ["secret", "비밀"], ["pin", HOLD_V3.pin], ["mute", HOLD_V3.mute]];
   const MEM_NAMES_TOP = 8;
   // the 기억 screen's choices, kept while the settings stay loaded: the kind,
   // the name ({ chat, id, name }), the order (Go lists the newest turn first;
@@ -12246,8 +12428,10 @@
   let screenLeave = (go) => go();
   // opens one memory in 기억, its row opened in place
   const openMemoryJump = (m, chatId) => { if (!screenGo) return undefined; memoryJump = jumpTo(m, chatId); return screenGo("memories"); };
-  // [label, screen, the part of 설정, a heading to scroll to, words it is found by]
+  // [label, screen, the part of 설정, a heading to scroll to, words it is found by, the hold 기억 is narrowed to]
   const SETTING_FINDS = [
+    [HOLD_V3.pin, "memories", "", "", "늘넣기 고정 pin", "pin"],
+    [HOLD_V3.mute, "memories", "", "", "넣지않기 억제 빼 둠 mute", "mute"],
     ["자주 바꾸는 것", "settings", "often", "", "자주 바꾸는 것 빠른 설정 quick"],
     ["AI 모델 / 프리셋", "settings", "models", "", "ai 모델 프리셋 평론가 임베딩 연결 api 키 provider preset model"],
     ["기억 고르기 / 판정", "settings", "pick", "", "기억 고르기 판정 전처리 선별 decision"],
@@ -12263,9 +12447,13 @@
     if (hit) { try { hit.scrollIntoView({ block: "center" }); } catch (_) {} return; }
     if (tries > 0) setTimeout(() => scrollToText(text, tries - 1), 300);
   };
-  const settingJump = async (screen, sub, anchor) => {
+  const settingJump = async (screen, sub, anchor, hold) => {
     if (!screenGo) return;
-    const went = screenGo(screen, () => { if (sub) { settingsSection = settingsSectionMob = sub; settingsAsked = true; } });
+    const went = screenGo(screen, () => {
+      if (sub) { settingsSection = settingsSectionMob = sub; settingsAsked = true; }
+      // the words searched for named the filter: they are let go, so every memory held so is listed
+      if (hold) { memorySub = "list"; memKindV3 = hold; memWhoV3 = null; memViewV3 = "stream"; v3SetQuery("", null); }
+    });
     if (!went) return; // unsaved edits: the leave question is asked first
     await went;
     if (anchor && settingsTab === screen) scrollToText(anchor, 8);
@@ -12318,7 +12506,7 @@
   // knows it (awarenessSection) and what was stored with it. A secret's text,
   // names, source and awareness stay off the page while the veil is on, until
   // this row is asked to show them.
-  // o: { open, secret, turn (the turn in the label), picking(), picked, onPick(id, on), onGone(m, remade) }
+  // o: { open, secret, turn (the turn in the label), picking(), picked, onPick(id, on), onGone(m, remade), onHold(m, was) }
   function memRowV3(chatId, m, o) {
     o = o || {};
     const readOnly = !!m.inherited;
@@ -12345,7 +12533,9 @@
       const r = await write("/v2/memories/hold", { chat_id: chatId, id: m.id, hold });
       if (!r.ok) { if (item.isConnected && !editing()) say(errText(r), false); else toast(errText(r)); return; }
       m.hold = hold;
+      const here = item.isConnected;
       await settle();
+      if (here && o.onHold) await o.onHold(m, was);
       toast(undo ? "되돌렸어요." : CALM_HOLD_DONE[hold], undo ? [] : [["되돌리기", () => holdIt(was, true)]]);
     };
     const restore = async (text) => {
@@ -12540,7 +12730,8 @@
     if (memWhoV3 && memWhoV3.chat !== chatId) memWhoV3 = null;
     // a memory opened as the parent chat's stays read only in this list, also when it is drawn again
     let readOnlyId = null;
-    let names = null, namesFail = false, namesOpen = false, kindCount = {};
+    // holdCount: Go's holds, null from a backend that tells none (2.2)
+    let names = null, namesFail = false, namesOpen = false, kindCount = {}, holdCount = null;
     let consumed = 0, total = -1, shownCount = 0, lastTurn = null, reads = 0, jumpPages = 0, secretPages = 0;
     let picking = false, pickRev = 0;
     const picked = new Set();
@@ -12619,7 +12810,7 @@
     };
     // the filters, drawn twice from one state (the column of a wide screen, the
     // rows over the stream of a narrow one), and the view bar, drawn once
-    const kindN = (k) => (k === "secret" ? null : k ? kindCount[k] || 0 : (kindCount.event || 0) + (kindCount.fact || 0) + (kindCount.view || 0));
+    const kindN = (k) => (k === "secret" ? null : HOLD_V3[k] ? (holdCount ? Number(holdCount[k]) || 0 : null) : k ? kindCount[k] || 0 : (kindCount.event || 0) + (kindCount.fact || 0) + (kindCount.view || 0));
     const drawFilters = () => {
       const q = v3Query.trim();
       const ranked = (names || []).slice().sort((a, b) => (Number(b.memories) || 0) - (Number(a.memories) || 0));
@@ -12725,8 +12916,8 @@
       const needle = q.toLowerCase();
       const hits = q ? SETTING_FINDS.filter(([label, , , , words]) => (label + " " + words).toLowerCase().includes(needle)) : [];
       setBox.hidden = !hits.length;
-      setBox.replaceChildren(...(hits.length ? [el("h3", { class: "ac2-v3-sech" }, "설정"), el("div", { class: "ac2-v3-ents" }, ...hits.map(([label, screen, sub, anchor]) =>
-        el("button", { type: "button", class: "ac2-v3-ent ac2-v3-setjump", on: { click: () => settingJump(screen, sub, anchor).catch(recordPluginError) } }, iconSvg("system"), el("span", {}, label))))] : []));
+      setBox.replaceChildren(...(hits.length ? [el("h3", { class: "ac2-v3-sech" }, "설정"), el("div", { class: "ac2-v3-ents" }, ...hits.map(([label, screen, sub, anchor, , hold]) =>
+        el("button", { type: "button", class: "ac2-v3-ent ac2-v3-setjump", on: { click: () => settingJump(screen, sub, anchor, hold).catch(recordPluginError) } }, iconSvg("system"), el("span", {}, label))))] : []));
     };
     const drawFinds = (q) => {
       streamCol.setAttribute("data-find", String(!!q));
@@ -12735,12 +12926,15 @@
       drawSets(q);
       drawTurns(q).catch(recordPluginError);
     };
+    // whether the rows Go sends are narrowed here: the secrets, and a hold a 2.2 backend does not know
+    const narrowed = () => memKindV3 === "secret" || (!!HOLD_V3[memKindV3] && !holdCount);
     const drawCount = () => {
-      const q = v3Query.trim(), who = !q && memWhoV3 ? memWhoV3.name : "";
-      count.textContent = total < 0 ? "" : memKindV3 === "secret" ? "비밀 기억 " + shownCount + "개" + (consumed < total ? " (읽은 " + consumed + "개 가운데)" : "")
-        : (who ? who + ", " : "") + "기억 " + total + "개" + (q || who ? " 찾음" : "");
+      const q = v3Query.trim(), who = !q && memWhoV3 ? memWhoV3.name : "", hold = HOLD_V3[memKindV3];
+      count.textContent = total < 0 ? "" : narrowed() ? (hold || "비밀") + " 기억 " + shownCount + "개" + (consumed < total ? " (읽은 " + consumed + "개 가운데)" : "")
+        : (who ? who + ", " : "") + (hold ? hold + " " : "") + "기억 " + total + "개" + (q || who ? " 찾음" : "");
     };
     const emptyText = () => (v3Query.trim() ? "그 말이 들어간 기억은 없어요." : memWhoV3 ? "이 이름이 나온 기억이 없어요." : memKindV3 === "secret" ? "누군가에게 숨긴 기억이 없어요."
+      : memKindV3 === "pin" ? "늘 넣기로 고정한 기억이 없어요." : memKindV3 === "mute" ? "넣지 않기로 뺀 기억이 없어요."
       : memKindV3 ? KIND_V3[memKindV3] + " 기억이 아직 없어요." : "이 채팅에는 아직 기억이 없어요.");
     const turnHead = (m) => el("div", { class: "ac2-v3-group ac2-v3-turnhead" }, m.turn + "턴" + (m.date ? ", " + m.date : ""));
     // a row deleted: the counts follow; a turn made again is read again
@@ -12756,10 +12950,28 @@
       consumed = Math.max(0, consumed - 1);
       total = Math.max(0, total - 1);
       shownCount = Math.max(0, shownCount - 1);
+      if (holdCount && HOLD_V3[m.hold]) holdCount[m.hold] = Math.max(0, (Number(holdCount[m.hold]) || 0) - 1);
+      if (kindCount && m.kind && kindCount[m.kind] != null) kindCount[m.kind] = Math.max(0, (Number(kindCount[m.kind]) || 0) - 1);
       more.disabled = false;
       more.hidden = consumed >= total;
+      drawFilters();
       drawPick();
       drawCount();
+    };
+    // a row held or let go: the counts follow, and a list of the memories held
+    // so is read again, but never over an editor that holds a change (the row
+    // then stays as it is now, and only the numbers move)
+    const onHold = (m, was) => {
+      if (holdCount) {
+        for (const [k, by] of [[was, -1], [m.hold, 1]]) if (HOLD_V3[k]) holdCount[k] = Math.max(0, (Number(holdCount[k]) || 0) + by);
+        drawFilters();
+      }
+      if (!HOLD_V3[memKindV3]) return undefined;
+      if (!dirty()) return load(true).catch(recordPluginError);
+      const by = (m.hold === memKindV3 ? 1 : 0) - (was === memKindV3 ? 1 : 0);
+      shownCount = Math.max(0, shownCount + by);
+      if (holdCount) { consumed = Math.max(0, consumed + by); total = Math.max(0, total + by); }
+      return drawCount();
     };
     const fail = (res) => { pending = null; more.hidden = true; msg.show(errText(res), false); };
     const load = async (reset) => {
@@ -12777,12 +12989,14 @@
       rawCol.replaceChildren();
       const q = v3Query.trim();
       const want = q || (memWhoV3 ? memWhoV3.name : "");
-      const kind = memKindV3 === "secret" ? "" : memKindV3;
-      const base = "/v2/memories?chat_id=" + enc + "&q=" + encodeURIComponent(want) + (kind ? "&kind=" + kind : "");
+      const hold = HOLD_V3[memKindV3] ? memKindV3 : "";
+      const kind = memKindV3 === "secret" || hold ? "" : memKindV3;
+      const base = "/v2/memories?chat_id=" + enc + "&q=" + encodeURIComponent(want) + (kind ? "&kind=" + kind : "") + (hold ? "&hold=" + encodeURIComponent(hold) : "");
+      const holdsOf = (v) => (v && v.holds && typeof v.holds === "object" ? { ...v.holds } : null);
       more.disabled = true;
       try {
         const done = reset ? 0 : consumed;
-        let all = reset ? -1 : total, from = done, size = MEM_PAGE, kinds = null;
+        let all = reset ? -1 : total, from = done, size = MEM_PAGE, kinds = null, holds;
         if (memSortV3 === "asc") {
           // oldest first: Go's list is newest first, so its pages are read from the end
           if (all < 0) {
@@ -12791,6 +13005,7 @@
             if (!head.ok) return fail(head);
             all = Number(head.json && head.json.total) || 0;
             kinds = (head.json && head.json.kinds) || null;
+            holds = holdsOf(head.json);
           }
           size = Math.max(0, Math.min(MEM_PAGE, all - done));
           from = all - done - size;
@@ -12804,9 +13019,11 @@
           rows = Array.isArray(v.memories) ? v.memories.filter(Boolean) : [];
           all = Number(v.total) || 0;
           kinds = v.kinds || kinds;
+          holds = holdsOf(v);
           if (memSortV3 === "asc") rows = turnAsc(rows);
         }
         if (kinds) kindCount = kinds;
+        if (holds !== undefined) holdCount = holds;
         if (reset) {
           list.replaceChildren();
           lastTurn = null;
@@ -12823,10 +13040,10 @@
           const asked = pending && pending.id === row.id ? pending : null;
           if (asked) { pending = null; if (asked.readOnly) readOnlyId = row.id; }
           const m = row.id === readOnlyId ? { ...row, inherited: true } : row;
-          if (memKindV3 === "secret" && !memorySecret(m)) continue;
+          if (narrowed() && !(hold ? m.hold === hold : memorySecret(m))) continue;
           if (m.turn !== lastTurn) { list.append(turnHead(m)); lastTurn = m.turn; }
           // the one asked for opens in place; a secret one stays veiled until its row is asked to show it
-          const node = memRowV3(chatId, m, { open: !!asked, secret: !!(asked && asked.secret), picking: () => picking, picked, onPick, onGone });
+          const node = memRowV3(chatId, m, { open: !!asked, secret: !!(asked && asked.secret), picking: () => picking, picked, onPick, onGone, onHold });
           list.append(node);
           shownCount++;
           if (asked) setTimeout(() => { if (node.isConnected) node.flash(true); }, 0);
@@ -12842,8 +13059,8 @@
           msg.show("고른 기억 " + pending.id + "을 이 목록에서 찾지 못했어요.", false);
           pending = null;
         }
-        // 비밀: pages without one are read on, a few at a time
-        if (memKindV3 === "secret" && shownCount < 10 && !more.hidden && secretPages++ < 10) return load(false);
+        // rows narrowed here: pages without one are read on, a few at a time
+        if (narrowed() && shownCount < 10 && !more.hidden && secretPages++ < 10) return load(false);
         return undefined;
       } finally { if (mine === reads) more.disabled = false; }
     };
@@ -13779,7 +13996,7 @@
         if (key === "care") {
           const upd = part(current);
           // 채팅 관리 is a screen of its own, not one of 설정's parts
-          holder.append(upd, careNowV3(current, (k) => (k === "chats" ? pick("chats") : toSection(k))), maintenanceBox(null, { hud: false, between: diagnosticsBox() }));
+          holder.append(upd, careNowV3(current, (k) => (k === "chats" ? pick("chats") : toSection(k))), storageCleanupBox(), maintenanceBox(null, { hud: false, between: diagnosticsBox() }));
           return updateTab(upd);
         }
         return settingsOftenV3(holder, current, { toSection, drawTheme });

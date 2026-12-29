@@ -138,8 +138,23 @@ func TestWave3SaveBodyScanMergeAndManual(t *testing.T) {
 	save("tracking off", 0, ScannedBodyEvent{JobID: one.ID, Who: mina, Canonical: mina, When: "2025/12/01"})
 }
 
+func TestBodyScanExplicitOnOverridesProfileExclusions(t *testing.T) {
+	rules := bodyScanEligibility{
+		profiles: map[string]bodyProfile{"child": {stage: "child"}, "man": {sex: "male"}},
+		tracking: map[string]string{},
+	}
+	for _, who := range []string{"child", "man"} {
+		for _, track := range []string{"", "auto", "off", "on"} {
+			rules.tracking[who] = track
+			if rules.eventBlocked(who) != (track != "on") {
+				t.Errorf("%s with tracking %q: blocked=%t", who, track, rules.eventBlocked(who))
+			}
+		}
+	}
+}
+
 // A plan has everyone of the story for the events, also who needs no profile,
-// and offers a child as a child.
+// including someone whose birth is known but whose current stage is unset.
 func TestWave3BodyScanPlanCast(t *testing.T) {
 	db := testDB(t)
 	t10On(t, db)
@@ -155,7 +170,7 @@ func TestWave3BodyScanPlanCast(t *testing.T) {
 		cast[m.Who] = fmt.Sprintf("%s %v %d", m.Sex, m.Blocked, len(m.Appearances[one.ID]))
 	}
 	mina, daon, man := items.Names[0].ID, items.Names[1].ID, items.Names[2].ID
-	if len(plan.People) != 0 || len(cast) != 3 || cast[mina] != "female false 1" || cast[daon] != " true 1" || cast[man] != "male true 1" {
+	if len(plan.People) != 0 || len(cast) != 3 || cast[mina] != "female false 1" || cast[daon] != " false 1" || cast[man] != "male true 1" {
 		t.Fatalf("people %+v, cast %v", plan.People, cast)
 	}
 	if len(plan.Births) != 1 || plan.Births[0] != (BodyScanBirth{Who: mina, Child: daon}) || len(plan.Jobs) != 1 || plan.Jobs[0] != one.ID {

@@ -13,6 +13,47 @@ import (
 	"archivecenter2/goservice/internal/pipeline"
 )
 
+func TestSessionAppendPreservesKnownVectorAndLTMCache(t *testing.T) {
+	db := testDB(t)
+	s := lifecycle.NewSession("chat:A")
+	rows := []lifecycle.Row{lrow("u1", "user", "", "market"), lrow("a1", "char", "g1", "the market opens")}
+	save := func() {
+		t.Helper()
+		if err := db.SaveSession(s, s.TakeEvents(), s.TakeRenames()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Apply(lsnap(lifecycle.SourceOutputEvent, rows...))
+	save()
+	u2Save(t, db, s, 0, ltmSceneFixture)
+	if _, err := db.LTMReader(s.Key, "public").LoadSceneSegments(t.Context(), memory.ScopeOf(s)); err != nil {
+		t.Fatal(err)
+	}
+	projectionCount := func() int {
+		t.Helper()
+		var count int
+		if err := db.sql.QueryRow(`SELECT COUNT(*) FROM ltm_projection_meta WHERE session_key=?`, s.Key).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	known, vector := db.KnownEpoch(), db.vectorEpoch.Load()
+	if projectionCount() != 1 {
+		t.Fatal("fixture did not build the projection")
+	}
+	rows = append(rows, lrow("u2", "user", "", "a new turn"), lrow("a2", "char", "g2", "a new reply"))
+	s.Apply(lsnap(lifecycle.SourceOutputEvent, rows...))
+	save()
+	if db.KnownEpoch() != known || db.vectorEpoch.Load() != vector || projectionCount() != 1 {
+		t.Fatal("append-only observation invalidated prior history caches")
+	}
+	s.Turns[0].Members[0].Data = "market correction"
+	save()
+	if db.KnownEpoch() == known || db.vectorEpoch.Load() == vector || projectionCount() != 0 {
+		t.Fatal("a prior text edit did not invalidate the history caches")
+	}
+}
+
 func lrow(id, role, gen, data string) lifecycle.Row {
 	return lifecycle.Row{ChatID: id, Role: role, GenerationID: gen, Data: data}
 }

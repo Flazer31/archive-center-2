@@ -39,11 +39,11 @@ func (d *DB) SaveSession(s *lifecycle.Session, events []lifecycle.Event, renames
 // saveSession writes the rows that differ from was and returns the note of
 // what is stored now.
 func (d *DB) saveSession(s *lifecycle.Session, was *storedSession, pruned lifecycle.Pruned, events []lifecycle.Event, renames []lifecycle.Rename) (*storedSession, error) {
-	if len(pruned.Texts) > 0 {
-		// after the commit: a dropped text's quotes go from the stored items
-		// (scrubDropped). The turns, rows and dates saved here only choose
-		// the jobs, turns and dates of a read, which are its key (knownKeyOf).
-		defer d.invalidateKnown()
+	changes := changesSince(s, was)
+	scopeLinksChanged := changes.branch || changes.copies || changes.copiedTurnChanged(s, was, pruned)
+	if scopeLinksChanged {
+		end := d.beginVectorWrite()
+		defer end()
 	}
 	tx, err := d.sql.Begin()
 	if err != nil {
@@ -55,19 +55,55 @@ func (d *DB) saveSession(s *lifecycle.Session, was *storedSession, pruned lifecy
 			return nil, fmt.Errorf("stored state: %w", err)
 		} else if !holds {
 			was = nil
+			changes = changesSince(s, nil)
+			if !scopeLinksChanged && (changes.branch || changes.copies) {
+				scopeLinksChanged = true
+				end := d.beginVectorWrite()
+				defer end()
+			}
 		}
 	}
-	changes := changesSince(s, was)
+	var lastTurn sql.NullInt64
+	if was == nil {
+		if err := tx.QueryRow(`SELECT MAX(turn_id) FROM logical_turns WHERE session_key=?`, s.Key).Scan(&lastTurn); err != nil {
+			return nil, err
+		}
+	} else {
+		for id := range was.turns {
+			if !lastTurn.Valid || int64(id) > lastTurn.Int64 {
+				lastTurn = sql.NullInt64{Int64: int64(id), Valid: true}
+			}
+		}
+	}
+	sceneChanged := len(pruned.Texts)+len(pruned.Trimmed)+len(pruned.Cleared) > 0 ||
+		len(renames) > 0 || changes.historyChanged(was, lastTurn) || scopeLinksChanged
 	if err := d.writeSession(tx, s, changes, pruned, events, renames); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if sceneChanged {
+		if err := invalidateLTM(tx, s.Key); err != nil {
+			return nil, err
+		}
+	}
+	if scopeLinksChanged {
+		if err := invalidateScopeDocumentLinks(tx, s.Key); err != nil {
+			return nil, err
+		}
+	}
+	err = tx.Commit()
+	if sceneChanged {
+		d.invalidateKnown()
+	}
+	if err != nil {
 		return nil, err
 	}
 	if was == nil {
 		was = newStoredSession(d, s.Key)
 	}
 	was.written(s, changes)
+	if scopeLinksChanged && d.OnScopeLinksInvalidated != nil {
+		d.OnScopeLinksInvalidated(s.Key)
+	}
 	return was, nil
 }
 
@@ -251,15 +287,19 @@ func moveGrants(tx *sql.Tx, s *lifecycle.Session, asked map[int]string) error {
 // (not ok) with what was applied to it: without its progress an older view of
 // the chat would be applied after a reload.
 func (d *DB) LoadSession(key string) (*lifecycle.Session, bool, error) {
+	return d.LoadSessionContext(context.Background(), key)
+}
+
+func (d *DB) LoadSessionContext(ctx context.Context, key string) (*lifecycle.Session, bool, error) {
 	// one read-only transaction: every table is read at the same committed
 	// state, also when the observation path saves the chat meanwhile
-	tx, err := d.sql.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := d.sql.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("loadSession: %w", err)
 	}
 	defer tx.Rollback()
 	note := newStoredSession(d, key)
-	s, found, err := loadSession(tx, key, note)
+	s, found, err := loadSession(queryWithContext{ctx, tx}, key, note)
 	if err == nil && found {
 		s.SetStored(note)
 	}
@@ -273,12 +313,25 @@ func loadSessionOn(tx *sql.Tx, key string) (*lifecycle.Session, bool, error) {
 
 // loadSession reads a stored session and, when note is not nil, notes the
 // rows as they are stored.
-func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Session, bool, error) {
+func loadSession(tx querier, key string, note *storedSession, selectedTurns ...int64) (_ *lifecycle.Session, _ bool, resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			resultErr = fmt.Errorf("loadSession: %w", resultErr)
+		}
+	}()
 	var err error
 	turns := []*lifecycle.Turn{}
 	byID := map[int]*lifecycle.Turn{}
-	err = eachOn(tx, `SELECT turn_id, greeting, confirmed, inactive, off, dates FROM logical_turns WHERE session_key=? ORDER BY greeting DESC, turn_id`,
-		[]any{key}, func(rows *sql.Rows) error {
+	turnFilter, revisionFilter := "", ""
+	args := []any{key}
+	if len(selectedTurns) != 0 {
+		in, ids := inJobs(selectedTurns)
+		turnFilter = " AND turn_id IN " + in
+		revisionFilter = " AND row_key IN (SELECT row_key FROM response_rows WHERE session_key=revisions.session_key AND turn_id IN " + in + ")"
+		args = append(args, ids...)
+	}
+	err = eachOn(tx, `SELECT turn_id, greeting, confirmed, inactive, off, dates FROM logical_turns WHERE session_key=?`+turnFilter+` ORDER BY greeting DESC, turn_id`,
+		args, func(rows *sql.Rows) error {
 			t := &lifecycle.Turn{}
 			var dates sql.NullString
 			if err := rows.Scan(&t.ID, &t.Greeting, &t.Confirmed, &t.Inactive, &t.Off, &dates); err != nil {
@@ -338,8 +391,8 @@ func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Sessio
 		}
 		return s, len(past) > 0, nil
 	}
-	err = eachOn(tx, `SELECT turn_id, member_key, data, state, cut, ord FROM turn_members WHERE session_key=? ORDER BY turn_id, ord`,
-		[]any{key}, func(rows *sql.Rows) error {
+	err = eachOn(tx, `SELECT turn_id, member_key, data, state, cut, ord FROM turn_members WHERE session_key=?`+turnFilter+` ORDER BY turn_id, ord`,
+		args, func(rows *sql.Rows) error {
 			var id, ord int
 			m := &lifecycle.Member{}
 			var st string
@@ -360,8 +413,8 @@ func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Sessio
 		restoreLegacyMemberOff(t)
 	}
 	rowByKey := map[string]*lifecycle.ResponseRow{}
-	err = eachOn(tx, `SELECT turn_id, row_key, state, generation_id, awaiting_replacement, off, cut, ord FROM response_rows WHERE session_key=? ORDER BY turn_id, ord`,
-		[]any{key}, func(rows *sql.Rows) error {
+	err = eachOn(tx, `SELECT turn_id, row_key, state, generation_id, awaiting_replacement, off, cut, ord FROM response_rows WHERE session_key=?`+turnFilter+` ORDER BY turn_id, ord`,
+		args, func(rows *sql.Rows) error {
 			var id, ord int
 			r := &lifecycle.ResponseRow{}
 			var st string
@@ -379,8 +432,8 @@ func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Sessio
 	if err != nil {
 		return nil, false, err
 	}
-	err = eachOn(tx, `SELECT row_key, seq, data, generation_id, source, confirmed FROM revisions WHERE session_key=? ORDER BY row_key, seq`,
-		[]any{key}, func(rows *sql.Rows) error {
+	err = eachOn(tx, `SELECT row_key, seq, data, generation_id, source, confirmed FROM revisions WHERE session_key=?`+revisionFilter+` ORDER BY row_key, seq`,
+		args, func(rows *sql.Rows) error {
 			var k, src string
 			var rev lifecycle.Revision
 			if err := rows.Scan(&k, &rev.Seq, &rev.Data, &rev.GenerationID, &src, &rev.Confirmed); err != nil {
@@ -425,7 +478,7 @@ func loadSession(tx *sql.Tx, key string, note *storedSession) (*lifecycle.Sessio
 
 // restoreBranch reads the branch markers of a chat, and the parent its copies
 // were recorded against.
-func restoreBranch(tx *sql.Tx, s *lifecycle.Session) error {
+func restoreBranch(tx querier, s *lifecycle.Session) error {
 	return eachOn(tx, `SELECT parent_chat, parent_message, markers, copies_chat, copies_message FROM session_branch WHERE session_key=?`, []any{s.Key}, func(rows *sql.Rows) error {
 		var markers, cc, cm sql.NullString
 		if err := rows.Scan(&s.BranchOf[0], &s.BranchOf[1], &markers, &cc, &cm); err != nil {
@@ -448,8 +501,10 @@ func (d *DB) ScopeMemoryCount(scope []memory.ScopedTurn) (int, error) {
 
 // SetPast replaces a chat's attached past (C22, C25) with past, in story
 // order (each turn names the stored chat it came from); an empty past
-// detaches. It is not a host observation and changes no turn, memory or job.
+// detaches. It leaves the stored turns, memory contents and jobs intact.
 func (d *DB) SetPast(key string, past []lifecycle.PastTurn) error {
+	end := d.beginVectorWrite()
+	defer end()
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
@@ -475,7 +530,28 @@ func (d *DB) SetPast(key string, past []lifecycle.PastTurn) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := invalidateLTM(tx, key); err != nil {
+		return err
+	}
+	if err := invalidateScopeDocumentLinks(tx, key); err != nil {
+		return err
+	}
+	err = tx.Commit()
+	d.invalidateKnown()
+	if err == nil && d.OnScopeLinksInvalidated != nil {
+		d.OnScopeLinksInvalidated(key)
+	}
+	return err
+}
+
+// Names used in a document may resolve through a copy or attached past.
+// Advance the revision so indexing that read the old scope cannot relink it.
+func invalidateScopeDocumentLinks(tx *sql.Tx, key string) error {
+	if _, err := tx.Exec(`UPDATE memories SET doc_revision=doc_revision+1 WHERE session_key=?`, key); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE l FROM memory_embedding_links l JOIN memories m ON m.id=l.memory_id WHERE m.session_key=?`, key)
+	return err
 }
 
 // ErrPastCycle is an attached past that would read the chat itself: a past
@@ -548,6 +624,25 @@ func (d *DB) each(q string, args []any, fn func(*sql.Rows) error) error {
 
 type querier interface {
 	Query(q string, args ...any) (*sql.Rows, error)
+}
+
+type contextQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// queryWithContext lets shared row readers use the caller's context on either
+// a pool or a pinned transaction.
+type queryWithContext struct {
+	ctx context.Context
+	db  contextQuerier
+}
+
+func (q queryWithContext) Query(text string, args ...any) (*sql.Rows, error) {
+	return q.db.QueryContext(q.ctx, text, args...)
+}
+
+func eachOnContext(ctx context.Context, db contextQuerier, q string, args []any, fn func(*sql.Rows) error) error {
+	return eachOn(queryWithContext{ctx, db}, q, args, fn)
 }
 
 func eachOn(db querier, q string, args []any, fn func(*sql.Rows) error) error {
@@ -629,6 +724,10 @@ func markersJSON(m [][2]string) any {
 // InterruptedGenerationRequest reads a single checkpoint only when the
 // worker is resuming a split. Ordinary failed job reads remain metadata-only.
 func (d *DB) InterruptedGenerationRequest(job Job) (model, request string, err error) {
-	err = d.sql.QueryRow(`SELECT j.model,COALESCE(p.request,'') FROM gen_jobs j JOIN gen_job_payloads p ON j.job_id=p.job_id WHERE j.job_id=? AND j.session_key=? AND j.turn_id=? AND j.source_key=? AND j.state='failed'`, job.ID, job.Session, job.Turn, job.SourceKey).Scan(&model, &request)
+	return d.InterruptedGenerationRequestContext(context.Background(), job)
+}
+
+func (d *DB) InterruptedGenerationRequestContext(ctx context.Context, job Job) (model, request string, err error) {
+	err = d.sql.QueryRowContext(ctx, `SELECT j.model,COALESCE(p.request,'') FROM gen_jobs j JOIN gen_job_payloads p ON j.job_id=p.job_id WHERE j.job_id=? AND j.session_key=? AND j.turn_id=? AND j.source_key=? AND j.state='failed'`, job.ID, job.Session, job.Turn, job.SourceKey).Scan(&model, &request)
 	return
 }

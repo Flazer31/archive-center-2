@@ -27,9 +27,11 @@ type sqlBackend interface {
 	Begin() (*sql.Tx, error)
 	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 	Exec(string, ...any) (sql.Result, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	Query(string, ...any) (*sql.Rows, error)
 	QueryRow(string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 	Conn(context.Context) (*sql.Conn, error)
 	Ping() error
 	Close() error
@@ -47,6 +49,12 @@ func (s snapshotSQL) Query(q string, a ...any) (*sql.Rows, error) { return s.tx.
 func (s snapshotSQL) QueryRow(q string, a ...any) *sql.Row        { return s.tx.QueryRow(q, a...) }
 func (s snapshotSQL) QueryContext(c context.Context, q string, a ...any) (*sql.Rows, error) {
 	return s.tx.QueryContext(c, q, a...)
+}
+func (s snapshotSQL) QueryRowContext(c context.Context, q string, a ...any) *sql.Row {
+	return s.tx.QueryRowContext(c, q, a...)
+}
+func (s snapshotSQL) ExecContext(c context.Context, q string, a ...any) (sql.Result, error) {
+	return s.tx.ExecContext(c, q, a...)
 }
 func (s snapshotSQL) Exec(q string, a ...any) (sql.Result, error)              { return s.tx.Exec(q, a...) }
 func (s snapshotSQL) Begin() (*sql.Tx, error)                                  { return nil, errors.New("snapshot is read only") }

@@ -314,8 +314,7 @@ func legacy16ThenV20(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.ReadTimeout, cfg.WriteTimeout = 0, 0
-	raw, err := sql.Open("mysql", cfg.FormatDSN())
+	raw, err := sql.Open("mysql", maintenanceDSN(cfg))
 	if err != nil {
 		return nil, err
 	}

@@ -187,8 +187,13 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			find := strings.ToLower(strings.TrimSpace(q.Get("q")))
 			tokens := strings.Fields(find)
 			kind := q.Get("kind")
+			hold := strings.TrimSpace(q.Get("hold"))
+			if hold != "any" && hold != store.HoldPin && hold != store.HoldMute {
+				hold = ""
+			}
 			var kept []store.ListedMemory
 			kinds := map[string]int{"event": 0, "fact": 0, "view": 0}
+			holds := map[string]int{"pin": 0, "mute": 0}
 			people, replaced := 0, 0
 			// events that change a value, facts and views replaced
 			var history []store.ListedMemory
@@ -200,6 +205,10 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 					shown += "\n" + e.About + "\n" + e.Slot + "\n" + e.Before + "\n" + e.Value
 				}
 				if memoryMatchesQuery(m, strings.ToLower(shown), tokens) {
+					held := m.Hold == store.HoldPin || m.Hold == store.HoldMute
+					if held {
+						holds[m.Hold]++
+					}
 					kinds[m.Kind]++
 					if len(m.Effects) > 0 || ((m.Kind == "fact" || m.Kind == "view") && m.Replaced) {
 						history = append(history, m)
@@ -212,7 +221,9 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 					} else if inPerson {
 						people++
 					}
-					if kind == "" || m.Kind == kind || (kind == "person" && inPerson && !m.Replaced) {
+					kindOK := kind == "" || m.Kind == kind || (kind == "person" && inPerson && !m.Replaced)
+					holdOK := hold == "" || (hold == "any" && held) || ((hold == store.HoldPin || hold == store.HoldMute) && m.Hold == hold)
+					if kindOK && holdOK {
 						kept = append(kept, m)
 					}
 				}
@@ -360,7 +371,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			}
 			w.Header().Set("Content-Type", "application/json")
 			kinds["person"] = people
-			out := map[string]any{"chat": chat, "total": len(kept), "offset": offset, "kinds": kinds, "replaced": replaced, "memories": page}
+			out := map[string]any{"chat": chat, "total": len(kept), "offset": offset, "kinds": kinds, "holds": holds, "replaced": replaced, "memories": page}
 			if q.Get("view") == "v2" {
 				counts := map[string]int{}
 				groups := map[string]string{}

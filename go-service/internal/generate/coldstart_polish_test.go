@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"testing"
@@ -92,7 +93,7 @@ func TestColdStartPolishCancelWhileARetryIsStored(t *testing.T) {
 		return nil
 	})
 	stored := make(chan bool, 1)
-	go func() { stored <- w.rearmTurnsNow() }()
+	go func() { stored <- w.rearmTurnsNow(context.Background()) }()
 	<-entered
 	coldStartPolishCancel(t, w, s.Key, 2)
 	release()

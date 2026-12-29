@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
@@ -424,6 +425,19 @@ func TestDeliverBranchStateOrder(t *testing.T) {
 	parent2 := memory.Source{Session: "chat:P", Turn: 101, Members: []memory.SourceMember{{Key: "pu2", Data: "리나가 다짐했다"}}, Responses: []memory.SourceResponse{{Key: "pa2", Data: "다짐"}}}
 	a24Save(t, db, parent2, `{"memories":[{"id":"m1","kind":"event","body":"리나가 갚겠다고 다짐했다","effects":[{"about":"`+duty+`","status":"active"}]}]}`)
 	child := memory.Source{Session: "chat:A", Turn: 2, Members: []memory.SourceMember{{Key: "cu", Data: "리나가 빚을 갚았다"}}, Responses: []memory.SourceResponse{{Key: "ca", Data: "갚음"}}}
+	// Generation also needs to see the two parent turns that this delivery
+	// fixture supplies explicitly in the branch scope below.
+	var past []lifecycle.PastTurn
+	for _, src := range []memory.Source{parent, parent2} {
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		past = append(past, lifecycle.PastTurn{From: src.Session, Source: string(raw)})
+	}
+	if err := db.SetPast(child.Session, past); err != nil {
+		t.Fatal(err)
+	}
 	a24Save(t, db, child, `{"memories":[{"id":"m1","kind":"event","body":"리나가 빚을 갚았다","effects":[{"about":"`+duty+`","status":"fulfilled"}]}]}`)
 	last := memory.Source{Session: "chat:A", Turn: 3, Members: []memory.SourceMember{{Key: "lu", Data: "걸었다"}}, Responses: []memory.SourceResponse{{Key: "la", Data: "길"}}}
 	scope := []memory.ScopedTurn{{Source: parent, Inherited: true, Confirmed: true}, {Source: parent2, Inherited: true, Confirmed: true}, {Source: child, Confirmed: true}, {Source: last, Confirmed: true}, {Source: memory.Source{Session: "chat:A", Turn: 4, Members: []memory.SourceMember{{Key: "cur", Data: "리나가 웃었다"}}}}}

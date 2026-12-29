@@ -70,6 +70,7 @@ func ParseWithDiagnostics(raw string) (Output, []string, ParseDiagnostics) {
 	}
 	for i := range out.Scenes {
 		sc := &out.Scenes[i]
+		sc.Title = strings.Join(strings.Fields(sc.Title), " ")
 		if sc.Change != "" {
 			norm, ok := NormalizeSceneChange(sc.Change)
 			if !ok {

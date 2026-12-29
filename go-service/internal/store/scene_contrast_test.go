@@ -157,12 +157,12 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 			r.rows = append(r.rows, []driver.Value{int64(i + 1), job, string(b), nil, fmt.Sprintf("M%d", i+1), job, int64(1), int64(1)})
 		}
 	case strings.HasPrefix(q, "SELECT g.job_id, g.turn_id, t.dates"):
-		r.cols = []string{"job_id", "turn_id", "dates", "body_date", "elapsed_days", "state", "story_date"}
-		r.rows = [][]driver.Value{{int64(1), int64(1), nil, nil, nil, "done", nil}}
+		r.cols = []string{"job_id", "turn_id", "dates", "elapsed_days", "state", "story_date"}
+		r.rows = [][]driver.Value{{int64(1), int64(1), nil, nil, "done", nil}}
 		if f.jobs != nil {
 			r.rows = nil
 			for _, arg := range args {
-				r.rows = append(r.rows, []driver.Value{arg.Value, arg.Value, nil, nil, nil, "done", nil})
+				r.rows = append(r.rows, []driver.Value{arg.Value, arg.Value, nil, nil, "done", nil})
 			}
 		}
 	case strings.HasPrefix(q, "SELECT job_id, target, kind, who,"):
@@ -184,6 +184,8 @@ func (c contrastConn) QueryContext(_ context.Context, q string, args []driver.Na
 		}
 	case strings.HasPrefix(q, "SELECT id,job_id,who,episode_id,detail FROM body_events WHERE kind IN ('pregnancy_confirmed','pregnancy_ended')"):
 		// These synthetic scopes contain no body confirmations.
+	case strings.HasPrefix(q, "SELECT job_id, JSON_UNQUOTE(JSON_EXTRACT(source"), strings.HasPrefix(q, "SELECT DISTINCT session_key FROM gen_jobs"):
+		// These synthetic jobs have no fallback body date or user aliases.
 	case strings.Contains(q, " FROM name_relations "), strings.Contains(q, " FROM mentions "), strings.Contains(q, " FROM links "):
 	case strings.HasPrefix(q, "SELECT id, hold FROM memories"):
 		r.cols = []string{"id", "hold"} // C18 flags: none unless a fixture sets them

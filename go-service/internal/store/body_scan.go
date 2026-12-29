@@ -42,8 +42,8 @@ type BodyScanFact struct {
 type BodyScanMember struct {
 	BodyScanPerson
 	Sex, Stage string
-	// Blocked: no event is scanned for them (tracking off, a man, or a child
-	// whose tracking is not on)
+	// Blocked: no event is scanned for them (tracking off, a man, or an
+	// explicit child profile).
 	Blocked bool
 }
 
@@ -76,6 +76,7 @@ type ScannedBodyEvent struct {
 	// is the person Who is read as.
 	Who, Canonical, Child      string
 	Kind, Outcome, When, Quote string
+	Visibility                 string
 }
 
 // BodyScanFound is what one scan found, with the jobs it was checked against
@@ -194,18 +195,13 @@ func (s bodyScanEligibility) eligible(who string) bool {
 	return who != "" && !s.blocked[who] && s.profiles[who].sex == "" && s.profiles[who].stage != "child"
 }
 
-// eventBlocked reports a person no historical event is recorded for. The
-// screen's tracking decides when set. A recorded event would start modeling
-// a child, so a child by profile or by birth stays out until it is on.
-func (s bodyScanEligibility) eventBlocked(who string, born map[string]bool) bool {
+// eventBlocked identifies exclusions known before reading historical turns.
+// A birth without a current child profile can still lead to observed events
+// that establish eligibility, which are checked when the scan is saved.
+func (s bodyScanEligibility) eventBlocked(who string) bool {
 	p := s.profiles[who]
-	switch s.tracking[who] {
-	case "on":
-		return who == ""
-	case "off":
-		return true
-	}
-	return who == "" || p.sex == "male" || p.stage == "child" || (born[who] && p.stage != "adult")
+	tracking := s.tracking[who]
+	return who == "" || tracking == "off" || tracking != "on" && (p.sex == "male" || p.stage == "child")
 }
 
 func (d *DB) bodyScanEligibility(tx *sql.Tx, chatKey string, scope bodyScanScope) (bodyScanEligibility, error) {
@@ -500,7 +496,6 @@ func (d *DB) bodyScanEvidence(scope bodyScanScope, rules bodyScanEligibility, re
 	out := BodyScanPlan{Turns: turns, PersonNames: map[string][]string{}}
 	index := map[string]int{}
 	owner := map[string]string{}
-	born := bodyScanBorn(records)
 	castIndex := map[string]int{}
 	member := map[string]int{} // each name's place in the cast
 	appears := func(id string, job int64) {
@@ -530,7 +525,7 @@ func (d *DB) bodyScanEvidence(scope bodyScanScope, rules bodyScanEligibility, re
 			var m BodyScanMember
 			m.Who, m.Aliases, m.Appearances = who, map[string]string{}, map[int64][]string{}
 			m.Sex, m.Stage = rules.profiles[who].sex, rules.profiles[who].stage
-			m.Blocked = rules.eventBlocked(who, born)
+			m.Blocked = rules.eventBlocked(who)
 			out.Cast = append(out.Cast, m)
 		}
 		out.Cast[c].Aliases[n.ID] = n.Name
@@ -887,6 +882,14 @@ func saveScannedBodyEvents(ctx context.Context, tx *sql.Tx, read *DB, chatKey st
 		sort.SliceStable(records, func(i, j int) bool { return records[i].slot < records[j].slot })
 	}
 	bySlot()
+	born := bodyScanBorn(records)
+	byWho := map[string][]body.Record{}
+	remember := func(row bodyScanRecord) {
+		byWho[row.who] = append(byWho[row.who], body.Record{Kind: row.kind, Day: row.day})
+	}
+	for _, row := range records {
+		remember(row)
+	}
 	ordered := append([]ScannedBodyEvent(nil), events...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, b := ordered[i], ordered[j]
@@ -899,7 +902,7 @@ func saveScannedBodyEvents(ctx context.Context, tx *sql.Tx, read *DB, chatKey st
 	for _, e := range ordered {
 		who, child := canonicalBodyID(e.Who, rules.merged), canonicalBodyID(e.Child, rules.merged)
 		_, known := bodyScanEventRank[e.Kind]
-		if _, ok := local[e.JobID]; !ok || !known || who != e.Canonical || !present[who] || rules.eventBlocked(who, bodyScanBorn(records)) {
+		if _, ok := local[e.JobID]; !ok || !known || who != e.Canonical || !present[who] || rules.eventBlocked(who) {
 			continue
 		}
 		if child != "" && (child == who || !present[child]) {
@@ -908,7 +911,11 @@ func saveScannedBodyEvents(ctx context.Context, tx *sql.Tx, read *DB, chatKey st
 		if e.Kind == "pregnancy_ended" && child != "" && slices.ContainsFunc(records, func(r bodyScanRecord) bool { return r.child == child && r.who != who }) {
 			child = "" // the story already gives this child another mother
 		}
-		event := memory.BodyEvent{Kind: e.Kind, Who: e.Who, When: e.When, Visibility: "private", Outcome: e.Outcome, Q: e.Quote}
+		visibility := "private"
+		if e.Visibility == "public" {
+			visibility = "public"
+		}
+		event := memory.BodyEvent{Kind: e.Kind, Who: e.Who, When: e.When, Visibility: visibility, Outcome: e.Outcome, Q: e.Quote}
 		if child != "" {
 			event.Child = e.Child
 		}
@@ -917,6 +924,12 @@ func saveScannedBodyEvents(ctx context.Context, tx *sql.Tx, read *DB, chatKey st
 		// dated after the turn that tells it, it was only expected there
 		told := days[place[e.JobID]]
 		if (row.day.Same(now) && row.day.N > now.N) || (row.day.Same(told) && row.day.N > told.N) || bodyScanEventKnown(records, row) {
+			continue
+		}
+		// A period start or pregnancy confirmation can itself establish that a
+		// person born in the story is eligible, just as in the runtime view.
+		observed := append(byWho[who], body.Record{Kind: row.kind, Day: row.day})
+		if childNow(rules.tracking[who], rules.profiles[who].stage, born[who], observed, now) {
 			continue
 		}
 		detail, err := json.Marshal(event)
@@ -942,6 +955,10 @@ func saveScannedBodyEvents(ctx context.Context, tx *sql.Tx, read *DB, chatKey st
 			}
 		}
 		saved++
+		byWho[who] = observed
+		if child != "" && (row.kind == "child_named" || row.outcome == "birth") {
+			born[child] = true
+		}
 		records = append(records, row)
 		bySlot()
 	}

@@ -6,7 +6,9 @@ package embed
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"archivecenter2/goservice/internal/memory"
@@ -50,12 +52,17 @@ type Report struct {
 // what it stored so far; the rest is found missing on a later run.
 func Index(ctx context.Context, st Store, e Embedder, model string, jobs []int64, batch int) (Report, error) {
 	var r Report
-	k, names, err := prepareKnown(st, jobs)
+	st = withIndexContext(ctx, st)
+	jobs, err := jobsNeedingVectorsContext(ctx, st, model, jobs)
+	if err != nil || len(jobs) == 0 {
+		return r, err
+	}
+	k, names, err := prepareKnown(ctx, st, jobs)
 	if err != nil {
 		return r, err
 	}
 	if provider.Contextual(model) {
-		return indexGroups(ctx, st, e, model, k, names, jobs, r)
+		return indexGroups(ctx, st, e, model, k, names, r)
 	}
 	docHashes, hashes, text := prepareFlat(k, names)
 	r.Memories = len(hashes)
@@ -102,8 +109,8 @@ func Index(ctx context.Context, st Store, e Embedder, model string, jobs []int64
 // as one group in one request (as AC1 does). A memory's vector depends on
 // the whole group, so its key is the group's content and its own text: a
 // changed memory of the turn gives every memory of it a new key.
-func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memory.Known, names map[int64]map[string]string, jobs []int64, r Report) (Report, error) {
-	order, groups, docHashes, hashes, err := prepareGroups(st, k, names, jobs)
+func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memory.Known, names map[int64]map[string]string, r Report) (Report, error) {
+	order, groups, docHashes, hashes, err := prepareGroups(st, k, names)
 	if err != nil {
 		return r, err
 	}
@@ -128,7 +135,17 @@ func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memo
 		if !send {
 			continue
 		}
-		memVecs, err := embedGroup(ctx, e, g, &r)
+		// The first pass kept only memory text and keys. Read back context
+		// for this cache miss and verify it still corresponds to those keys.
+		sources, err := st.JobSources([]int64{j})
+		if err != nil {
+			return r, err
+		}
+		contextChunks := sourceChunks(sources[j])
+		if store.TextHash(strings.Join(append(contextChunks, g.chunks...), "\x00")) != g.hash {
+			return r, fmt.Errorf("job %d source changed while indexing", j)
+		}
+		memVecs, err := embedGroup(ctx, e, contextChunks, g.chunks, &r)
 		if err != nil {
 			return r, err
 		}
@@ -153,25 +170,43 @@ func indexGroups(ctx context.Context, st Store, e Embedder, model string, k memo
 // Documents uses the indexer's exact document keys without writes or provider
 // calls, for maintenance target counts and invalidating the selected vectors.
 func Documents(st Store, model string, jobs []int64) (map[string]string, error) {
-	return documents(st, model, jobs, false)
+	return DocumentsContext(context.Background(), st, model, jobs)
+}
+
+func DocumentsContext(ctx context.Context, st Store, model string, jobs []int64) (map[string]string, error) {
+	return documents(ctx, st, model, jobs, false)
 }
 
 func LinkDocuments(st Store, model string, jobs []int64) (map[string]string, error) {
-	return documents(st, model, jobs, true)
+	return LinkDocumentsContext(context.Background(), st, model, jobs)
 }
 
-func documents(st Store, model string, jobs []int64, link bool) (map[string]string, error) {
-	k, names, err := prepareKnown(st, jobs)
+func LinkDocumentsContext(ctx context.Context, st Store, model string, jobs []int64) (map[string]string, error) {
+	return documents(ctx, st, model, jobs, true)
+}
+
+func documents(ctx context.Context, st Store, model string, jobs []int64, link bool) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st = withIndexContext(ctx, st)
+	k, names, err := prepareKnown(ctx, st, jobs)
 	if err != nil {
 		return nil, err
 	}
 	var docs map[string]string
 	if provider.Contextual(model) {
-		_, _, docs, _, err = prepareGroups(st, k, names, jobs)
+		_, _, docs, _, err = prepareGroups(st, k, names)
 	} else {
 		docs, _, _ = prepareFlat(k, names)
 	}
-	if err == nil && link {
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if link {
 		err = st.SetSpaceDocHashes(model, docs, documentRevisions(k))
 	}
 	return docs, err
@@ -185,7 +220,7 @@ func documentRevisions(k memory.Known) map[string]int64 {
 	return out
 }
 
-func prepareKnown(st Store, jobs []int64) (memory.Known, map[int64]map[string]string, error) {
+func prepareKnown(ctx context.Context, st Store, jobs []int64) (memory.Known, map[int64]map[string]string, error) {
 	k, err := st.KnownOf(jobs)
 	if err != nil {
 		return memory.Known{}, nil, err
@@ -196,12 +231,9 @@ func prepareKnown(st Store, jobs []int64) (memory.Known, map[int64]map[string]st
 	for _, m := range k.Memories {
 		refs[m.Job] = append(refs[m.Job], memory.NameRefs(m.Memory)...)
 	}
-	names := map[int64]map[string]string{}
-	for job, ids := range refs {
-		names[job], err = st.DocumentNames(job, ids)
-		if err != nil {
-			return memory.Known{}, nil, err
-		}
+	names, err := documentNamesBatchContext(ctx, st, refs)
+	if err != nil {
+		return memory.Known{}, nil, err
 	}
 	return k, names, nil
 }
@@ -223,17 +255,31 @@ func prepareFlat(k memory.Known, names map[int64]map[string]string) (map[string]
 }
 
 type documentGroup struct {
-	chunks  []string
-	context int      // the chunks before the memories
-	ids     []string // the memory of each chunk after them
-	keys    []string // each memory's key
+	chunks []string // memory text in document order
+	ids    []string // memory ID of each chunk
+	keys   []string // each memory's key
+	hash   string   // the contextual group hash
 }
 
-func prepareGroups(st Store, k memory.Known, names map[int64]map[string]string, jobs []int64) ([]int64, map[int64]*documentGroup, map[string]string, []string, error) {
-	sources, err := st.JobSources(jobs)
-	if err != nil {
-		return nil, nil, nil, nil, err
+func sourceChunks(src memory.Source) []string {
+	var in, out, chunks []string
+	for _, x := range src.Members {
+		in = append(in, x.Data)
 	}
+	for _, x := range src.Responses {
+		out = append(out, x.Data)
+	}
+	for _, c := range []string{strings.Join(in, "\n"), strings.Join(out, "\n")} {
+		if strings.TrimSpace(c) != "" {
+			chunks = append(chunks, c)
+		}
+	}
+	return chunks
+}
+
+const sourceBatch = 16
+
+func prepareGroups(st Store, k memory.Known, names map[int64]map[string]string) ([]int64, map[int64]*documentGroup, map[string]string, []string, error) {
 	var order []int64
 	groups := map[int64]*documentGroup{}
 	for _, m := range k.Memories {
@@ -244,39 +290,29 @@ func prepareGroups(st Store, k memory.Known, names map[int64]map[string]string, 
 		g := groups[m.Job]
 		if g == nil {
 			g = &documentGroup{}
-			var in, out []string
-			for _, x := range sources[m.Job].Members {
-				in = append(in, x.Data)
-			}
-			for _, x := range sources[m.Job].Responses {
-				out = append(out, x.Data)
-			}
-			for _, c := range []string{strings.Join(in, "\n"), strings.Join(out, "\n")} {
-				if strings.TrimSpace(c) != "" {
-					g.chunks = append(g.chunks, c)
-				}
-			}
-			g.context = len(g.chunks)
 			groups[m.Job] = g
 			order = append(order, m.Job)
 		}
 		g.chunks = append(g.chunks, t)
 		g.ids = append(g.ids, m.ID)
 	}
-	for _, j := range order {
-		g := groups[j]
-		whole := store.TextHash(strings.Join(g.chunks, "\x00"))
-		for _, c := range g.chunks[g.context:] {
-			g.keys = append(g.keys, store.TextHash(whole+"\x00"+c))
-		}
-	}
 	docHashes := map[string]string{}
 	var hashes []string
-	for _, j := range order {
-		g := groups[j]
-		for i, id := range g.ids {
-			docHashes[id] = g.keys[i]
-			hashes = append(hashes, g.keys[i])
+	for part := range slices.Chunk(order, sourceBatch) {
+		sources, err := st.JobSources(part)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		for _, j := range part {
+			g := groups[j]
+			chunks := append(sourceChunks(sources[j]), g.chunks...)
+			g.hash = store.TextHash(strings.Join(chunks, "\x00"))
+			for i, id := range g.ids {
+				h := store.TextHash(g.hash + "\x00" + g.chunks[i])
+				g.keys = append(g.keys, h)
+				docHashes[id] = h
+				hashes = append(hashes, h)
+			}
 		}
 	}
 	return order, groups, docHashes, hashes, nil
@@ -295,9 +331,7 @@ var documentLimit = 32000
 // if their combined size exceeds documentLimit or the refusal indicates a size
 // limit. A single memory, a non-size refusal of a short request, or any other
 // error is returned as before.
-func embedGroup(ctx context.Context, e Embedder, g *documentGroup, r *Report) ([][]float32, error) {
-	ctxChunks := g.chunks[:g.context]
-	mems := g.chunks[g.context:]
+func embedGroup(ctx context.Context, e Embedder, ctxChunks, mems []string, r *Report) ([][]float32, error) {
 	size := 0
 	for _, c := range ctxChunks {
 		size += len([]rune(c))

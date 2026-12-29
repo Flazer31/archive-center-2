@@ -17,6 +17,14 @@ const sqlInBatch = 5000
 // lists.
 var inBatch = sqlInBatch
 
+const (
+	largeReadBatch  = 64
+	sourceReadBatch = 32
+)
+
+// Limit result sizes for queries reading story rows or whole source texts.
+var largeBatch = largeReadBatch
+
 // inJobChunks calls fn with an IN list "(?,?,...)" and its arguments for at
 // most sqlInBatch of the jobs at a time, each job once, in the order given.
 // Without a job fn is called once with "(NULL)" (as inJobs): the statement

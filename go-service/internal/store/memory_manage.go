@@ -141,6 +141,7 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	// recorded dates as delivery reads them (the Day from the story's first
 	// turn), and when each memory happened over the whole story
 	scopeDates := map[int64]string{}
+	storyTurn := map[int64]int{}
 	var storyJobs []int64
 	var first int64
 	started := false
@@ -158,6 +159,7 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 		}
 		started = true
 		for _, j := range js {
+			storyTurn[j] = i + 1
 			scopeDates[j] = memory.DateText(sources[i].Dates)
 			storyJobs = append(storyJobs, j)
 		}
@@ -174,7 +176,7 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	}
 	dated := make([]memory.KnownMemory, 0, len(every.Memories))
 	for _, m := range every.Memories {
-		dated = append(dated, memory.KnownMemory{ID: m.ID, Date: dates[m.Job], Memory: m.Memory})
+		dated = append(dated, memory.KnownMemory{ID: m.ID, Turn: storyTurn[m.Job], Job: m.Job, Date: dates[m.Job], Memory: m.Memory})
 	}
 	when := memory.WhenOf(dated)
 	replaced := memory.Superseded(memory.Known{Memories: dated})
@@ -576,7 +578,10 @@ func deleteMemory(tx *sql.Tx, chatKey, id string, hint int64, active bool) error
 			return err
 		}
 	}
-	return nil
+	if err := invalidateLTMSource(tx, "memory", n); err != nil {
+		return err
+	}
+	return invalidateLTM(tx, chatKey)
 }
 
 // 1.10 per-person awareness on the memory screen. Direct awareness is the

@@ -6,11 +6,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Instructions are the generation instructions (contract v2 §4 order). They
 // are written for light models: short steps, one JSON object at the end.
-const Instructions = `You record the memory of a roleplay chat, one turn at a time.
+const Instructions = instructionStart + instructionRecording + instructionScenes + instructionSchema
+
+const instructionStart = `You record the memory of a roleplay chat, one turn at a time.
 Read THIS TURN and write only what is new or changed in it. Write body and names in the language of the REPLY lines (the story's language), even when USER lines use another; q is an exact quote and keeps its own language.
 
 Steps:
@@ -34,10 +37,13 @@ Rules:
 - Use the ids shown in KNOWN exactly. For new items use short temporary ids: n1, n2 for names, m1, m2 for memories, s1 for scenes, l1 for links.
 - Ids (n1, N1, m1, M1, ...) go only in reference fields (about, owner, to, roles, seen_by, at, was, on, ref, whose, knows, unaware, hide_from, basis.from, same_as, links). Inside "body" always write the actual names in the story's language, never an id.
 - Never invent a value (emotion, goal, number, weather, date) that the text does not give. Leave fields out when the text has nothing for them.
-- time: a STORY DATE, when given, is the story date after this turn; use it for what happens now. Otherwise write the date or time the text gives. Keep turn-relative phrases ("yesterday", "last Friday", "last week", "last month", "next month", "last year") as written in the source language without converting them using STORY DATE; recalled events, facts, and dated plans or views keep their own time. If the text only says how much time passed ("the next day", "three days later"), count days from the first day of the chat: "day 0", "day 1", ...; if the earlier days are not known, write the words the text uses.
+`
+
+const instructionRecording = `- time: a STORY DATE, when given, is the story date after this turn; use it for what happens now. Otherwise write the date or time the text gives. Keep turn-relative phrases ("yesterday", "last Friday", "last week", "last month", "next month", "last year") as written in the source language without converting them using STORY DATE; recalled events, facts, and dated plans or views keep their own time. If the text only says how much time passed ("the next day", "three days later"), count days from the first day of the chat: "day 0", "day 1", ...; if the earlier days are not known, write the words the text uses.
 - q is a short exact quote from THIS TURN that supports the item.
 - A state first given in THIS TURN and not already in KNOWN is new, including values in status lines (what someone has or carries, money, where they are). Record it once: as a fact for an initial state, or in the event's effects for a change. Do not repeat the same changed state as another fact.
-- Changed values: in an event's "effects" write {"about", "slot", "before", "value", "delta", "was"}; for numbers give the old value, the new value and the change.
+- Changed values: in an event's "effects" write {"about", "slot", "before", "value", "delta", "was"}. "value" is the resulting total or current value. Leave it empty if unknown and never put only the change amount there. "delta" is the signed change amount ("+35만 원", "-40만 원"). Give the old value in "before" when known.
+- When an event or fact in KNOWN clearly caused or triggered a decision or event in THIS TURN, add a link {"from":"<cause id>","rel":"causes","to":"<effect id>"}.
 - "at" is the id of the event a fact or view comes from: a KNOWN event (M12) or a new event in this answer (m1). Dates and times go in the item's "time". Leave "at" out when there is no such event.
 - New items and refs go inside the "memories" array. actor, target, object, place, speaker and listener are arrays inside "roles".
 - For an event, put in "seen_by" only people outside its roles whom the text shows seeing or hearing it.
@@ -52,7 +58,9 @@ Rules:
   - One person's own plan or decision: a view of that person (aspect goal or intent). A plan several people agree on: a fact (mode 공동 목표).
 - Names: one entity per new name. "B of A", "B in A", a building in a place, or a grade of a thing is not the same identity. Write location and kind as facts. Do not put quantities or states in a name.
   - When the text first identifies a person or group, use its description to write who they are as 정체 (their stated role, affiliation or lasting identifying features). What someone is wearing or holding just now follows the state and event rules.
-- Scenes: KNOWN shows the current scene. If this turn goes on in it or ends it, write {"ref": "<current scene id>", "change": "continue"} or "close". Write {"id": "s1", "change": "open"} only when a new scene starts.
+`
+
+const instructionScenes = `- Scenes: KNOWN shows the current scene. If this turn goes on in it or ends it, write {"ref": "<current scene id>", "change": "continue"} or "close". Write {"id": "s1", "change": "open"} only when a new scene starts. Optional "title" is a short one-line scene label. Omit it if unsure.
 - same_as only when the text says two names are the same one (alias, disguise, true name).
 - When it matters who can recognize someone, say in the encounter who saw whom and which name or title the text shows each person heard or used for them. Seeing a face or hearing a cover name does not by itself reveal the identity behind it.
 - If a view would restate a secret in THIS TURN or KNOWN, including a view that someone does not know it, set "basis.ref" to the record that states the secret and keep the view in the person's own perspective.
@@ -62,7 +70,9 @@ Rules:
 - Every view has an owner: the one person whose thought, belief or feeling it is (not the person it is about).
 - about, owner, to and each role entry hold ONE id or name. For several, write several items or list them in roles; a feeling or change the text gives to several people is one view for each of them.
 - When the text or KNOWN gives the user's character a name, write that name or its id, never "USER".
+`
 
+const instructionSchema = `
 JSON shape (all arrays optional, fields optional unless needed):
 {"elapsed_days":0,"story_date":"","entities":[{"id":"n1","name":"","type":"person|place|thing|group","q":"","same_as":"","how":"alias|disguise|true_name"}],
  "memories":[
@@ -70,15 +80,25 @@ JSON shape (all arrays optional, fields optional unless needed):
   {"id":"m2","kind":"fact","about":"","slot":"","mode":"","body":"","q":"","to":"","scope":"","terms":"","status":"","standing":false,"at":"","was":""},
   {"id":"m3","kind":"view","owner":"","about":"","aspect":"","body":"","q":"","basis":{"via":"경험|전언|추론|소문|기억|내면 서술","from":"","ref":"","confidence":""},"affect":{"intensity":"","persistence":"순간|남음|누적 태도"},"expressed":"","differs":"yes|no|unknown","unlike":""},
   {"ref":"M12","q":""}],
- "scenes":[{"id":"s1","change":"open|continue|close","q":""}],
+ "scenes":[{"id":"s1","ref":"","change":"open|continue|close","title":"","q":""}],
  "links":[{"from":"","rel":"causes|condition_of|changes|fulfills|recalls|contradicts|same_fact","to":"","q":""}]}
 Inside any item (not beside the arrays) you may also write how someone came to know it, "knows":[{"who":"","via":"직접|전언|추측","from":"","extent":"전부|부분","part":"","ref":"","q":""}], and "allow_to":[].`
 
-// StructureRules follow the instructions on every generation call (1.3), an
-// edited critic prompt included, as BodyRules do: the lists of their own
-// (boundaries, closed), what stays (정체) apart from the one current state,
-// and how two people's views of one event differ. Fold reads the lists.
-const StructureRules = `
+// StructureRules add boundary, closure, identity and state rules. Edited
+// prompts keep the structure appendix they were originally paired with.
+const StructureRules = CustomPromptStructureRules + stage2StructureRules
+
+const stage2StructureRules = `
+- If someone learns a secret already in BOUNDARIES in THIS TURN, add a boundaries entry with "on" set to that secret's KNOWN ID and "knows" listing who learned it and how much.
+- OPEN includes personal goals and intents. Close them by their OPEN ID when THIS TURN shows they were reached, abandoned or replaced.
+- When THIS TURN commits the same participants to an incompatible replacement for the same plan, close each displaced OPEN item by ref with status "changed" and how. Keep alternatives, unfinished parts and standing rules open unless actually ended.
+- For a changed balance or progress measure, reuse its exact KNOWN about and slot and set effect.was to the matching prior effect ID or fact ID. Keep distinct accounts, items and measures separate.
+- Record the stated prior value in before, the resulting total in value and the signed change in delta. Leave unknown values empty. Record explicit progress counts in effects, preserving their unit and denominator.
+- In any language, add a boundary on each item that reveals the same withheld truth, including indirect mentions or plans to tell it later. Use unaware for supported ignorance and hide_from for actual withholding. Keep unrelated public details separate.`
+
+// CustomPromptStructureRules is the established appendix for an edited
+// Critic prompt.
+const CustomPromptStructureRules = `
 Structure (these come after the rules above and decide where they differ):
 - 정체 (fact mode): what someone or something is and stays: true nature or species, the group or side they belong to, a title or role, a cover name or disguise and whose it is, what someone usually wears or keeps with them, what a thing is for and who holds it. One fact for each point. A change of state never replaces it; change it only by naming it in "was".
 - Where a place is (정체, "slot":"위치"): for each place THIS TURN shows inside or part of another place (a room in a building, a building or quarter in a town, a floor of a tomb, a village in a region) or gives its direction and distance from another place, write one fact: "about" the place, "to" the place it is in or measured from, the body saying how they are joined (direction and distance, in the REPLY's language). Write it once; a place that moves or is renamed is changed by naming the fact in "was". What happens at a place now (a fight, a fire, who is there) is its 상태, not this.
@@ -96,6 +116,50 @@ Structure (these come after the rules above and decide where they differ):
 - For an obligation (의무) set "standing":true when it records a standing rule, policy, role or recurring duty.
 - "closed" (top-level array). Read every line under OPEN in KNOWN and ask whether it still stands after THIS TURN. Record each actual end once, when THIS TURN shows it done, cancelled, replaced or no longer possible, and also when it ended without being done in so many words: the story has gone past it (what was planned, ordered or waited for was overtaken by what happened instead; the scene only moving on to other things, or the work not being shown again, is not this), the time it was limited to has passed or the condition that ends it has been met ("until the report comes", "before dawn", "during this operation", "in this talk"), someone else or another event did it, or its result is now reported. Add {"ref":"<its id>","status":"fulfilled|missed|cancelled|changed|impossible|resolved","how":"<how it ended, one sentence>","q":""}: fulfilled when a one-time aim was reached in any way, changed when another plan replaced it, missed when a one-time promise or task was left undone past its time, impossible when it can no longer be done. A line with several parts (buy food and find an inn; repair the gate and post guards) ends only when every part has ended; while a part is still to do, leave it open. A condition that starts or triggers it ("when the report comes, escort the messenger") being met does not end it. A standing obligation does not end when someone breaks it, keeps it, carries it out once or reaches part of it, or when another arrangement is made beside it. Never mark a standing obligation fulfilled or missed. Close it only when THIS TURN lifts, replaces or ends the rule itself, using cancelled, changed, impossible or resolved. Never close a line only because it is old or not mentioned in THIS TURN. Leave out the ones this turn does not end.
 - Views of the same event. When two or more people take part in an event, ask: did they take it the same way? When the text shows they did not (one misreads the other, has a reason they hide, wants something else), write a view for each of them whose body says what this person thinks, wants or misreads that the other does not, and add "unlike":"<id of the other person's view, or of the event or fact it departs from>". A view says the person's own reading, reason or aim; do not only retell the event under their name.`
+
+const (
+	PromptProfileDefault   = ""
+	PromptProfileCompactT1 = "compact_t1"
+	PromptProfileCompactT2 = "compact_t2"
+)
+
+// InstructionsForProfile returns the static Critic rules for an opt-in
+// experiment. Unrecognized profiles use the full default.
+func InstructionsForProfile(profile string) (instructions, structure string) {
+	switch profile {
+	case PromptProfileCompactT1:
+		return compactStart + instructionRecording + instructionScenes + instructionSchema, StructureRules
+	case PromptProfileCompactT2:
+		return compactStart + compactRecording + compactScenes + instructionSchema, StructureRules
+	default:
+		return Instructions, StructureRules
+	}
+}
+
+const compactStart = `Record one roleplay turn. Write names and body in the REPLY's language even if USER differs. Keep each exact q in its source language.
+
+- Read THIS TURN for new or changed items. Repeat: {"ref":"<KNOWN id>","q":"<quote>"}. Change: write the new item with "was" (one KNOWN id or a list). It replaces the whole old record. Carry forward every still-true detail (names, aliases, conditions, steps, who and where) when only part changed.
+- Choose event (happened), fact (stays true), view (one person's thought or feeling). Use the shortest complete body. Keep who, when, who told whom, knowledge and concealment, and stated reasons. Preserve explicit negation and scope ("never", "not A but B", "hasn't yet", "no longer"), exceptions, exact values and versions. Distinguish proposal, attempt and completion. Omit filler and commentary.
+- Keep a proposal's proposer. Record plans, items, abilities and rules with their conditions, limits, exceptions and permissions even before use. Preserve material, color, numbers, amounts, marks/seals and exact passwords/codes in body. For instructions keep when/where they apply and what they require or forbid, including both the forbidden and prescribed choices.
+- Fact mode: 정체, 상태, 성향, 말투, 습관, 관계, 경계, 세계 규칙, 의무, 질문·위험, 공동 목표. View aspect: belief, memory, interpretation, emotion, motive, goal, intent.
+- elapsed_days: whole story days since the previous turn, counting only passage to the current scene. First turn or unclear passage: 0. story_date: yyyy/mm/dd only for a full date for now expressly given in THIS TURN, in any language. Omit for partial/missing dates or when STORY DATE is given. Never compute or guess it.
+- Use KNOWN ids exactly; temporary ids n1, m1, s1, l1 for new names, memories, scenes, links. IDs belong only in reference fields (about, owner, to, roles, seen_by, at, was, on, ref, whose, knows, unaware, hide_from, basis.from, same_as, links). Use actual names in body. Omit unsupported fields; never invent values. Think briefly, then output JSON once at the end.
+`
+
+const compactRecording = `- time: use STORY DATE for now, otherwise the source date/time. Keep turn-relative phrases verbatim in the source language without conversion; recollections, facts and dated plans/views keep their times. For elapsed-only phrases count "day 0", "day 1", etc. from the chat's start if known, else preserve the phrase. q: short exact evidence from THIS TURN.
+- Record initial state (including status-line holdings, money and location) once as fact; a changed state goes only in event effects. In effects use about, slot, before, value, delta, was. before = known old value; value = resulting total/current value (empty if unknown; never just the change); delta = signed change amount ("+35만 원", "-40만 원").
+- Link an earlier KNOWN event/fact that clearly caused or triggered a THIS TURN decision/event with {"from":"<cause id>","rel":"causes","to":"<effect id>"}. at: source event id (KNOWN or new); omit without an event. Dates/times go in time.
+- Put items and refs in memories. roles actor, target, object, place, speaker, listener are arrays. seen_by: only evidenced witnesses outside roles. For sales, gifts, loans and returns, object = transferred item, actor = giver, target = receiver, regardless of sentence subject. Name transfer type in body; payment in effects. A loan changes possession temporarily. Refund: return sets role direction; refund money goes in effects; payment alone proves no return. Reservation: reserved object, empty target before collection, deposit in effects. Say who got any different item in body. Keep agreed item, price and delivery time with the commitment.
+- affect: intensity and persistence (순간|남음|누적 태도), only as stated. Record promises, requests, plans and limits when said, keeping speaker, recipient, terms/condition and time. 의무: promise, accepted request or binding rule/role; about = debtor, to = recipient; wording alone does not bind. Unaccepted request/demand: asker's goal view. 경계: a limit on one's body, things or privacy or on what others may do; needs no assent. Asking someone to come or act is not a boundary. Personal plan/decision: goal or intent view; agreed joint plan: 공동 목표 fact.
+- One entity per new name. "B of A", "B in A", a building in a place and a grade of a thing are distinct. Kind and location are facts; no quantities or states in names. For a newly identified person/group, record stated role, affiliation and lasting identifying features as 정체; current attire or holdings follow state/event rules.
+`
+
+const compactScenes = `- Scenes: continue or close with {"ref":"<current scene id>","change":"continue|close"}. Only a fresh scene gets {"id":"s1","change":"open"}. Optional title: a short one-line label, omit if unsure.
+- same_as requires stated shared identity (alias, disguise, true name). For recognition record who saw whom and which name/title each heard or used; sight or a cover name alone does not reveal true identity.
+- A view restating a secret, even someone's ignorance of it, sets basis.ref to the truth record and keeps the owner's perspective. A lie/excuse/cover story is an event with speaker, listener, what was said and differs:"yes". Use differs:"yes" also for a view the text shows is wrong.
+- Keep reasons for belief, feeling and decisions in the view body. fact status: active, fulfilled, partial, missed, paused, resumed, cancelled, impossible, refused, changed (질문·위험: active, resolved, changed). expressed: 속으로만, 행동으로, 고백, 억누름.
+- owner is the single person holding the view, independent of its about. about, owner, to and each role entry take one id or name. Split several or list them in roles; use one view per person. Use the user's character name/id when given in THIS TURN or KNOWN, never "USER".
+`
 
 // RenderKnown writes the selection for the model, each line with its id.
 // It keeps what tells records apart (when, who, to whom, in what scope, on
@@ -222,7 +286,14 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 	}
 	if len(sel.Open) > 0 {
 		// oldest first: sel.Memories is in stored order
-		b.WriteString("OPEN (promises, shared goals and questions not closed yet):\n")
+		header := "OPEN (promises, shared goals and questions not closed yet):\n"
+		for _, m := range sel.Memories {
+			if sel.Open[m.ID] && goalView(m.Memory) {
+				header = "OPEN (promises, goals and questions not closed yet):\n"
+				break
+			}
+		}
+		b.WriteString(header)
 		for _, m := range sel.Memories {
 			if sel.Open[m.ID] {
 				memory(m)
@@ -265,7 +336,25 @@ func RenderKnown(sel Selection, superseded map[string]bool) string {
 	if len(sel.Present) > 0 {
 		fmt.Fprintf(&b, "PRESENT (people in the current scene so far): %s\n", strings.Join(sel.Present, ", "))
 	}
+	writeCheckPairs(&b, sel.CheckPairs)
 	return b.String()
+}
+
+// CheckPairRunes counts the exact contribution to the dynamic KNOWN block.
+func CheckPairRunes(pairs []ContradictionPair) int {
+	var b strings.Builder
+	writeCheckPairs(&b, pairs)
+	return utf8.RuneCountInString(b.String())
+}
+
+func writeCheckPairs(b *strings.Builder, pairs []ContradictionPair) {
+	if len(pairs) == 0 {
+		return
+	}
+	b.WriteString("CHECK AGAINST THIS TURN (if changed or contradicted, link with \"was\" or \"contradicts\"):\n")
+	for _, pair := range pairs {
+		fmt.Fprintf(b, "  [%s] T%d | overlap: %s\n", pair.ID, pair.Turn, pair.Overlap)
+	}
 }
 
 // writeEffect writes one effect line; turn is given when the effect is

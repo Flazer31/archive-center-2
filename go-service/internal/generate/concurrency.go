@@ -2,7 +2,10 @@ package generate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -108,6 +111,14 @@ func (w *Worker) Stop(ctx context.Context) error {
 			return fmt.Errorf("memory generation is still running: %w", ctx.Err())
 		}
 	}
+	w.mu.Lock()
+	restores := slices.Collect(maps.Keys(w.attemptRestores))
+	w.mu.Unlock()
+	for _, session := range restores {
+		if err := w.restoreAttempts(ctx, session); err != nil {
+			return fmt.Errorf("restore interrupted generation attempts: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -116,9 +127,19 @@ func (w *Worker) Stop(ctx context.Context) error {
 func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, maintenance bool) {
 	w.startMu.Lock()
 	defer w.startMu.Unlock()
+	dispatchCtx, cancelDispatch := context.WithCancelCause(ctx)
+	defer cancelDispatch(nil)
 	w.mu.Lock()
 	maintenance = w.maintenance > 0
+	if !maintenance {
+		w.cancelDispatch = cancelDispatch
+	}
 	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.cancelDispatch = nil
+		w.mu.Unlock()
+	}()
 	if ctx.Err() != nil {
 		return false, false // ended since Run looked: nothing is begun
 	}
@@ -127,14 +148,18 @@ func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, m
 		// timer must not spin while that callback is still running.
 		return false, true
 	}
-	w.retryDue()
-	w.rearmTurnsNow()
+	w.retryDueContext(dispatchCtx)
+	w.rearmTurnsNow(dispatchCtx)
 	w.mu.Lock()
 	rearm, idle := w.rearm, len(w.running) == 0
 	w.mu.Unlock()
 	ready := !rearm
 	if rearm && idle {
-		ready = w.rearmNow()
+		ready = w.rearmNow(dispatchCtx)
+	}
+	if dispatchCtx.Err() != nil {
+		w.workMu.RUnlock()
+		return false, errors.Is(context.Cause(dispatchCtx), errReset)
 	}
 	// Backlog is admitted before new generation. Its store reads and vector
 	// work execute in the index runner, so neither delays another chat.
@@ -152,8 +177,11 @@ func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, m
 		w.workMu.RUnlock()
 		return false, false
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancelCause(ctx)
 	w.mu.Lock()
+	if dispatchCtx.Err() != nil {
+		cancel(context.Cause(dispatchCtx))
+	}
 	lane := w.running
 	if indexing {
 		lane = w.indexing
@@ -165,13 +193,26 @@ func (w *Worker) dispatch(ctx context.Context, runs *sync.WaitGroup) (started, m
 		defer runs.Done()
 		defer w.workMu.RUnlock()
 		defer w.signal()
-		defer cancel()
+		defer cancel(nil)
 		defer func() {
 			w.mu.Lock()
 			delete(lane, session)
 			w.mu.Unlock()
 		}()
 		if indexing {
+			// Restore the exact request if reset fails. A successful reset
+			// clears these queues once the runners have drained.
+			defer func() {
+				if errors.Is(context.Cause(runCtx), errReset) {
+					w.mu.Lock()
+					if jobs == nil {
+						w.backlog[session] = true
+					} else {
+						w.indexQueue[session] = append([][]int64{jobs}, w.indexQueue[session]...)
+					}
+					w.mu.Unlock()
+				}
+			}()
 			if jobs == nil {
 				w.indexScope(runCtx, session, n)
 			} else {
@@ -213,17 +254,40 @@ func (w *Worker) SetMaxChatRunners(n int) {
 	w.signal()
 }
 
+// LimitAutomaticRunners leaves seven connections in the managed pool for
+// foreground work, dispatcher SQL and raw upkeep during a resume burst.
+// Explicit provider lane counts retain their normal runner admission.
+func (w *Worker) LimitAutomaticRunners(chat, index bool) {
+	w.mu.Lock()
+	w.autoChat, w.autoIndex = chat, index
+	w.mu.Unlock()
+	w.signal()
+}
+
+// automaticRunnersFull is called with w.mu held.
+func (w *Worker) automaticRunnersFull() bool {
+	const automaticRunners = 5
+	n := 0
+	if w.autoChat {
+		n += len(w.running)
+	}
+	if w.autoIndex {
+		n += len(w.indexing)
+	}
+	return n >= automaticRunners
+}
+
 // nextIndex takes a backlog request exactly once. A newer request made
 // during its execution stays set and is processed after the current index.
 // At the bound the requests stay queued; an ending run wakes the dispatcher.
 func (w *Worker) nextIndex() (string, notice, []int64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.maxIndex > 0 && len(w.indexing) >= w.maxIndex {
+	if w.maxIndex > 0 && len(w.indexing) >= w.maxIndex || w.autoIndex && w.automaticRunnersFull() {
 		return "", notice{}, nil, false
 	}
 	for session, queue := range w.indexQueue {
-		if w.indexing[session] != nil || w.turnRearmPending(session) {
+		if w.indexing[session] != nil || w.turnRearmPending(session) || w.now().Before(w.indexRetry[session]) {
 			continue
 		}
 		jobs := queue[0]
@@ -252,29 +316,46 @@ func (w *Worker) nextIndex() (string, notice, []int64, bool) {
 
 func (w *Worker) indexScope(ctx context.Context, session string, n notice) {
 	if n.reload {
-		s, ok, err := w.st.LoadSession(session)
+		s, ok, err := loadSession(ctx, w.st, session)
 		if err != nil {
-			w.indexReadFailed(session, err)
+			w.indexReadFailed(ctx, session, err)
 			return
 		}
 		if !ok {
+			w.indexSucceeded(session)
 			return
 		}
 		n = notice{turns: memory.WithPast(s)}
 	}
-	jobs, err := w.st.CurrentJobs(scopeSources(memory.On(n.turns)))
+	jobs, err := currentJobs(ctx, w.st, scopeSources(memory.On(n.turns)))
 	if err != nil {
-		w.indexReadFailed(session, err)
+		w.indexReadFailed(ctx, session, err)
 		return
 	}
 	w.index(ctx, session, jobs)
 }
 
-func (w *Worker) indexReadFailed(session string, err error) {
-	w.record(false, err)
+func (w *Worker) indexReadFailed(ctx context.Context, session string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	w.event("index_failed", session, 0, err)
 	w.mu.Lock()
+	w.indexFailed++
+	w.lastError = err.Error()
+	w.waitIndexRetry(session)
+	w.mu.Unlock()
+}
+
+func (w *Worker) waitIndexRetry(session string) { // w.mu held
+	w.indexFails[session]++
 	w.backlog[session] = true
-	w.indexRetry[session] = w.now().Add(RetryDelay(1))
+	w.indexRetry[session] = w.now().Add(RetryDelay(w.indexFails[session]))
+}
+
+func (w *Worker) indexSucceeded(session string) {
+	w.mu.Lock()
+	delete(w.indexFails, session)
 	w.mu.Unlock()
 }
 

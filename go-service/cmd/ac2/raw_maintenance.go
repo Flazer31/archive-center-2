@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"archivecenter2/goservice/internal/diagnostics"
@@ -14,6 +16,60 @@ type rawMaintainer interface {
 	EnsureRawObservationIndexes(ctx context.Context) error
 	ProcessPendingObservationScrubs(ctx context.Context, chunkLimit int) (int, bool, error)
 	PruneRawObservations(ctx context.Context, keepPerChat, keepBare, deleteLimit int) (int64, error)
+}
+
+// upkeepGate lets reset cancel and drain the current upkeep call before
+// touching the raw tables. The upkeep loop runs one step at a time.
+type upkeepGate struct {
+	work   sync.Mutex
+	mu     sync.Mutex
+	pauses int
+	cancel context.CancelFunc
+}
+
+func (g *upkeepGate) step(ctx context.Context, fn func(context.Context) error) error {
+	if g == nil {
+		return fn(ctx)
+	}
+	g.work.Lock()
+	defer g.work.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	g.mu.Lock()
+	if g.pauses > 0 {
+		cancel()
+	}
+	g.cancel = cancel
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.cancel = nil
+		g.mu.Unlock()
+		cancel()
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn(ctx)
+}
+
+func (g *upkeepGate) pause(fn func() error) error {
+	if g == nil {
+		return fn()
+	}
+	g.mu.Lock()
+	g.pauses++
+	if g.cancel != nil {
+		g.cancel()
+	}
+	g.mu.Unlock()
+	g.work.Lock()
+	defer g.work.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.pauses--
+		g.mu.Unlock()
+	}()
+	return fn()
 }
 
 const scrubBusyWait = 100 * time.Millisecond
@@ -31,24 +87,36 @@ var (
 // indexes an older raw_observations table lacks (started after the backend
 // is ready: on a large table this takes long); a failed build is tried again
 // at the next prune time.
-func rawUpkeep(ctx context.Context, db rawMaintainer) {
-	indexed := ensureRawIndexes(ctx, db)
+func rawUpkeep(ctx context.Context, db rawMaintainer, gate *upkeepGate) {
+	var indexed bool
+	buildIndexes := func(stepCtx context.Context) error {
+		indexed = ensureRawIndexes(stepCtx, db)
+		return nil
+	}
+	gate.step(ctx, buildIndexes)
 	if ctx.Err() != nil {
 		return
 	}
 	nextPrune := time.Now().Add(pruneEvery)
 	for {
 		if !indexed && !time.Now().Before(nextPrune) {
-			if indexed = ensureRawIndexes(ctx, db); ctx.Err() != nil {
+			gate.step(ctx, buildIndexes)
+			if ctx.Err() != nil {
 				return
 			}
 		}
 		wait := scrubIdleWait
-		done, more, err := db.ProcessPendingObservationScrubs(ctx, store.DefaultScrubChunk)
+		var done int
+		var more bool
+		err := gate.step(ctx, func(stepCtx context.Context) error {
+			var err error
+			done, more, err = db.ProcessPendingObservationScrubs(stepCtx, store.DefaultScrubChunk)
+			return err
+		})
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("raw observations: scrub of a dropped reply put off: %s", diagnostics.ErrorSummary(err.Error()))
 		} else if done > 0 && !more {
 			log.Printf("raw observations: queued scrubs of dropped replies done")
@@ -57,11 +125,16 @@ func rawUpkeep(ctx context.Context, db rawMaintainer) {
 			wait = scrubBusyWait
 		}
 		if !time.Now().Before(nextPrune) {
-			n, err := db.PruneRawObservations(ctx, store.DefaultKeepPerChat, store.DefaultKeepBare, store.DefaultPruneLimit)
+			var n int64
+			err := gate.step(ctx, func(stepCtx context.Context) error {
+				var err error
+				n, err = db.PruneRawObservations(stepCtx, store.DefaultKeepPerChat, store.DefaultKeepBare, store.DefaultPruneLimit)
+				return err
+			})
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("raw observations: prune: %s", diagnostics.ErrorSummary(err.Error()))
 			} else if n > 0 {
 				log.Printf("raw observations: %d old observations deleted", n)
@@ -78,6 +151,9 @@ func rawUpkeep(ctx context.Context, db rawMaintainer) {
 
 // ensureRawIndexes reports whether the raw_observations indexes are in place.
 func ensureRawIndexes(ctx context.Context, db rawMaintainer) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	start := time.Now()
 	err := db.EnsureRawObservationIndexes(ctx)
 	if ctx.Err() != nil {

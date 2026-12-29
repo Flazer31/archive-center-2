@@ -28,11 +28,13 @@ type AwarenessPlacement struct {
 	AlongsideParent bool   // parent is shown separately on the same delivery
 	Pinned          bool
 	OmitBasis       bool // its source text is muted or unavailable
+	omitClosing     bool // delivery checks a goal's closing status separately
 }
 
 // AwarenessBook indexes one active, alias-hydrated Known snapshot. The caller
 // should keep the snapshot immutable while using the book.
 type AwarenessBook struct {
+	full         *AwarenessBook // delivery's unfiltered snapshot, when relations were removed
 	names        map[string]string
 	aware        map[string][]memory.KnownAwareness
 	secret       map[string]bool
@@ -452,6 +454,9 @@ func fullKnowledgeTurns(rows []memory.KnownAwareness, whoKey func(string) string
 }
 
 func resolvesBoundary(turns map[knowledgeCoordinate]int, target, who string, hidden memory.KnownAwareness) bool {
+	if hidden.Who == unresolvedSecret {
+		return false
+	}
 	turn, ok := turns[knowledgeCoordinate{target, who}]
 	return ok && turn >= hidden.Turn
 }
@@ -1750,7 +1755,7 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 		rows, below = e.protectBelow(base, rows, false)
 		inherited = inherited || below
 	}
-	if closing, ok := b.closed[base]; ok {
+	if closing, ok := b.closed[base]; ok && !p.omitClosing {
 		rows, secret = b.protect(b.carried[closing.Ref], rows, secret)
 	}
 	// The placement controls only the direct quotation. Every other edge
@@ -1895,7 +1900,10 @@ func (b *AwarenessBook) PersonAwareness(id string, people, references []string, 
 // boundaries the full placement reads are kept too, so muting a source
 // never erases protection (M-14).
 func (b *AwarenessBook) RecordProtection(id string, p AwarenessPlacement) RecordProtection {
-	line := b.resolveRecordAwareness(id, p)
+	return b.recordProtection(id, p, b.resolveRecordAwareness(id, p))
+}
+
+func (b *AwarenessBook) recordProtection(id string, p AwarenessPlacement, line recordAwareness) RecordProtection {
 	rows := line.rows
 	if p.OmitBasis {
 		full := p

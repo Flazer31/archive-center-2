@@ -31,20 +31,21 @@ func TestDeliverSharingKeepsEarlierOtherOccurrence(t *testing.T) {
 func testDeliverSharesSelectedBasisBody(t *testing.T, sourceFirst, sameTextOtherID bool) {
 	db := testDB(t)
 	s := chatOf(t, [][2]string{{"첫 소문", "들음"}, {"둘째 소문", "들음"}, {"걸었다", "길"}}, "서진이 배신자라고?")
-	sourceTurn, viewTurn := 0, 1
-	if sourceFirst {
-		sourceTurn, viewTurn = 1, 0
-	}
 	body := `도윤이 "서진은 배신자"라는 소문을 전했으나 진위는 아직 확인하지 못했다.`
 	quoted, _ := json.Marshal(body)
-	_, source, _ := a24Save(t, db, turnSource(s, sourceTurn), `{"entities":[{"id":"n1","name":"리나"},{"id":"n2","name":"서진"},{"id":"n3","name":"도윤"}],"memories":[{"id":"m0","kind":"event","body":`+string(quoted)+`,"roles":{"speaker":["n3"],"listener":["n1"]},"time":"첫날 밤","scope":"국경 검문 중","terms":"확인 전에는 단정하지 않는다","hide_from":["n2"]}]}`)
+	_, source, _ := a24Save(t, db, turnSource(s, 0), `{"entities":[{"id":"n1","name":"리나"},{"id":"n2","name":"서진"},{"id":"n3","name":"도윤"}],"memories":[{"id":"m0","kind":"event","body":`+string(quoted)+`,"roles":{"speaker":["n3"],"listener":["n1"]},"time":"첫날 밤","scope":"국경 검문 중","terms":"확인 전에는 단정하지 않는다","hide_from":["n2"]}]}`)
 	ref := source.Memories[0].ID
+	if sourceFirst {
+		if changed, err := db.SetMemoryHold(s.Key, ref, HoldPin); err != nil || !changed {
+			t.Fatalf("pin the earlier source for first selection: changed %t (%v)", changed, err)
+		}
+	}
 	n1, n2, n3 := source.Names[0].ID, source.Names[1].ID, source.Names[2].ID
 	extra := ""
 	if sameTextOtherID {
 		extra = fmt.Sprintf(`,{"id":"m3","kind":"event","body":%s,"time":"다른 날 밤","roles":{"speaker":[%q],"listener":[%q]}}`, quoted, n3, n2)
 	}
-	_, views, _ := a24Save(t, db, turnSource(s, viewTurn), fmt.Sprintf(`{"memories":[{"id":"m1","kind":"view","owner":%q,"about":%q,"aspect":"belief","body":"배신 가능성을 의심한다","basis":{"via":"소문","from":%q,"ref":%q,"confidence":"낮음"},"affect":{"intensity":"강함","persistence":"남음"},"differs":"unknown"},{"id":"m2","kind":"view","owner":%q,"about":%q,"aspect":"emotion","body":"서진이 배신자라 불안하다","basis":{"via":"추론","ref":%q}}%s]}`, n1, n2, n3, ref, n3, n2, ref, extra))
+	_, views, _ := a24Save(t, db, turnSource(s, 1), fmt.Sprintf(`{"memories":[{"id":"m1","kind":"view","owner":%q,"about":%q,"aspect":"belief","body":"배신 가능성을 의심한다","basis":{"via":"소문","from":%q,"ref":%q,"confidence":"낮음"},"affect":{"intensity":"강함","persistence":"남음"},"differs":"unknown"},{"id":"m2","kind":"view","owner":%q,"about":%q,"aspect":"emotion","body":"서진이 배신자라 불안하다","basis":{"via":"추론","ref":%q}}%s]}`, n1, n2, n3, ref, n3, n2, ref, extra))
 	d, err := db.Deliver(memory.ScopeOf(s), DeliveryRequest{Input: "서진이 배신자라고?", Payload: printsOf(turnSource(s, 2)), Chars: 2000, Secret: 4000})
 	if err != nil {
 		t.Fatal(err)

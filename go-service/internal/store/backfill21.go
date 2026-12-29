@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -41,7 +42,11 @@ const (
 // its new asker, but the cold start takes no grant over: one the user asked
 // for, or whose asker is not known, stays as it is.
 func putGrant(tx *sql.Tx, session string, src memory.Source, origin string) error {
-	_, err := tx.Exec(`INSERT INTO gen_grants (session_key, turn_id, source_key, created_at, origin) VALUES (?,?,?,?,?)
+	return putGrantContext(context.Background(), tx, session, src, origin)
+}
+
+func putGrantContext(ctx context.Context, tx *sql.Tx, session string, src memory.Source, origin string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO gen_grants (session_key, turn_id, source_key, created_at, origin) VALUES (?,?,?,?,?)
 		ON DUPLICATE KEY UPDATE source_key=VALUES(source_key), created_at=VALUES(created_at), origin=IF(VALUES(origin)=?, origin, VALUES(origin))`,
 		session, src.Turn, src.Key(), time.Now().UTC(), origin, grantColdStart)
 	return err

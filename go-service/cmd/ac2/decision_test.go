@@ -134,10 +134,10 @@ func TestDecisionSettings(t *testing.T) {
 	if strings.Join(offered(a), ",") != "ollama,ollama_cloud,typesafe,gemini,openrouter,vercel,subq" {
 		t.Fatalf("a saved local Ollama is not shown: %s", a.Raw)
 	}
-	if a.Code != 200 || a.V["model"] != "clef:cloud" || a.V["url"] != srv.URL {
+	if a.Code != 200 || a.V["model"] != "clef-2:cloud" || a.V["url"] != srv.URL {
 		t.Fatalf("ollama save %d %s", a.Code, a.Raw)
 	}
-	if a := call("POST", "/settings/decision/test", ""); a.Code != 200 || a.V["ok"] != true || a.V["model"] != "clef:cloud" || calls.Load() != 1 || lastAuth.Load() != "" {
+	if a := call("POST", "/settings/decision/test", ""); a.Code != 200 || a.V["ok"] != true || a.V["model"] != "clef-2:cloud" || calls.Load() != 1 || lastAuth.Load() != "" {
 		t.Fatalf("test %d %s calls %d", a.Code, a.Raw, calls.Load())
 	}
 	// a key: stored sealed, shown by its end; another provider drops it

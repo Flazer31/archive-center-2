@@ -51,14 +51,18 @@ func addLocalHints(c Config, transport string, body map[string]any) string {
 			}
 		}
 	}
-	if !c.JSONFormatHint {
+	if !c.JSONFormatHint || c.Provider == "ollama" && (ollamaThinking(c.Reasoning) || c.URL != "" && !IsLocalEndpoint(c.URL, "")) {
 		return ""
 	}
 	key, value := "", any(nil)
 	switch {
 	case transport == "ollama":
+		if ollamaThinking(body["think"]) {
+			return ""
+		}
 		key, value = "format", "json"
-	case transport == "chat" && (c.Provider == "ollama" || c.Provider == "custom" || c.Provider == "openai-compat"):
+	case transport == "chat" && (c.Provider == "ollama" ||
+		(c.Provider == "custom" || c.Provider == "openai-compat") && IsLocalEndpoint(c.URL, "")):
 		key, value = "response_format", map[string]any{"type": "json_object"}
 	default:
 		return ""
@@ -70,11 +74,36 @@ func addLocalHints(c Config, transport string, body map[string]any) string {
 	return key
 }
 
-var jsonHintNamed = regexp.MustCompile(`(?i)\bformat\b|response_format|json_object|json mode`)
+func ollamaThinking(think any) bool {
+	switch think {
+	case nil, false, "", "off", "none":
+		return false
+	default:
+		return true
+	}
+}
+
+var jsonHintNamed = regexp.MustCompile(`(?i)\b(?:response_format|json_object|json mode)\b|\b(?:unknown|unrecognized|unsupported|unexpected)\s+(?:field|parameter|argument)\s*[:=]?\s*["'\x60]format["'\x60]|\b(?:invalid|unsupported)\s+["'\x60]?format["'\x60]?\b[^\n]{0,100}\bjson\b`)
 
 // refusesJSONHint reports a 400 that names the hint's field.
-func refusesJSONHint(status int, raw []byte) bool {
-	return status == http.StatusBadRequest && jsonHintNamed.Match(raw)
+func refusesJSONHint(status int, raw []byte, hint string) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	message := string(raw)
+	var envelope struct{ Error json.RawMessage }
+	if json.Unmarshal(raw, &envelope) == nil && len(envelope.Error) != 0 {
+		if json.Unmarshal(envelope.Error, &message) != nil {
+			var detail struct{ Message, Param string }
+			if json.Unmarshal(envelope.Error, &detail) == nil {
+				if detail.Param != "" {
+					return detail.Param == hint
+				}
+				message = detail.Message
+			}
+		}
+	}
+	return jsonHintNamed.MatchString(message) || hint == "format" && strings.EqualFold(strings.TrimSpace(message), "invalid format")
 }
 
 func objectJSON(raw, code string) (map[string]any, error) {
@@ -192,7 +221,7 @@ func requestJSON(ctx context.Context, c Config, transport, endpoint string, head
 	hint := addLocalHints(c, transport, body)
 	keys = append(keys, extraHeaderSecrets(c.ExtraHeadersJSON)...)
 	status, raw, err := sendJSON(ctx, c, endpoint, headers, body, keys...)
-	if err != nil && hint != "" && refusesJSONHint(status, raw) {
+	if err != nil && hint != "" && refusesJSONHint(status, raw, hint) {
 		delete(body, hint)
 		return sendJSON(ctx, c, endpoint, headers, body, keys...)
 	}

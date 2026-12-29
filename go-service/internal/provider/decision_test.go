@@ -181,7 +181,7 @@ func TestDecisionAskBatchesAndSplits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Model() != "clef:cloud" {
+	if d.Model() != "clef-2:cloud" {
 		t.Fatalf("default model %q", d.Model())
 	}
 	qs := questions(130)
@@ -207,11 +207,27 @@ func TestDecisionAskBatchesAndSplits(t *testing.T) {
 	}
 	r := f.requests[0]
 	q := r["questions"].(map[string]any)["q000y"].(map[string]any)
-	if r["model"] != "clef:cloud" || r["state"] != "[직전 두 턴]\n대화" || q["type"] != "noul" || q["criteria"].(map[string]any)["true"] != "필요" {
+	if r["model"] != "clef-2:cloud" || r["state"] != "[직전 두 턴]\n대화" || q["type"] != "noul" || q["criteria"].(map[string]any)["true"] != "필요" {
 		t.Fatalf("request shape %v", r)
 	}
 	if f.auth[0] != "" {
 		t.Fatalf("a local Ollama without a key sends no Authorization: %q", f.auth[0])
+	}
+}
+
+func TestDecisionOllamaDefaultAndExplicitModels(t *testing.T) {
+	for _, tc := range []struct{ provider, model, want string }{
+		{"ollama", "clef:cloud", "clef:cloud"},
+		{"ollama_cloud", "", "clef-2"},
+		{"ollama_cloud", "clef", "clef"},
+	} {
+		d, err := NewDecider(DecisionConfig{Provider: tc.provider, Model: tc.model, Key: "test-key"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Model(); got != tc.want {
+			t.Errorf("%s model %q resolved to %q, want %q", tc.provider, tc.model, got, tc.want)
+		}
 	}
 }
 

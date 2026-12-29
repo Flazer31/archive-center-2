@@ -1,9 +1,33 @@
 package memory
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestSupersededIgnoresForwardTurnWas(t *testing.T) {
+	k := Known{Memories: []KnownMemory{
+		{ID: "M1", Turn: 1, Job: 10, Memory: Memory{Kind: "fact"}},
+		{ID: "M5", Turn: 2, Job: 20, Memory: Memory{Kind: "fact", Was: Refs{"M7", "M8.1", "M6", "M1"}}},
+		{ID: "M6", Turn: 2, Job: 20, Memory: Memory{Kind: "fact"}},
+		{ID: "M9", Turn: 2, Job: 20, Memory: Memory{Kind: "event", Effects: []Effect{{Was: Refs{"M7", "M8.1"}}}}},
+		{ID: "M7", Turn: 3, Job: 30, Memory: Memory{Kind: "fact"}},
+		{ID: "M8", Turn: 3, Job: 30, Memory: Memory{Kind: "event", Effects: []Effect{{Value: "future value"}}}},
+	}}
+	for _, reversed := range []bool{false, true} {
+		if reversed {
+			slices.Reverse(k.Memories)
+		}
+		sup := Superseded(k)
+		projection := ProjectKnown(k, nil)
+		for _, got := range []map[string]bool{sup, projection.Superseded} {
+			if got["M7"] || got["M8.1"] || !got["M6"] || !got["M1"] {
+				t.Fatalf("reversed=%t, superseded=%v", reversed, got)
+			}
+		}
+	}
+}
 
 // A fact that held several values (live chat 2026-11-10: age, money, place
 // and skills in one turn-1 fact) is not replaced by records that each change

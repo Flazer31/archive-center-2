@@ -24,7 +24,10 @@ import (
 type DB struct {
 	sql              sqlBackend
 	maxAllowedPacket int64
-	// ddlDSN is the DSN without read and write timeouts, for long index
+	// OnScopeLinksInvalidated runs after a scope change commits. Set it
+	// before the DB is used by the worker or request handlers.
+	OnScopeLinksInvalidated func(sessionKey string)
+	// ddlDSN is the DSN without read and write timeouts, for reset and long index
 	// builds (EnsureRawObservationIndexes). It holds credentials: never
 	// logged or shown.
 	ddlDSN string
@@ -38,6 +41,9 @@ type DB struct {
 	vectorEpoch   atomic.Uint64
 	vectorWriteMu sync.Mutex
 	vectorWriters int
+
+	vectorTableMu       sync.Mutex
+	ensuredVectorTables map[int]bool
 }
 
 // beginVectorWrite brackets writes whose commit can become visible before
@@ -110,8 +116,8 @@ func openDB(dsn string, opts OpenOptions) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(2)
+	db.SetMaxOpenConns(12)
+	db.SetMaxIdleConns(4)
 	if err := db.Ping(); err != nil {
 		db.Close()
 		var my *mysql.MySQLError
@@ -149,9 +155,7 @@ func openDB(dsn string, opts OpenOptions) (*DB, error) {
 	// on its own pool without them. The backup holds the lock connection and
 	// its transaction at once, so the pool allows more than one connection.
 	// The runtime pool keeps the DSN's timeouts.
-	migCfg := cfg.Clone()
-	migCfg.ReadTimeout, migCfg.WriteTimeout = 0, 0
-	migDSN := migCfg.FormatDSN()
+	migDSN := maintenanceDSN(cfg)
 	if err := MigrateToV20(context.Background(), migDSN, opts); err != nil {
 		db.Close()
 		return nil, err
@@ -232,7 +236,21 @@ func connConfig(dsn string) (*mysql.Config, error) {
 		cfg.Params = map[string]string{}
 	}
 	cfg.Params["innodb_snapshot_isolation"] = "ON"
+	if _, set := cfg.Params["max_statement_time"]; !set && cfg.ReadTimeout > 0 {
+		if cfg.ReadTimeout < 6*time.Second {
+			cfg.Params["max_statement_time"] = strconv.FormatFloat(cfg.ReadTimeout.Seconds()*0.8, 'f', -1, 64)
+		} else {
+			cfg.Params["max_statement_time"] = strconv.FormatInt(int64(cfg.ReadTimeout/time.Second)-5, 10)
+		}
+	}
 	return cfg, nil
+}
+
+func maintenanceDSN(cfg *mysql.Config) string {
+	migCfg := cfg.Clone() // Clone also copies the populated Params map.
+	migCfg.ReadTimeout, migCfg.WriteTimeout = 0, 0
+	migCfg.Params["max_statement_time"] = "0"
+	return migCfg.FormatDSN()
 }
 
 // MinimumMariaDB names the oldest release of each MariaDB series served:

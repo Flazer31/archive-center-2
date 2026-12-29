@@ -342,7 +342,7 @@ func (l *lexicon) bm25(m *memory.Memory, dates ...string) float64 {
 func generalOrder(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
 	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
 	similar func(ids []string) (map[string]float64, []float64, int, error)) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
-	return generalOrderNear(k, place, scope, cut, n, input, sup, holds, selected, current, secretLine, similar, generalOptions{})
+	return generalOrderNear(k, place, scope, cut, n, input, sup, holds, selected, current, secretLine, similar, generalOptions{publicLinks: k.Links})
 }
 
 // The caller supplies one target's stored rows before display deduplication.

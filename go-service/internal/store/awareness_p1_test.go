@@ -168,7 +168,20 @@ func TestP1MultiHopCyclesMariaDB(t *testing.T) {
 		mids.Memories[1].ID, mids.Memories[0].ID, other.ID, mids.Memories[2].ID, mids.Memories[3].ID,
 		mids.Memories[3].ID, mids.Memories[2].ID, mids.Memories[4].ID))
 	_, people := p17Names(roots)
-	detailSave(t, db, turnSource(s, 0), fmt.Sprintf(`{"memories":[{"ref":%q,"knows":[{"who":%q}]}]}`, root.ID, people["Teo"]))
+	// A pre-causal database could contain knowledge predating its target.
+	job, _ := detailSave(t, db, turnSource(s, 0), `{"memories":[]}`)
+	tx, err := db.sql.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := db.saveAwareness(tx, job, root.ID, memory.Awareness{Knows: []memory.Knows{{Who: people["Teo"]}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db.invalidateKnown()
 	early := p1Book(t, db, s)
 	if !slices.ContainsFunc(early.aware[root.ID], func(a memory.KnownAwareness) bool {
 		return IsFullKnowledge(a) && a.Turn < early.byID[root.ID].Turn && early.whoKey(a.Who) == early.whoKey("Theo")
@@ -414,9 +427,24 @@ func TestP1MultiHopRetiredTurnMariaDB(t *testing.T) {
 	_, roots := detailSave(t, db, rootSource, `{"memories":[
 		{"id":"m1","kind":"fact","about":"Harbor","slot":"light","body":"Original green harbor light.","hide_from":["Theo"]}]}`)
 	root := roots.Memories[0]
-	_, mids := detailSave(t, db, turnSource(s, 0), fmt.Sprintf(`{"memories":[
-		{"id":"m1","kind":"fact","body":"The early harbor inference.","about":%q}]}`, root.ID))
+	job, mids := detailSave(t, db, turnSource(s, 0), `{"memories":[
+		{"id":"m1","kind":"fact","body":"The early harbor inference."}]}`)
 	mid := mids.Memories[0]
+	// Seed the forward edge as legacy data to test the reader's turn check.
+	mid.About = root.ID
+	tx, err := db.sql.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	id, _ := detailID(mid.ID, 'M')
+	if err := writeMemoryMirrors(tx, job.Session, job.ID, id, mid.Memory); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db.invalidateKnown()
 	_, leaves := detailSave(t, db, turnSource(s, 2), fmt.Sprintf(`{"memories":[
 		{"id":"m1","kind":"fact","body":"The final harbor inference.","about":%q},
 		{"id":"m2","kind":"fact","body":"The direct harbor inference.","about":%q}]}`, mid.ID, root.ID))

@@ -339,6 +339,8 @@ type Roles struct {
 // Effect is one change an event caused: a value change or an obligation
 // status change. Go gives each effect its own reference (M<n>.<k>).
 type Effect struct {
+	// How retains closure evidence without changing the carrier's prose or exposure.
+	How       string `json:"how,omitempty"`
 	EffectUID int    `json:"effect_uid,omitempty"`
 	About     string `json:"about,omitempty"`
 	Slot      string `json:"slot,omitempty"`
@@ -513,11 +515,12 @@ type Affect struct {
 	Persistence string `json:"persistence,omitempty"` // 순간 | 남음 | 누적 태도
 }
 
-// Scene marks a scene opening, continuing or closing; it has no content.
+// Scene marks a scene opening, continuing or closing.
 type Scene struct {
 	ID     string `json:"id,omitempty"`
 	Ref    string `json:"ref,omitempty"`
 	Change string `json:"change,omitempty"` // open | continue | close
+	Title  string `json:"title,omitempty"`
 	Q      string `json:"q,omitempty"`
 }
 

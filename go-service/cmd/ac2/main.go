@@ -171,6 +171,8 @@ func runBackend() int {
 	}
 
 	var server *observe.Server
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	var db *store.DB
 	var legacyHealth bool
 	var reportModelSecrets func() []string
@@ -221,6 +223,7 @@ func runBackend() int {
 		}
 		// the generation worker always runs; it waits while no critic is set
 		worker := generate.NewWorker(db, nil, "", 10*time.Minute)
+		db.OnScopeLinksInvalidated = worker.Reindex
 		relay := newRelayBroker()
 		provider.SetHostRelay(relay)
 		defer provider.SetHostRelay(nil)
@@ -258,7 +261,8 @@ func runBackend() int {
 		reportModelSecrets = mods.diagnosticSecrets
 		worker.Event = st.workerEvent
 		hud := newHUD(db, pipe, worker, st)
-		maint := &maintenance{db: db, mods: mods, worker: worker, pipe: pipe, server: server, status: st}
+		gate := &upkeepGate{}
+		maint := &maintenance{db: db, mods: mods, worker: worker, pipe: pipe, server: server, status: st, baseCtx: baseCtx, upkeepGate: gate}
 		registerDatabaseRoutes(server, relay, hud, maint)
 		pipe.Changed = func(s *lifecycle.Session) { worker.Notify(s.Key, memory.WithPast(s)) }
 		pipe.Label = func(key, charName, chatName string) {
@@ -278,7 +282,7 @@ func runBackend() int {
 			upkeepDone := make(chan struct{})
 			go func() {
 				defer close(upkeepDone)
-				rawUpkeep(upkeep, db)
+				rawUpkeep(upkeep, db, gate)
 			}()
 			parts.worker = worker.Stop
 			parts.upkeep = func(ctx context.Context) error {
@@ -378,7 +382,10 @@ func runBackend() int {
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
-	parts.http = func(ctx context.Context) error { return stopHTTP(ctx, servers) }
+	parts.http = func(ctx context.Context) error {
+		cancelBase()
+		return stopHTTP(ctx, servers)
+	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	scheme := "http"

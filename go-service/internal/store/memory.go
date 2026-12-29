@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -43,32 +44,37 @@ type Job struct {
 // retried request reuses that job. An explicit RemakeGeneration retires it
 // and gives the source a new active job.
 func (d *DB) JobFor(src memory.Source) (Job, error) {
+	return d.JobForContext(context.Background(), src)
+}
+
+func (d *DB) JobForContext(ctx context.Context, src memory.Source) (Job, error) {
+	j, ok, err := d.ActiveJobContext(ctx, src)
+	if err != nil || ok {
+		return j, err
+	}
 	b, _ := json.Marshal(src)
-	key := src.Key()
-	if _, err := d.sql.Exec(`INSERT IGNORE INTO gen_jobs (session_key, turn_id, source_key, source, state, created_at) VALUES (?,?,?,?,?,?)`,
-		src.Session, src.Turn, key, string(b), "requested", time.Now().UTC()); err != nil {
+	if _, err := d.sql.ExecContext(ctx, `INSERT IGNORE INTO gen_jobs (session_key, turn_id, source_key, source, state, created_at) VALUES (?,?,?,?,?,?)`,
+		src.Session, src.Turn, j.SourceKey, string(b), "requested", time.Now().UTC()); err != nil {
 		return Job{}, err
 	}
-	j := Job{Session: src.Session, Turn: src.Turn, SourceKey: key, readSource: src}
-	var next sql.NullTime
-	err := d.sql.QueryRow(`SELECT j.job_id, state, attempts, next_at, model, IF(state IN ('received','unreadable'),COALESCE(request,''),''), IF(state IN ('received','unreadable'),COALESCE(read_items,''),''), IF(state IN ('received','unreadable'),COALESCE(response,''),''), COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state<>'done' WHERE session_key=? AND turn_id=? AND source_key=?`,
-		src.Session, src.Turn, key).Scan(&j.ID, &j.State, &j.Attempts, &next, &j.Model, &j.Request, &j.ReadItems, &j.Response, &j.Notes)
-	if next.Valid {
-		j.NextAt = next.Time
-	}
-	if j.State != "received" && j.State != "unreadable" {
-		j.Model, j.Request, j.ReadItems, j.Response = "", "", "", ""
+	j, ok, err = d.ActiveJobContext(ctx, src)
+	if err == nil && !ok {
+		err = sql.ErrNoRows
 	}
 	return j, err
 }
 
 // ActiveJob reads the active job of a source without creating one (unlike
 // JobFor): SELECT only. ok is false when the source has no job.
-func (d *DB) ActiveJob(src memory.Source) (j Job, ok bool, err error) {
+func (d *DB) ActiveJob(src memory.Source) (Job, bool, error) {
+	return d.ActiveJobContext(context.Background(), src)
+}
+
+func (d *DB) ActiveJobContext(ctx context.Context, src memory.Source) (j Job, ok bool, err error) {
 	key := src.Key()
 	j = Job{Session: src.Session, Turn: src.Turn, SourceKey: key, readSource: src}
 	var next sql.NullTime
-	err = d.sql.QueryRow(`SELECT j.job_id, state, attempts, next_at, model, IF(state IN ('received','unreadable'),COALESCE(request,''),''), IF(state IN ('received','unreadable'),COALESCE(read_items,''),''), IF(state IN ('received','unreadable'),COALESCE(response,''),''), COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state<>'done' WHERE session_key=? AND turn_id=? AND source_key=?`,
+	err = d.sql.QueryRowContext(ctx, `SELECT j.job_id, state, attempts, next_at, model, IF(state IN ('received','unreadable'),COALESCE(request,''),''), IF(state IN ('received','unreadable'),COALESCE(read_items,''),''), IF(state IN ('received','unreadable'),COALESCE(response,''),''), COALESCE(notes,'') FROM gen_jobs j LEFT JOIN gen_job_payloads p ON p.job_id=j.job_id AND j.state<>'done' WHERE session_key=? AND turn_id=? AND source_key=?`,
 		src.Session, src.Turn, key).Scan(&j.ID, &j.State, &j.Attempts, &next, &j.Model, &j.Request, &j.ReadItems, &j.Response, &j.Notes)
 	if err == sql.ErrNoRows {
 		return Job{Session: src.Session, Turn: src.Turn, SourceKey: key}, false, nil
@@ -85,8 +91,6 @@ func (d *DB) ActiveJob(src memory.Source) (j Job, ok bool, err error) {
 	return j, true, nil
 }
 
-var bodyDatePattern = regexp.MustCompile(`\b[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b`)
-
 // sourceWithBodyDate records the last explicit calendar date in this turn
 // when no observed variable supplied one. It only enriches a job's source
 // at its first memory save; SourceOf, logical turns and completed jobs are
@@ -96,24 +100,7 @@ func sourceWithBodyDate(src memory.Source) memory.Source {
 	if len(src.Dates) != 0 {
 		return src
 	}
-	date := ""
-	read := func(text string) {
-		// numeric dates as written; else a Korean one, as numbers
-		if dates := bodyDatePattern.FindAllString(text, -1); len(dates) != 0 {
-			date = dates[len(dates)-1]
-		} else if dates := memory.KoreanDates(text); len(dates) != 0 {
-			date = dates[len(dates)-1]
-		}
-	}
-	// a date in a reply's hidden reasoning is not the story's date
-	shown := memory.SourceWithoutReasoning(src)
-	for _, m := range shown.Members {
-		read(m.Data)
-	}
-	for _, r := range shown.Responses {
-		read(r.Data)
-	}
-	if date != "" {
+	if date := ExtractBodyAnchorDate(src); date != "" {
 		src.Dates = map[string]string{"body": date}
 	}
 	return src
@@ -135,7 +122,19 @@ func (d *DB) KeepUnreadable(j Job, model, request, readItems, response string, n
 // StartAttempt counts a model call as it starts, so a call cut off by a
 // stop still counts. A job already done is not touched.
 func (d *DB) StartAttempt(j Job) error {
-	_, err := d.sql.Exec(`UPDATE gen_jobs SET attempts=attempts+1, next_at=NULL WHERE job_id=? AND state<>'done'`, j.ID)
+	return d.StartAttemptContext(context.Background(), j)
+}
+
+func (d *DB) StartAttemptContext(ctx context.Context, j Job) error {
+	_, err := d.sql.ExecContext(ctx, `UPDATE gen_jobs SET attempts=attempts+1, next_at=NULL WHERE job_id=? AND state<>'done'`, j.ID)
+	return err
+}
+
+// UndoGenerationAttempts releases attempts from an interrupted run. A
+// received answer and a job already saved are left for normal recovery.
+func (d *DB) UndoGenerationAttemptsContext(ctx context.Context, job int64, before int) error {
+	_, err := d.sql.ExecContext(ctx, `UPDATE gen_jobs SET attempts=? WHERE job_id=? AND attempts>? AND state NOT IN ('done','received')`,
+		before, job, before)
 	return err
 }
 
@@ -144,7 +143,11 @@ func (d *DB) StartAttempt(j Job) error {
 // are reset. Done jobs and jobs holding an answer are not touched. It
 // returns how many jobs were reset.
 func (d *DB) RearmFailedJobs() (int64, error) {
-	res, err := d.sql.Exec(`UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE state IN ('requested','failed','unreadable') AND attempts>0`)
+	return d.RearmFailedJobsContext(context.Background())
+}
+
+func (d *DB) RearmFailedJobsContext(ctx context.Context) (int64, error) {
+	res, err := d.sql.ExecContext(ctx, `UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE state IN ('requested','failed','unreadable') AND attempts>0`)
 	if err != nil {
 		return 0, err
 	}
@@ -170,10 +173,14 @@ func (d *DB) KeepResponse(j Job, model, request, readItems, response string) err
 // one that made the answer. found is false when there is none; the newest
 // such job is taken.
 func (d *DB) SameRequestAnswer(session string, turn int, request string, before int64) (model, response string, found bool, err error) {
+	return d.SameRequestAnswerContext(context.Background(), session, turn, request, before)
+}
+
+func (d *DB) SameRequestAnswerContext(ctx context.Context, session string, turn int, request string, before int64) (model, response string, found bool, err error) {
 	if request == "" {
 		return "", "", false, nil
 	}
-	rows, err := d.sql.Query(`SELECT COALESCE(model,''), COALESCE(request,''), COALESCE(response,'') FROM gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id
+	rows, err := d.sql.QueryContext(ctx, `SELECT COALESCE(model,''), COALESCE(request,''), COALESCE(response,'') FROM gen_jobs j JOIN gen_job_payloads p ON p.job_id=j.job_id
 		WHERE session_key=? AND turn_id=? AND j.job_id<? AND request_sha256=SHA2(?,256) AND state='done' AND COALESCE(response,'')<>''
 		AND NOT EXISTS (SELECT 1 FROM gen_grants g WHERE g.session_key=? AND g.turn_id=?) ORDER BY j.job_id DESC`, session, turn, before, request, session, turn)
 	if err != nil {
@@ -329,13 +336,13 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	// a temporary id given to two new memories: both are kept, and an
 	// awareness update of it keeps its concealment on both (M-02)
 	notes = append(notes, memory.ProtectAmbiguousSiblings(&out)...)
-	scope, scoped, err := identityScope(tx, j)
+	refs := outputIdentityReferences(out)
+	priorNames, persistent, err := identitiesForOutput(tx, j, refs)
 	if err != nil {
 		return nil, err
 	}
-	priorNames, persistent, err := generationIdentities(tx, j, scope, scoped)
-	if err != nil {
-		return nil, err
+	if persistent == nil {
+		persistent = map[string]bool{}
 	}
 	originKeys, err := revisionOriginKeys(tx, out)
 	if err != nil {
@@ -346,6 +353,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 	var issuedItems []any
 	issued := func(arr string, pos int, temp, item string) {
 		issuedItems = append(issuedItems, j.ID, arr, pos, temp, item)
+		persistent[item] = true
 	}
 
 	// 1. names, identity relations, scenes, links and new memories get ids first
@@ -488,7 +496,11 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			effects[m.ID] = len(m.Effects)
 		}
 	}
-	r := resolver{ids: ids, effects: effects, persistent: persistent}
+	forbidden, err := forbiddenGenerationRefs(tx, j, refs, persistent)
+	if err != nil {
+		return nil, err
+	}
+	r := resolver{ids: ids, effects: effects, persistent: persistent, forbidden: forbidden, causal: true}
 	for i, m := range out.Memories {
 		if refreshed[i] || retained[i] {
 			m.Effects = append([]memory.Effect(nil), m.Effects...)
@@ -564,7 +576,7 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		}
 		m = r.memory(m)
 		m.EnsureEffectUIDs()
-		if mention(m) {
+		if memIDs[i] == 0 {
 			target := m.Ref
 			if target == "" {
 				notes = append(notes, "memory without id, ref or content skipped")
@@ -674,18 +686,20 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 			return nil, err
 		}
 	}
-	for _, sc := range out.Scenes {
-		// Change was normalized before scene creation and revision matching.
-		target := sc.Ref
-		if target == "" {
-			target = sc.ID
-		}
-		if _, err := tx.Exec(`INSERT INTO scene_marks (session_key, job_id, scene, change_kind, q) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM scene_marks WHERE job_id=? AND scene=? AND change_kind=? AND q=?)`, j.Session, j.ID, fitRunes(r.ref(target), 500), sc.Change, sc.Q, j.ID, fitRunes(r.ref(target), 500), sc.Change, sc.Q); err != nil {
-			return nil, err
-		}
+	if err := saveSceneMarks(tx, j, out.Scenes, &r); err != nil {
+		return nil, err
 	}
 	// Resolve user aliases after storing temporary-ID resolution so the original
 	// persistent references and their materialization commit together.
+	for id := range r.ids {
+		if canonicalIDPattern.MatchString(id) {
+			canonical := canonicalRecordID(id)
+			base, _, _ := strings.Cut(canonical, ".")
+			if r.persistent[canonical] || r.persistent[base] {
+				delete(r.ids, id)
+			}
+		}
+	}
 	if err := resolveUserAliases(tx, &r, out); err != nil {
 		return nil, err
 	}
@@ -740,6 +754,9 @@ func (d *DB) saveGeneration(j Job, g Generation) (notes []string, err error) {
 		return nil, err
 	}
 	if _, err := tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'apply' FROM gen_jobs WHERE job_id=?`, j.ID); err != nil {
+		return nil, err
+	}
+	if err := invalidateLTM(tx, j.Session); err != nil {
 		return nil, err
 	}
 	return notes, tx.Commit()
@@ -922,12 +939,15 @@ func (d *DB) saveAwareness(tx *sql.Tx, j Job, target string, a memory.Awareness)
 
 // resolver replaces temporary ids written in this output with persistent
 // ids first, then recognizes lowercase persistent IDs visible in this chat.
-// Other references stay as written; an unissued temporary-looking ID is noted.
+// Generation drops canonical references to known non-causal owners. Other
+// resolvers rewrite existing records and preserve unrelated stored references.
 type resolver struct {
 	persistent map[string]bool   // persistent IDs visible in this chat
+	forbidden  map[string]bool   // IDs owned by a future or out-of-scope lineage turn
 	ids        map[string]string // "" for an ambiguous temporary id
 	effects    map[string]int    // effects of each new memory
 	notes      []string
+	causal     bool
 }
 
 func jsonList(l []string) string {
@@ -938,16 +958,57 @@ func jsonList(l []string) string {
 	return string(b)
 }
 
+func (r *resolver) isForbiddenLowercase(s string) bool {
+	base, effect, dotted := strings.Cut(s, ".")
+	upper := memory.PersistentCase(base)
+	if upper == base {
+		return false
+	}
+	if dotted {
+		upper += "." + effect
+		if upper[0] != 'M' || !canonicalIDPattern.MatchString(upper) {
+			return false
+		}
+	}
+	c := canonicalRecordID(upper)
+	id, _, _ := strings.Cut(c, ".")
+	return r.forbidden[c] || r.forbidden[id]
+}
+
 func (r *resolver) ref(s string) string {
 	if s == "" {
 		return s
 	}
+	if (r.causal || len(r.forbidden) > 0) && strings.ContainsRune("MNR", rune(s[0])) && canonicalIDPattern.MatchString(s) {
+		c := canonicalRecordID(s)
+		base, _, dotted := strings.Cut(c, ".")
+		if !dotted || s[0] == 'M' {
+			if r.forbidden[c] || r.forbidden[base] {
+				r.notes = append(r.notes, "unresolved reference "+s)
+				return ""
+			}
+			if r.causal && (r.persistent[c] || r.persistent[base]) {
+				return c
+			}
+		}
+	}
 	if p, ok := r.ids[s]; ok {
 		if p == "" {
 			r.notes = append(r.notes, "unresolved reference "+s+" (ambiguous)")
+			if r.isForbiddenLowercase(s) {
+				return ""
+			}
 			return s
 		}
 		return p
+	}
+	if len(r.forbidden) > 0 {
+		base, _, dotted := strings.Cut(s, ".")
+		// A dotted reference to a local temporary memory is resolved below.
+		if (!dotted || r.ids[base] == "") && r.isForbiddenLowercase(s) {
+			r.notes = append(r.notes, "unresolved reference "+s)
+			return ""
+		}
 	}
 	// a persistent id written with leading zeros (M01) is the stored one
 	// (M1) when this chat has it (M-54)
@@ -964,6 +1025,9 @@ func (r *resolver) ref(s string) string {
 				return p + s[i:]
 			}
 			r.notes = append(r.notes, "unresolved reference "+s+" (no such effect)")
+			if r.isForbiddenLowercase(s) {
+				return ""
+			}
 			return s
 		}
 		base := memory.PersistentCase(s[:i])
@@ -982,22 +1046,36 @@ func (r *resolver) ref(s string) string {
 	return s
 }
 
-func (r *resolver) list(in []string) []string {
+const unresolvedSecret = "unresolved_secret"
+
+func (r *resolver) list(in []string, concealment ...bool) []string {
 	if in == nil {
 		return nil
 	}
 	out := make([]string, len(in))
 	for i, s := range in {
 		out[i] = r.ref(s)
+		if s != "" && out[i] == "" && len(concealment) > 0 && concealment[0] {
+			out[i] = unresolvedSecret
+		}
+	}
+	if r.causal || len(r.forbidden) > 0 {
+		out = removeEmptyRefs(out)
 	}
 	return out
 }
 
+func removeEmptyRefs(refs []string) []string {
+	return slices.DeleteFunc(refs, func(ref string) bool { return ref == "" })
+}
+
 func (r *resolver) awareness(a memory.Awareness) memory.Awareness {
-	out := memory.Awareness{Unaware: r.list(a.Unaware), HideFrom: r.list(a.HideFrom), AllowTo: r.list(a.AllowTo)}
+	out := memory.Awareness{Unaware: r.list(a.Unaware, true), HideFrom: r.list(a.HideFrom, true), AllowTo: r.list(a.AllowTo)}
 	for _, k := range a.Knows {
 		k.Who, k.From, k.Ref = r.ref(k.Who), r.ref(k.From), r.ref(k.Ref)
-		out.Knows = append(out.Knows, k)
+		if k.Who != "" || (!r.causal && len(r.forbidden) == 0) {
+			out.Knows = append(out.Knows, k)
+		}
 	}
 	return out
 }
@@ -1023,9 +1101,25 @@ func (r *resolver) memory(m memory.Memory) memory.Memory {
 		m.Basis = &b
 	}
 	m.Awareness = cloneAwareness(m.Awareness)
-	memoryReferenceSlots(&m, func(_ string, p *string) {
-		*p = mapStoredReference(r, *p)
+	memoryReferenceSlots(&m, func(path string, p *string) {
+		resolved := mapStoredReference(r, *p)
+		if *p != "" && resolved == "" && (strings.HasPrefix(path, "unaware.") || strings.HasPrefix(path, "hide_from.")) {
+			resolved = unresolvedSecret
+		}
+		*p = resolved
 	})
+	if r.causal || len(r.forbidden) > 0 {
+		m.To, m.Was, m.SeenBy, m.Unlike = removeEmptyRefs(m.To), removeEmptyRefs(m.Was), removeEmptyRefs(m.SeenBy), removeEmptyRefs(m.Unlike)
+		if ro := m.Roles; ro != nil {
+			ro.Actor, ro.Target, ro.Object = removeEmptyRefs(ro.Actor), removeEmptyRefs(ro.Target), removeEmptyRefs(ro.Object)
+			ro.Place, ro.Speaker, ro.Listener = removeEmptyRefs(ro.Place), removeEmptyRefs(ro.Speaker), removeEmptyRefs(ro.Listener)
+		}
+		for i := range m.Effects {
+			m.Effects[i].Was = removeEmptyRefs(m.Effects[i].Was)
+		}
+		m.Unaware, m.HideFrom, m.AllowTo = removeEmptyRefs(m.Unaware), removeEmptyRefs(m.HideFrom), removeEmptyRefs(m.AllowTo)
+		m.Knows = slices.DeleteFunc(m.Knows, func(k memory.Knows) bool { return k.Who == "" })
+	}
 	return m
 }
 

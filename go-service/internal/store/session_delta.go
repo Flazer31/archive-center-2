@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"maps"
+	"slices"
 
 	"archivecenter2/goservice/internal/lifecycle"
 )
@@ -136,8 +137,109 @@ type changedResponse struct {
 }
 
 type changedRevision struct {
-	key string
-	rev lifecycle.Revision
+	turn int
+	key  string
+	rev  lifecycle.Revision
+}
+
+// A copied turn can stop reading its parent even when the recorded copy is
+// unchanged. Check edits to those turns against the loaded or saved state.
+func (c sessionChanges) copiedTurnChanged(s *lifecycle.Session, was *storedSession, pruned lifecycle.Pruned) bool {
+	if was == nil || len(s.Copies)+len(was.copies) == 0 {
+		return false
+	}
+	copied := func(id int) bool {
+		_, current := s.Copies[id]
+		_, previous := was.copies[id]
+		return current || previous
+	}
+	for _, t := range c.turns {
+		old := was.turns[t.ID]
+		if copied(t.ID) && (old.inactive != t.Inactive || old.off != t.Off) {
+			return true
+		}
+	}
+	for _, m := range c.members {
+		if copied(m.turn) {
+			return true
+		}
+	}
+	for _, r := range c.responses {
+		if copied(r.turn) {
+			return true
+		}
+	}
+	for _, r := range c.revisions {
+		// Confirmation alone leaves the source key unchanged.
+		if copied(r.turn) && !slices.ContainsFunc(was.revisions[r.key], func(old storedRevision) bool {
+			return old.seq == r.rev.Seq && old.gen == r.rev.GenerationID
+		}) {
+			return true
+		}
+	}
+	if len(pruned.Texts)+len(pruned.Cleared)+len(pruned.Trimmed) == 0 {
+		return false
+	}
+	prunedRow := func(key string) bool {
+		_, cleared := pruned.Cleared[key]
+		_, trimmed := pruned.Trimmed[key]
+		return cleared || trimmed || len(pruned.Texts[key]) > 0
+	}
+	for _, t := range s.Turns {
+		if !copied(t.ID) {
+			continue
+		}
+		for _, m := range t.Members {
+			if prunedRow(m.Key) {
+				return true
+			}
+		}
+		for _, r := range t.Responses {
+			if prunedRow(r.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The next input can confirm the previous answer without changing the scope
+// or text read by Known and scene projections.
+func (c sessionChanges) historyChanged(was *storedSession, last sql.NullInt64) bool {
+	if !last.Valid {
+		return false
+	}
+	for _, t := range c.turns {
+		if int64(t.ID) > last.Int64 {
+			continue
+		}
+		if was == nil {
+			return true
+		}
+		old, ok := was.turns[t.ID]
+		now := storedTurnOf(t)
+		if !ok || old.inactive != now.inactive || old.off != now.off || old.dates != now.dates {
+			return true
+		}
+	}
+	for _, m := range c.members {
+		if int64(m.turn) <= last.Int64 {
+			return true
+		}
+	}
+	for _, r := range c.responses {
+		if int64(r.turn) <= last.Int64 {
+			return true
+		}
+	}
+	for _, rev := range c.revisions {
+		if int64(rev.turn) <= last.Int64 && (was == nil || !slices.ContainsFunc(was.revisions[rev.key], func(old storedRevision) bool {
+			return old.seq == rev.rev.Seq && old.gen == rev.rev.GenerationID
+		})) {
+			return true
+		}
+	}
+	return false
 }
 
 // rows counts the rows written (the branch marker is one, each copy one).
@@ -174,7 +276,7 @@ func changesSince(s *lifecycle.Session, was *storedSession) sessionChanges {
 			}
 			for _, rev := range r.Revisions {
 				if !hasRevision(was.revisions[r.Key], rev) {
-					out.revisions = append(out.revisions, changedRevision{r.Key, rev})
+					out.revisions = append(out.revisions, changedRevision{t.ID, r.Key, rev})
 				}
 			}
 		}

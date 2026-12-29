@@ -1,32 +1,133 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"strings"
+	"sync"
+	"time"
 
 	"archivecenter2/goservice/internal/diagnostics"
 	"archivecenter2/goservice/internal/embed"
 	"archivecenter2/goservice/internal/generate"
+	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/pipeline"
 	"archivecenter2/goservice/internal/store"
 )
 
+type maintenanceStore interface {
+	embed.Store
+	SessionKeysContext(context.Context) ([]string, error)
+	LoadSessionContext(context.Context, string) (*lifecycle.Session, bool, error)
+	CurrentJobsContext(context.Context, []memory.Source) ([]int64, error)
+	HaveEmbeddingsContext(context.Context, string, []string) (map[string]bool, error)
+	ForgetVectorsContext(context.Context, string, []string) error
+}
+
+func linkedDocHashesContext(ctx context.Context, db maintenanceStore, space string, jobs []int64) (map[string]string, error) {
+	if links, ok := db.(interface {
+		LinkedDocHashesContext(context.Context, string, []int64) (map[string]string, error)
+	}); ok {
+		return links.LinkedDocHashesContext(ctx, space, jobs)
+	}
+	return nil, nil
+}
+
 type maintenance struct {
-	db        *store.DB
-	mods      *models
-	worker    *generate.Worker
-	pipe      *pipeline.Pipeline
-	server    *observe.Server
-	status    *status
-	clearCold func()
+	baseCtx    context.Context
+	db         *store.DB
+	mods       *models
+	worker     *generate.Worker
+	pipe       *pipeline.Pipeline
+	server     *observe.Server
+	status     *status
+	clearCold  func()
+	upkeepGate *upkeepGate
+
+	reindexMu      sync.Mutex
+	reindexCancels map[uint64]context.CancelCauseFunc
+	nextReindex    uint64
+	resetting      int
+}
+
+var errReset = errors.New("the database is resetting")
+
+func (m *maintenance) reindexContext(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	stop := func() bool { return false }
+	if m.baseCtx != nil {
+		stop = context.AfterFunc(m.baseCtx, func() { cancel(context.Cause(m.baseCtx)) })
+		if m.baseCtx.Err() != nil {
+			cancel(context.Cause(m.baseCtx))
+		}
+	}
+	m.reindexMu.Lock()
+	m.nextReindex++
+	id := m.nextReindex
+	if m.resetting > 0 {
+		cancel(errReset)
+	}
+	if m.reindexCancels == nil {
+		m.reindexCancels = make(map[uint64]context.CancelCauseFunc)
+	}
+	m.reindexCancels[id] = cancel
+	m.reindexMu.Unlock()
+	return ctx, func() {
+		stop()
+		cancel(nil)
+		m.reindexMu.Lock()
+		delete(m.reindexCancels, id)
+		m.reindexMu.Unlock()
+	}
+}
+
+func (m *maintenance) cancelReindex() func() {
+	m.reindexMu.Lock()
+	m.resetting++
+	for _, cancel := range m.reindexCancels {
+		cancel(errReset)
+	}
+	m.reindexMu.Unlock()
+	return func() {
+		m.reindexMu.Lock()
+		m.resetting--
+		m.reindexMu.Unlock()
+	}
+}
+
+func (m *maintenance) lockReindexSettings(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if m.mods.save.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ticker.C:
+			if m.mods.save.TryLock() {
+				return nil
+			}
+		}
+	}
 }
 
 // reindex previews the exact current document targets with GET; POST asks the
 // existing worker/backlog to index them. Neither path generates memories.
 func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
+	m.reindexWithStore(w, r, m.db)
+}
+
+func (m *maintenance) reindexWithStore(w http.ResponseWriter, r *http.Request, db maintenanceStore) {
 	var req struct {
 		ChatID string `json:"chat_id"`
 		Mode   string `json:"mode"`
@@ -47,26 +148,24 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 		settingsError(w, 400, "bad_reindex_mode")
 		return
 	}
-	// Serialize settings changes with target calculation and invalidation.
-	m.mods.save.Lock()
-	defer m.mods.save.Unlock()
-	v := m.mods.query()
-	if v == nil {
-		settingsError(w, 400, "embedding_off")
-		return
-	}
+	ctx, finish := m.reindexContext(r.Context())
+	defer finish()
+	queue := r.Method == http.MethodPost
 	count, chats := 0, 0
-	err := m.worker.Maintain(func() error {
+	scan := func(ctx context.Context, space string) error {
 		keys := []string{"chat:" + req.ChatID}
 		if req.ChatID == "" {
 			var err error
-			keys, err = m.db.SessionKeys()
+			keys, err = db.SessionKeysContext(ctx)
 			if err != nil {
 				return err
 			}
 		}
 		for _, key := range keys {
-			s, found, err := m.db.LoadSession(key)
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			s, found, err := db.LoadSessionContext(ctx, key)
 			if err != nil {
 				return err
 			}
@@ -80,11 +179,11 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 					sources = append(sources, t.OwnSource())
 				}
 			}
-			jobs, err := m.db.CurrentJobs(sources)
+			jobs, err := db.CurrentJobsContext(ctx, sources)
 			if err != nil {
 				return err
 			}
-			docs, err := embed.Documents(m.db, v.SpaceKey(), jobs)
+			docs, err := embed.DocumentsContext(ctx, db, space, jobs)
 			if err != nil {
 				return err
 			}
@@ -92,13 +191,20 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 			for _, hash := range docs {
 				hashes = append(hashes, hash)
 			}
-			have, err := m.db.HaveEmbeddings(v.SpaceKey(), hashes)
+			have, err := db.HaveEmbeddingsContext(ctx, space, hashes)
 			if err != nil {
 				return err
 			}
+			var linked map[string]string
+			if req.Mode == "missing" && strings.HasPrefix(space, "space:") {
+				linked, err = linkedDocHashesContext(ctx, db, space, jobs)
+				if err != nil {
+					return err
+				}
+			}
 			n := 0
-			for _, hash := range docs {
-				if req.Mode == "all" || !have[hash] {
+			for id, hash := range docs {
+				if req.Mode == "all" || !have[hash] || (linked != nil && linked[id] != hash) {
 					n++
 				}
 			}
@@ -107,31 +213,76 @@ func (m *maintenance) reindex(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			chats++
-			if r.Method == http.MethodPost {
+			if queue {
 				// Commit document links before queueing so existing status counts
 				// include records which have never had an indexing attempt.
-				if _, err := embed.LinkDocuments(m.db, v.SpaceKey(), jobs); err != nil {
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
+				if _, err := embed.LinkDocumentsContext(ctx, db, space, jobs); err != nil {
 					return err
 				}
 				if req.Mode == "all" {
-					if err := m.db.ForgetVectors(v.SpaceKey(), hashes); err != nil {
+					if err := context.Cause(ctx); err != nil {
 						return err
 					}
+					if err := db.ForgetVectorsContext(ctx, space, hashes); err != nil {
+						return err
+					}
+				}
+				if err := context.Cause(ctx); err != nil {
+					return err
 				}
 				m.worker.Reindex(key)
 			}
 		}
-		return nil
-	})
+		return context.Cause(ctx)
+	}
+	var model string
+	embeddingOff := false
+	err := func() error {
+		if queue {
+			// Keep the model fixed while linking and invalidating its documents.
+			if err := m.lockReindexSettings(ctx); err != nil {
+				return err
+			}
+			defer m.mods.save.Unlock()
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		v := m.mods.query()
+		if v == nil {
+			embeddingOff = true
+			return nil
+		}
+		model = v.VectorModel()
+		space := v.SpaceKey()
+		if queue {
+			return m.worker.MaintainContext(ctx, func(ctx context.Context) error { return scan(ctx, space) })
+		}
+		return scan(ctx, space)
+	}()
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
 	if err != nil {
 		storeFailed(w, 500, err)
 		return
 	}
+	if embeddingOff {
+		settingsError(w, 400, "embedding_off")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"count": count, "chats": chats, "model": v.VectorModel(), "mode": req.Mode, "queued": r.Method == http.MethodPost})
+	json.NewEncoder(w).Encode(map[string]any{"count": count, "chats": chats, "model": model, "mode": req.Mode, "queued": queue})
 }
 
 func (m *maintenance) reset(w http.ResponseWriter, r *http.Request) {
+	m.resetWithStore(w, r, m.db.ResetData)
+}
+
+func (m *maintenance) resetWithStore(w http.ResponseWriter, r *http.Request, resetData func(context.Context) error) {
 	if r.Method != http.MethodPost {
 		settingsError(w, 405, "method_not_allowed")
 		return
@@ -147,6 +298,12 @@ func (m *maintenance) reset(w http.ResponseWriter, r *http.Request) {
 		settingsError(w, 400, "reset_phrase_mismatch")
 		return
 	}
+	if err := r.Context().Err(); err != nil {
+		storeFailed(w, 500, err)
+		return
+	}
+	resumeReindex := m.cancelReindex()
+	defer resumeReindex()
 	m.mods.save.Lock()
 	defer m.mods.save.Unlock()
 	err := m.server.Reset(func() error {
@@ -156,7 +313,23 @@ func (m *maintenance) reset(w http.ResponseWriter, r *http.Request) {
 				history = &m.status.requests
 			}
 			err := history.withResetLock(func() error {
-				if err := m.pipe.Reset(func() error { return m.db.ResetData(r.Context()) }); err != nil {
+				if err := m.pipe.Reset(func() error {
+					if err := r.Context().Err(); err != nil {
+						return err
+					}
+					resetCtx := context.WithoutCancel(r.Context())
+					if m.baseCtx != nil {
+						ctx, cancel := context.WithCancel(resetCtx)
+						defer cancel()
+						stop := context.AfterFunc(m.baseCtx, cancel)
+						defer stop()
+						if m.baseCtx.Err() != nil {
+							return m.baseCtx.Err()
+						}
+						resetCtx = ctx
+					}
+					return m.upkeepGate.pause(func() error { return resetData(resetCtx) })
+				}); err != nil {
 					return err
 				}
 				m.worker.Clear()

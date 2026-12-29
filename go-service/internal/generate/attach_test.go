@@ -1,12 +1,17 @@
 package generate
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
+	"archivecenter2/goservice/internal/store"
 )
 
 // C22: a stored chat attached as a chat's past is read by the chat's
@@ -76,5 +81,104 @@ func TestAttachedPastIsReadNotMade(t *testing.T) {
 				t.Fatalf("the old chat's unmade turn was made by the new chat: %v %v", done, err)
 			}
 		})
+	}
+}
+
+func attachedStorySession(t *testing.T, db *store.DB, key string, turns int) *lifecycle.Session {
+	t.Helper()
+	s := lifecycle.NewSession(key)
+	var rows []lifecycle.Row
+	for i := 1; i <= turns; i++ {
+		rows = append(rows, row(fmt.Sprint("u", i), "user", "", fmt.Sprint("input ", i)), row(fmt.Sprint("a", i), "char", "", fmt.Sprint("reply ", i)))
+		snapshot := snap(lifecycle.SourceOutputEvent, slices.Clone(rows)...)
+		snapshot.SessionKey = key
+		s.Apply(snapshot)
+	}
+	if err := db.SaveSession(s, s.TakeEvents(), nil); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func saveAttachedStoryMemory(t *testing.T, db *store.DB, src memory.Source, output string) string {
+	t.Helper()
+	j, err := db.JobFor(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, notes := memory.Parse(output)
+	if _, err := db.SaveGeneration(j, store.Generation{Output: o, Response: output, Notes: notes}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := db.ItemIDs(j.ID)
+	if err != nil || ids["memories/0"] == "" {
+		t.Fatalf("fixture did not store its location: %v (%v)", ids, err)
+	}
+	return ids["memories/0"]
+}
+
+func TestAttachedPastFoldKnownUsesStoryOrder(t *testing.T) {
+	db := testDB(t)
+	parent, child := attachedStorySession(t, db, "chat:A", 3), attachedStorySession(t, db, "chat:C", 2)
+	past := memory.SourceOf(parent.Key, parent.ActiveTurns()[2])
+	earlier := memory.SourceOf(child.Key, child.ActiveTurns()[0])
+	current := memory.SourceOf(child.Key, child.ActiveTurns()[1])
+	parentID := saveAttachedStoryMemory(t, db, past, `{"memories":[{"id":"m1","kind":"fact","about":"Ara","slot":"now/location","mode":"상태","body":"at the harbor"}]}`)
+	encoded, err := json.Marshal(past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPast(child.Key, []lifecycle.PastTurn{{From: parent.Key, Source: string(encoded)}}); err != nil {
+		t.Fatal(err)
+	}
+	childID := saveAttachedStoryMemory(t, db, earlier, fmt.Sprintf(`{"memories":[{"id":"m1","kind":"fact","about":"Ara","slot":"now/location","mode":"상태","body":"at the market","was":%q}]}`, parentID))
+	held := &Answer{Response: `{"memories":[{"id":"m1","kind":"fact","about":"Ara","slot":"now/location","mode":"상태","body":"at the station"}]}`}
+	r, err := turn(context.Background(), db, nil, "fake", []memory.Source{past, earlier}, 1, current, held, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Output.Memories) != 1 || !slices.Equal(r.Output.Memories[0].Was, memory.Refs{childID}) {
+		t.Fatalf("Fold should replace only %s, since %s was already replaced: %+v", childID, parentID, r.Output.Memories)
+	}
+}
+
+type backfillStoryStore struct {
+	*store.DB
+	known memory.Known
+}
+
+func (s *backfillStoryStore) KnownForStory(sources []memory.Source, past int) (memory.Known, error) {
+	k, err := s.DB.KnownForStory(sources, past)
+	s.known = k
+	return k, err
+}
+
+func TestBackfillPreviewAttachedPastUsesStoryOrder(t *testing.T) {
+	db := testDB(t)
+	parent, child := attachedStorySession(t, db, "chat:past", 100), attachedStorySession(t, db, "chat:child", 3)
+	past := memory.SourceOf(parent.Key, parent.ActiveTurns()[99])
+	replacement := memory.SourceOf(child.Key, child.ActiveTurns()[1])
+	if past.Turn != 100 || replacement.Turn != 2 {
+		t.Fatalf("fixture turn IDs: past %d, replacement %d", past.Turn, replacement.Turn)
+	}
+	priorID := saveAttachedStoryMemory(t, db, past, `{"memories":[{"id":"m1","kind":"fact","body":"old charter"}]}`)
+	encoded, err := json.Marshal(past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Past = []lifecycle.PastTurn{{From: parent.Key, Source: string(encoded)}}
+	if err := db.SetPast(child.Key, child.Past); err != nil {
+		t.Fatal(err)
+	}
+	nextID := saveAttachedStoryMemory(t, db, replacement, fmt.Sprintf(`{"memories":[{"id":"m1","kind":"fact","body":"new charter","was":%q}]}`, priorID))
+	s := &backfillStoryStore{DB: db}
+	w := NewWorker(s, nil, "fake", time.Minute)
+	plan, err := w.BackfillPreview(child.Key, memory.WithPast(child), 0, false)
+	if err != nil || plan.AttachedPastTurns != 1 || plan.AlreadyMade != 1 || !slices.Equal(plan.Turns, []int{1, 3}) || plan.EstimatedInputChars == 0 {
+		t.Fatalf("unexpected backfill preview: %+v (%v)", plan, err)
+	}
+	m := s.known.Memories
+	if len(m) != 2 || m[0].ID != priorID || m[0].Turn != 1 || m[1].ID != nextID || m[1].Turn != 3 || !memory.Superseded(s.known)[priorID] {
+		t.Fatalf("preview did not read the replacement in story order: %+v", m)
 	}
 }

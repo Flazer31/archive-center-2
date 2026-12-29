@@ -144,6 +144,12 @@ func carryDependencies(tx *sql.Tx, j Job, parent int64) error {
 	return err
 }
 
+func sameEffectIdentity(a, b memory.Effect) bool {
+	a.EffectUID, b.EffectUID = 0, 0
+	a.How, b.How = "", ""
+	return reflect.DeepEqual(a, b)
+}
+
 // Stable positional effect IDs are part of the persisted reference contract.
 // When a carried memory has effect consumers, reserve its old slots. Match
 // exact resolved facts; ambiguous or removed facts retain the old evidence.
@@ -167,9 +173,10 @@ func stableRevisionEffects(tx *sql.Tx, id int64, m memory.Memory, temp string, r
 	}
 	old.EnsureEffectUIDs()
 	fresh := m.Effects
-	stable := append([]memory.Effect(nil), old.Effects...)
-	if n == 0 && !preserve {
-		stable = nil
+	keepSlots := n != 0 || preserve
+	var stable []memory.Effect
+	if keepSlots {
+		stable = append(stable, old.Effects...)
 	}
 	seq := old.EffectSeq
 	claimed := map[int]bool{}
@@ -177,7 +184,7 @@ func stableRevisionEffects(tx *sql.Tx, id int64, m memory.Memory, temp string, r
 	// was (m2, m2.1) is resolved first, so a reordered list ([A,B] -> [B,A])
 	// finds each effect's old slot, and every reference to an effect, the
 	// external ones (a body event's knows.ref) too, keeps reading it
-	norm := resolver{ids: r.ids, effects: r.effects, persistent: r.persistent}
+	norm := resolver{ids: r.ids, effects: r.effects, persistent: r.persistent, forbidden: r.forbidden, causal: r.causal}
 	for i, e := range fresh {
 		e.EffectUID = 0
 		cmp := e
@@ -185,9 +192,16 @@ func stableRevisionEffects(tx *sql.Tx, id int64, m memory.Memory, temp string, r
 		slot := 0
 		for k, prior := range old.Effects {
 			uid := old.EffectSlot(k)
-			prior.EffectUID = 0
-			if !claimed[uid] && (reflect.DeepEqual(e, prior) || reflect.DeepEqual(cmp, prior)) {
+			if !claimed[uid] && (sameEffectIdentity(e, prior) || sameEffectIdentity(cmp, prior)) {
 				slot = uid
+				// A remake can supply closure evidence for an existing effect.
+				// An omitted how leaves the stored evidence in place.
+				if e.How == "" {
+					e.How = prior.How
+				}
+				if keepSlots {
+					stable[k].How = e.How
+				}
 				break
 			}
 		}
@@ -202,7 +216,7 @@ func stableRevisionEffects(tx *sql.Tx, id int64, m memory.Memory, temp string, r
 			slot = seq
 			e.EffectUID = slot
 			stable = append(stable, e)
-		} else if n == 0 && !preserve {
+		} else if !keepSlots {
 			e.EffectUID = slot
 			stable = append(stable, e)
 		}

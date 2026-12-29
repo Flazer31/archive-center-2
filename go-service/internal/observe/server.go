@@ -26,8 +26,8 @@ const (
 
 // Build metadata: release tags/manifests use MachineVersion; the UI uses the
 // display name. Both may be supplied by the release build with -ldflags -X.
-var ServiceVersion = "2.2.0"
-var MachineVersion = "2.2.0"
+var ServiceVersion = "2.3.0"
+var MachineVersion = "2.3.0"
 
 // BuildCommit and BuildDirty can be set with linker flags for snapshot builds.
 var BuildCommit = ""
@@ -157,20 +157,12 @@ type Server struct {
 	lastLoggedErr       string
 	lastLoggedAt        time.Time
 	suppressedLogs      uint64
-	// failing are the chats whose last batch failed, and when: the failure
-	// streak ends when each of them was observed again or is abandoned, not
-	// with another chat's success.
-	failing map[string]time.Time
+	// The failure streak ends when each failed chat is observed again.
+	failing map[string]struct{}
 	// lastIn is the last batch let in for each chat, closed when it is done
 	// (takeTurn).
 	lastIn map[string]chan struct{}
 }
-
-// failureAbandoned ends the failure of a chat whose failed batch is not sent
-// again (the plugin was closed, or its outbox let the batch go) at the next
-// success of any chat, whatever other chats failed meanwhile. The plugin sends
-// a failed batch again within about a minute.
-const failureAbandoned = 10 * time.Minute
 
 // ObservationState describes the current observation failure streak and lifetime failure count.
 type ObservationState struct {
@@ -528,12 +520,6 @@ func (s *Server) noteSuccess(chats []string) {
 	for _, chat := range chats {
 		delete(s.failing, chat)
 	}
-	now := s.now()
-	for chat, at := range s.failing {
-		if now.Sub(at) >= failureAbandoned {
-			delete(s.failing, chat)
-		}
-	}
 	if len(s.failing) > 0 {
 		return
 	}
@@ -546,10 +532,10 @@ func (s *Server) noteFailure(err error, chats ...string) {
 	s.mu.Lock()
 	now := s.now()
 	if s.failing == nil {
-		s.failing = map[string]time.Time{}
+		s.failing = map[string]struct{}{}
 	}
 	for _, chat := range chats {
-		s.failing[chat] = now
+		s.failing[chat] = struct{}{}
 	}
 	s.failures++
 	s.consecutiveFailures++

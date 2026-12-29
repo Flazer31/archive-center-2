@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"math/big"
 	"regexp"
 	"slices"
 	"sort"
@@ -10,6 +11,43 @@ import (
 	"unicode/utf8"
 )
 
+var storedQuantity = regexp.MustCompile(`^([+-]?)\s*([$€£¥₩]?)\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(\.[0-9]+)?\s*([\p{L}%]+(?:\s+[\p{L}%]+)*)?$`)
+
+// NumericContinuity compares stored quantities for the delivery ledger. It
+// does not use delta to derive a value or convert between units.
+func NumericContinuity(previous, before, value, delta string) bool {
+	type quantity struct {
+		number       *big.Rat
+		sign, prefix string
+		unit         string
+	}
+	parse := func(text string) quantity {
+		parts := storedQuantity.FindStringSubmatch(strings.Join(strings.Fields(text), " "))
+		if parts == nil {
+			return quantity{}
+		}
+		number, _ := new(big.Rat).SetString(parts[1] + strings.ReplaceAll(parts[3], ",", "") + parts[4])
+		unit := parts[5]
+		// Written Hangul units can be spaced or joined ("만 원", "만원").
+		// Spaces between other unit symbols can change their meaning.
+		if strings.IndexFunc(unit, func(r rune) bool { return r != ' ' && !unicode.Is(unicode.Hangul, r) }) < 0 {
+			unit = strings.ReplaceAll(unit, " ", "")
+		}
+		return quantity{number, parts[1], parts[2], unit}
+	}
+	prior, start, end, change := parse(previous), parse(before), parse(value), parse(delta)
+	for _, q := range []quantity{prior, end, change} {
+		if q.number == nil || q.prefix != start.prefix || q.unit != start.unit {
+			return false
+		}
+	}
+	if start.number == nil || prior.number.Cmp(start.number) != 0 || change.number.Sign() == 0 {
+		return false
+	}
+	direction := end.number.Cmp(start.number)
+	return direction > 0 && change.sign == "+" || direction < 0 && change.sign == "-"
+}
+
 // nameInText reports whether a name is written in text. A literal substring
 // always matches (Korean/CJK names attach particles: "서라희가"). A name
 // differing only in letter case also matches, but where the name starts or
@@ -18,24 +56,29 @@ import (
 // "academy의", while "Ann" does not match "annual" or "banner". This is for
 // reading KNOWN only; identity reuse and automatic merges stay case-sensitive.
 func nameInText(text string) func(name string) bool {
+	return matchNameInText(text, true)
+}
+
+func matchNameInText(text string, allowLiteralSubstring bool) func(name string) bool {
 	var folded string
 	foldedDone := false
 	return func(name string) bool {
 		if name == "" {
 			return false
 		}
-		if strings.Contains(text, name) {
+		first, _ := utf8.DecodeRuneInString(name)
+		last, _ := utf8.DecodeLastRuneInString(name)
+		literal := strings.Contains(text, name)
+		if literal && (allowLiteralSubstring || (!latinWordRune(first) && !latinWordRune(last))) {
 			return true
 		}
 		lname := strings.Map(unicode.ToLower, name)
-		if lname == name && strings.Map(unicode.ToUpper, name) == name {
+		if !literal && lname == name && strings.Map(unicode.ToUpper, name) == name {
 			return false // no letter case to fold
 		}
 		if !foldedDone {
 			folded, foldedDone = strings.Map(unicode.ToLower, text), true
 		}
-		first, _ := utf8.DecodeRuneInString(lname)
-		last, _ := utf8.DecodeLastRuneInString(lname)
 		for from := 0; from <= len(folded); {
 			i := strings.Index(folded[from:], lname)
 			if i < 0 {
@@ -158,21 +201,26 @@ type KnownEffect struct {
 //     one other slot it is replaced as before: the model often writes the
 //     same value's slot differently ("외형/상태" then "상태/표정"; keeping
 //     those brought a replaced fact or its source event back in 6 of 21
-//     stored scenes);
+//     stored scenes), unless the change itself says which clause it changed
+//     (changesOneClause, 2.3): the other clauses are still true;
 //   - an event named by an effect stays: the values it set for that slot are
 //     replaced (all the values it set, when none has that slot);
 //   - an event named by was of a fact or view stays (11-14: in two re-asks
 //     of 68 stored turns every such was was a later place, clothes or
 //     state, not a change of what happened); all the values it set are
 //     replaced, as before.
+//
+// A value an event set in a slot that holds one value at a time (whole state,
+// place) is also replaced by a later turn's value of the same subject and
+// slot when no was names it (staleStates, 2.3).
 func Superseded(k Known) map[string]bool {
 	out, _ := replaced(k)
 	return out
 }
 
 // PartlyChanged lists, for a fact that later records changed in part (they
-// name it by was under two or more other slots), the slots they changed, in
-// stored order.
+// name it by was under two or more other slots, or under one whose earlier
+// value is one clause of the fact), the slots they changed, in stored order.
 func PartlyChanged(k Known) map[string][]string {
 	_, partly := replaced(k)
 	return partly
@@ -181,14 +229,16 @@ func PartlyChanged(k Known) map[string][]string {
 // KeptEvents lists the events a fact or view named by was: they stay, and
 // all the values they set are replaced (Superseded).
 func KeptEvents(k Known) map[string]bool {
-	kind := map[string]string{}
-	for _, m := range k.Memories {
-		kind[m.ID] = m.Kind
+	byID := make(map[string]*KnownMemory, len(k.Memories))
+	for i := range k.Memories {
+		byID[k.Memories[i].ID] = &k.Memories[i]
 	}
+	forwardWas := forwardWasCheck(k, byID)
 	out := map[string]bool{}
-	for _, m := range k.Memories {
+	for i := range k.Memories {
+		m := &k.Memories[i]
 		for _, w := range m.Was {
-			if eventStays(kind[w], m.Kind) {
+			if target := byID[w]; target != nil && eventStays(target.Kind, m.Kind) && !forwardWas(i, m, w) {
 				out[w] = true
 			}
 		}
@@ -202,12 +252,32 @@ func eventStays(target, by string) bool {
 	return target == "event" && by != "event"
 }
 
+// forwardWasCheck uses story turns when known and slice order for undated records.
+func forwardWasCheck(k Known, byID map[string]*KnownMemory) func(int, *KnownMemory, string) bool {
+	order := make(map[string]int, len(k.Memories))
+	for i := range k.Memories {
+		order[k.Memories[i].ID] = i
+	}
+	return func(i int, m *KnownMemory, ref string) bool {
+		base, _, _ := strings.Cut(ref, ".")
+		target := byID[base]
+		if target == nil || target.Turn == m.Turn || (m.Job != 0 && target.Job == m.Job) {
+			return false
+		}
+		if (m.Turn == 0 && m.Job == 0) || (target.Turn == 0 && target.Job == 0) {
+			return order[base] > i
+		}
+		return target.Turn > m.Turn
+	}
+}
+
 func replaced(k Known) (map[string]bool, map[string][]string) {
 	out, partly := map[string]bool{}, map[string][]string{}
-	byID := map[string]*KnownMemory{}
+	byID := make(map[string]*KnownMemory, len(k.Memories))
 	for i := range k.Memories {
 		byID[k.Memories[i].ID] = &k.Memories[i]
 	}
+	forwardWas := forwardWasCheck(k, byID)
 	// otherSlot: the named record is a fact of a slot other than the one
 	// the naming record changes
 	otherSlot := func(t *KnownMemory, slot string) bool {
@@ -221,9 +291,14 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 		}
 		partly[id] = append(partly[id], slot)
 	}
+	oneClause := map[string]bool{} // facts a change of one clause names
 	subjects := newSubjectClasses(k)
-	for _, m := range k.Memories {
+	for i := range k.Memories {
+		m := &k.Memories[i]
 		for _, w := range m.Was {
+			if forwardWas(i, m, w) {
+				continue
+			}
 			// a was that cannot replace what it names replaces nothing
 			// (wasNamesOther): another person's fact, or a current state
 			// named by a state of a scope
@@ -257,7 +332,7 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 			rejected := target != nil && standingObligation(target.Memory) &&
 				rejectsStandingStatus(true, e.Status) && !hasEffectValueChange(e)
 			for _, w := range e.Was {
-				if rejected && w == e.About {
+				if (rejected && w == e.About) || forwardWas(i, m, w) {
 					continue
 				}
 				t := byID[w]
@@ -266,6 +341,9 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 					// a value of one person does not replace another's fact
 				case otherSlot(t, e.Slot):
 					part(w, e.Slot)
+					if changesOneClause(t.Memory, e) {
+						oneClause[w] = true
+					}
 				case t != nil && t.Kind == "event":
 					same := false
 					for i, te := range t.Effects {
@@ -285,8 +363,9 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 		}
 	}
 	// a fact replaced whole, or named under one other slot only, is replaced
+	// (unless that change is of one of its clauses)
 	for id, slots := range partly {
-		if out[id] || len(slots) < 2 {
+		if out[id] || len(slots) < 2 && !oneClause[id] {
 			delete(partly, id)
 			out[id] = true
 		}
@@ -298,7 +377,145 @@ func replaced(k Known) (map[string]bool, map[string][]string) {
 			}
 		}
 	}
+	for _, ref := range staleStates(k, subjects, out) {
+		out[ref] = true
+	}
 	return out, partly
+}
+
+// SingleValueSlot reports a slot whose subject has one value at a time (its
+// whole state, its place) and the slot's stored name. A body or gear state
+// holds several values: only a was replaces one of those.
+func SingleValueSlot(slot string) (string, bool) {
+	switch s := NormalizeMemorySlot(strings.TrimSpace(slot)); s {
+	case StateSlot, PlaceStateSlot:
+		return s, true
+	}
+	return "", false
+}
+
+// staleStates lists the values events set in a single-value slot that a later
+// turn set again, for the same subject, without naming them by was. A value of
+// a scope (a flashback, a plan) neither replaces nor is replaced, a replaced
+// record sets nothing, and two values of one turn are left as they are: their
+// order in the story is not known.
+func staleStates(k Known, subjects subjectClasses, sup map[string]bool) []string {
+	key := func(about, slot string) string {
+		s, ok := SingleValueSlot(slot)
+		if who := subjects.key(about); ok && who != "" {
+			return who + "\x00" + s
+		}
+		return ""
+	}
+	latest := map[string]int{}
+	set := func(key string, turn int) {
+		if key != "" && turn > latest[key] {
+			latest[key] = turn
+		}
+	}
+	counts := func(m KnownMemory) bool {
+		return !m.InvalidKind && strings.TrimSpace(m.Scope) == "" && !sup[m.ID]
+	}
+	for _, m := range k.Memories {
+		if !counts(m) {
+			continue
+		}
+		if m.Kind == "fact" && (m.Mode == "" || NormalizeMemoryMode(m.Mode) == "상태") {
+			set(key(m.About, m.Slot), m.Turn)
+		}
+		if m.Kind == "event" {
+			for i, e := range m.Effects {
+				if e.Value != "" && !sup[m.EffectRef(i)] {
+					set(key(e.About, e.Slot), m.Turn)
+				}
+			}
+		}
+	}
+	var stale []string
+	for _, m := range k.Memories {
+		if m.Kind != "event" || !counts(m) {
+			continue
+		}
+		for i, e := range m.Effects {
+			if at := key(e.About, e.Slot); e.Value != "" && at != "" && m.Turn < latest[at] {
+				stale = append(stale, m.EffectRef(i))
+			}
+		}
+	}
+	return stale
+}
+
+// changesOneClause reports an effect whose earlier value is written in one
+// clause of the fact it names while another clause does not hold it ("고료는
+// 420만 원, 마감은 금요일" and a change of 420만 원): the fact is not over. A
+// current state is always replaced whole.
+func changesOneClause(t Memory, e Effect) bool {
+	before := strings.TrimSpace(e.Before)
+	if before == "" || stateSlot(t.Slot) || stateSlot(e.Slot) {
+		return false
+	}
+	with, without := false, false
+	for _, c := range clausesOf(t.Body) {
+		if holdsValue(c, before) {
+			with = true
+		} else {
+			without = true
+		}
+	}
+	return with && without
+}
+
+// clausesOf splits a text at its written punctuation; a comma or period
+// inside a number ("1,200", "3.5") does not split it.
+func clausesOf(text string) []string {
+	var out []string
+	r := []rune(text)
+	from := 0
+	cut := func(to int) {
+		if c := strings.TrimSpace(string(r[from:to])); c != "" {
+			out = append(out, c)
+		}
+		from = to + 1
+	}
+	for i, c := range r {
+		switch c {
+		case ',', '.':
+			if i > 0 && i+1 < len(r) && unicode.IsDigit(r[i-1]) && unicode.IsDigit(r[i+1]) {
+				continue
+			}
+			cut(i)
+		case ';', '·', '/', '\n', '、', '，', '；', '。':
+			cut(i)
+		}
+	}
+	cut(len(r))
+	return out
+}
+
+// holdsValue reports value written in text, not as part of a longer number
+// ("5냥" is not in "15냥").
+func holdsValue(text, value string) bool {
+	for from := 0; from <= len(text); {
+		i := strings.Index(text[from:], value)
+		if i < 0 {
+			return false
+		}
+		start, end := from+i, from+i+len(value)
+		first, size := utf8.DecodeRuneInString(value)
+		last, _ := utf8.DecodeLastRuneInString(value)
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		after, afterSize := utf8.DecodeRuneInString(text[end:])
+		next := rune(0)
+		if after == ',' {
+			next, _ = utf8.DecodeRuneInString(text[end+afterSize:])
+		}
+		if !(unicode.IsDigit(first) && start > 0 && (unicode.IsDigit(before) || before == ',')) &&
+			!(unicode.IsDigit(last) && (unicode.IsDigit(after) || after == ',' && unicode.IsDigit(next))) {
+			return true
+		}
+		from = start + size
+	}
+	return false
 }
 
 // subjectClasses reads the names of a Known as people (1.11): names a stated
@@ -639,6 +856,10 @@ type StatusEffect struct {
 // for eligibility; delivery shows it on the record's line with the
 // protection of the effect that set it (1.4: a closed promise was
 // delivered as active).
+//
+// A goal or intent view an effect closed is here too while it stays closed
+// (2.3); a status that does not close it opens it again. Closing one says
+// nothing of who knows it: its boundaries are read from awareness alone.
 func StatusEffects(k Known) map[string]StatusEffect {
 	byID := make(map[string]*Memory, len(k.Memories))
 	for i := range k.Memories {
@@ -648,7 +869,7 @@ func StatusEffects(k Known) map[string]StatusEffect {
 	status := map[string]StatusEffect{}
 	var byTurn []*KnownMemory
 	for i := range k.Memories {
-		if len(k.Memories[i].Effects) != 0 {
+		if len(k.Memories[i].Effects) != 0 && strings.TrimSpace(k.Memories[i].Scope) == "" {
 			byTurn = append(byTurn, &k.Memories[i])
 		}
 	}
@@ -656,12 +877,45 @@ func StatusEffects(k Known) map[string]StatusEffect {
 	for _, m := range byTurn {
 		for i, e := range m.Effects {
 			target := byID[e.About]
-			if e.Status != "" && target != nil && obligationMode(*target) && !rejectsStandingStatus(standingObligation(*target), e.Status) {
+			switch {
+			case e.Status == "" || target == nil:
+			case goalView(*target):
+				if closingStatus(e.Status) {
+					status[e.About] = StatusEffect{e.Status, m.EffectRef(i)}
+				} else {
+					delete(status, e.About)
+				}
+			case obligationMode(*target) && !rejectsStandingStatus(standingObligation(*target), e.Status):
 				status[e.About] = StatusEffect{e.Status, m.EffectRef(i)}
 			}
 		}
 	}
 	return status
+}
+
+// goalView reports a view of what its owner wants or means to do: like an
+// obligation, it can be reached or given up.
+func goalView(m Memory) bool {
+	if m.Kind != "view" {
+		return false
+	}
+	for _, s := range []string{m.Aspect, m.Mode} {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "goal", "intent", "목표", "의도", "계획":
+			return true
+		}
+	}
+	return false
+}
+
+// closingStatus reports a status that ends a goal ("changed": another plan
+// took its place, as for an obligation).
+func closingStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "closed", "fulfilled", "missed", "cancelled", "canceled", "abandoned", "impossible", "refused", "resolved", "changed":
+		return true
+	}
+	return false
 }
 
 // CurrentFacts lists the facts eligible for current-state reading. An
@@ -707,35 +961,66 @@ type KnownProjection struct {
 	Superseded    map[string]bool
 	PartlyChanged map[string][]string
 	CurrentFacts  []KnownMemory
+	// ClosedViews are the goal and intent views an effect closed: read only
+	// when recalled, as a closed obligation is.
+	ClosedViews map[string]bool
 }
 
 func ProjectKnown(k Known, status map[string]StatusEffect) KnownProjection {
 	sup, partly := replaced(k)
-	return KnownProjection{k, sup, partly, currentFacts(k, sup, status)}
+	return KnownProjection{k, sup, partly, currentFacts(k, sup, status), closedViews(k, status)}
+}
+
+func closedViews(k Known, status map[string]StatusEffect) map[string]bool {
+	closed := map[string]bool{}
+	for i := range k.Memories {
+		if _, ok := status[k.Memories[i].ID]; ok && k.Memories[i].Kind == "view" {
+			closed[k.Memories[i].ID] = true
+		}
+	}
+	return closed
 }
 
 func (p KnownProjection) Select(text string, earlier []string) Selection {
-	sel, _ := selectProjected(p, text, earlier, nil, nil, true, false)
+	sel, _ := selectProjected(p, text, earlier, nil, true, false, knownRead{})
 	return sel
+}
+
+// WithSuperseded applies an audience's replacement set to selection and the
+// current facts, leaving the underlying records intact.
+func (p KnownProjection) WithSuperseded(sup map[string]bool, status map[string]StatusEffect) KnownProjection {
+	p.Superseded = sup
+	p.CurrentFacts = currentFacts(p.known, sup, status)
+	p.ClosedViews = closedViews(p.known, status)
+	return p
 }
 
 // Selection is the part of Known shown to the model for one turn.
 type Selection struct {
-	Names     []KnownName
-	Relations []KnownRelation
-	Memories  []KnownMemory
-	Effects   []KnownEffect // current values of events not shown whole
-	Awareness []KnownAwareness
-	Links     []KnownLink
-	Scene     string // the open scene, if any
+	Names      []KnownName
+	Relations  []KnownRelation
+	Memories   []KnownMemory
+	Effects    []KnownEffect // current values of events not shown whole
+	Awareness  []KnownAwareness
+	Links      []KnownLink
+	Scene      string // the open scene, if any
+	CheckPairs []ContradictionPair
 	// Sections (1.3, a generation call): the open records are shown together
 	// under OPEN, the people of the open scene under PRESENT and the
 	// awareness lines under BOUNDARIES. Open and Present are set with it.
 	Sections bool
-	Open     map[string]bool // shown obligations, shared goals and questions still open
+	Open     map[string]bool // shown obligations, goals and questions still open
 	Present  []string        // name ids of the people in the open scene's events, in stored order
 
 	Standing map[string]bool // standing obligation targets, including those outside the selection
+}
+
+// ContradictionPair points to an active claim and the words it shares with
+// THIS TURN. The claim itself is rendered with its ordinary boundary context.
+type ContradictionPair struct {
+	ID      string
+	Turn    int
+	Overlap string
 }
 
 // knownEffect hides occurrence-only statuses while retaining any value change
@@ -758,7 +1043,7 @@ var KnownSections = true
 // earlier values they replaced are not brought. There is no count limit.
 // Generation reads with SelectWithin instead.
 func Select(k Known, text string, earlier []string) Selection {
-	sel, _ := selectKnown(k, text, earlier, nil, nil, true, false)
+	sel, _ := selectProjected(ProjectKnown(k, StatusEffects(k)), text, earlier, nil, true, false, knownRead{findPairs: true})
 	return sel
 }
 
@@ -773,19 +1058,32 @@ const (
 	shownLinked           // pointed to by a shown record or a meaning link
 )
 
+const (
+	retainProtected = iota
+	retainCurrent
+	retainCheck
+	retainOpenGoal
+	retainOther
+)
+
+type knownRead struct {
+	findPairs bool
+	pairs     []ContradictionPair
+	// Set only when the normal reading is over budget.
+	recent  map[string]bool
+	reasons map[string]int
+}
+
 // SelectWithin is what a generation call reads: Select under a ceiling on
 // the rendered reading range (chars; 0 = none; the critic setting
 // known_chars). Under the ceiling it is Select exactly. Over it, a fact
 // first stops bringing the event it came from (its "at" stays on its line
 // as an id; the event is still shown when it is in the open scene or
 // recalled; 11-01: the source events were 17% of what the model read).
-// Still over, whole records are left out, linked ones first, then recalled
-// earlier values, facts shown only by name, other recalls and open-scene records (a
-// scene that never closes would otherwise hold everything), the oldest
-// first in each; open obligations, records kept from someone (hide_from,
-// unaware: their protection), names and current values always stay. A
-// record left out is only not shown to this call: it stays stored. It
-// returns how many records were left out, against Select.
+// Still over, discard other memories before check pairs, and check pairs
+// before current identity and state. Open obligations, standing
+// rules and unresolved boundaries can exceed the ceiling. The second result
+// counts records omitted from the normal reading.
 // (11-09: leaving the source events out under the ceiling too lost 4 of
 // 41 references the critic made over 21 stored scenes, so a chat under its
 // ceiling reads as before.)
@@ -794,125 +1092,120 @@ func SelectWithin(k Known, text string, earlier []string, max int) (Selection, i
 	// of k: the same for every reading range measured below, whatever is left
 	// out, pinned or followed
 	p := ProjectKnown(k, StatusEffects(k))
-	all, _ := selectProjected(p, text, earlier, nil, nil, true, true)
+	all, _ := selectProjected(p, text, earlier, nil, true, true, knownRead{findPairs: true})
 	if max <= 0 {
 		return all, 0
 	}
 	sup := p.Superseded
-	fits := func(sel Selection) bool { return len([]rune(RenderKnown(sel, sup))) <= max }
-	if fits(all) {
+	size := func(sel Selection) int { return utf8.RuneCountInString(RenderKnown(sel, sup)) }
+	if size(all) <= max {
 		return all, 0
 	}
-	full, why := selectProjected(p, text, earlier, nil, nil, false, true)
-	if fits(full) {
-		return full, len(all.Memories) - len(full.Memories)
-	}
-	// what always stays is kept even when the record that brought it goes.
-	// So is an event that leaving out would not make shorter: left out, an
-	// event still gives the current values it set for a shown name (and the
-	// status it gave a shown obligation) on lines of their own, each with
-	// its turn; when those are as long as the event shown whole, the range
-	// would grow as more is left out (one record out fitted, two did not),
-	// so it stays.
-	shown := map[string]bool{}
-	for _, n := range full.Names {
-		shown[n.ID] = true
-	}
-	for _, m := range full.Memories {
-		shown[m.ID] = true
-	}
-	noShorter := func(m KnownMemory) bool {
-		alone := Selection{Standing: full.Standing}
-		for i, e := range m.Effects {
-			e, keep := full.knownEffect(e)
-			ref := m.EffectRef(i)
-			about := strings.SplitN(e.About, ".", 2)[0] // a name, or a shown record whose value it changes
-			if keep && !sup[ref] && (e.Value != "" || e.Status != "") && (shown[about] || aboutIn(shown, e.About)) {
-				alone.Effects = append(alone.Effects, KnownEffect{Ref: ref, Turn: m.Turn, Effect: e})
+	// Only nearby prose supplies recent names; the whole history still
+	// supplies word frequencies and the records of those names.
+	const recentTurns = 4
+	recent := matchNameInText(strings.Join(earlier[len(earlier)-min(len(earlier), recentTurns):], "\n"), false)
+	read := knownRead{recent: mentionedNames(k, recent), pairs: all.CheckPairs, reasons: map[string]int{}}
+	full, tiers := selectProjected(p, text, earlier, nil, false, true, read)
+	reasons := read.reasons
+	read.reasons = nil
+	fit := full
+	if size(full) > max {
+		// Exclusions are prefixes of this order. Re-render each probe to
+		// account for names, boundaries and effects detached from an event.
+		type candidate struct {
+			id, pair   string
+			tier, turn int
+		}
+		var candidates []candidate
+		for _, m := range k.Memories {
+			if tier, ok := tiers[m.ID]; ok && tier != retainProtected {
+				candidates = append(candidates, candidate{id: m.ID, tier: tier, turn: m.Turn})
+			}
+			for i := range m.Effects {
+				ref := m.EffectRef(i)
+				if tier, ok := tiers[ref]; ok && tier != retainProtected {
+					candidates = append(candidates, candidate{id: ref, tier: tier, turn: m.Turn})
+				}
 			}
 		}
-		if len(alone.Effects) == 0 {
-			return false
+		for i, pair := range full.CheckPairs {
+			candidates = append(candidates, candidate{pair: pair.ID, tier: retainCheck, turn: -i})
 		}
-		whole := Selection{Memories: []KnownMemory{m}, Standing: full.Standing}
-		return len([]rune(RenderKnown(alone, sup))) >= len([]rune(RenderKnown(whole, sup)))
-	}
-	pin := map[string]bool{}
-	var cand []KnownMemory
-	for _, m := range full.Memories {
-		if why[m.ID] == shownKept || (m.Kind == "event" && noShorter(m)) {
-			pin[m.ID] = true
-		} else {
-			cand = append(cand, m)
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].tier != candidates[j].tier {
+				return candidates[i].tier > candidates[j].tier
+			}
+			if candidates[i].tier == retainOther && reasons[candidates[i].id] != reasons[candidates[j].id] {
+				return reasons[candidates[i].id] > reasons[candidates[j].id]
+			}
+			return candidates[i].turn < candidates[j].turn
+		})
+		without := func(n int) Selection {
+			exclude, droppedPairs := map[string]bool{}, map[string]bool{}
+			for _, c := range candidates[:n] {
+				if c.pair != "" {
+					droppedPairs[c.pair] = true
+				} else {
+					exclude[c.id] = true
+				}
+			}
+			trimmed := read
+			trimmed.pairs = nil
+			for _, pair := range read.pairs {
+				if !droppedPairs[pair.ID] && !exclude[pair.ID] {
+					trimmed.pairs = append(trimmed.pairs, pair)
+				}
+			}
+			sel, _ := selectProjected(p, text, earlier, exclude, false, true, trimmed)
+			return sel
+		}
+		// Check the end of each tier before cutting into the next. Within
+		// a tier, retain the measured fit since detaching effects can
+		// increase the size of an intermediate probe.
+		for start := 0; start < len(candidates); {
+			end := start + 1
+			for end < len(candidates) && candidates[end].tier == candidates[start].tier {
+				end++
+			}
+			fit = without(end)
+			if size(fit) > max {
+				start = end
+				continue
+			}
+			for lo, hi := start+1, end-1; lo <= hi; {
+				mid := (lo + hi) / 2
+				sel := without(mid)
+				if size(sel) <= max {
+					fit, hi = sel, mid-1
+				} else {
+					lo = mid + 1
+				}
+			}
+			break
 		}
 	}
-	sort.SliceStable(cand, func(i, j int) bool {
-		if why[cand[i].ID] != why[cand[j].ID] {
-			return why[cand[i].ID] > why[cand[j].ID]
-		}
-		return cand[i].Turn < cand[j].Turn
-	})
-	without := func(n int) Selection {
-		exclude := map[string]bool{}
-		for _, m := range cand[:n] {
-			exclude[m.ID] = true
-		}
-		sel, _ := selectProjected(p, text, earlier, exclude, pin, false, true)
-		return sel
+	shown := make(map[string]bool, len(fit.Memories))
+	for _, m := range fit.Memories {
+		shown[m.ID] = true
 	}
-	// the fewest records, in that order, whose leaving out brings the range
-	// under the ceiling, each count measured whole (the names, awareness
-	// and values a record brought go with it): found by halving, so a long
-	// chat is measured some ten times, not once per record. Leaving out more
-	// is not always shorter (an event left out shows its values on lines
-	// of their own), so a count that fits is taken wherever it is found, and
-	// with none, the shortest measured
-	if len(cand) == 0 { // what always stays is over by itself
-		return full, len(all.Memories) - len(full.Memories)
-	}
-	var fit, short Selection
-	found, shortSize := false, 0
-	lo, hi := 1, len(cand)
-	for lo <= hi {
-		mid := (lo + hi) / 2
-		sel := without(mid)
-		size := len([]rune(RenderKnown(sel, sup)))
-		if shortSize == 0 || size < shortSize {
-			short, shortSize = sel, size
-		}
-		if size <= max {
-			fit, found = sel, true
-			hi = mid - 1
-		} else {
-			lo = mid + 1
+	left := 0
+	for _, m := range all.Memories {
+		if !shown[m.ID] {
+			left++
 		}
 	}
-	if !found {
-		fit = short
-	}
-	return fit, len(all.Memories) - len(fit.Memories)
+	return fit, left
 }
 
-// selectKnown is Select without the records in exclude and with the ones in
-// pin, following a fact's "at" when followAt, and with the awareness of
-// what a shown record cites when cite (a generation call); it also gives
-// what each shown record is shown for.
-func selectKnown(k Known, text string, earlier []string, exclude, pin map[string]bool, followAt, cite bool) (Selection, map[string]int) {
-	return selectProjected(ProjectKnown(k, StatusEffects(k)), text, earlier, exclude, pin, followAt, cite)
-}
-
-func selectProjected(p KnownProjection, text string, earlier []string, exclude, pin map[string]bool, followAt, cite bool) (Selection, map[string]int) {
-	k := p.known
-	sel := Selection{Standing: StandingTargets(k)}
-	why := map[string]int{}
+func mentionedNames(k Known, named func(string) bool) map[string]bool {
 	ids := map[string]bool{}
-	named := nameInText(text)
 	for _, n := range k.Names {
 		if named(n.Name) {
 			ids[n.ID] = true
 		}
 	}
-	// names linked by a stated identity relation
+	// Names linked by a stated identity relation.
 	for changed := true; changed; {
 		changed = false
 		for _, r := range k.Relations {
@@ -920,6 +1213,24 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 				ids[r.Name], ids[r.SameAs] = true, true
 				changed = true
 			}
+		}
+	}
+	return ids
+}
+
+// selectProjected follows a fact's "at" when followAt is set. In a Critic
+// request cite also keeps awareness on IDs that the selection only cites.
+func selectProjected(p KnownProjection, text string, earlier []string, exclude map[string]bool, followAt, cite bool, read knownRead) (Selection, map[string]int) {
+	k := p.known
+	sel := Selection{Standing: StandingTargets(k)}
+	why := map[string]int{}
+	ids := mentionedNames(k, nameInText(text))
+	hierarchical := read.recent != nil
+	currentNames := map[string]bool{}
+	if hierarchical {
+		currentNames = mentionedNames(k, matchNameInText(text, false))
+		for id := range read.recent {
+			currentNames[id] = true
 		}
 	}
 	for _, r := range k.Relations {
@@ -1067,7 +1378,9 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		return 1 + df[w] // this turn and the earlier ones that have the word
 	}
 	later := map[string]map[string]bool{}
-	for _, m := range k.Memories {
+	forwardWas := forwardWasCheck(k, byID)
+	for i := range k.Memories {
+		m := &k.Memories[i]
 		var replaced []string
 		for _, w := range m.Was {
 			// an event a fact or view names stays (replaced): its words are
@@ -1080,6 +1393,9 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 			replaced = append(replaced, e.Was...)
 		}
 		for _, w := range replaced {
+			if forwardWas(i, m, w) {
+				continue
+			}
 			id := strings.SplitN(w, ".", 2)[0]
 			if later[id] == nil {
 				later[id] = map[string]bool{}
@@ -1106,15 +1422,28 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		currentFacts[m.ID] = true
 	}
 	// an obligation still open, and a record someone must not be told of
-	// or does not know (its protection), stay whatever brought them
+	// or does not know (its protection), stay whatever brought them; a
+	// boundary whose person was since told all of it protects nothing
 	guarded := map[string]bool{}
+	// Keep an unresolved boundary on a superseded value without bringing
+	// back its old carrier just to show who did not know it.
+	activeBoundary := map[string]bool{}
+	told := toldInFull(k.Awareness)
 	for _, a := range k.Awareness {
-		if a.Kind == "hide_from" || a.Kind == "unaware" {
-			guarded[strings.SplitN(a.Target, ".", 2)[0]] = true
+		if (a.Kind == "hide_from" || a.Kind == "unaware") && !told(a) {
+			id, _, _ := strings.Cut(a.Target, ".")
+			guarded[id] = true
+			if !sup[a.Target] {
+				activeBoundary[id] = true
+			}
 		}
 	}
+	openGoal := func(m KnownMemory) bool { return goalView(m.Memory) && !sup[m.ID] && !p.ClosedViews[m.ID] }
 	openNow := func(m KnownMemory) bool {
-		return m.Kind == "fact" && obligationMode(m.Memory) && currentFacts[m.ID]
+		return obligationMode(m.Memory) && currentFacts[m.ID]
+	}
+	protected := func(m KnownMemory) bool {
+		return sel.Standing[m.ID] || openNow(m) || guarded[m.ID]
 	}
 	picked := map[string]bool{}
 	for _, m := range k.Memories {
@@ -1124,7 +1453,7 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		case "fact":
 			show = currentFacts[m.ID] && (involves(m.Memory) || inScene(m))
 		case "view":
-			show = current && inScene(m)
+			show = current && inScene(m) && !p.ClosedViews[m.ID]
 		default:
 			show = inScene(m)
 		}
@@ -1132,8 +1461,13 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 			continue
 		}
 		switch {
+		case hierarchical && (sel.Standing[m.ID] || openNow(m) || activeBoundary[m.ID] && !openGoal(m)):
+			picked[m.ID], why[m.ID] = true, shownKept
 		case show && (openNow(m) || guarded[m.ID]):
 			picked[m.ID], why[m.ID] = true, shownKept
+		case hierarchical && currentFacts[m.ID] && (m.Mode == "정체" || m.Mode == "상태") &&
+			(aboutIn(currentNames, subject(m.About)) || currentNames[subject(m.About)]):
+			picked[m.ID], why[m.ID] = true, shownByName
 		case show && inScene(m):
 			picked[m.ID], why[m.ID] = true, shownScene
 		case recalls(m):
@@ -1194,7 +1528,10 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 				continue
 			}
 			from, to := strings.SplitN(l.From, ".", 2)[0], strings.SplitN(l.To, ".", 2)[0]
-			if direct[from] || direct[to] {
+			if hierarchical && (exclude[from] || exclude[to]) && !guarded[l.ID] {
+				continue
+			}
+			if direct[from] || direct[to] || (hierarchical && guarded[l.ID]) {
 				linked[l.ID] = true
 				changed = true
 				add(l.From)
@@ -1202,34 +1539,101 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 			}
 		}
 	}
-	for id := range pin {
-		if _, ok := byID[id]; ok && !picked[id] {
-			picked[id], why[id] = true, shownKept
+	pairs := read.pairs
+	if read.findPairs {
+		named := mentionedNames(k, matchNameInText(text, false))
+		pairs = contradictionPairs(p, picked, named, currentFacts, subject, openGoal, text, words)
+	}
+	pairIDs := map[string]bool{}
+	for _, pair := range pairs {
+		if !exclude[pair.ID] {
+			picked[pair.ID], pairIDs[pair.ID] = true, true
+			sel.CheckPairs = append(sel.CheckPairs, pair)
+		}
+	}
+	if hierarchical {
+		// Effects may target a picked record of any turn, including a
+		// later one. Resolve their eligibility from the whole selection.
+		for id := range picked {
+			ids[id] = true
 		}
 	}
 	source := map[string]bool{} // events whose effects are shown alone
 	for _, m := range k.Memories {
+		if hierarchical && picked[m.ID] {
+			if read.reasons != nil {
+				read.reasons[m.ID] = why[m.ID]
+			}
+			s := subject(m.About)
+			switch {
+			case openGoal(m):
+				why[m.ID] = retainOpenGoal
+			case protected(m):
+				why[m.ID] = retainProtected
+			case currentFacts[m.ID] && (m.Mode == "정체" || m.Mode == "상태") && (currentNames[s] || aboutIn(currentNames, s)):
+				why[m.ID] = retainCurrent
+			case pairIDs[m.ID]:
+				why[m.ID] = retainCheck
+			default:
+				why[m.ID] = retainOther
+			}
+		}
 		if picked[m.ID] {
 			m.Changed = partly[m.ID] // shown with the slots later records changed
 			sel.Memories = append(sel.Memories, m)
 			ids[m.ID] = true
-			continue
+			if !hierarchical {
+				continue
+			}
 		}
 		// an event not shown whole still gives the current values it set and
 		// the status it gave a shown obligation; its awareness comes with them
+		var currentEffects []KnownEffect
 		for i, e := range m.Effects {
 			e, keep := sel.knownEffect(e)
 			ref := m.EffectRef(i)
-			// a joint effect (N1+N2) is a value of each member it names (M-64)
-			if !keep || sup[ref] || !(((ids[e.About] || ids[subject(e.About)] || aboutIn(ids, e.About)) && e.Value != "") || (picked[e.About] && e.Status != "")) {
+			if !keep || sup[ref] || exclude[ref] {
 				continue
 			}
+			s := subject(e.About)
+			activeValue := e.Value != "" && (currentNames[s] || aboutIn(currentNames, s))
+			// a joint effect (N1+N2) is a value of each member it names (M-64)
+			shownValue := e.Value != "" && (ids[e.About] || ids[s] || aboutIn(ids, e.About))
+			shownStatus := e.Status != "" && picked[e.About]
+			if !activeValue && !shownValue && !shownStatus {
+				continue
+			}
+			if hierarchical {
+				switch {
+				case protected(m):
+					why[ref] = retainProtected
+				case activeValue:
+					why[ref] = retainCurrent
+				default:
+					why[ref] = retainOther
+				}
+			}
 			ke := KnownEffect{Ref: ref, Turn: m.Turn, Effect: e}
-			if s := subject(e.About); s != e.About {
+			if s != e.About {
 				ke.Subject = s
+			}
+			if picked[m.ID] {
+				if activeValue && why[m.ID] == retainOther {
+					currentEffects = append(currentEffects, ke)
+				}
+				continue
 			}
 			sel.Effects = append(sel.Effects, ke)
 			source[m.ID] = true
+		}
+		if len(currentEffects) != 0 {
+			// A short event can be the cheapest rendering of its current
+			// values because detached effects repeat the turn number.
+			detached := Selection{Effects: currentEffects, Standing: sel.Standing}
+			whole := Selection{Memories: []KnownMemory{m}, Standing: sel.Standing}
+			if utf8.RuneCountInString(RenderKnown(detached, sup)) >= utf8.RuneCountInString(RenderKnown(whole, sup)) {
+				why[m.ID] = retainCurrent
+			}
 		}
 	}
 	for _, l := range k.Links {
@@ -1277,8 +1681,12 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		}
 	}
 	for _, a := range k.Awareness {
-		if t := strings.SplitN(a.Target, ".", 2)[0]; ids[t] || source[t] || cited[t] {
+		t, _, _ := strings.Cut(a.Target, ".")
+		if ids[t] || source[t] || cited[t] || (hierarchical && guarded[t]) {
 			sel.Awareness = append(sel.Awareness, a)
+			if hierarchical && guarded[t] {
+				ids[t] = true
+			}
 		}
 	}
 	for _, a := range sel.Awareness {
@@ -1315,7 +1723,7 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		}
 		there := map[string]bool{}
 		for _, m := range sel.Memories {
-			if openNow(m) {
+			if openNow(m) || openGoal(m) {
 				sel.Open[m.ID] = true
 			}
 			if m.Kind != "event" || !inScene(m) {
@@ -1334,6 +1742,118 @@ func selectProjected(p KnownProjection, text string, earlier []string, exclude, 
 		}
 	}
 	return sel, why
+}
+
+const maxCheckPairs, maxCheckPairRunes = 2, 2000
+
+// A cue allows an already visible claim to be highlighted. A pair is a
+// prompt reference only; it does not change the claim or its status.
+var changeOrNegation = regexp.MustCompile(`(?i)\b(no|not|never|no longer|can't|cannot|won't|\w+n['’]t|instead|rather|wrong|false|chang(e|ed|es|ing)|became|replac(e|ed|es)|renamed|lost|sold|moved|stopped|increased|decreased)\b|아니|않[는았아다고]|없[는었어음다고]|바뀌|바뀐|바꿨|변경|대신|취소|그만|늘었|줄었|もう|ではない|なくな|不再|不是|改为`)
+
+func contradictionPairs(p KnownProjection, picked, named, currentFacts map[string]bool, subject func(string) string,
+	openGoal func(KnownMemory) bool, text string, bodyWords map[string][]string) []ContradictionPair {
+	if len(named) == 0 {
+		return nil
+	}
+	turnWords := map[string]bool{}
+	for _, w := range wordPattern.FindAllString(strings.ToLower(text), -1) {
+		turnWords[stem(w)] = true
+	}
+	cue := changeOrNegation.MatchString(text)
+	type match struct {
+		pair               ContradictionPair
+		slotHits, bodyHits int
+	}
+	var best []match
+	for _, m := range p.known.Memories {
+		if (!currentFacts[m.ID] && !openGoal(m)) || (picked[m.ID] && !cue) {
+			continue
+		}
+		about := m.About
+		if m.Kind == "view" && m.Owner != "" {
+			about = m.Owner
+		}
+		s := subject(about)
+		if !named[s] && !aboutIn(named, s) {
+			continue
+		}
+		var hits []string
+		add := func(w string) {
+			if len(hits) < 3 && utf8.RuneCountInString(w) <= 80 && !slices.Contains(hits, w) {
+				hits = append(hits, w)
+			}
+		}
+		var slotHits, bodyHits int
+		for _, w := range wordPattern.FindAllString(strings.ToLower(m.Slot), -1) {
+			if w = stem(w); w != "지금" && turnWords[w] {
+				slotHits++
+				add(w)
+			}
+		}
+		for _, w := range bodyWords[m.ID] {
+			w = strings.ToLower(w)
+			switch w {
+			case "the", "is", "was", "has", "had", "are", "and", "with", "that", "this", "not", "never":
+				continue
+			}
+			if turnWords[w] {
+				bodyHits++
+				add(w)
+			}
+		}
+		if len(hits) == 0 {
+			continue
+		}
+		pair := ContradictionPair{ID: m.ID, Turn: m.Turn, Overlap: strings.Join(hits, ", ")}
+		if CheckPairRunes([]ContradictionPair{pair}) > maxCheckPairRunes {
+			continue
+		}
+		best = append(best, match{pair: pair, slotHits: slotHits, bodyHits: bodyHits})
+	}
+	sort.SliceStable(best, func(i, j int) bool {
+		a, b := best[i], best[j]
+		if a.slotHits != b.slotHits {
+			return a.slotHits > b.slotHits
+		}
+		if a.bodyHits != b.bodyHits {
+			return a.bodyHits > b.bodyHits
+		}
+		if a.pair.Turn != b.pair.Turn {
+			return a.pair.Turn > b.pair.Turn
+		}
+		return a.pair.ID < b.pair.ID
+	})
+	var pairs []ContradictionPair
+	for _, m := range best {
+		if CheckPairRunes(append(pairs, m.pair)) <= maxCheckPairRunes {
+			pairs = append(pairs, m.pair)
+		}
+		if len(pairs) == maxCheckPairs {
+			break
+		}
+	}
+	return pairs
+}
+
+// toldInFull reports whether the person a boundary keeps something from has
+// since been told all of exactly that. A partial or guessed knowledge,
+// another person's, an earlier one, and one of another record or value never
+// count, so any doubt keeps the boundary.
+func toldInFull(rows []KnownAwareness) func(boundary KnownAwareness) bool {
+	latest := map[[2]string]int{}
+	for _, a := range rows {
+		if a.Kind != "knows" || a.Who == "" || a.Target == "" || a.Partial() {
+			continue
+		}
+		at := [2]string{a.Target, a.Who}
+		if t, ok := latest[at]; !ok || a.Turn > t {
+			latest[at] = a.Turn
+		}
+	}
+	return func(b KnownAwareness) bool {
+		t, ok := latest[[2]string{b.Target, b.Who}]
+		return ok && t >= b.Turn
+	}
 }
 
 // countTurns adds to n[w], for each word, the number of texts it is in. The

@@ -3,6 +3,9 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	"archivecenter2/goservice/internal/memory"
 )
@@ -21,7 +24,7 @@ func identityScope(tx *sql.Tx, j Job) ([]memory.ScopedTurn, bool, error) {
 // persistent lists the IDs visible to this job (strictly earlier turns and
 // inherited past); the names are returned with their user_alias canonical IDs
 // so a renamed or merged surface and its keeper are one candidate.
-func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bool) ([]memory.KnownName, map[string]bool, error) {
+func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bool, requested ...identityReferences) ([]memory.KnownName, map[string]bool, error) {
 	var jobs []int64
 	var err error
 	if found {
@@ -56,13 +59,34 @@ func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bo
 			return nil, nil, err
 		}
 	}
-	names, err := jobNames(tx, jobs)
+	var names []memory.KnownName
+	if len(requested) == 0 || requested[0].matchNames {
+		names, err = jobNames(tx, jobs)
+	}
 	persistent := map[string]bool{}
 	if err != nil || len(jobs) == 0 {
 		return names, persistent, err
 	}
 	for _, n := range names {
 		persistent[n.ID] = true
+	}
+	if len(requested) != 0 {
+		refs := requested[0]
+		if !refs.matchNames {
+			if err := visibleIdentityIDs(tx, jobs, "names", "N", refs.names, persistent); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := visibleIdentityIDs(tx, jobs, "memories", "M", refs.memories, persistent); err != nil {
+			return nil, nil, err
+		}
+		if err := visibleIdentityIDs(tx, jobs, "name_relations", "R", refs.relations, persistent); err != nil {
+			return nil, nil, err
+		}
+		if err := visibleRetiredIDs(tx, jobs, retiredIdentityTargets(refs.memories), persistent); err != nil {
+			return nil, nil, err
+		}
+		return names, persistent, canonicalNames(tx, names, persistent)
 	}
 	err = inJobChunks(jobs, func(in string, args []any) error {
 		return eachOn(tx, `SELECT id FROM memories WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
@@ -75,9 +99,352 @@ func generationIdentities(tx *sql.Tx, j Job, scope []memory.ScopedTurn, found bo
 		})
 	})
 	if err == nil {
+		err = inJobChunks(jobs, func(in string, args []any) error {
+			return eachOn(tx, `SELECT id FROM name_relations WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				persistent["R"+strconv.FormatInt(id, 10)] = true
+				return nil
+			})
+		})
+	}
+	if err == nil {
+		err = inJobChunks(jobs, func(in string, args []any) error {
+			return eachOn(tx, `SELECT target FROM awareness WHERE job_id IN `+in+retiredIdentityKind, args, func(rows *sql.Rows) error {
+				var target string
+				if err := rows.Scan(&target); err != nil {
+					return err
+				}
+				persistent[strings.TrimPrefix(target, retiredBasisPrefix)] = true
+				return nil
+			})
+		})
+	}
+	if err == nil {
 		err = canonicalNames(tx, names, persistent)
 	}
 	return names, persistent, err
+}
+
+const retiredIdentityKind = ` AND kind IN ('retired_basis','retired_source')`
+
+func retiredIdentityTargets(ids []int64) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, retiredBasisPrefix+"M"+strconv.FormatInt(id, 10))
+	}
+	return out
+}
+
+// A prior active revision can expose a retired coordinate as evidence for
+// awareness. It remains causally visible without reactivating its old text.
+func visibleRetiredIDs(tx *sql.Tx, jobs []int64, targets []string, persistent map[string]bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	visible := make(map[int64]bool, len(jobs))
+	for _, job := range jobs {
+		visible[job] = true
+	}
+	return ltmStrings(targets, func(in string, args []any) error {
+		return eachOn(tx, `SELECT job_id,target FROM awareness WHERE target IN `+in+retiredIdentityKind, args, func(rows *sql.Rows) error {
+			var job int64
+			var target string
+			if err := rows.Scan(&job, &target); err != nil {
+				return err
+			}
+			if visible[job] {
+				persistent[strings.TrimPrefix(target, retiredBasisPrefix)] = true
+			}
+			return nil
+		})
+	})
+}
+
+type identityReferences struct {
+	matchNames      bool
+	names, memories []int64
+	relations       []int64
+}
+
+func outputIdentityReferences(out memory.Output) identityReferences {
+	refs := identityReferences{matchNames: len(out.Entities) != 0}
+	names, memories, relations := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
+	add := func(ref string) {
+		ref = strings.TrimPrefix(ref, retiredBasisPrefix)
+		base, _, _ := strings.Cut(ref, ".")
+		base = canonicalRecordID(memory.PersistentCase(base))
+		if id, ok := detailID(base, 'M'); ok && !memories[id] {
+			memories[id] = true
+			refs.memories = append(refs.memories, id)
+		}
+		if id, ok := detailID(base, 'N'); ok && !names[id] {
+			names[id] = true
+			refs.names = append(refs.names, id)
+		}
+		if id, ok := detailID(base, 'R'); ok && !relations[id] {
+			relations[id] = true
+			refs.relations = append(refs.relations, id)
+		}
+	}
+	for _, m := range out.Memories {
+		if m.Basis != nil {
+			basis := *m.Basis
+			m.Basis = &basis
+		}
+		m.Effects = slices.Clone(m.Effects)
+		memoryReferenceSlots(&m, func(_ string, p *string) { add(*p) })
+	}
+	awareness := func(a memory.Awareness) {
+		for _, group := range [][]string{a.Unaware, a.HideFrom, a.AllowTo} {
+			for _, ref := range group {
+				add(ref)
+			}
+		}
+		for _, k := range a.Knows {
+			add(k.Who)
+			add(k.From)
+			add(k.Ref)
+		}
+	}
+	for _, e := range out.Entities {
+		add(e.SameAs)
+		awareness(e.Awareness)
+	}
+	for _, scene := range out.Scenes {
+		add(scene.Ref)
+		add(scene.ID)
+	}
+	for _, link := range out.Links {
+		add(link.From)
+		add(link.To)
+		awareness(link.Awareness)
+	}
+	for _, event := range out.BodyEvents {
+		memory.BodyReferenceSlots(&event, func(_ string, p *string) { add(strings.TrimSpace(*p)) })
+	}
+	return refs
+}
+
+func visibleIdentityIDs(tx *sql.Tx, jobs []int64, table, prefix string, ids []int64, persistent map[string]bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	visible := make(map[int64]bool, len(jobs))
+	for _, job := range jobs {
+		visible[job] = true
+	}
+	return inJobChunks(ids, func(in string, args []any) error {
+		return eachOn(tx, `SELECT id,job_id FROM `+table+` WHERE id IN `+in, args, func(rows *sql.Rows) error {
+			var id, job int64
+			if err := rows.Scan(&id, &job); err != nil {
+				return err
+			}
+			if visible[job] {
+				persistent[prefix+strconv.FormatInt(id, 10)] = true
+			}
+			return nil
+		})
+	})
+}
+
+// forbiddenGenerationRefs checks the owners of referenced IDs outside the
+// visible scope. Missing rows and unrelated sessions have no causal order
+// relative to this job.
+func forbiddenGenerationRefs(tx *sql.Tx, j Job, refs identityReferences, persistent map[string]bool) (map[string]bool, error) {
+	forbidden := map[string]bool{}
+	foreign := map[string][]string{}
+	for _, group := range []struct {
+		table, prefix string
+		ids           []int64
+	}{
+		{"memories", "M", refs.memories},
+		{"names", "N", refs.names},
+		{"name_relations", "R", refs.relations},
+	} {
+		var pending []int64
+		for _, id := range group.ids {
+			if !persistent[group.prefix+strconv.FormatInt(id, 10)] {
+				pending = append(pending, id)
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		err := inJobChunks(pending, func(in string, args []any) error {
+			return eachOn(tx, `SELECT r.id,g.session_key,g.turn_id FROM `+group.table+
+				` r JOIN gen_jobs g ON g.job_id=r.job_id WHERE r.id IN `+in, args, func(rows *sql.Rows) error {
+				var id int64
+				var session string
+				var turn int
+				if err := rows.Scan(&id, &session, &turn); err != nil {
+					return err
+				}
+				ref := group.prefix + strconv.FormatInt(id, 10)
+				if session != j.Session {
+					foreign[session] = append(foreign[session], ref)
+				} else if turn > j.Turn {
+					forbidden[ref] = true
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := forbidLineageRefs(tx, j.Session, foreign, forbidden); err != nil {
+		return nil, err
+	}
+	return forbidden, nil
+}
+
+// Traverse ancestors and descendants independently so that sharing an
+// ancestor does not place two siblings in each other's lineage.
+func forbidLineageRefs(tx *sql.Tx, session string, foreign map[string][]string, forbidden map[string]bool) error {
+	directions := []string{
+		`SELECT parent_chat FROM session_branch WHERE session_key=?
+			UNION SELECT copies_chat FROM session_branch WHERE session_key=?
+			UNION SELECT from_chat FROM session_past WHERE session_key=?
+			UNION SELECT source_chat FROM session_past WHERE session_key=?
+			UNION SELECT own_chat FROM session_past WHERE session_key=?`,
+		`SELECT session_key FROM session_branch WHERE parent_chat=? OR copies_chat=?
+			UNION SELECT session_key FROM session_past WHERE from_chat=? OR source_chat=? OR own_chat=?`,
+	}
+	for _, query := range directions {
+		seen := map[string]bool{session: true}
+		queue := []string{session}
+		for len(queue) > 0 && len(foreign) > 0 {
+			key := queue[0]
+			queue = queue[1:]
+			err := eachOn(tx, query, []any{key, key, key, key, key}, func(rows *sql.Rows) error {
+				var next sql.NullString
+				if err := rows.Scan(&next); err != nil {
+					return err
+				}
+				if next.String != "" && !seen[next.String] {
+					seen[next.String] = true
+					queue = append(queue, next.String)
+					for _, ref := range foreign[next.String] {
+						forbidden[ref] = true
+					}
+					delete(foreign, next.String)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func identitiesForOutput(tx *sql.Tx, j Job, refs identityReferences) ([]memory.KnownName, map[string]bool, error) {
+	parent, err := revisionParent(tx, j.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Remakes can retain effect slots whose references are absent from
+	// the answer, so keep the complete membership read for them.
+	var reads []identityReferences
+	if !parent.Valid {
+		if !refs.matchNames && len(refs.names)+len(refs.memories)+len(refs.relations) == 0 {
+			return nil, nil, nil
+		}
+		reads = append(reads, refs)
+		scope, handled, err := identityScopeForOutput(tx, j, refs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if handled {
+			return generationIdentities(tx, j, scope, true, refs)
+		}
+	}
+	scope, found, err := identityScope(tx, j)
+	if err != nil {
+		return nil, nil, err
+	}
+	return generationIdentities(tx, j, scope, found, reads...)
+}
+
+// identityScopeForOutput reads source text only for turns that could own a
+// requested ID or a name surface. Branches and attached past still use their
+// full canonical scope, including parent preference and branch fallback.
+func identityScopeForOutput(tx *sql.Tx, j Job, refs identityReferences) ([]memory.ScopedTurn, bool, error) {
+	var stored, past, branch bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM logical_turns WHERE session_key=?),
+		EXISTS(SELECT 1 FROM session_past WHERE session_key=?),
+		EXISTS(SELECT 1 FROM session_branch WHERE session_key=? AND copies_chat<>'')`,
+		j.Session, j.Session, j.Session).Scan(&stored, &past, &branch)
+	if err != nil || !stored || past || branch {
+		return nil, false, err
+	}
+	turns := map[int64]bool{}
+	scan := func(row *sql.Rows) error {
+		var turn int64
+		if err := row.Scan(&turn); err != nil {
+			return err
+		}
+		turns[turn] = true
+		return nil
+	}
+	const owner = ` m JOIN gen_jobs g ON g.job_id=m.job_id WHERE g.session_key=? AND g.turn_id<? AND g.state='done'`
+	if refs.matchNames {
+		if err := eachOn(tx, "SELECT DISTINCT g.turn_id FROM names"+owner, []any{j.Session, j.Turn}, scan); err != nil {
+			return nil, false, err
+		}
+	} else if len(refs.names) > 0 {
+		if err := inJobChunks(refs.names, func(in string, args []any) error {
+			return eachOn(tx, "SELECT DISTINCT g.turn_id FROM names"+owner+" AND m.id IN "+in,
+				append([]any{j.Session, j.Turn}, args...), scan)
+		}); err != nil {
+			return nil, false, err
+		}
+	}
+	if len(refs.memories) > 0 {
+		if err := inJobChunks(refs.memories, func(in string, args []any) error {
+			return eachOn(tx, "SELECT DISTINCT g.turn_id FROM memories"+owner+" AND m.id IN "+in,
+				append([]any{j.Session, j.Turn}, args...), scan)
+		}); err != nil {
+			return nil, false, err
+		}
+		if err := ltmStrings(retiredIdentityTargets(refs.memories), func(in string, args []any) error {
+			return eachOn(tx, "SELECT DISTINCT g.turn_id FROM awareness"+owner+" AND m.target IN "+in+retiredIdentityKind,
+				append([]any{j.Session, j.Turn}, args...), scan)
+		}); err != nil {
+			return nil, false, err
+		}
+	}
+	if len(refs.relations) > 0 {
+		if err := inJobChunks(refs.relations, func(in string, args []any) error {
+			return eachOn(tx, "SELECT DISTINCT g.turn_id FROM name_relations"+owner+" AND m.id IN "+in,
+				append([]any{j.Session, j.Turn}, args...), scan)
+		}); err != nil {
+			return nil, false, err
+		}
+	}
+	if len(turns) == 0 {
+		return nil, true, nil
+	}
+	if len(turns) > min(inBatch, sqlInBatch) {
+		return nil, false, nil
+	}
+	ids := make([]int64, 0, len(turns))
+	for turn := range turns {
+		ids = append(ids, turn)
+	}
+	slices.Sort(ids)
+	s, _, err := loadSession(tx, j.Session, nil, ids...)
+	if err != nil {
+		return nil, false, err
+	}
+	if s == nil {
+		return nil, true, nil
+	}
+	return memory.ScopeOf(s), true, nil
 }
 
 func jobNames(tx *sql.Tx, jobs []int64) ([]memory.KnownName, error) {

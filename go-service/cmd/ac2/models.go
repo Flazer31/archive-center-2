@@ -34,7 +34,7 @@ var embedSuggestions = map[string][]string{
 // setting is saved, the -gen-* flags and VOYAGE_API_KEY serve. Saving never
 // calls a provider.
 type models struct {
-	db     *store.DB
+	db     modelStore
 	box    *secret.Box
 	worker *generate.Worker
 
@@ -55,6 +55,29 @@ type models struct {
 	problem    string // why the critic cannot run ("" = it can, or none is set)
 	running    string // the critic connection in use (signature; "" = none yet)
 	vectors    string // the embedding connection in use (signature; "" = none)
+}
+
+type modelStore interface {
+	AdoptCanonicalLegacySpace(*provider.Embedder, bool) (bool, error)
+	EmbeddingSpace(string) (string, int, error)
+	VectorsWaiting(string) (int, error)
+	MemoryBudgets() (int, int, error)
+	MemoryPlacement() (string, string, error)
+	MemoryTransport() (string, error)
+	VaultKey(*secret.Box, string, string) (string, error)
+	SetModelSettingsWithVault(*secret.Box, store.ModelSettings, []store.VaultCredential) error
+	ModelCatalog(*secret.Box) ([]store.ModelPreset, []store.VaultPresence, error)
+	ModelPreset(*secret.Box, string) (store.ModelPreset, error)
+	SetModelPreset(*secret.Box, store.ModelPreset) error
+	DeleteModelPreset(string) error
+	DecisionSettings(*secret.Box) (store.DecisionSettings, error)
+	DecisionOptions(string, string) (provider.Options, string, error)
+	SetDecisionConnection(*secret.Box, store.DecisionSettings, provider.Options, string) error
+	PreprocessSettings(*secret.Box) (store.PreprocessSettings, error)
+	SetPreprocessSettings(*secret.Box, store.PreprocessSettings) error
+	NarrativeSettings(*secret.Box) (store.NarrativeSettings, error)
+	SetNarrativeSettings(*secret.Box, store.NarrativeSettings) error
+	PublisherPrompt() (string, error)
 }
 
 // signature names a connection by its provider, model and key (the key by a
@@ -160,6 +183,7 @@ func (m *models) apply(s store.ModelSettings, saved bool) {
 	embedLimit := embedLanes(s, ec)
 	m.embeddingGate().SetLimit(embedLimit)
 	if m.worker != nil {
+		m.worker.LimitAutomaticRunners(s.CriticConcurrency == 0 || chatLimit == 0, s.EmbedConcurrency == 0)
 		m.worker.SetMaxIndexRunners(embedLimit)
 		m.worker.SetMaxChatRunners(chatLimit)
 	}
@@ -283,7 +307,8 @@ func (m *models) view() map[string]any {
 			"provider": ec.Provider, "model": ec.Model, "url": ec.URL, "key_set": ec.Key != "", "key_last4": last4(ec.Key), "key_source": esource,
 			"ready": emb != nil, "vector_model": vectorModel, "suggestions": embedSuggestions,
 			"space_key": spaceKey, "space_namespace": spaceNamespace, "dimension": dimension, "deployment_id": ec.DeploymentID, "reindex_state": reindexState, "vectors_waiting": waiting,
-			"concurrency": s.EmbedConcurrency, "effective_concurrency": embedLanes(s, ec),
+			"vectors_waiting_unknown": reindexState == "unknown",
+			"concurrency":             s.EmbedConcurrency, "effective_concurrency": embedLanes(s, ec),
 		},
 		"request_concurrency":    concurrencyMode(s.RequestConcurrency),
 		"providers":              provider.Providers,

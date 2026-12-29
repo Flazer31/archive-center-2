@@ -68,5 +68,11 @@ func (d *DB) unmergeNames(chat string, mergeID int64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := invalidateLTM(tx, chat); err != nil {
+		return nil, err
+	}
+	if err := invalidateLTMSource(tx, "name_merge", mergeID); err != nil {
+		return nil, err
+	}
 	return sessions, tx.Commit()
 }

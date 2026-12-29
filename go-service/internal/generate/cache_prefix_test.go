@@ -135,14 +135,24 @@ func TestCriticCachePrefixIntegration(t *testing.T) {
 		name, critic, reply string
 		on                  body.Toggles
 		multipart           bool
+		checkPairs          bool
 	}{
 		{name: "default single", reply: langEnReply},
+		{name: "default single with check pair", reply: "Lena says the quota changed.", checkPairs: true},
 		{name: "custom body single", critic: "Custom critic instructions.\n고정 지시", reply: langEnReply, on: body.Toggles{Cycle: true}},
 		{name: "default body multipart", reply: longText(), on: body.Toggles{Pregnancy: true}, multipart: true},
 		{name: "custom body multipart", critic: "Custom critic instructions.\n고정 지시", reply: longText(), on: body.Toggles{Cycle: true, Pregnancy: true}, multipart: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &cachePromptStore{bodyPromptStore: bodyPromptStore{langStore: langStore{t: t, critic: tc.critic}, on: tc.on}}
+			if tc.checkPairs {
+				st.known = memory.Known{
+					Names: []memory.KnownName{{ID: "N1", Name: "Lena"}},
+					Memories: []memory.KnownMemory{{ID: "M1", Turn: 1, Memory: memory.Memory{
+						Kind: "fact", About: "N1", Mode: "상태", Slot: "quota", Body: "The quota is ten.",
+					}}},
+				}
+			}
 			src := memory.Source{Session: "chat:cache", Turn: 2, Dates: map[string]string{"date": "2026-12-21"},
 				Members:   []memory.SourceMember{{Key: "u", Data: langKoUser}},
 				Responses: []memory.SourceResponse{{Key: "a", Data: tc.reply, Seq: 1}}}
@@ -154,7 +164,11 @@ func TestCriticCachePrefixIntegration(t *testing.T) {
 				wantPrefix += "\n" + memory.BodyRules
 			}
 			if Structure {
-				wantPrefix += "\n" + memory.StructureRules
+				appendix := memory.StructureRules
+				if tc.critic != "" {
+					appendix = memory.CustomPromptStructureRules
+				}
+				wantPrefix += "\n" + appendix
 			}
 			var prompts []string
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +192,9 @@ func TestCriticCachePrefixIntegration(t *testing.T) {
 				first, second := m.Content[0], m.Content[1]
 				if m.Role != "user" || first.Type != "text" || second.Type != "text" || first.Text != wantPrefix || first.CacheControl["type"] != "ephemeral" || second.CacheControl != nil || wire.CacheControl != nil || !strings.HasPrefix(second.Text, "\n\nKNOWN:\n") {
 					t.Error("incorrect critic cache breakpoint")
+				}
+				if strings.Contains(second.Text, "CHECK AGAINST THIS TURN") != tc.checkPairs {
+					t.Error("incorrect dynamic check-pair section on the wire")
 				}
 				prompts = append(prompts, first.Text+second.Text)
 				fmt.Fprintf(w, `{"content":[{"type":"text","text":%q}]}`, answer)

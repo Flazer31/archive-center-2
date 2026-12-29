@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,18 +23,20 @@ import (
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/pipeline"
+	"archivecenter2/goservice/internal/provider"
 	"archivecenter2/goservice/internal/secret"
 	"archivecenter2/goservice/internal/store"
 )
 
 type maintenanceFixture struct {
-	m       *maintenance
-	mu      sync.Mutex
-	texts   []string
-	fail    bool
-	block   <-chan struct{}
-	entered chan<- struct{}
-	jobs    map[string][]int64
+	m        *maintenance
+	mu       sync.Mutex
+	texts    []string
+	requests int
+	fail     bool
+	block    <-chan struct{}
+	entered  chan<- struct{}
+	jobs     map[string][]int64
 }
 
 func newMaintenanceFixture(t *testing.T, model string) *maintenanceFixture {
@@ -44,6 +48,9 @@ func newMaintenanceFixture(t *testing.T, model string) *maintenanceFixture {
 		t.Fatal(err)
 	}
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.requests++
+		f.mu.Unlock()
 		var req struct {
 			Model  string          `json:"model"`
 			Input  json.RawMessage `json:"input"`
@@ -182,6 +189,13 @@ func (f *maintenanceFixture) calls() []string {
 	defer f.mu.Unlock()
 	return append([]string{}, f.texts...)
 }
+
+func (f *maintenanceFixture) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.requests
+}
+
 func eventuallyMaintenance(t *testing.T, fn func() bool) {
 	t.Helper()
 	until := time.Now().Add(5 * time.Second)
@@ -192,6 +206,243 @@ func eventuallyMaintenance(t *testing.T, fn func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("maintenance state did not settle")
+}
+
+type cancellableMaintenanceStore struct {
+	maintenanceStore
+	keys func(context.Context) ([]string, error)
+}
+
+func (s cancellableMaintenanceStore) SessionKeysContext(ctx context.Context) ([]string, error) {
+	return s.keys(ctx)
+}
+
+type maintenanceIndexStore struct{ generate.Store }
+
+func (maintenanceIndexStore) LoadSession(key string) (*lifecycle.Session, bool, error) {
+	return lifecycle.NewSession(key), true, nil
+}
+
+func (maintenanceIndexStore) CurrentJobs([]memory.Source) ([]int64, error) { return []int64{1}, nil }
+
+func newCancellableMaintenance(t *testing.T, keys func(context.Context) ([]string, error)) (*maintenance, http.HandlerFunc, http.HandlerFunc) {
+	t.Helper()
+	emb, err := provider.NewEmbedder(provider.EmbedConfig{Provider: "ollama", Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &maintenance{
+		mods:   &models{embedder: emb},
+		worker: generate.NewWorker(maintenanceIndexStore{}, nil, "", time.Minute),
+		pipe:   pipeline.New(nil), server: observe.NewServer(nil),
+	}
+	reindex := func(w http.ResponseWriter, r *http.Request) {
+		m.reindexWithStore(w, r, cancellableMaintenanceStore{keys: keys})
+	}
+	reset := func(w http.ResponseWriter, r *http.Request) {
+		m.resetWithStore(w, r, context.Context.Err)
+	}
+	return m, reindex, reset
+}
+
+func waitMaintenance[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for maintenance")
+		var zero T
+		return zero
+	}
+}
+
+func serveMaintenance(ctx context.Context, handler http.HandlerFunc, method, path, body string) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body)))
+		done <- rec
+	}()
+	return done
+}
+
+func TestMaintenanceResetPreemptsQueuedReindex(t *testing.T) {
+	scanned := make(chan struct{}, 1)
+	m, reindex, resetHandler := newCancellableMaintenance(t, func(context.Context) ([]string, error) {
+		scanned <- struct{}{}
+		return nil, nil
+	})
+	indexStarted, indexCancelled := make(chan struct{}), make(chan struct{})
+	m.worker.Index = func(ctx context.Context, _ []int64) error {
+		close(indexStarted)
+		<-ctx.Done()
+		close(indexCancelled)
+		return ctx.Err()
+	}
+	workerDone := make(chan struct{})
+	go func() { defer close(workerDone); m.worker.Run(t.Context()) }()
+	t.Cleanup(func() { waitMaintenance(t, workerDone) })
+	m.worker.Reindex("chat:active-index")
+	waitMaintenance(t, indexStarted)
+	post := serveMaintenance(t.Context(), reindex, "POST", "/v2/system/reindex", `{"mode":"all"}`)
+	eventuallyMaintenance(t, func() bool {
+		if m.mods.save.TryLock() {
+			m.mods.save.Unlock()
+			return false
+		}
+		return true
+	})
+	reset := serveMaintenance(t.Context(), resetHandler, "POST", "/v2/system/reset", `{"phrase":"전체 DB 초기화"}`)
+	if rec := waitMaintenance(t, post); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("interrupted reindex = %d %s", rec.Code, rec.Body)
+	}
+	waitMaintenance(t, indexCancelled)
+	if rec := waitMaintenance(t, reset); rec.Code != http.StatusOK {
+		t.Fatalf("reset = %d %s", rec.Code, rec.Body)
+	}
+	select {
+	case <-scanned:
+		t.Fatal("cancelled POST entered the scan")
+	default:
+	}
+}
+
+func TestMaintenancePreviewCancellationAndReset(t *testing.T) {
+	for _, mode := range []string{"client", "reset", "shutdown"} {
+		t.Run(mode, func(t *testing.T) {
+			entered, releaseScan := make(chan struct{}), make(chan struct{})
+			var release sync.Once
+			defer release.Do(func() { close(releaseScan) })
+			cancelled := make(chan error, 1)
+			m, reindex, resetHandler := newCancellableMaintenance(t, func(ctx context.Context) ([]string, error) {
+				close(entered)
+				<-ctx.Done()
+				cancelled <- context.Cause(ctx)
+				if mode == "reset" {
+					<-releaseScan
+				}
+				return nil, ctx.Err()
+			})
+			base, shutdown := context.WithCancel(t.Context())
+			defer shutdown()
+			m.baseCtx = base
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m.mods.save.Lock()
+			preview := serveMaintenance(ctx, reindex, "GET", "/v2/system/reindex?mode=all", "")
+			select {
+			case <-entered:
+				m.mods.save.Unlock()
+			case <-time.After(5 * time.Second):
+				m.mods.save.Unlock()
+				t.Fatal("preview waited for settings lock")
+			}
+			wantCause := context.Canceled
+			switch mode {
+			case "client":
+				cancel()
+			case "shutdown":
+				shutdown()
+			case "reset":
+				wantCause = errReset
+				reset := serveMaintenance(t.Context(), resetHandler, "POST", "/v2/system/reset", `{"phrase":"전체 DB 초기화"}`)
+				if rec := waitMaintenance(t, reset); rec.Code != http.StatusOK {
+					t.Fatalf("reset during preview = %d %s", rec.Code, rec.Body)
+				}
+				release.Do(func() { close(releaseScan) })
+			}
+			if cause := waitMaintenance(t, cancelled); !errors.Is(cause, wantCause) {
+				t.Fatalf("preview cancellation = %v, want %v", cause, wantCause)
+			}
+			if rec := waitMaintenance(t, preview); rec.Code != http.StatusInternalServerError {
+				t.Fatalf("cancelled preview = %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestUpkeepGateCancelsDrainsAndResumes(t *testing.T) {
+	var gate upkeepGate
+	started, cancelled, drained := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	allowDrain := make(chan struct{})
+	var releaseDrain sync.Once
+	defer releaseDrain.Do(func() { close(allowDrain) })
+	step := make(chan error, 1)
+	go func() {
+		step <- gate.step(t.Context(), func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			<-allowDrain
+			close(drained)
+			return ctx.Err()
+		})
+	}()
+	waitMaintenance(t, started)
+	resetStarted, resetDone := make(chan struct{}), make(chan error, 1)
+	allowReset := make(chan struct{})
+	var releaseReset sync.Once
+	defer releaseReset.Do(func() { close(allowReset) })
+	go func() {
+		resetDone <- gate.pause(func() error {
+			select {
+			case <-drained:
+			default:
+				return errors.New("upkeep still in flight inside reset")
+			}
+			close(resetStarted)
+			<-allowReset
+			return nil
+		})
+	}()
+	waitMaintenance(t, cancelled)
+	releaseDrain.Do(func() { close(allowDrain) })
+	if err := waitMaintenance(t, step); !errors.Is(err, context.Canceled) {
+		t.Fatalf("upkeep returned %v", err)
+	}
+	waitMaintenance(t, resetStarted)
+	resumed := make(chan error, 1)
+	go func() {
+		resumed <- gate.step(t.Context(), func(ctx context.Context) error {
+			select {
+			case <-allowReset:
+				return ctx.Err()
+			default:
+				return errors.New("upkeep ran inside reset")
+			}
+		})
+	}()
+	releaseReset.Do(func() { close(allowReset) })
+	if err := waitMaintenance(t, resetDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitMaintenance(t, resumed); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type unavailableVectorCount struct{ modelStore }
+
+func (unavailableVectorCount) EmbeddingSpace(string) (string, int, error) { return "", 0, nil }
+func (unavailableVectorCount) VectorsWaiting(string) (int, error) {
+	return 0, errors.New("synthetic vector count read failure")
+}
+
+func TestMaintenanceReportsUnknownVectorCount(t *testing.T) {
+	m, _, _ := newCancellableMaintenance(t, nil)
+	m.mods.db = unavailableVectorCount{}
+	st := newStatus(nil, m.mods, m.worker)
+	st.observe = m.server
+	mv := m.mods.view()
+	emb := mv["embedding"].(map[string]any)
+	if emb["reindex_state"] != "unknown" || emb["vectors_waiting"] != 0 || emb["vectors_waiting_unknown"] != true {
+		t.Fatalf("model embedding status = %v", emb)
+	}
+	status := st.viewWithModels("", mv)["embedding"].(map[string]any)
+	if status["waiting_vectors"] != 0 || status["vectors_waiting_unknown"] != true {
+		t.Fatalf("runtime embedding status = %v", status)
+	}
 }
 
 func TestMaintenanceReindexMissing(t *testing.T) {
@@ -231,6 +482,118 @@ func TestMaintenanceReindexMissing(t *testing.T) {
 	if len(got) != 2 || !strings.Contains(strings.Join(got, "\n"), "B의 빠진 기억") {
 		t.Fatalf("wrong documents %v", got)
 	}
+}
+
+func TestMaintenanceMissingReindexRestoresInvalidatedLinksWithoutReembedding(t *testing.T) {
+	f := newMaintenanceFixture(t, "voyage-4-large")
+	f.seed(t, "A", "The orchard gate stays locked.")
+	f.seed(t, "B", "The old path leads to the river.")
+	db, worker := f.m.db, f.m.worker
+	jobs := f.jobs["A"]
+	if err := worker.Index(t.Context(), jobs); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.requestCount()
+	if calls == 0 {
+		t.Fatal("initial indexing did not call the fixture provider")
+	}
+	space := f.m.mods.query().SpaceKey()
+	local, _, err := db.LoadSession("chat:A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	past, _, err := db.LoadSession("chat:B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := memory.Own(local)
+	assertRanking := func(want string) {
+		t.Helper()
+		delivery, err := db.Deliver(scope, store.DeliveryRequest{
+			Input: "The orchard gate stays locked.", Model: space, Query: []float32{1, 0, 0}, Chars: 2000,
+		})
+		if err != nil || delivery.Candidates != 1 || delivery.Ranked != want {
+			t.Fatalf("delivery ranking = %q, want %q, candidates %d, error %v", delivery.Ranked, want, delivery.Candidates, err)
+		}
+	}
+	assertRanking("similarity+recency")
+	// Exercise manual repair with the production callback left unset.
+	if err := db.SetPast(local.Key, memory.PastOf(past)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPast(local.Key, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertRanking("recency")
+	links, err := db.LinkedDocHashesContext(t.Context(), space, jobs)
+	if err != nil || len(links) != 0 {
+		t.Fatalf("links after detach = %v, error %v", links, err)
+	}
+	path := "/v2/system/reindex"
+	call := wave3Server(t, f.m.server, newRelayBroker(), newHUD(db, f.m.pipe, worker, f.m.status), f.m)
+	preview := func(want float64) {
+		t.Helper()
+		got := call("GET", path+"?mode=missing&chat_id=A", "", "wave3-token")
+		if got.Code != 200 || got.V["count"] != want {
+			t.Fatalf("missing preview = %d %s, want count %v", got.Code, got.Raw, want)
+		}
+	}
+	preview(1)
+	assertRanking("recency")
+	post := call("POST", path, `{"chat_id":"A","mode":"missing"}`, "wave3-token")
+	if post.Code != 200 || post.V["count"] != float64(1) {
+		t.Fatalf("missing reindex = %d %s", post.Code, post.Raw)
+	}
+	assertRanking("similarity+recency")
+	preview(0)
+	f.start(t)
+	eventuallyMaintenance(t, func() bool { return worker.Diagnostics()["index_backlog_chats"] == 0 })
+	if err := worker.Maintain(func() error {
+		if extra := f.requestCount() - calls; extra != 0 {
+			t.Errorf("missing reindex made %d additional embedding provider calls", extra)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAttachSchedulesReindexOfExistingJobs(t *testing.T) {
+	f := newMaintenanceFixture(t, "voyage-4-large")
+	f.seed(t, "A", "Local record.")
+	f.seed(t, "B", "Earlier record.")
+	db, worker := f.m.db, f.m.worker
+	for _, jobs := range f.jobs {
+		if err := worker.Index(t.Context(), jobs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	space := f.m.mods.query().SpaceKey()
+	jobs := f.jobs["A"]
+	before, err := db.LinkedDocHashesContext(t.Context(), space, jobs)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("initial links = %v, error %v", before, err)
+	}
+	// Leave the store callback unset so the endpoint must enqueue the work.
+	call := wave3Server(t, f.m.server, newRelayBroker(), newHUD(db, f.m.pipe, worker, f.m.status), f.m)
+	if got := call("POST", "/v2/chats/attach", `{"chat_id":"A","chats":["B"]}`, "wave3-token"); got.Code != 200 {
+		t.Fatalf("attach = %d %s", got.Code, got.Raw)
+	}
+	if n := worker.Diagnostics()["index_backlog_chats"]; n != 1 {
+		t.Fatalf("attach queued %v chats for indexing, want 1", n)
+	}
+	links, err := db.LinkedDocHashesContext(t.Context(), space, jobs)
+	if err != nil || len(links) != 0 {
+		t.Fatalf("links before queued indexing = %v, error %v", links, err)
+	}
+	f.start(t)
+	eventuallyMaintenance(t, func() bool {
+		links, err := db.LinkedDocHashesContext(t.Context(), space, jobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reflect.DeepEqual(links, before)
+	})
 }
 
 func TestMaintenanceReindexAllSelectedChat(t *testing.T) {
@@ -531,6 +894,74 @@ func TestMaintenanceResetWaitsForInFlightIndex(t *testing.T) {
 	}
 	if v := getStatus(t, f.m.status); len(v["activity"].([]any)) != 0 || v["embedding"].(map[string]any)["state"] != "unknown" {
 		t.Fatal("late index result restored status")
+	}
+}
+
+func TestResetSurvivesClientDisconnectAfterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shutdown bool
+	}{{name: "disconnect"}, {name: "shutdown", shutdown: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, "voyage-4-large")
+			f.seed(t, "A", "retained until commit")
+			base, stop := context.WithCancel(context.Background())
+			defer stop()
+			f.m.baseCtx = base
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			raw, err := sql.Open("mysql", os.Getenv("AC2_TEST_MARIADB_DSN")+"ac2_test_models")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			holder, err := raw.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Close()
+			if _, err := holder.ExecContext(ctx, "LOCK TABLES raw_observations READ"); err != nil {
+				t.Fatal(err)
+			}
+			unlock := func() {
+				if _, err := holder.ExecContext(context.Background(), "UNLOCK TABLES"); err != nil {
+					t.Error(err)
+				}
+			}
+			defer unlock()
+
+			req := httptest.NewRequestWithContext(ctx, "POST", "/maintenance/reset", strings.NewReader(`{"phrase":"전체 DB 초기화"}`))
+			resp := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				f.m.reset(resp, req)
+			}()
+			eventuallyMaintenance(t, func() bool {
+				var waiting int
+				err := raw.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB=DATABASE() AND INFO LIKE 'DELETE FROM %raw_observations%'").Scan(&waiting)
+				return err == nil && waiting == 1
+			})
+			cancel()
+			if tc.shutdown {
+				stop()
+			} else {
+				unlock()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("admitted reset did not finish")
+			}
+			keys, err := f.m.db.SessionKeys()
+			if tc.shutdown {
+				if resp.Code != 500 || err != nil || len(keys) != 1 {
+					t.Fatalf("shutdown should roll back, response=%d keys=%v err=%v", resp.Code, keys, err)
+				}
+			} else if resp.Code != 200 || err != nil || len(keys) != 0 {
+				t.Fatalf("disconnect should commit, response=%d keys=%v err=%v", resp.Code, keys, err)
+			}
+		})
 	}
 }
 

@@ -66,7 +66,7 @@ func TestWave2B2AliasProtectionEndpoints(t *testing.T) {
 				k.Memories = []memory.KnownMemory{{ID: "M1", Memory: memory.Memory{Kind: "event", Body: "The bell rang"}}}
 			}
 			a := newSceneAnchors(k, nil, nil, 0, 0, "Masked knight arrives", nil, nil)
-			general, retained := aliasLines(k, a, NewAwarenessBook(k))
+			general, retained := aliasLines(k, a, NewAwarenessBook(k), nil)
 			if target == "" && (len(general) != 1 || len(retained) != 0) ||
 				target != "" && (len(general) != 0 || len(retained) != 1 || !strings.Contains(retained[0], "hide from: Observer")) {
 				t.Fatalf("target=%q count=%d general=%q retained=%q", target, count, general, retained)

@@ -163,37 +163,7 @@ func (d *DB) BodySettingsRevisionMark(ctx context.Context, chatKey string, scope
 		return "", err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT session_key, who, SHA2(spec, 256) FROM body_settings
-		WHERE session_key IN (`+placeholders(len(args))+`) ORDER BY session_key, who`, args...)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var session, who, spec string
-		if err := rows.Scan(&session, &who, &spec); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(h, "%q %q %q\n", session, who, spec)
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	events, err := tx.QueryContext(ctx, `SELECT session_key, id, job_id, pos, kind, who, day_text, SHA2(detail, 256), COALESCE(SHA2(result, 256),'')
-		FROM body_events WHERE session_key IN (`+placeholders(len(args))+`) ORDER BY session_key, job_id, pos, id`, args...)
-	if err != nil {
-		return "", err
-	}
-	defer events.Close()
-	for events.Next() {
-		var id, job, pos int64
-		var session, kind, who, day, detail, result string
-		if err := events.Scan(&session, &id, &job, &pos, &kind, &who, &day, &detail, &result); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(h, "%q %d %d %d %q %q %q %q %q\n", session, id, job, pos, kind, who, day, detail, result)
-	}
-	if err := events.Err(); err != nil {
+	if err := lifecycleRegistry().writeRevision(ctx, tx, h, args); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil

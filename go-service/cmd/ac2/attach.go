@@ -337,6 +337,7 @@ func attachHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worke
 				s.Past = past
 				if worker != nil {
 					worker.Notify(s.Key, memory.WithPast(s))
+					worker.Reindex(s.Key)
 				}
 				return nil
 			})

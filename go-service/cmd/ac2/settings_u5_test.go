@@ -153,7 +153,7 @@ func TestU5PromptEndpointControlsGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the structure rules follow an edited prompt too (1.3)
-	if prompts[0] != memory.PromptWithInstructions(src, "", custom+"\n"+memory.StructureRules) {
+	if prompts[0] != memory.PromptWithInstructions(src, "", custom+"\n"+memory.CustomPromptStructureRules) {
 		t.Fatal("stored instructions did not reach actual provider request with source/date")
 	}
 	// A restore deletes the override; subsequent generation uses today's code default.

@@ -14,7 +14,7 @@ import (
 // Decision models (1.0 E02): models that answer typed questions with
 // probabilities instead of writing text, over the System One API (POST
 // <base>/v1/systemone {model, state, questions}). Ollama's Clef (local
-// Ollama signed in to ollama.com with clef:cloud, or ollama.com itself
+// Ollama signed in to ollama.com with clef-2:cloud, or ollama.com itself
 // with a key) and TypeSafe's Jev. Google's Gemini Decision (1.3) asks the
 // same questions over its Decisions API (POST <base>/decisions {model,
 // input, questions}, Google AI Studio's key; not on Vertex yet).
@@ -35,8 +35,8 @@ type DecisionProvider struct {
 // DecisionProviders are the services offered, in order (a local Ollama is
 // shown only once saved; see the settings handler).
 var DecisionProviders = []DecisionProvider{
-	{ID: "ollama", Label: "Ollama (이 PC의 Ollama, ollama.com 로그인)", DefaultURL: "http://127.0.0.1:11434", DefaultModel: "clef:cloud", KeyOptional: true},
-	{ID: "ollama_cloud", Label: "Ollama Cloud (ollama.com 직접, API 키)", DefaultURL: "https://ollama.com", DefaultModel: "clef"},
+	{ID: "ollama", Label: "Ollama (이 PC의 Ollama, ollama.com 로그인)", DefaultURL: "http://127.0.0.1:11434", DefaultModel: "clef-2:cloud", KeyOptional: true},
+	{ID: "ollama_cloud", Label: "Ollama Cloud (ollama.com 직접, API 키)", DefaultURL: "https://ollama.com", DefaultModel: "clef-2"},
 	{ID: "typesafe", Label: "TypeSafe Jev", DefaultURL: "https://api.typesafe.ai", DefaultModel: "jev-1.13.0"},
 	{ID: "gemini", Label: "Gemini Decision (Google AI Studio, API 키)", DefaultURL: "https://generativelanguage.googleapis.com/v1beta", DefaultModel: "gemini-decision-1"},
 	{ID: "openrouter", Label: "OpenRouter (Gemini Decision 등, API 키)", DefaultURL: "https://openrouter.ai/api/alpha", DefaultModel: "google/gemini-decision-1"},

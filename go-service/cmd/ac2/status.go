@@ -240,8 +240,11 @@ func diagInt(d map[string]any, k string) int {
 // the first that holds of: embedding_failed, retrying, generating,
 // given_up, no_critic, done.
 func (s *status) view(chat string) map[string]any {
+	return s.viewWithModels(chat, s.mods.view())
+}
+
+func (s *status) viewWithModels(chat string, mv map[string]any) map[string]any {
 	d := s.worker.Diagnostics()
-	mv := s.mods.view()
 	critic := mv["critic"].(map[string]any)
 	emb := mv["embedding"].(map[string]any)
 	model, _ := emb["vector_model"].(string) // "" = no embedding connection
@@ -268,6 +271,7 @@ func (s *status) view(chat string) map[string]any {
 		vstate = "ok"
 	}
 	waitingVectors, _ := emb["vectors_waiting"].(int)
+	waitingVectorsUnknown, _ := emb["vectors_waiting_unknown"].(bool)
 	// the chat's own generation, or the whole backend's without a chat
 	var cs generate.ChatState
 	if chat != "" {
@@ -295,7 +299,7 @@ func (s *status) view(chat string) map[string]any {
 		chip = "no_critic"
 	}
 	vector := map[string]any{"model": model, "key_set": keySet, "state": vstate, "waiting_vectors": waitingVectors, "backlog_chats": diagInt(d, "index_backlog_chats"),
-		"index_failing": index.Failing, "query_failing": query.Failing}
+		"vectors_waiting_unknown": waitingVectorsUnknown, "index_failing": index.Failing, "query_failing": query.Failing}
 	vector["failures"] = diagInt(d, "index_failures")
 	vector["running_chats"] = diagInt(d, "index_running_chats")
 	vector["running_sessions"] = d["index_running_sessions"]

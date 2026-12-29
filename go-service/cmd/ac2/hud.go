@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -234,8 +235,12 @@ func (h *hud) progress(p generate.Progress) {
 	at := h.now()
 	sources := []store.HUDJobSource{{Turn: p.Turn, Source: p.Source}}
 	if p.Kind == "indexing" || p.Kind == "index_finished" {
+		ctx := p.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		var err error
-		sources, err = h.db.HUDJobSources(p.Jobs)
+		sources, err = h.db.HUDJobSourcesContext(ctx, p.Jobs)
 		if err != nil {
 			return
 		} // missing diagnostics never changes worker behavior
@@ -333,6 +338,10 @@ func (h *hud) generationState(off bool, job store.HUDJob, v hudClock, w generate
 }
 
 func (h *hud) view(chat string) (map[string]any, error) {
+	return h.viewWithCritic(chat, h.st.mods.view()["critic"].(map[string]any))
+}
+
+func (h *hud) viewWithCritic(chat string, critic map[string]any) (map[string]any, error) {
 	settings, err := h.db.HUDSettings()
 	if err != nil {
 		return nil, err
@@ -341,7 +350,6 @@ func (h *hud) view(chat string) (map[string]any, error) {
 	failures := []hudFailure{}
 	notices := []hudNotice{}
 	active := false
-	critic := h.st.mods.view()["critic"].(map[string]any)
 	criticReady := critic["provider"] != "" && critic["problem"] == ""
 	workerState := h.worker.Chat("chat:" + chat)
 	var readErr error
@@ -601,7 +609,9 @@ func (h *hud) handler() http.HandlerFunc {
 						continue
 					}
 					src := memory.SourceOf(s.Key, t)
-					h.worker.RetryTurn(s.Key, t.ID, func() error { return h.db.RearmHUDTurn(src) })
+					h.worker.RetryTurnContext(s.Key, t.ID, func(ctx context.Context) error {
+						return h.db.RearmHUDTurnContext(ctx, src)
+					})
 					h.mu.Lock()
 					c := h.chat(s.Key)
 					v := c.turns[t.ID]

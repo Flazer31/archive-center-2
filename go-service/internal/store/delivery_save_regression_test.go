@@ -138,8 +138,12 @@ func TestA24LateOriginalAndSameGenerationEdit(t *testing.T) {
 
 func TestA24FullDetailRoundTrip(t *testing.T) {
 	db := testDB(t)
-	raw := `{"memories":[{"id":"m1","kind":"event","body":"10냥 중 3냥을 주어 7냥","q":"인용","imp":0,"at":"M88","was":["M1.1","M2"],"scene":"S1","roles":{"actor":["N1"],"target":["N2"],"object":["N3"],"place":["N4"],"speaker":["N5"],"listener":["N6"]},"time":"이틀 전","effects":[{"about":"N1","slot":"돈","before":"10냥","value":"7냥","delta":"-3냥","was":"M1.1"},{"about":"M4","status":"partial"}],"outcome":"partial","setting":"흐린 날","seen_by":["N2"],"knows":[{"who":"N2","via":"전언","from":"N5","extent":"부분","part":"금액","ref":"M9","q":"들었다"}],"unaware":["N3"],"hide_from":["N4"],"allow_to":["public_narration"]},{"id":"m2","kind":"fact","body":"매일 저녁 연락","about":"N1","slot":"연락","mode":"의무","to":"N2","scope":"여행 중","terms":"매일 저녁, 예외는 통신 불능","status":"active"},{"id":"m3","kind":"view","body":"믿지만 불안","owner":"N2","about":"M9","aspect":"emotion","basis":{"via":"전언","from":"N5","ref":"M9","confidence":"아마"},"affect":{"intensity":"조금","persistence":"남음"},"expressed":"속으로만","differs":"unknown"}]}`
-	j, it, _ := a24Save(t, db, turnSource(twoTurnSession(), 0), raw)
+	s := twoTurnSession()
+	a24Save(t, db, turnSource(s, 0), `{"entities":[{"id":"n1","name":"리나"},{"id":"n2","name":"서진"},{"id":"n3","name":"도윤"},{"id":"n4","name":"북문"},{"id":"n5","name":"민서"},{"id":"n6","name":"민재"}],
+		"scenes":[{"id":"s1","change":"open"}],"memories":[{"id":"m1","kind":"event","body":"돈을 받았다","effects":[{"about":"n1","slot":"돈","value":"10냥"}]},
+		{"id":"m2","kind":"fact","body":"이전 기록"},{"id":"m3","kind":"event","body":"이야기를 들었다"},{"id":"m4","kind":"fact","mode":"의무","body":"대금을 지불한다"}]}`)
+	raw := `{"memories":[{"id":"m1","kind":"event","body":"10냥 중 3냥을 주어 7냥","q":"인용","imp":0,"at":"M1","was":["M1.1","M2"],"scene":"S1","roles":{"actor":["N1"],"target":["N2"],"object":["N3"],"place":["N4"],"speaker":["N5"],"listener":["N6"]},"time":"이틀 전","effects":[{"about":"N1","slot":"돈","before":"10냥","value":"7냥","delta":"-3냥","was":"M1.1"},{"about":"M4","status":"partial"}],"outcome":"partial","setting":"흐린 날","seen_by":["N2"],"knows":[{"who":"N2","via":"전언","from":"N5","extent":"부분","part":"금액","ref":"M3","q":"들었다"}],"unaware":["N3"],"hide_from":["N4"],"allow_to":["public_narration"]},{"id":"m2","kind":"fact","body":"매일 저녁 연락","about":"N1","slot":"연락","mode":"의무","to":"N2","scope":"여행 중","terms":"매일 저녁, 예외는 통신 불능","status":"active"},{"id":"m3","kind":"view","body":"믿지만 불안","owner":"N2","about":"M3","aspect":"emotion","basis":{"via":"전언","from":"N5","ref":"M3","confidence":"아마"},"affect":{"intensity":"조금","persistence":"남음"},"expressed":"속으로만","differs":"unknown"}]}`
+	j, it, _ := a24Save(t, db, turnSource(s, 1), raw)
 	original := parse(t, raw)
 	for i, m := range it.Memories {
 		want := original.Memories[i]

@@ -344,3 +344,59 @@ func TestFoldBoundaryOnAName(t *testing.T) {
 		t.Fatalf("the caller's entities were changed")
 	}
 }
+
+func TestFoldClosedKeepsHowOnEachEffect(t *testing.T) {
+	out, _ := Parse(`{"memories":[{"id":"ev","kind":"event","about":"N2","body":"Public scene","hide_from":["N9"]}],
+		"closed":[{"ref":"M1","status":"fulfilled","how":"Private resolution"},
+		{"ref":"M2","status":"cancelled","how":"Public scene"},
+		{"ref":"M3","status":"resolved"},{"ref":"M4","status":"fulfilled","how":"Standing detail"}]}`)
+	known := Known{Memories: []KnownMemory{{ID: "M4", Memory: Memory{Kind: "fact", Mode: "의무", Standing: true}}}}
+	got, notes := Fold(out, known)
+	if len(got.Memories) != 1 || len(notes) != 1 {
+		t.Fatalf("memories %+v, notes %v", got.Memories, notes)
+	}
+	ev := got.Memories[0]
+	if ev.Body != "Public scene" || ev.About != "N2" || len(ev.HideFrom) != 1 || ev.HideFrom[0] != "N9" || len(ev.Effects) != 3 {
+		t.Fatalf("carrier changed: %+v", ev)
+	}
+	for i, want := range []string{"Private resolution", "Public scene", ""} {
+		if ev.Effects[i].How != want {
+			t.Errorf("effect %d: %+v, want how %q", i, ev.Effects[i], want)
+		}
+	}
+	shown := RenderKnown(Selection{Memories: []KnownMemory{{ID: "M8", Memory: ev}}}, nil)
+	if strings.Contains(shown, "Private resolution") {
+		t.Fatalf("closure detail leaked into carrier text: %q", shown)
+	}
+}
+
+func TestFoldDiscardsRawEffectHow(t *testing.T) {
+	out, _ := Parse(`{"memories":[{"id":"m1","kind":"event","body":"The courier arrived",
+		"effects":[{"about":"M1","status":"fulfilled","how":"Unvalidated evidence"}]}],
+		"closed":[{"ref":"M2","status":"fulfilled","how":"The receipt was signed"}]}`)
+	got, notes := Fold(out, Known{})
+	effects := got.Memories[0].Effects
+	if len(notes) != 0 || len(effects) != 2 ||
+		effects[0].About != "M1" || effects[0].Status != "fulfilled" || effects[0].How != "" ||
+		effects[1].About != "M2" || effects[1].How != "The receipt was signed" {
+		t.Fatalf("effects %+v, notes %v", effects, notes)
+	}
+	if out.Memories[0].Effects[0].How != "Unvalidated evidence" {
+		t.Fatal("Fold modified the parsed input")
+	}
+}
+
+func TestFoldClosedSyntheticCarrierKeepsLaterHow(t *testing.T) {
+	out, _ := Parse(`{"closed":[{"ref":"M0","status":"cancelled"},
+		{"ref":"M1","status":"fulfilled","how":"First"},
+		{"ref":"M2","status":"cancelled","how":"Second"}]}`)
+	got, notes := Fold(out, Known{})
+	if len(got.Memories) != 1 || len(notes) != 1 {
+		t.Fatalf("memories %+v, notes %v", got.Memories, notes)
+	}
+	ev := got.Memories[0]
+	if ev.Body != "First" || len(ev.Effects) != 2 || ev.Effects[0].About != "M1" ||
+		ev.Effects[1].About != "M2" || ev.Effects[1].How != "Second" {
+		t.Fatalf("synthetic carrier: %+v", ev)
+	}
+}

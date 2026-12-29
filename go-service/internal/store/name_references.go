@@ -20,7 +20,10 @@ func memoryReferenceSlots(m *memory.Memory, visit func(string, *string)) {
 // namespace but still refer to a persistent record.
 func mapStoredReference(r *resolver, ref string) string {
 	if inner, ok := strings.CutPrefix(ref, retiredBasisPrefix); ok {
-		return retiredBasisPrefix + r.ref(canonicalRecordID(inner))
+		if resolved := r.ref(canonicalRecordID(inner)); resolved != "" {
+			return retiredBasisPrefix + resolved
+		}
+		return ""
 	}
 	if id := canonicalRecordID(ref); id != ref {
 		if _, mapped := r.ids[id]; mapped {
@@ -273,7 +276,7 @@ func recordNameRef(tx *sql.Tx, op int64, session string, job int64, table string
 // The actual user relations are authoritative, including old rename aliases.
 // A revoked merge deletes only its own relation, so existing readers need no
 // second state predicate and model disguise relations never enter this map.
-func userNameResolver(tx *sql.Tx) (*resolver, error) {
+func userNameResolver(tx querier) (*resolver, error) {
 	aliases := map[string]string{}
 	rows, err := tx.Query(`SELECT r.name_ref,COALESCE((SELECT c.origin_ref FROM name_ref_changes c WHERE c.row_table='name_relations' AND c.row_id=r.id AND c.path='same_as' ORDER BY c.id DESC LIMIT 1),r.same_as) FROM name_relations r WHERE r.how='user_alias' ORDER BY r.id`)
 	if err != nil {
@@ -439,8 +442,12 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 	// Generation already reported unresolved temporary references once.
 	probe := *r
 	probe.notes = nil
+	// Replay also sees carried rows and system-owned retired coordinates.
+	// The model's new references were already checked before storage.
+	probe.causal = false
 	r = &probe
 	changed := map[string]bool{}
+	projectionChanged := map[string]bool{}
 	// Only a journaled row or a row holding an alias key can change: a
 	// user resolver maps exactly its alias keys and nothing else.
 	aliases := make([]string, 0, len(r.ids))
@@ -525,6 +532,7 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			if err = writeMemoryMirrors(tx, v.session, v.job, v.id, m); err != nil {
 				return err
 			}
+			projectionChanged[v.session] = true
 		}
 		return nil
 	}
@@ -718,92 +726,28 @@ func applyNameReferencesBatch(tx *sql.Tx, job int64, opFor func(string) int64, r
 			}
 		}
 	}
-	if err := replayBodyReferences(tx, job, opFor, r); err != nil {
+	if err := lifecycleRegistry().each(func(e Extension) error {
+		if e.replayNameReferences == nil {
+			return nil
+		}
+		return e.replayNameReferences(tx, job, opFor, r)
+	}); err != nil {
 		return nil, err
 	}
 	out := []string{}
 	for s := range changed {
+		projectionChanged[s] = true
 		out = append(out, s)
 	}
+	sessions := make([]string, 0, len(projectionChanged))
+	for s := range projectionChanged {
+		sessions = append(sessions, s)
+	}
+	sort.Strings(sessions)
+	for _, s := range sessions {
+		if err := invalidateLTM(tx, s); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
-}
-
-// Body event references participate in the same merge journal. A global
-// replay first finds candidates without locks, then locks only their PKs.
-func replayBodyReferences(tx *sql.Tx, job int64, opFor func(string) int64, r *resolver) error {
-	set := map[int64]bool{}
-	if job == 0 {
-		if err := journaledRows(tx, "body_events", set); err != nil {
-			return err
-		}
-	}
-	var after int64
-	for {
-		where := "id>?"
-		args := []any{after}
-		if job != 0 {
-			where += " AND job_id=?"
-			args = append(args, job)
-		}
-		rows, err := chatRows(tx, "body_events", where+" ORDER BY id LIMIT 100", args...)
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			after = rowInt(row["id"])
-			var e memory.BodyEvent
-			if err := json.Unmarshal([]byte(rowString(row["detail"])), &e); err != nil {
-				return err
-			}
-			memory.BodyReferenceSlots(&e, func(_ string, p *string) {
-				if _, ok := r.ids[*p]; ok {
-					set[after] = true
-				}
-			})
-		}
-		if len(rows) < 100 {
-			break
-		}
-	}
-	for _, batch := range chunkIDs(sortedIDs(set), replayLockBatch) {
-		rows, err := chatRows(tx, "body_events", "id IN ("+placeholders(len(batch))+") ORDER BY id LIMIT 100 FOR UPDATE", idArgs(batch)...)
-		if err != nil {
-			return err
-		}
-		origins, err := referenceOriginsPage(tx, "body_events", batch)
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			id := rowInt(row["id"])
-			var e memory.BodyEvent
-			if err := json.Unmarshal([]byte(rowString(row["detail"])), &e); err != nil {
-				return err
-			}
-			changed := false
-			var refErr error
-			memory.BodyReferenceSlots(&e, func(path string, p *string) {
-				if refErr != nil {
-					return
-				}
-				var next string
-				next, refErr = referenceValue(tx, r, origins[id], opFor, rowString(row["session_key"]), rowInt(row["job_id"]), "body_events", id, path, *p, false)
-				changed = changed || next != *p
-				*p = next
-			})
-			if refErr != nil {
-				return refErr
-			}
-			if changed {
-				b, err := json.Marshal(e)
-				if err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`UPDATE body_events SET who=?, detail=? WHERE id=?`, e.Who, string(b), id); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }

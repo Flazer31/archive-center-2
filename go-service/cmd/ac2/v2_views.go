@@ -52,7 +52,7 @@ func v2RoleCapabilities(role string, m v2RoleModel) map[string]any {
 	return out
 }
 
-func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
+func v2Settings(routes map[string]http.HandlerFunc, st *status) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{}
 		for key, path := range map[string]string{
@@ -135,6 +135,8 @@ func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
 			"json_format_hint_providers": provider.JSONFormatHintProviders,
 		}
 		var ceilings struct {
+			MemoryChars   int `json:"memory_chars"`
+			SecretChars   int `json:"secret_chars"`
 			BodyChars     int `json:"body_chars"`
 			TendencyChars int `json:"tendency_chars"`
 		}
@@ -143,8 +145,31 @@ func v2Settings(routes map[string]http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		out["budgets"] = map[string]any{"general_default": store.DefaultMemoryChars, "secret_default": store.DefaultSecretChars, "body": ceilings.BodyChars, "tendency": ceilings.TendencyChars, "body_default": store.DefaultBodyChars, "tendency_default": store.DefaultTendencyChars, "preprocessing": preprocessingLimits()}
+		guide, err := st.db.NarrativeSettings(st.mods.box)
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
+		last := st.lastBudgetDelivery(r.URL.Query().Get("chat_id"))
+		budget, err := st.featureBudgetSummary(ceilings.MemoryChars, ceilings.SecretChars, ceilings.BodyChars, ceilings.TendencyChars, guide, last)
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
+		out["budget_summary"] = budget
 		v2JSON(w, out)
 	}
+}
+
+func budgetDelivery(raw json.RawMessage) *injection {
+	var last struct {
+		injection
+		None bool `json:"none"`
+	}
+	if json.Unmarshal(raw, &last) != nil || last.None {
+		return nil
+	}
+	return &last.injection
 }
 
 func v2Delivery(st *status) http.HandlerFunc {
@@ -179,6 +204,11 @@ func v2Delivery(st *status) http.HandlerFunc {
 		_ = json.Unmarshal(latest, &latestID)
 		monitor := st.requests.cacheView(r.URL.Query().Get("chat_id"), latestID.ID)
 		configured := map[string]int{"general": chars, "secret": secret, "body": bodyChars, "tendency": tendencyChars}
+		budget, err := st.featureBudgetSummary(chars, secret, bodyChars, tendencyChars, guide, budgetDelivery(latest))
+		if err != nil {
+			storeFailed(w, 500, err)
+			return
+		}
 		guideChars := guide.Chars
 		if !latestID.None {
 			chars, secret = latestID.CharsMax, latestID.SecretMax
@@ -191,6 +221,7 @@ func v2Delivery(st *status) http.HandlerFunc {
 			"configured_ceilings": configured,
 			"feature_ceilings":    map[string]any{"narrative": guideChars, "preprocessing": preprocessingLimits()},
 			"cache_monitor":       monitor,
+			"budget_summary":      budget,
 		})
 	}
 }
@@ -234,12 +265,13 @@ func (h *requestHistory) cacheView(chat string, deliveryID int64) map[string]any
 func v2Runtime(h *hud, st *status) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		chat := r.URL.Query().Get("chat_id")
-		hv, err := h.view(chat)
+		models := st.mods.view()
+		hv, err := h.viewWithCritic(chat, models["critic"].(map[string]any))
 		if err != nil {
 			storeFailed(w, 500, err)
 			return
 		}
-		sv := st.view(chat)
+		sv := st.viewWithModels(chat, models)
 		var timing any
 		if in, ok := sv["injection"].(*injection); ok && in != nil {
 			timing = deliveryTiming(in)

@@ -29,7 +29,7 @@ func TestMaking(t *testing.T) {
 	}
 	w.startMu.Unlock()
 	w.mu.Lock()
-	w.running["chat:A"] = func() {}
+	w.running["chat:A"] = func(error) {}
 	w.mu.Unlock()
 	if !w.Making("chat:A") {
 		t.Fatal("a run under way")

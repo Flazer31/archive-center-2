@@ -254,19 +254,24 @@ func Fold(out Output, k Known) (Output, []string) {
 		cloned := false
 		for j, e := range m.Effects {
 			filtered, keep := FilterStandingEffect(standing, e)
-			if filtered.Status == e.Status {
+			statusChanged := filtered.Status != e.Status
+			if !statusChanged && e.How == "" {
 				continue
 			}
 			if !cloned {
 				out.Memories[i].Effects = slices.Clone(m.Effects)
 				cloned = true
 			}
-			if !keep {
+			if statusChanged && !keep {
 				filtered.Was = slices.DeleteFunc(slices.Clone(e.Was), func(ref string) bool { return ref == e.About })
 			}
+			// Only a validated Closed entry can supply closure evidence.
+			filtered.How = ""
 			// Keep the effect slot for references to later effects.
 			out.Memories[i].Effects[j] = filtered
-			notes = append(notes, fmt.Sprintf("memories[%d].effects[%d]: ignored %q for standing obligation %s", i, j, e.Status, e.About))
+			if statusChanged {
+				notes = append(notes, fmt.Sprintf("memories[%d].effects[%d]: ignored %q for standing obligation %s", i, j, e.Status, e.About))
+			}
 		}
 	}
 	if len(out.Closed) > 0 {
@@ -281,6 +286,7 @@ func Fold(out Output, k Known) (Output, []string) {
 			}
 			e := Effect{About: c.Ref, Status: c.Status}
 			if carrier >= 0 {
+				e.How = c.How
 				out.Memories[carrier].Effects = append(append([]Effect{}, out.Memories[carrier].Effects...), e)
 				continue
 			}

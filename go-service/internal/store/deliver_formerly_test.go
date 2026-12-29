@@ -177,3 +177,36 @@ func TestFormerlyDatedBudget(t *testing.T) {
 		t.Fatalf("dated budget: IDs %v, chars %d/%d, block %q", tight.IDs, tight.Chars, req.Chars, tight.Block)
 	}
 }
+
+func TestFormerlyIgnoresForwardWas(t *testing.T) {
+	mems := []memory.Memory{
+		{Kind: "fact", About: "N1", Slot: "identity", Body: "The clerk is a witness.", Was: memory.Refs{"M2"}},
+		{Kind: "fact", About: "N1", Slot: "identity", Body: "The clerk is an archivist."},
+		{Kind: "fact", About: "N1", Slot: "identity", Body: "The clerk is a historian.", Was: memory.Refs{"M2"}},
+	}
+	db := fixtureDB(t, &contrastFixture{memories: mems, jobs: []int64{1, 2, 3}, holds: map[int64]string{1: HoldPin}})
+	scope := ledgerScope(3)
+	k, _, err := db.knownScope(scope, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := NewAwarenessBook(k).byID
+	sup := memory.Superseded(k)
+	if byID["M1"] == nil || byID["M2"] == nil || !sup["M2"] {
+		t.Fatal("fixture must have a replaced T2 record as the forward reference")
+	}
+	public := func(string) ([]memory.KnownAwareness, bool) { return nil, false }
+	if got := formerlyText(*byID["M1"], nil, byID, sup, nil, public, nil); got != "" {
+		t.Errorf("forward was rendered as an earlier value: %q", got)
+	}
+	d := bundleDelivery(t, db, scope, DeliveryRequest{Input: "대상", Chars: 3000})
+	for _, line := range strings.Split(d.PDFBlock, "\n") {
+		if strings.Contains(line, mems[0].Body) {
+			if strings.Contains(line, "(formerly") {
+				t.Errorf("T1 delivery showed a forward predecessor: %q", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("fixture must deliver T1: %q", d.PDFBlock)
+}

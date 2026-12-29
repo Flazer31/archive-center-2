@@ -227,6 +227,7 @@ func hypaHandler(pipe *pipeline.Pipeline, worker *generate.Worker, db *store.DB,
 				}
 				s.Past = past
 				worker.Notify(s.Key, memory.WithPast(s))
+				worker.Reindex(s.Key)
 			})
 		}
 		err := worker.WithChatOperation(locked)

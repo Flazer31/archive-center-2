@@ -647,6 +647,26 @@ func (a sceneAnchors) reaches(m *memory.KnownMemory, p int) bool {
 	return m.Kind == "fact" && m.Mode == "세계 규칙" && a.aboutHere(m)
 }
 
+// touches says whether an event concerns an entity the input or the latest
+// turn names without giving it a role (2.3): it set a value of that entity
+// that still holds, or that entity saw it and the scene shares a word with it.
+// These entities are read here only. As the record's own (entitiesOf) they
+// would put everybody an event mentions in the roster and reach the whole of
+// a person's past by name.
+func (a sceneAnchors) touches(m *memory.KnownMemory, sup map[string]bool) bool {
+	if m.Kind != "event" {
+		return false
+	}
+	for i, e := range m.Effects {
+		if e.About != "" && !sup[m.EffectRef(i)] && slices.ContainsFunc(a.aboutEntityIDs(e.About), func(id string) bool {
+			return a.called[a.resolve(id, m.Turn)]
+		}) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(m.SeenBy, func(id string) bool { return a.called[a.resolve(id, m.Turn)] }) && a.sharesWords(m)
+}
+
 // The end of a connection (UP10). A past event a person's name alone
 // reaches (the input, the latest turn or the shown turns name someone it is
 // about, and nothing else of the scene is in it) is not what the scene is
@@ -723,7 +743,7 @@ func lasting(m *memory.KnownMemory, sup map[string]bool) bool {
 // related lists the records a record is tied to, both ways: by a stored
 // link (causes, condition_of, fulfills, ...), and by its fields (was, basis,
 // the record it was recorded at, the records its effects name).
-func related(k memory.Known) (links, fields map[string][]string) {
+func related(k memory.Known, publicLinks []memory.KnownLink) (links, fields map[string][]string) {
 	links, fields = map[string][]string{}, map[string][]string{}
 	tie := func(out map[string][]string, x, y string) {
 		x, y = strings.SplitN(x, ".", 2)[0], strings.SplitN(y, ".", 2)[0]
@@ -732,7 +752,7 @@ func related(k memory.Known) (links, fields map[string][]string) {
 			out[y] = append(out[y], x)
 		}
 	}
-	for _, l := range k.Links {
+	for _, l := range publicLinks {
 		tie(links, l.From, l.To)
 	}
 	for i := range k.Memories {
@@ -825,11 +845,14 @@ type unitSum struct {
 // does not pass it. Both nil leaves vector entry off. lex is the delivery's
 // lexicon when already read.
 type generalOptions struct {
-	nearby      func(ids []string) map[string]float64
-	nearPassing func(ids []string, bar simBar) map[string]float64
-	lex         *lexicon
-	texts       []string
-	parent      map[string]string // completing facts cannot enter as vector roots
+	nearby        func(ids []string) map[string]float64
+	nearPassing   func(ids []string, bar simBar) map[string]float64
+	lex           *lexicon
+	texts         []string
+	parent        map[string]string // completing facts cannot enter as vector roots
+	closedViews   map[string]bool   // goals that are over: only Select's recall brings one
+	publicAnchors *sceneAnchors
+	publicLinks   []memory.KnownLink
 }
 
 // substantiveBaseline is UP10's comparison: the average similarity to the
@@ -890,7 +913,12 @@ func upTenBar(pool []candidate, ending map[string]bool, sim map[string]float64, 
 func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.ScopedTurn, cut, n int, input string,
 	sup map[string]bool, holds map[string]string, selected, current map[string]bool, secretLine func(*memory.KnownMemory) bool,
 	similar func(ids []string) (map[string]float64, []float64, int, error), opt generalOptions) ([]candidate, map[string]int, map[string]string, map[string]float64, unitSum, sceneAnchors, error) {
-	a := newSceneAnchors(k, place, scope, cut, n, input, opt.lex, opt.texts)
+	var a sceneAnchors
+	if opt.publicAnchors != nil {
+		a = *opt.publicAnchors
+	} else {
+		a = newSceneAnchors(k, place, scope, cut, n, input, opt.lex, opt.texts)
+	}
 	lane := map[string]int{}
 	var pool []candidate
 	// outside: records the lane may hold but no anchor or Select reached
@@ -903,8 +931,8 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		if !ok || p >= cut || sup[m.ID] || holds[m.ID] != "" || m.Kind == "link" || m.Kind == "" {
 			continue
 		}
-		stale := m.Kind == "fact" && !current[m.ID]
-		if !selected[m.ID] && (stale || !a.reaches(m, p)) {
+		stale := m.Kind == "fact" && !current[m.ID] || opt.closedViews[m.ID]
+		if !selected[m.ID] && (stale || !a.reaches(m, p) && !a.touches(m, sup)) {
 			if !stale && opt.parent[m.ID] == "" && vectorEntry && !secretLine(m) {
 				outside = append(outside, candidate{id: m.ID, pos: p, mem: m})
 			}
@@ -949,7 +977,7 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 		for _, c := range pool {
 			held[c.id] = true
 		}
-		links, fields := related(k)
+		links, fields := related(k, opt.publicLinks)
 		var tied []string
 		for id := range ending {
 			if slices.ContainsFunc(links[id], func(x string) bool { return held[x] && !ending[x] }) ||
@@ -1105,6 +1133,9 @@ func generalOrderNear(k memory.Known, place map[int64]int, scope []memory.Scoped
 	why := map[string]string{}
 	for _, c := range pool {
 		why[c.id] = a.why(c.mem, c.pos, selected[c.id])
+		if why[c.id] == "" && a.touches(c.mem, sup) {
+			why[c.id] = WhyCalled
+		}
 		if entered[c.id] {
 			why[c.id] = WhyNear
 		}
@@ -1484,7 +1515,7 @@ func effectValueNames(value string) []string {
 // that carried it were replaced by ones without it). A relation kept from someone (its unaware or hide_from
 // awareness) is a secret line carrying that awareness, as a record's line
 // does.
-func aliasLines(k memory.Known, a sceneAnchors, book *AwarenessBook) (general, secrets []string) {
+func aliasLines(k memory.Known, a sceneAnchors, book *AwarenessBook, nameProtection nameProtector) (general, secrets []string) {
 	name := map[string]string{}
 	for _, nm := range k.Names {
 		name[nm.ID] = nm.Name
@@ -1501,19 +1532,16 @@ func aliasLines(k memory.Known, a sceneAnchors, book *AwarenessBook) (general, s
 			how = r.How
 		}
 		line := "- (T" + strconv.Itoa(r.Turn) + ") name/" + how + " " + x + " = " + y
-		var boundaries []memory.KnownAwareness
-		protected := false
-		for _, id := range append([]string{r.ID}, append(memory.SplitAbout(r.Name), memory.SplitAbout(r.SameAs)...)...) {
-			p := book.RecordProtection(id, AwarenessPlacement{})
-			protected = protected || p.Protected()
-			boundaries = append(boundaries, p.Unresolved...)
-		}
-		line += awarenessText(distinctAwareness(boundaries), name)
+		p := book.relationProtection(r, func(m *memory.KnownMemory) RecordProtection {
+			p, _ := recordProtectionWithNames(m, book, nameProtection, AwarenessPlacement{})
+			return p
+		})
+		line += awarenessText(distinctAwareness(p.Unresolved), name)
 		if seen[line] {
 			continue
 		}
 		seen[line] = true
-		if protected {
+		if p.Protected() || p.Retained {
 			secrets = append(secrets, line)
 		} else {
 			general = append(general, line)

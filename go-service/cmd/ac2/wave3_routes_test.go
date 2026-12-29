@@ -41,7 +41,7 @@ var keptV2Routes = strings.Fields(`
 	/v2/settings /v2/settings/capabilities /v2/settings/models /v2/settings/models/test /v2/settings/memory /v2/settings/decision /v2/settings/decision/test
 	/v2/settings/preprocess /v2/settings/narrative /v2/settings/prompt /v2/settings/publisher-prompt /v2/settings/hud
 	/v2/models/presets /v2/models/presets/apply /v2/models/presets/delete
-	/v2/system /v2/system/reindex /v2/system/reset /v2/recovery /v2/recovery/check /v2/recovery/apply /v2/recovery/cleanup`)
+	/v2/system /v2/system/reindex /v2/system/reset /v2/system/storage /v2/system/storage/cleanup /v2/recovery /v2/recovery/check /v2/recovery/apply /v2/recovery/cleanup`)
 
 // wave3Server registers what the backend serves with a database, in the
 // order main does.
@@ -65,7 +65,7 @@ func wave3Server(t *testing.T, server *observe.Server, relay *relayBroker, h *hu
 }
 
 func TestWave3PublicRoutes(t *testing.T) {
-	if len(retiredRoutes) != 52 || len(keptV2Routes) != 61 {
+	if len(retiredRoutes) != 52 || len(keptV2Routes) != 63 {
 		t.Fatalf("route lists: %d retired, %d v2", len(retiredRoutes), len(keptV2Routes))
 	}
 	server := observe.NewServer(nil)
@@ -134,8 +134,19 @@ func TestWave3PublicRoutes(t *testing.T) {
 			t.Errorf("GET %s: %d, want %d: %s", path, a.Code, code, a.Raw)
 		}
 	}
+	if a := call("POST", "/v2/system/storage/cleanup", `{"legacy_backups":true}`, ""); a.Code != 401 {
+		t.Errorf("cleanup without token: %d %s", a.Code, a.Raw)
+	}
+	for body, code := range map[string]string{`{"table":"ac16bak_fixture"}`: "invalid_request", `{"legacy_backups":true} {}`: "bad_request"} {
+		if a := call("POST", "/v2/system/storage/cleanup", body, "wave3-token"); a.Code != 400 || a.V["code"] != code {
+			t.Errorf("invalid cleanup options: %d %s", a.Code, a.Raw)
+		}
+	}
 	if a := call("GET", "/v2/unknown", "", "wave3-token"); a.Code != 404 || a.V["code"] != "not_found" {
 		t.Errorf("unknown ViewModel: %d %s", a.Code, a.Raw)
+	}
+	if a := call("GET", "/v2/deliveries", "", "wave3-token"); a.Code != 404 {
+		t.Errorf("removed deliveries alias: %d %s", a.Code, a.Raw)
 	}
 }
 

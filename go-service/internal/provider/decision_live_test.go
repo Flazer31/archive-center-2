@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// A real call through the local Ollama signed in to ollama.com (clef:cloud),
+// A real call through the local Ollama signed in to ollama.com (clef-2:cloud),
 // run only with AC2_LIVE_OLLAMA=1: one request, two questions.
 func TestDecisionLiveOllama(t *testing.T) {
 	if os.Getenv("AC2_LIVE_OLLAMA") != "1" {

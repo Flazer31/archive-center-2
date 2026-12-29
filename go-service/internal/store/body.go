@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -131,6 +132,10 @@ func personProfiles(rows []profileRow, person func(string) string) map[string]bo
 // bodyProfiles are the current profiles of the given jobs, in story order
 // (the jobs' order).
 func (d *DB) bodyProfiles(jobs []int64) ([]profileRow, error) {
+	return (knownRows{d.sql}).bodyProfiles(jobs)
+}
+
+func (d knownRows) bodyProfiles(jobs []int64) ([]profileRow, error) {
 	if len(jobs) == 0 {
 		return nil, nil
 	}
@@ -140,7 +145,7 @@ func (d *DB) bodyProfiles(jobs []int64) ([]profileRow, error) {
 		p   bodyProfile
 	}
 	var rows []row
-	err := inJobChunks(jobs, func(in string, args []any) error {
+	err := inJobChunksOf(jobs, min(largeBatch, inBatch), func(in string, args []any) error {
 		return d.each(`SELECT job_id, who, detail FROM body_events WHERE kind='profile' AND job_id IN `+in+` ORDER BY job_id, pos`, args, func(r *sql.Rows) error {
 			var x row
 			var detail string
@@ -185,20 +190,37 @@ func (d *DB) bodyPeople(jobs []int64) (map[string]string, error) {
 	return bodySets(into, links), nil
 }
 
+func (d knownRows) bodyPeople(jobs []int64) (map[string]string, error) {
+	r, err := userNameResolver(d.db)
+	if err != nil {
+		return nil, err
+	}
+	links, err := d.bodyIdentities(jobs)
+	if err != nil {
+		return nil, err
+	}
+	return bodySets(r.ids, links), nil
+}
+
 // knownProfiles adds to each name of k the body profile of the person it
 // is read as (every name of one person shows the same), from the jobs in
 // story order, while body tracking is on (1.1: the model is shown what is
 // recorded, so it does not record it again under another name).
 func (d *DB) knownProfiles(k memory.Known, jobs []int64) (memory.Known, error) {
-	on, err := d.BodyTracking()
+	return d.knownProfilesContext(context.Background(), k, jobs)
+}
+
+func (d *DB) knownProfilesContext(ctx context.Context, k memory.Known, jobs []int64) (memory.Known, error) {
+	on, err := d.BodyTrackingContext(ctx)
 	if err != nil || !on.Any() {
 		return k, err
 	}
-	rows, err := d.bodyProfiles(jobs)
+	q := knownRows{queryWithContext{ctx, d.sql}}
+	rows, err := q.bodyProfiles(jobs)
 	if err != nil || len(rows) == 0 {
 		return k, err
 	}
-	people, err := d.bodyPeople(jobs)
+	people, err := q.bodyPeople(jobs)
 	if err != nil {
 		return k, err
 	}
@@ -217,9 +239,13 @@ func (d *DB) knownProfiles(k memory.Known, jobs []int64) (memory.Known, error) {
 
 // BodyTracking reads the two global switches (off until turned on).
 func (d *DB) BodyTracking() (body.Toggles, error) {
+	return d.BodyTrackingContext(context.Background())
+}
+
+func (d *DB) BodyTrackingContext(ctx context.Context) (body.Toggles, error) {
 	var t body.Toggles
 	var raw string
-	err := d.sql.QueryRow(`SELECT value FROM settings WHERE name='body_tracking'`).Scan(&raw)
+	err := d.sql.QueryRowContext(ctx, `SELECT value FROM settings WHERE name='body_tracking'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, nil
 	}
@@ -264,8 +290,12 @@ func latestReplyPlace(scope []memory.ScopedTurn) int {
 // HasGrant reports whether one history turn of a chat is still asked for:
 // Grants for a single turn, read by the primary key.
 func (d *DB) HasGrant(session string, turn int) (bool, error) {
+	return d.HasGrantContext(context.Background(), session, turn)
+}
+
+func (d *DB) HasGrantContext(ctx context.Context, session string, turn int) (bool, error) {
 	var asked bool
-	err := d.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM gen_grants WHERE session_key=? AND turn_id=?)`, session, turn).Scan(&asked)
+	err := d.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM gen_grants WHERE session_key=? AND turn_id=?)`, session, turn).Scan(&asked)
 	return asked, err
 }
 
@@ -314,7 +344,7 @@ func saveBodyEvents(tx *sql.Tx, j Job, events []memory.BodyEvent, r *resolver) (
 		}
 		if e.Paternity != nil {
 			p := *e.Paternity
-			p.Candidates, p.Unaware, p.Learns = r.list(p.Candidates), r.list(p.Unaware), r.list(p.Learns)
+			p.Candidates, p.Unaware, p.Learns = r.list(p.Candidates), r.list(p.Unaware, true), r.list(p.Learns)
 			e.Paternity = &p
 		}
 		// who knows of the pregnancy itself, as a memory's awareness is kept
@@ -2110,6 +2140,10 @@ type bodyLink struct{ name, same, how string }
 // (hide_from or unaware, as delivery reads a secret) joins nothing: the
 // body lines would show the link.
 func (d *DB) bodyIdentities(jobs []int64) ([]bodyLink, error) {
+	return (knownRows{d.sql}).bodyIdentities(jobs)
+}
+
+func (d knownRows) bodyIdentities(jobs []int64) ([]bodyLink, error) {
 	var out []bodyLink
 	if len(jobs) == 0 {
 		return out, nil

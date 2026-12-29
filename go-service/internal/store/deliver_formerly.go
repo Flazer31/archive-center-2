@@ -34,7 +34,7 @@ func formerlyText(cur memory.KnownMemory, lineAware []memory.KnownAwareness, byI
 		if invalidWas[w] || strings.Contains(w, ".") {
 			continue // a value an event set, not a fact
 		}
-		if p := byID[w]; p != nil && p.Kind == "fact" {
+		if p := byID[w]; p != nil && p.Kind == "fact" && p.Turn <= cur.Turn {
 			if prior != "" && prior != w {
 				return "" // two predecessors: no single earlier value
 			}

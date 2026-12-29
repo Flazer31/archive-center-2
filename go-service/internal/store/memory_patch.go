@@ -304,5 +304,11 @@ func (d *DB) editMemoryPatchOps(chat, id string, body *string, imp *float64, pat
 			return false, err
 		}
 	}
+	if err := invalidateLTMSource(tx, "memory", n); err != nil {
+		return false, err
+	}
+	if err := invalidateLTM(tx, chat); err != nil {
+		return false, err
+	}
 	return changed, tx.Commit()
 }

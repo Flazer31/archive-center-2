@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"sync"
 	"testing"
 
@@ -24,6 +26,59 @@ import (
 type fakeContext struct {
 	mu     sync.Mutex
 	groups [][][]string // per request
+}
+
+type sourceReadRecorder struct {
+	*failureStore17
+	reads [][]int64
+}
+
+func (s *sourceReadRecorder) JobSources(jobs []int64) (map[int64]memory.Source, error) {
+	s.reads = append(s.reads, slices.Clone(jobs))
+	src := map[int64]memory.Source{}
+	for _, job := range jobs {
+		src[job] = s.source
+	}
+	return src, nil
+}
+
+func TestContextualSourceReadsOnlyDocumentJobsInBatches(t *testing.T) {
+	st := &sourceReadRecorder{failureStore17: fixture17()}
+	var jobs, documentJobs []int64
+	for i := range 3*sourceBatch + 3 {
+		job := int64(i + 1)
+		jobs = append(jobs, job)
+		if i%3 != 0 {
+			continue
+		}
+		documentJobs = append(documentJobs, job)
+		st.known.Memories = append(st.known.Memories, memory.KnownMemory{
+			ID: fmt.Sprintf("M%d", job), Job: job, Memory: memory.Memory{Kind: "fact", Body: fmt.Sprintf("memory %d", job)},
+		})
+	}
+	st.known.Memories = append(st.known.Memories, memory.KnownMemory{ID: "M999", Job: 2, Memory: memory.Memory{Q: "quote only"}})
+	const model = "voyage-context-4"
+	docs, err := Documents(st, model, jobs)
+	if err != nil || len(docs) != len(documentJobs) {
+		t.Fatalf("documents=%d, error=%v", len(docs), err)
+	}
+	for _, hash := range docs {
+		st.vectors[hash] = []float32{1}
+	}
+	delete(st.vectors, docs["M1"])
+	st.reads = nil
+	f := &fakeContext{}
+	srv := f.server(t)
+	defer srv.Close()
+	v := provider.Voyage{URL: srv.URL + "/v1/embeddings", Model: model, HTTP: srv.Client(), Key: "fixture"}
+	report, err := Index(context.Background(), st, v, model, jobs, 64)
+	if err != nil || report.Reused != len(documentJobs)-1 || report.Embedded != 1 || report.Requests != 1 {
+		t.Fatalf("report=%+v, error=%v", report, err)
+	}
+	if len(st.reads) != 3 || !slices.Equal(st.reads[0], documentJobs[:sourceBatch]) ||
+		!slices.Equal(st.reads[1], documentJobs[sourceBatch:]) || !slices.Equal(st.reads[2], []int64{1}) {
+		t.Fatalf("source reads=%v", st.reads)
+	}
 }
 
 func (f *fakeContext) server(t *testing.T) *httptest.Server {

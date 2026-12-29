@@ -59,7 +59,7 @@ func runUpkeep(t *testing.T, f *fakeRawStore, until func([]string) bool) []strin
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
-	go func() { rawUpkeep(ctx, f); close(stopped) }()
+	go func() { rawUpkeep(ctx, f, nil); close(stopped) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for !until(f.snapshot()) {
 		if time.Now().After(deadline) {

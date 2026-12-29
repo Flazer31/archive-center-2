@@ -52,7 +52,11 @@ func TestBodyReminderPromptAndEstimate(t *testing.T) {
 				instructions += "\n" + memory.BodyRules
 			}
 			if Structure {
-				instructions += "\n" + memory.StructureRules
+				appendix := memory.StructureRules
+				if tc.critic != "" {
+					appendix = memory.CustomPromptStructureRules
+				}
+				instructions += "\n" + appendix
 			}
 			want := memory.PromptWithText(src, "", instructions, memory.TurnText(src))
 			var reminders []string

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -16,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"archivecenter2/goservice/internal/provider"
 )
@@ -214,11 +217,15 @@ func (d *DB) AdoptCanonicalLegacySpace(e *provider.Embedder, saved bool) (bool, 
 // HaveEmbeddings reports which of the text hashes already have a vector of
 // the model.
 func (d *DB) HaveEmbeddings(model string, hashes []string) (map[string]bool, error) {
+	return d.HaveEmbeddingsContext(context.Background(), model, hashes)
+}
+
+func (d *DB) HaveEmbeddingsContext(ctx context.Context, model string, hashes []string) (map[string]bool, error) {
 	have := map[string]bool{}
 	if len(hashes) == 0 {
 		return have, nil
 	}
-	dim, err := d.embeddingDimension(model)
+	dim, err := d.embeddingDimensionContext(ctx, model)
 	if err != nil || dim == 0 {
 		return have, err
 	}
@@ -229,7 +236,7 @@ func (d *DB) HaveEmbeddings(model string, hashes []string) (map[string]bool, err
 			args = append(args, h)
 		}
 		q := fmt.Sprintf(`SELECT text_hash FROM embedding_vectors_%d WHERE space_key=? AND text_hash IN (`, dim) + strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + `)`
-		err := d.each(q, args, func(rows *sql.Rows) error {
+		err := eachOnContext(ctx, d.sql, q, args, func(rows *sql.Rows) error {
 			var h string
 			if err := rows.Scan(&h); err != nil {
 				return err
@@ -238,6 +245,9 @@ func (d *DB) HaveEmbeddings(model string, hashes []string) (map[string]bool, err
 			return nil
 		})
 		if err != nil {
+			if d.forgetMissingVectorTable(dim, err) {
+				return map[string]bool{}, nil
+			}
 			return nil, err
 		}
 	}
@@ -247,6 +257,15 @@ func (d *DB) HaveEmbeddings(model string, hashes []string) (map[string]bool, err
 // SaveEmbeddings stores vectors of the model by text hash (a vector already
 // stored is kept).
 func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) error {
+	return d.SaveEmbeddingsContext(context.Background(), model, hashes, vectors)
+}
+
+func (d *DB) SaveEmbeddingsContext(ctx context.Context, model string, hashes []string, vectors [][]float32) (resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			resultErr = fmt.Errorf("saveEmbeddings: %w", resultErr)
+		}
+	}()
 	if len(hashes) != len(vectors) {
 		return fmt.Errorf("embedding hashes/vectors length mismatch: %d/%d", len(hashes), len(vectors))
 	}
@@ -262,7 +281,7 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 			return fmt.Errorf("embedding model %q: mixed vector dimensions %d and %d", model, dim, len(v))
 		}
 	}
-	storedDim, err := d.embeddingDimension(model)
+	storedDim, err := d.embeddingDimensionContext(ctx, model)
 	if err != nil {
 		return err
 	}
@@ -274,16 +293,14 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 	end := d.beginVectorWrite()
 	defer end()
 	table := fmt.Sprintf("embedding_vectors_%d", dim)
-	if _, err := d.sql.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-		space_key VARCHAR(191) NOT NULL,
-		text_hash CHAR(64) NOT NULL,
-		`+"`vector`"+` MEDIUMBLOB NOT NULL,
-		created_at DATETIME(6) NOT NULL,
-		PRIMARY KEY (space_key, text_hash)
-	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`, table)); err != nil {
+	if err := d.ensureVectorTable(ctx, dim, table); err != nil {
 		return err
 	}
-	tx, err := d.sql.Begin()
+	var insertErr error
+	defer func() {
+		d.forgetMissingVectorTable(dim, insertErr)
+	}()
+	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -291,10 +308,10 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 	// The model row serializes first saves too: concurrent calls cannot
 	// register different dimensions for the same model.
 	key := embeddingSpaceKey(model, dim)
-	if _, err := tx.Exec(`INSERT INTO embedding_models (model, dim, space_key) VALUES (?,?,?) ON DUPLICATE KEY UPDATE model=model`, model, dim, key); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO embedding_models (model, dim, space_key) VALUES (?,?,?) ON DUPLICATE KEY UPDATE model=model`, model, dim, key); err != nil {
 		return err
 	}
-	if err := tx.QueryRow(`SELECT dim FROM embedding_models WHERE space_key=?`, key).Scan(&storedDim); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT dim FROM embedding_models WHERE space_key=?`, key).Scan(&storedDim); err != nil {
 		return err
 	}
 	if storedDim != dim {
@@ -318,9 +335,9 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 		// Keep prepared-statement bytes binary rather than converting them
 		// through the connection's character set (tables made before 1.1 hold
 		// them in a VECTOR column, which validates the length).
-		_, err := tx.Exec(`INSERT INTO `+table+" (space_key, text_hash, `vector`, created_at) VALUES "+strings.TrimSuffix(strings.Repeat("(?,?,CAST(? AS BINARY),?),", rows), ",")+" ON DUPLICATE KEY UPDATE text_hash=text_hash", args...)
+		_, insertErr = tx.ExecContext(ctx, `INSERT INTO `+table+" (space_key, text_hash, `vector`, created_at) VALUES "+strings.TrimSuffix(strings.Repeat("(?,?,CAST(? AS BINARY),?),", rows), ",")+" ON DUPLICATE KEY UPDATE text_hash=text_hash", args...)
 		args, rows, size = nil, 0, 0
-		return err
+		return insertErr
 	}
 	for i, h := range hashes {
 		b := make([]byte, 4*len(vectors[i]))
@@ -341,6 +358,39 @@ func (d *DB) SaveEmbeddings(model string, hashes []string, vectors [][]float32) 
 		return err
 	}
 	return tx.Commit()
+}
+
+func (d *DB) ensureVectorTable(ctx context.Context, dim int, table string) error {
+	d.vectorTableMu.Lock()
+	defer d.vectorTableMu.Unlock()
+	if d.ensuredVectorTables[dim] {
+		return nil
+	}
+	if _, err := d.sql.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		space_key VARCHAR(191) NOT NULL,
+		text_hash CHAR(64) NOT NULL,
+		`+"`vector`"+` MEDIUMBLOB NOT NULL,
+		created_at DATETIME(6) NOT NULL,
+		PRIMARY KEY (space_key, text_hash)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`, table)); err != nil {
+		return err
+	}
+	if d.ensuredVectorTables == nil {
+		d.ensuredVectorTables = map[int]bool{}
+	}
+	d.ensuredVectorTables[dim] = true
+	return nil
+}
+
+func (d *DB) forgetMissingVectorTable(dim int, err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1146 {
+		return false
+	}
+	d.vectorTableMu.Lock()
+	delete(d.ensuredVectorTables, dim)
+	d.vectorTableMu.Unlock()
+	return true
 }
 
 // One statement of SaveEmbeddings, and the memories of one statement of
@@ -373,6 +423,10 @@ func (d *DB) Embedding(model, hash string) ([]float32, bool, error) {
 }
 
 func (d *DB) embeddingDimension(model string) (int, error) {
+	return d.embeddingDimensionContext(context.Background(), model)
+}
+
+func (d *DB) embeddingDimensionContext(ctx context.Context, model string) (int, error) {
 	var dim int
 	// A family that returned multiple dimensions has no unambiguous cache
 	// until the caller supplies an actual query vector dimension.
@@ -380,7 +434,7 @@ func (d *DB) embeddingDimension(model string) (int, error) {
 	if strings.HasPrefix(model, "space:") {
 		prefix = "space:%"
 	}
-	err := d.sql.QueryRow(`SELECT CASE WHEN COUNT(*)=1 THEN MAX(dim) ELSE 0 END FROM embedding_models WHERE model=? AND space_key LIKE ?`, model, prefix).Scan(&dim)
+	err := d.sql.QueryRowContext(ctx, `SELECT CASE WHEN COUNT(*)=1 THEN MAX(dim) ELSE 0 END FROM embedding_models WHERE model=? AND space_key LIKE ?`, model, prefix).Scan(&dim)
 	return dim, err
 }
 
@@ -395,17 +449,26 @@ func (d *DB) EmbeddingSpace(model string) (string, int, error) {
 // SetDocHashes connects M<id> memories to their current document text before
 // calling a vector provider. These derived links do not change memory content.
 func (d *DB) SetDocHashes(hashes map[string]string, expected ...map[string]int64) error {
-	return d.setDocHashes("", hashes, expected...)
+	return d.setDocHashes(context.Background(), "", hashes, expected...)
 }
 
 // SetSpaceDocHashes requires the document revision observed with each hashed
 // memory. A nil expected map, missing entry, or stale revision is not a
 // wildcard: the update and space link only match the supplied revision.
 func (d *DB) SetSpaceDocHashes(model string, hashes map[string]string, expected map[string]int64) error {
-	return d.setDocHashes(model, hashes, expected)
+	return d.SetSpaceDocHashesContext(context.Background(), model, hashes, expected)
 }
 
-func (d *DB) setDocHashes(model string, hashes map[string]string, expected ...map[string]int64) error {
+func (d *DB) SetSpaceDocHashesContext(ctx context.Context, model string, hashes map[string]string, expected map[string]int64) error {
+	return d.setDocHashes(ctx, model, hashes, expected)
+}
+
+func (d *DB) setDocHashes(ctx context.Context, model string, hashes map[string]string, expected ...map[string]int64) (resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			resultErr = fmt.Errorf("setDocHashes: %w", resultErr)
+		}
+	}()
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -425,22 +488,32 @@ func (d *DB) setDocHashes(model string, hashes map[string]string, expected ...ma
 	slices.SortStableFunc(rows, func(a, b docHashRow) int { return cmp.Compare(a.id, b.id) })
 	end := d.beginVectorWrite()
 	defer end()
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	for start := 0; start < len(rows); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// two spellings of one id ("M7", "7") go in separate statements, one
 		// after the other
 		end := start + 1
 		for end < len(rows) && end-start < docHashBatch && rows[end].id != rows[end-1].id {
 			end++
 		}
-		if err := writeDocHashes(tx, model, rows[start:end], len(expected) != 0); err != nil {
+		if err := d.commitDocHashes(ctx, model, rows[start:end], len(expected) != 0); err != nil {
 			return err
 		}
 		start = end
+	}
+	return nil
+}
+
+func (d *DB) commitDocHashes(ctx context.Context, model string, rows []docHashRow, revisions bool) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := writeDocHashes(ctx, tx, model, rows, revisions); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -458,7 +531,7 @@ type docHashRow struct {
 // themselves (no derived table), so the columns' collation decides. The
 // primary key is named because a scan of a small table would lock the rows of
 // other memories too.
-func writeDocHashes(tx *sql.Tx, model string, rows []docHashRow, revisions bool) error {
+func writeDocHashes(ctx context.Context, tx *sql.Tx, model string, rows []docHashRow, revisions bool) error {
 	n := len(rows)
 	either := func(condition string) string {
 		return "id IN (" + strings.TrimSuffix(strings.Repeat("?,", n), ",") + ") AND (" + strings.TrimSuffix(strings.Repeat("("+condition+") OR ", n), " OR ") + ")"
@@ -480,7 +553,7 @@ func writeDocHashes(tx *sql.Tx, model string, rows []docHashRow, revisions bool)
 			args = append(args, r.revision)
 		}
 	}
-	if _, err := tx.Exec("UPDATE memories FORCE INDEX (PRIMARY) SET doc_hash="+hashOf+" WHERE "+either(condition), args...); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE memories FORCE INDEX (PRIMARY) SET doc_hash="+hashOf+" WHERE "+either(condition), args...); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(model, "space:") {
@@ -491,7 +564,7 @@ func writeDocHashes(tx *sql.Tx, model string, rows []docHashRow, revisions bool)
 	for _, r := range rows {
 		args = append(args, r.id, r.revision)
 	}
-	_, err := tx.Exec(`INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision)
+	_, err := tx.ExecContext(ctx, `INSERT INTO memory_embedding_links(memory_id,space_key,doc_hash,doc_revision)
 		SELECT id,?,`+hashOf+`,doc_revision FROM memories FORCE INDEX (PRIMARY) WHERE `+either("id=? AND doc_revision=?")+`
 		ON DUPLICATE KEY UPDATE doc_hash=VALUES(doc_hash),doc_revision=VALUES(doc_revision)`, args...)
 	return err
@@ -500,7 +573,12 @@ func writeDocHashes(tx *sql.Tx, model string, rows []docHashRow, revisions bool)
 // VectorsWaiting counts the memories indexing has given a text whose vector
 // of the model is not stored yet (a failed or not yet run index; after a
 // model change, all of them until they are indexed again).
-func (d *DB) VectorsWaiting(model string) (int, error) {
+func (d *DB) VectorsWaiting(model string) (_ int, resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			resultErr = fmt.Errorf("vectorsWaiting: %w", resultErr)
+		}
+	}()
 	var n int
 	dim, err := d.embeddingDimension(model)
 	if err != nil {
@@ -518,6 +596,77 @@ func (d *DB) VectorsWaiting(model string) (int, error) {
 	}
 	err = d.sql.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM memories m LEFT JOIN embedding_vectors_%d e ON e.space_key=? AND e.text_hash=m.doc_hash WHERE m.doc_hash<>'' AND e.text_hash IS NULL`, dim), embeddingSpaceKey(model, dim)).Scan(&n)
 	return n, err
+}
+
+// LinkedDocHashesContext returns each memory's current document link in a
+// canonical space. Legacy models use the document hash on the memory itself.
+func (d *DB) LinkedDocHashesContext(ctx context.Context, model string, jobs []int64) (map[string]string, error) {
+	if !strings.HasPrefix(model, "space:") {
+		return nil, nil
+	}
+	linked := make(map[string]string)
+	err := inJobChunksOf(jobs, largeBatch, func(in string, args []any) error {
+		q := `SELECT m.id,l.doc_hash FROM memories m
+			JOIN memory_embedding_links l ON l.memory_id=m.id AND l.space_key=? AND l.doc_revision=m.doc_revision
+			WHERE m.job_id IN ` + in
+		return eachOnContext(ctx, d.sql, q, append([]any{model}, args...), func(rows *sql.Rows) error {
+			var id int64
+			var hash string
+			if err := rows.Scan(&id, &hash); err != nil {
+				return err
+			}
+			linked["M"+strconv.FormatInt(id, 10)] = hash
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("linkedDocHashes: %w", err)
+	}
+	return linked, nil
+}
+
+// JobsNeedingVectorsContext keeps jobs with no memories or with any memory
+// missing a vector linked at its current revision in the requested space.
+func (d *DB) JobsNeedingVectorsContext(ctx context.Context, model string, jobs []int64) ([]int64, error) {
+	if len(jobs) == 0 || !strings.HasPrefix(model, "space:") {
+		return jobs, nil
+	}
+	dim, err := d.embeddingDimensionContext(ctx, model)
+	if err != nil {
+		return nil, fmt.Errorf("jobsNeedingVectors: %w", err)
+	}
+	if dim == 0 {
+		return jobs, nil
+	}
+	complete := make(map[int64]bool, len(jobs))
+	err = inJobChunksOf(jobs, largeBatch, func(in string, args []any) error {
+		q := fmt.Sprintf(`SELECT m.job_id FROM memories m
+			LEFT JOIN memory_embedding_links l ON l.memory_id=m.id AND l.space_key=? AND l.doc_revision=m.doc_revision
+			LEFT JOIN embedding_vectors_%d e ON e.space_key=? AND e.text_hash=l.doc_hash
+			WHERE m.job_id IN %s GROUP BY m.job_id
+			HAVING SUM(m.doc_hash='' OR e.text_hash IS NULL)=0`, dim, in)
+		return eachOnContext(ctx, d.sql, q, append([]any{model, embeddingSpaceKey(model, dim)}, args...), func(rows *sql.Rows) error {
+			var job int64
+			if err := rows.Scan(&job); err != nil {
+				return err
+			}
+			complete[job] = true
+			return nil
+		})
+	})
+	if err != nil {
+		if d.forgetMissingVectorTable(dim, err) {
+			return jobs, nil
+		}
+		return nil, fmt.Errorf("jobsNeedingVectors: %w", err)
+	}
+	needed := make([]int64, 0, len(jobs)-len(complete))
+	for _, job := range jobs {
+		if !complete[job] {
+			needed = append(needed, job)
+		}
+	}
+	return needed, nil
 }
 
 func documentJoin(model string, dim int) (string, []any) {

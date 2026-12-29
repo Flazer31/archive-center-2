@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestA25ParseFinalShapeSalvage(t *testing.T) {
@@ -218,6 +219,12 @@ func TestSelectWithinLeavesOutByOrder(t *testing.T) {
 	if sel, n := SelectWithin(k, text, nil, size); n != 0 || shown(sel) != "M1,M2,M3,M4,M5" {
 		t.Fatalf("at the full size left out %d", n)
 	}
+	// The detached current value stays as long as it fits beside the
+	// protected obligation and the required name and scene context.
+	floor := utf8.RuneCountInString(RenderKnown(Selection{
+		Names: full.Names[:1], Memories: []KnownMemory{k.Memories[3]}, Open: full.Open, Scene: full.Scene, Sections: full.Sections,
+		Effects: []KnownEffect{{Ref: "M1.1", Turn: 1, Effect: k.Memories[0].Effects[0]}},
+	}, sup))
 	seen := map[int]bool{}
 	for max := size - 1; max >= 1; max-- {
 		sel, n := SelectWithin(k, text, nil, max)
@@ -234,7 +241,7 @@ func TestSelectWithinLeavesOutByOrder(t *testing.T) {
 		if n < 1 || n > len(order) || shown(sel) != strings.Join(want, ",") {
 			t.Fatalf("max %d: shown %s left out %d, want %s", max, shown(sel), n, strings.Join(want, ","))
 		}
-		if !strings.Contains(RenderKnown(sel, sup), "[M1.1] T1 effect N1 \"돈\"") {
+		if max >= floor && !strings.Contains(RenderKnown(sel, sup), "[M1.1] T1 effect N1 \"돈\"") {
 			t.Fatalf("max %d: the left-out event's current value is not shown:\n%s", max, RenderKnown(sel, sup))
 		}
 		seen[n] = true

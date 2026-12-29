@@ -120,7 +120,7 @@ func TestPreprocessJevPartialFailure(t *testing.T) {
 						Criteria           map[string]string
 					}
 				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.Model != "clef:cloud" || !strings.Contains(body.State, "리나의 약속과 생각") {
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" || body.Model != "clef-2:cloud" || !strings.Contains(body.State, "리나의 약속과 생각") {
 					t.Errorf("bad envelope: %+v %v", body, err)
 					http.Error(w, "unexpected", 500)
 					return

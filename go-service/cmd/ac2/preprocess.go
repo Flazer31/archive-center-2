@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/provider"
@@ -18,16 +21,15 @@ import (
 
 // Preprocessing (1.0 E01~E03). A mode chooses among the records Go ranked; every record
 // stays the stored original and Go renders the choice
-// (store.DeliveryRequest.Only). Measured on 21 scenes:
-//   - JEV (GXW): the decision model is asked of every line of the wide list
-//     (the same ranking with no ceiling) whether it is unrelated to the
-//     scene, the basic delivery's lines in a request of their own; lines of the basic delivery at 0.5 or more are left out, lines
-//     outside it below 0.5 are added, least unrelated first, within each
-//     lane's ceiling. U+D 11.05%, 19 of 28 items.
+// (store.DeliveryRequest.Only).
+//   - JEV (GXW): the decision model judges the basic delivery separately
+//     from a bounded reading of the wider list. Basic lines at 0.5 or more
+//     are left out. Related additions go in least-unrelated order, within
+//     each lane's final ceiling.
 //   - AI (AX): the AI is shown the basic delivery and names unrelated lines;
-//     they are left out. 15.03%, 17.
+//     they are left out.
 //   - AI + JEV (AND): both are asked of the basic delivery; a line both call
-//     unrelated is left out. 19.63%, 17.
+//     unrelated is left out.
 //
 // JEV alone: any decision error delivers the basic delivery unchanged.
 // AI + JEV can use the available model when the other fails; output is never held.
@@ -39,6 +41,14 @@ const prepTimeout = 90 * time.Second
 // prepWide is "no ceiling" for the wide list (as measured 11-07).
 const prepWide = 10000000
 
+// Reading ceilings for the candidates outside the basic delivery.
+var (
+	prepWideMaxRestCandidates = 192
+	prepWideMaxRestChars      = 64000
+)
+
+const prepBatchSize = 64
+
 // prepParallel is the most decision requests sent at once.
 const prepParallel = 4
 
@@ -47,7 +57,7 @@ const prepParallel = 4
 const decisionTurns = 2
 
 const prepUnrelatedYes = "지금 장면과 관계가 없다: 지금 장면의 인물·장소·진행 중인 일과 이어지지 않는 다른 일·다른 장소·끝난 다른 사건이다"
-const prepUnrelatedNo = "지금 장면과 이어진다: 지금 장면의 인물·장소·진행 중인 일, 또는 이 장면이 떠올리게 하는 지난 일과 관련 있다"
+const prepUnrelatedNo = "지금 장면과 이어진다: 지금 장면의 인물·장소·진행 중인 일, 아직 이행되지 않은 의무나 약속, 누적된 변화와 현재 상태값, 지금 상황의 원인이 된 사건, 또는 이 장면이 떠올리게 하는 지난 일과 관련 있다"
 const prepQuestion = "아래 기억이 지금 장면과 관계없는 다른 일인가?\n기억: "
 
 // prepAIHead is the AI's instruction (the measured AX wording).
@@ -148,11 +158,207 @@ func prepState(input string, scope []memory.ScopedTurn, window int) string {
 func wholeLines(d store.Delivery) map[string]string {
 	out := map[string]string{}
 	for i, id := range d.IDs {
-		if line := d.WholeLine(i); line != "" {
-			out[id] = line
+		out[id] = d.WholeLine(i)
+	}
+	return out
+}
+
+func prepLineDigest(id, line string, secret bool) decisionDigest {
+	line = strings.TrimSpace(strings.ReplaceAll(line, "\r\n", "\n"))
+	return decisionHash(id, line, strconv.FormatBool(secret))
+}
+
+func prepDigests(d store.Delivery, lines map[string]string, digests map[string]decisionDigest) {
+	for id, line := range lines {
+		digests[id] = prepLineDigest(id, line, d.SecretIDs[id])
+	}
+}
+
+type prepRestReading struct {
+	ids   [2][]string // public, secret
+	lines map[string]string
+	chars int
+}
+
+func prepLane(secret bool) int {
+	if secret {
+		return 1
+	}
+	return 0
+}
+
+func prepBatches(count int) int { return (count + prepBatchSize - 1) / prepBatchSize }
+
+// readPrepRest reserves one whole candidate per lane when both can fit.
+// Then it reads down the supplied priority order within the shared ceilings.
+func readPrepRest(wide store.Delivery, order []int) prepRestReading {
+	var out prepRestReading
+	maxCandidates, maxChars := prepWideMaxRestCandidates, prepWideMaxRestChars
+	if maxCandidates <= 0 || maxChars <= 0 || len(order) == 0 {
+		return out
+	}
+	// Allow each lane its initial batch, while the default cap permits
+	// three initial batches in total.
+	maxBatches := max(2, prepBatches(maxCandidates))
+	laneOf := func(i int) int { return prepLane(wide.SecretIDs[wide.IDs[i]]) }
+	counts := [2]int{}
+	selected := make(map[int]bool, min(maxCandidates, len(order)))
+	sizes := make(map[int]int, min(maxCandidates, len(order)))
+	size := func(i int) int {
+		n, ok := sizes[i]
+		if !ok {
+			n = utf8.RuneCountInString(wide.WholeLine(i))
+			sizes[i] = n
+		}
+		return n
+	}
+	add := func(i int) {
+		selected[i] = true
+		counts[laneOf(i)]++
+		out.chars += size(i)
+	}
+	// If the first public and secret lines cannot fit together, find the
+	// highest-ranked public line that can fit with any whole secret line,
+	// then the highest-ranked secret line that fits alongside it.
+	if maxCandidates >= 2 {
+		first := [2]int{-1, -1}
+		for _, i := range order {
+			lane := laneOf(i)
+			if first[lane] < 0 {
+				first[lane] = i
+			}
+			if first[0] >= 0 && first[1] >= 0 {
+				break
+			}
+		}
+		if first[0] >= 0 && first[1] >= 0 {
+			public, secret := first[0], first[1]
+			if size(public)+size(secret) > maxChars {
+				minSecret := size(secret)
+				for _, i := range order {
+					if laneOf(i) == 1 {
+						minSecret = min(minSecret, size(i))
+					}
+				}
+				at := slices.IndexFunc(order, func(i int) bool { return laneOf(i) == 0 && size(i)+minSecret <= maxChars })
+				if at >= 0 {
+					public = order[at]
+					at = slices.IndexFunc(order, func(i int) bool { return laneOf(i) == 1 && size(i)+size(public) <= maxChars })
+					secret = order[at]
+				}
+			}
+			if size(public)+size(secret) <= maxChars {
+				add(public)
+				add(secret)
+			}
+		}
+	}
+	for _, i := range order {
+		if len(selected) == maxCandidates || out.chars == maxChars {
+			break
+		}
+		if selected[i] {
+			continue
+		}
+		lane := laneOf(i)
+		if prepBatches(counts[lane]+1)+prepBatches(counts[1-lane]) <= maxBatches && size(i) <= maxChars-out.chars {
+			add(i)
+		}
+	}
+	out.lines = make(map[string]string, len(selected))
+	for _, i := range order {
+		if selected[i] {
+			id, lane := wide.IDs[i], laneOf(i)
+			out.ids[lane] = append(out.ids[lane], id)
+			out.lines[id] = wide.WholeLine(i)
 		}
 	}
 	return out
+}
+
+func readWidePrepRest(ctx context.Context, db *store.DB, scope []memory.ScopedTurn, basic, wide store.Delivery, rec *store.PreprocessRecord) prepRestReading {
+	inBasic := make(map[string]bool, len(basic.IDs))
+	for _, id := range basic.IDs {
+		inBasic[id] = true
+	}
+	var order []int
+	for i, id := range wide.IDs {
+		if !inBasic[id] {
+			order = append(order, i)
+		}
+	}
+	var reading prepRestReading
+	if len(order) <= prepWideMaxRestCandidates {
+		reading = readPrepRest(wide, order)
+	}
+	if len(reading.lines) < len(order) && db != nil && len(scope) != 0 && prepWideMaxRestCandidates > 0 && prepWideMaxRestChars > 0 {
+		chat := scope[len(scope)-1].OwnSource().Session
+		if chat != "" {
+			segments, err := db.LTMReader(chat, "public").LoadSceneSegments(ctx, scope)
+			if err == nil && len(segments) > 0 {
+				reading = readPrepRest(wide, prioritizePrepScenes(wide, order, segments[max(0, len(segments)-2):]))
+			}
+		}
+	}
+	if len(order) > prepWideMaxRestCandidates && reading.lines == nil {
+		reading = readPrepRest(wide, order)
+	}
+	rec.ReadCandidates, rec.ReadChars, rec.CappedRest = len(reading.lines), reading.chars, len(order)-len(reading.lines)
+	return reading
+}
+
+// Scene and trace turns both refer to the request's story scope.
+func prioritizePrepScenes(wide store.Delivery, order []int, recent []store.SceneSegment) []int {
+	inScene := make(map[string]bool)
+	for _, row := range wide.Trace {
+		for _, s := range recent {
+			if s.StartTurn <= row.Turn && row.Turn <= s.EndTurn {
+				inScene[row.ID] = true
+				break
+			}
+		}
+	}
+	prioritized := make([]int, 0, len(order))
+	for _, preferred := range []bool{true, false} {
+		for _, i := range order {
+			if inScene[wide.IDs[i]] == preferred {
+				prioritized = append(prioritized, i)
+			}
+		}
+	}
+	return prioritized
+}
+
+func rejectStalePrep(basic, wide store.Delivery, basicLines map[string]string, digests map[string]decisionDigest, p0 map[string]float64, ai map[string]bool, rec *store.PreprocessRecord) {
+	valid := make(map[string]bool, len(digests))
+	check := func(d store.Delivery, i int, id string) {
+		if want, ok := digests[id]; ok {
+			valid[id] = prepLineDigest(id, d.WholeLine(i), d.SecretIDs[id]) == want
+		}
+	}
+	for i, id := range basic.IDs {
+		check(basic, i, id)
+	}
+	for i, id := range wide.IDs {
+		_, wasBasic := basicLines[id]
+		_, nowBasic := valid[id]
+		if !wasBasic && !nowBasic {
+			check(wide, i, id)
+		}
+	}
+	for id := range digests {
+		if valid[id] {
+			continue
+		}
+		_, judged := p0[id]
+		_, wasBasic := basicLines[id]
+		if judged || (ai != nil && wasBasic) {
+			rec.StaleRejected++
+		}
+		delete(digests, id)
+		delete(p0, id)
+		delete(ai, id)
+	}
 }
 
 // askUnrelated asks the decision model of uncached lines (by id, in order) and
@@ -182,6 +388,10 @@ func decidesOnHost(dec provider.DecisionClient) bool {
 }
 
 func askUnrelatedIn(ctx context.Context, slots prepSlots, dec provider.DecisionClient, state string, ids []string, line func(string) string, rec *store.PreprocessRecord) (map[string]float64, error) {
+	return askUnrelatedWithLanes(ctx, slots, dec, state, ids, line, nil, rec)
+}
+
+func askUnrelatedWithLanes(ctx context.Context, slots prepSlots, dec provider.DecisionClient, state string, ids []string, line func(string) string, secretIDs map[string]bool, rec *store.PreprocessRecord) (map[string]float64, error) {
 	service, endpoint, model := dec.Connection()
 	scene := decisionHash(service, endpoint, model, state)
 	// Read the warm answers once. Later batches must not become cache hits
@@ -196,13 +406,13 @@ func askUnrelatedIn(ctx context.Context, slots prepSlots, dec provider.DecisionC
 	var wg sync.WaitGroup
 	for b := 0; b < len(ids); {
 		slots <- struct{}{}
-		part := make([]provider.Question, 0, 64)
-		keys := make(map[string]decisionDigest, 64)
-		for b < len(ids) && len(part) < 64 {
+		part := make([]provider.Question, 0, prepBatchSize)
+		keys := make(map[string]decisionDigest, prepBatchSize)
+		for b < len(ids) && len(part) < prepBatchSize {
 			id := ids[b]
 			b++
 			q := provider.Question{ID: id, Text: prepQuestion + line(id), Yes: prepUnrelatedYes, No: prepUnrelatedNo}
-			key := decisionHash(q.Text, q.Yes, q.No)
+			key := decisionHash(q.Text, q.Yes, q.No, strconv.FormatBool(secretIDs[id]))
 			if v, ok := warm[key]; ok {
 				mu.Lock()
 				out[id] = v
@@ -395,6 +605,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	// The wide list and the final renders share one read of the memory with
 	// the basic delivery (or, for a caller that kept none, with each other).
 	knownEpoch, vectorEpoch := db.KnownEpoch(), db.VectorEpoch()
+	originalBasic := basic
 	var original *store.DeliverySnapshot
 	if dr.Snapshot != nil {
 		snapshot := *dr.Snapshot
@@ -403,8 +614,11 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	if dr.Snapshot == nil {
 		dr.Snapshot = &store.DeliverySnapshot{}
 	}
+	epochsCurrent := func() bool {
+		return knownEpoch == db.KnownEpoch() && vectorEpoch == db.VectorEpoch() && (original == nil || original.Fresh())
+	}
 	refreshBasic := func() store.Delivery {
-		if knownEpoch == db.KnownEpoch() && vectorEpoch == db.VectorEpoch() && (original == nil || original.Fresh()) {
+		if epochsCurrent() {
 			return basic
 		}
 		fresh, err := db.Deliver(scope, dr)
@@ -434,16 +648,20 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	var ai map[string]bool
 	var only map[string]bool
 	var added []string // JEV additions, least unrelated first
-	var wideSecret map[string]bool
+	var wide store.Delivery
+	wr := dr
+	wr.Chars, wr.Secret = prepWide, prepWide
+	wr.LazyWhole = true
+	basicLines := wholeLines(basic)
+	digests := make(map[string]decisionDigest, len(basic.IDs))
+	prepDigests(basic, basicLines, digests)
 	switch p.mode {
 	case store.PreprocessJev:
 		if p.decider == nil {
 			return fail(p.decisionProblem, nil)
 		}
-		wr := dr
-		wr.Chars, wr.Secret = prepWide, prepWide
-		wr.LazyWhole = true
-		wide, err := db.Deliver(scope, wr)
+		var err error
+		wide, err = db.Deliver(scope, wr)
 		if err != nil {
 			return fail("wide_list_failed", err)
 		}
@@ -451,48 +669,47 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		// the rest of the wide list apart: asked within the wide list, 8 of
 		// 193 basic lines fell on the other side of 0.5, while the same
 		// request asked twice moved 1 (11-08); the measured GXW asked so.
-		wideIndex := make(map[string]int, len(wide.IDs))
-		for i, id := range wide.IDs {
-			wideIndex[id] = i
+		rest := readWidePrepRest(ctx, db, scope, basic, wide, rec)
+		prepDigests(wide, rest.lines, digests)
+		groups := []struct {
+			ids     []string
+			lines   map[string]string
+			secret  map[string]bool
+			answers map[string]float64
+			err     error
+			record  store.PreprocessRecord
+		}{
+			{ids: basic.IDs, lines: basicLines, secret: basic.SecretIDs},
+			{ids: rest.ids[0], lines: rest.lines, secret: wide.SecretIDs},
+			{ids: rest.ids[1], lines: rest.lines, secret: wide.SecretIDs},
 		}
-		basicLines := wholeLines(basic)
-		restLine := func(id string) string { return wide.WholeLine(wideIndex[id]) }
-		basicLine := func(id string) string { return basicLines[id] }
-		inBasic := map[string]bool{}
-		for _, id := range basic.IDs {
-			inBasic[id] = true
-		}
-		var rest []string
-		for _, id := range wide.IDs {
-			if !inBasic[id] {
-				rest = append(rest, id)
+		var wg sync.WaitGroup
+		slots := newPrepSlots()
+		for i := range groups {
+			group := &groups[i]
+			if len(group.ids) != 0 {
+				wg.Go(func() {
+					group.answers, group.err = askUnrelatedWithLanes(ctx, slots, p.decider, decState, group.ids, func(id string) string { return group.lines[id] }, group.secret, &group.record)
+				})
 			}
 		}
-		var pb, pr map[string]float64
-		var eb, er error
-		var rb, rr store.PreprocessRecord
-		var wg sync.WaitGroup
-		slots := newPrepSlots() // one limit for both groups
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			pb, eb = askUnrelatedIn(ctx, slots, p.decider, decState, basic.IDs, basicLine, &rb)
-		}()
-		go func() {
-			defer wg.Done()
-			pr, er = askUnrelatedIn(ctx, slots, p.decider, decState, rest, restLine, &rr)
-		}()
 		wg.Wait()
-		rec.Reused = rb.Reused + rr.Reused
-		rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = rb.Asked+rr.Asked, rb.DecisionCalls+rr.DecisionCalls, rb.DecisionRejected+rr.DecisionRejected, rb.InputTokens+rr.InputTokens
 		p0 = map[string]float64{}
-		for k, v := range pr {
-			p0[k] = v
+		var failures []error
+		for i, group := range groups {
+			maps.Copy(p0, group.answers)
+			r := group.record
+			rec.Reused += r.Reused
+			rec.Asked += r.Asked
+			rec.DecisionCalls += r.DecisionCalls
+			rec.DecisionRejected += r.DecisionRejected
+			rec.InputTokens += r.InputTokens
+			if i != 0 {
+				rec.WideBatches += prepBatches(r.Asked - r.Reused)
+			}
+			failures = append(failures, group.err)
 		}
-		for k, v := range pb {
-			p0[k] = v
-		}
-		askErr := errors.Join(eb, er)
+		askErr := errors.Join(failures...)
 		if len(p0) == 0 {
 			if rec.Asked == 0 && askErr == nil {
 				return fail("nothing_to_choose", nil) // no line was asked: nothing failed
@@ -502,26 +719,17 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		if askErr != nil {
 			return fail("decision_failed", askErr)
 		}
-		only, added = pickWide(basic, wide, p0, dr.Chars, dr.Secret)
-		wideSecret = wide.SecretIDs
 		rec.Ran = store.PreprocessJev
 	case store.PreprocessAI:
 		if p.ai == nil {
 			return fail(p.aiProblem, nil)
 		}
 		var err error
-		if ai, err = askAI(ctx, p.ai, state, basic.IDs, wholeLines(basic), rec); err != nil {
+		if ai, err = askAI(ctx, p.ai, state, basic.IDs, basicLines, rec); err != nil {
 			return fail("ai_failed", err)
-		}
-		only = map[string]bool{}
-		for _, id := range basic.IDs {
-			if !ai[id] {
-				only[id] = true
-			}
 		}
 		rec.Ran = store.PreprocessAI
 	case store.PreprocessAIJev:
-		lines := wholeLines(basic)
 		var aiErr, decErr error
 		var wg sync.WaitGroup
 		slots := newPrepSlots()
@@ -538,7 +746,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			go func() {
 				defer wg.Done()
 				defer release()
-				ai, aiErr = askAI(ctx, p.ai, state, basic.IDs, lines, rec)
+				ai, aiErr = askAI(ctx, p.ai, state, basic.IDs, basicLines, rec)
 			}()
 		} else {
 			aiErr = errors.New(p.aiProblem)
@@ -548,7 +756,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			go func() {
 				defer wg.Done()
 				var r store.PreprocessRecord
-				p0, decErr = askUnrelatedIn(ctx, slots, p.decider, decState, basic.IDs, func(id string) string { return lines[id] }, &r)
+				p0, decErr = askUnrelatedWithLanes(ctx, slots, p.decider, decState, basic.IDs, func(id string) string { return basicLines[id] }, basic.SecretIDs, &r)
 				rec.Reused = r.Reused
 				rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = r.Asked, r.DecisionCalls, r.DecisionRejected, r.InputTokens
 			}()
@@ -576,7 +784,29 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		if decErr != nil && decOK {
 			rec.Error = decErr.Error()
 		}
-		only = map[string]bool{}
+	default:
+		return fail("unknown_mode", nil)
+	}
+	if !epochsCurrent() {
+		known, vector := db.KnownEpoch(), db.VectorEpoch()
+		basic = refreshBasic()
+		if rec.Fallback == "fresh_delivery_failed" {
+			return basic, rec
+		}
+		knownEpoch, vectorEpoch, original = known, vector, nil
+		if p.mode == store.PreprocessJev && rec.ReadCandidates != 0 {
+			var err error
+			wide, err = db.Deliver(scope, wr)
+			if err != nil {
+				return fail("wide_list_failed", err)
+			}
+		}
+		rejectStalePrep(basic, wide, basicLines, digests, p0, ai, rec)
+	}
+	if p.mode == store.PreprocessJev {
+		only, added = pickWide(basic, wide, p0, dr.Chars, dr.Secret)
+	} else {
+		only = make(map[string]bool, len(basic.IDs))
 		for _, id := range basic.IDs {
 			v, answered := p0[id]
 			out := false
@@ -592,8 +822,6 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 				only[id] = true
 			}
 		}
-	default:
-		return fail("unknown_mode", nil)
 	}
 	d := basic
 	changed := len(added) > 0
@@ -612,12 +840,15 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			if d, err = db.Deliver(scope, chosen); err != nil {
 				return fail("final_delivery_failed", err)
 			}
-			if round == 3 || !removeLowerPriorityAdditions(d, added, only, wideSecret) {
+			if round == 3 || !removeLowerPriorityAdditions(d, added, only, wide.SecretIDs) {
 				break
 			}
 		}
-	} else {
-		d = refreshBasic()
+	}
+	if !epochsCurrent() {
+		// Deliver may have refreshed after the digest check. Use the Go
+		// delivery when the ranked choice and render no longer share an epoch.
+		return fail("memory_changed", nil)
 	}
 	// what was left out and added, from the delivery sent
 	sent := map[string]bool{}
@@ -625,7 +856,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		sent[id] = true
 	}
 	inBasic := map[string]bool{}
-	for _, id := range basic.IDs {
+	for _, id := range originalBasic.IDs {
 		inBasic[id] = true
 		if !sent[id] {
 			rec.Removed++
@@ -638,17 +869,15 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	}
 	// the answers go with the delivery's trace (C21); the AI was asked of
 	// the basic delivery's lines only
-	askedAI := map[string]bool{}
-	for _, id := range basic.IDs {
-		askedAI[id] = true
-	}
 	for i := range d.Trace {
 		id := d.Trace[i].ID
 		if v, ok := p0[id]; ok {
 			v := v
 			d.Trace[i].Unrelated = &v
 		}
-		if ai != nil && askedAI[id] {
+		_, wasBasic := basicLines[id]
+		_, freshJudgment := digests[id]
+		if ai != nil && wasBasic && freshJudgment {
 			u := ai[id]
 			d.Trace[i].AIUnrelated = &u
 		}

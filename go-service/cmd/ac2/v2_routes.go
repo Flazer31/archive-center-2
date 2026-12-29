@@ -236,6 +236,8 @@ func registerDatabaseRoutes(server *observe.Server, relay *relayBroker, hud *hud
 
 func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hud, st *status, maint *maintenance) {
 	routes := server.Routes
+	routes["/v2/system/storage"] = v2Route("GET", "/v2/system/storage", v2Storage(maint.db))
+	routes["/v2/system/storage/cleanup"] = v2Route("POST", "/v2/system/storage/cleanup", v2StorageCleanup(maint.db))
 	routes["/v2/"] = func(w http.ResponseWriter, r *http.Request) { v2Error(w, 404, "not_found", "unknown ViewModel") }
 	aliases := []struct{ path, method, legacy string }{
 		{"/v2/memories/detail", "GET", "/memory/detail"},
@@ -338,7 +340,7 @@ func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hu
 		r.URL.RawQuery = q.Encode()
 		ops["/worldline/turn"](w, r)
 	})
-	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2Settings(ops))
+	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2Settings(ops, st))
 	routes["/v2/settings/capabilities"] = v2Route("GET", "/v2/settings/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		v2JSON(w, v2ModelCapabilities(q.Get("provider"), q.Get("model"), q.Get("reasoning"), q.Get("url")))

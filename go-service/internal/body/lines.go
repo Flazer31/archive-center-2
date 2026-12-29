@@ -69,7 +69,22 @@ func unawareOf(ids []string, name func(string) string) string {
 	if len(ids) == 0 {
 		return ""
 	}
-	return " (secret: " + names(ids, name) + " do not know who the father is)"
+	var people, qualifications []string
+	unresolved := false
+	for _, id := range ids {
+		if id == "unresolved_secret" {
+			unresolved = true
+		} else {
+			people = append(people, name(id))
+		}
+	}
+	if len(people) > 0 {
+		qualifications = append(qualifications, strings.Join(people, ", ")+" do not know who the father is")
+	}
+	if unresolved {
+		qualifications = append(qualifications, "identity of an unaware person is unresolved")
+	}
+	return " (secret: " + strings.Join(qualifications, "; ") + ")"
 }
 
 // fatherOf is a birth's father as the story and the model have him.

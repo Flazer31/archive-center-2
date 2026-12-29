@@ -50,6 +50,9 @@ func (d *DB) remake(src memory.Source, origin string) error {
 	if _, err = tx.Exec(`INSERT INTO memory_revisions(job_id,parent_job,operation) SELECT job_id,parent_job,'retract' FROM gen_jobs WHERE session_key=? AND turn_id=? AND source_key=?`, src.Session, src.Turn, src.Key()); err != nil {
 		return err
 	}
+	if err := scrubLTMJob(tx, old, nil); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

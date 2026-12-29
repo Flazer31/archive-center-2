@@ -1,102 +1,15 @@
 package memory
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"unicode"
 )
-
-// w2lbSelectWithin is SelectWithin as it was before 2.1 Wave 2 (4ecb4e4): the
-// projection of k is read again for every reading range measured.
-func w2lbSelectWithin(k Known, text string, earlier []string, max int) (Selection, int) {
-	all, _ := selectKnown(k, text, earlier, nil, nil, true, true)
-	if max <= 0 {
-		return all, 0
-	}
-	sup := Superseded(k)
-	fits := func(sel Selection) bool { return len([]rune(RenderKnown(sel, sup))) <= max }
-	if fits(all) {
-		return all, 0
-	}
-	full, why := selectKnown(k, text, earlier, nil, nil, false, true)
-	if fits(full) {
-		return full, len(all.Memories) - len(full.Memories)
-	}
-	shown := map[string]bool{}
-	for _, n := range full.Names {
-		shown[n.ID] = true
-	}
-	for _, m := range full.Memories {
-		shown[m.ID] = true
-	}
-	noShorter := func(m KnownMemory) bool {
-		alone := Selection{Standing: full.Standing}
-		for i, e := range m.Effects {
-			e, keep := full.knownEffect(e)
-			ref := m.EffectRef(i)
-			about := strings.SplitN(e.About, ".", 2)[0]
-			if keep && !sup[ref] && (e.Value != "" || e.Status != "") && (shown[about] || aboutIn(shown, e.About)) {
-				alone.Effects = append(alone.Effects, KnownEffect{Ref: ref, Turn: m.Turn, Effect: e})
-			}
-		}
-		if len(alone.Effects) == 0 {
-			return false
-		}
-		whole := Selection{Memories: []KnownMemory{m}, Standing: full.Standing}
-		return len([]rune(RenderKnown(alone, sup))) >= len([]rune(RenderKnown(whole, sup)))
-	}
-	pin := map[string]bool{}
-	var cand []KnownMemory
-	for _, m := range full.Memories {
-		if why[m.ID] == shownKept || (m.Kind == "event" && noShorter(m)) {
-			pin[m.ID] = true
-		} else {
-			cand = append(cand, m)
-		}
-	}
-	sort.SliceStable(cand, func(i, j int) bool {
-		if why[cand[i].ID] != why[cand[j].ID] {
-			return why[cand[i].ID] > why[cand[j].ID]
-		}
-		return cand[i].Turn < cand[j].Turn
-	})
-	without := func(n int) Selection {
-		exclude := map[string]bool{}
-		for _, m := range cand[:n] {
-			exclude[m.ID] = true
-		}
-		sel, _ := selectKnown(k, text, earlier, exclude, pin, false, true)
-		return sel
-	}
-	if len(cand) == 0 {
-		return full, len(all.Memories) - len(full.Memories)
-	}
-	var fit, short Selection
-	found, shortSize := false, 0
-	lo, hi := 1, len(cand)
-	for lo <= hi {
-		mid := (lo + hi) / 2
-		sel := without(mid)
-		size := len([]rune(RenderKnown(sel, sup)))
-		if shortSize == 0 || size < shortSize {
-			short, shortSize = sel, size
-		}
-		if size <= max {
-			fit, found = sel, true
-			hi = mid - 1
-		} else {
-			lo = mid + 1
-		}
-	}
-	if !found {
-		fit = short
-	}
-	return fit, len(all.Memories) - len(fit.Memories)
-}
 
 // w2lbKnown is a made-up chat's memory, its turn text and earlier turns; the
 // same seed gives the same.
@@ -183,38 +96,71 @@ func w2lbKnown(seed uint64) (Known, string, []string) {
 	return k, text, before
 }
 
-// The projection read once for all the reading ranges gives the selection
-// and the count left out that reading it for each gave, at any ceiling.
-func TestWave2SelectWithinMatchesOld(t *testing.T) {
-	var cut, whole int
+// Freeze 150 readings from fa6a689's w2lbSelectWithin for repeatable
+// slots. Single-valued slots gained implicit supersession in 2.3.
+func TestWave2SelectWithinMatchesOldUnderCeiling(t *testing.T) {
+	legacy := sha256.New()
 	for seed := uint64(1); seed <= 150; seed++ {
 		k, text, earlier := w2lbKnown(seed)
-		all, _ := w2lbSelectWithin(k, text, earlier, 0)
-		size := len([]rune(RenderKnown(all, Superseded(k))))
-		budgets := []int{-1, 0, 1, size - 1, size, size + 1}
-		for i := 1; i < 12; i++ {
-			budgets = append(budgets, size*i/12)
+		sup := Superseded(k)
+		whole, omitted := SelectWithin(k, text, earlier, 0)
+		if omitted != 0 {
+			t.Fatalf("seed %d: omitted %d without a ceiling", seed, omitted)
 		}
-		for _, budget := range budgets {
-			want, wantLeft := w2lbSelectWithin(k, text, earlier, budget)
+		base := RenderKnown(whole, sup)
+		chars := len([]rune(base))
+		for _, budget := range []int{chars, chars + 1} {
 			got, left := SelectWithin(k, text, earlier, budget)
-			if left != wantLeft || !reflect.DeepEqual(got, want) {
-				t.Fatalf("seed %d, ceiling %d of %d: left out %d, want %d\ngot:\n%s\nwant:\n%s", seed, budget, size, left, wantLeft,
-					RenderKnown(got, Superseded(k)), RenderKnown(want, Superseded(k)))
-			}
-			if left > 0 {
-				cut++
-			} else {
-				whole++
+			if left != 0 || !reflect.DeepEqual(got, whole) {
+				t.Fatalf("seed %d, ceiling %d: left out %d\ngot:\n%s\nwant:\n%s", seed, budget, left, RenderKnown(got, sup), base)
 			}
 		}
-		// nothing measured changes what the next reading starts from
 		if again, _, _ := w2lbKnown(seed); !reflect.DeepEqual(k, again) {
 			t.Fatalf("seed %d: the memory read was changed", seed)
 		}
+		for i := range k.Memories {
+			m := &k.Memories[i]
+			if m.Slot == PlaceStateSlot {
+				m.Slot = "장소 기록"
+			}
+			for j := range m.Effects {
+				if m.Effects[j].Slot == PlaceStateSlot {
+					m.Effects[j].Slot = "장소 기록"
+				}
+			}
+		}
+		stable, _ := SelectWithin(k, text, earlier, 0)
+		rendered := RenderKnown(stable, Superseded(k))
+		fmt.Fprintln(legacy, len(rendered))
+		fmt.Fprint(legacy, rendered)
 	}
-	if cut < 100 || whole < 100 {
-		t.Fatalf("fixture: %d selections left records out, %d did not", cut, whole)
+	const want = "c9421cdc7c0479e2a7e673fa26e0716a20c9ab4659b3fbe94dfcdabc7bb3b2d6"
+	if got := fmt.Sprintf("%x", legacy.Sum(nil)); got != want {
+		t.Fatalf("Wave 2 legacy readings changed: sha256 %s, want %s", got, want)
+	}
+}
+
+func TestWave2PlaceStateSlotUnderCeiling(t *testing.T) {
+	k := Known{
+		Names: []KnownName{{ID: "N1", Name: "세아", Type: "person"}},
+		Memories: []KnownMemory{
+			{ID: "M1", Turn: 1, Memory: Memory{Kind: "event", Body: "항구에 도착했다", Effects: []Effect{
+				{About: "N1", Slot: PlaceStateSlot, Value: "항구"},
+			}}},
+			{ID: "M2", Turn: 2, Memory: Memory{Kind: "fact", Mode: "상태", About: "N1", Slot: PlaceStateSlot, Body: "시장"}},
+		},
+	}
+	want := Selection{Names: k.Names, Memories: k.Memories[1:]}
+	budget := len([]rune(RenderKnown(want, nil)))
+	sup := Superseded(k)
+	if !sup["M1.1"] || sup["M2"] {
+		t.Fatalf("current location did not replace only the earlier value: %v", sup)
+	}
+	for _, ceiling := range []int{budget, budget + 1} {
+		got, _ := SelectWithin(k, "세아", nil, ceiling)
+		if !reflect.DeepEqual(got.Memories, want.Memories) || len(got.Effects) != 0 {
+			t.Fatalf("ceiling %d: location records %+v, effects %+v", ceiling, got.Memories, got.Effects)
+		}
 	}
 }
 

@@ -27,6 +27,7 @@ func markMemory(tx *sql.Tx, chat string, id int64, origin memory.Memory, column 
 
 // originKey uses source evidence, never output array position or temporary ID.
 // Ambiguous evidence is not rebound; the anchored item keeps its existing ID.
+// Effect slots are matched separately by stableRevisionEffects.
 func originKey(m memory.Memory) string {
 	q := m.Q
 	if q == "" {

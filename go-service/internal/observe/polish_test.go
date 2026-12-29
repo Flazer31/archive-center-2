@@ -133,36 +133,35 @@ func TestPolishAFailureLastsUntilItsChatSucceeds(t *testing.T) {
 	streak(0) // chat A's failure went with the reset
 }
 
-// A batch that failed and is never sent again does not keep the backend
-// failing for good.
-func TestPolishAnAbandonedFailureEnds(t *testing.T) {
+func TestObservationFailureSurvivesAnotherChatSuccess(t *testing.T) {
 	oldWriter := log.Writer()
 	log.SetOutput(&bytes.Buffer{})
 	t.Cleanup(func() { log.SetOutput(oldWriter) })
 	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
 	s := NewServer(quietSink{})
 	s.now = func() time.Time { return now }
-	s.After = &chatProcessor{fail: map[string]error{"A": errors.New("save failed")}}
+	p := &chatProcessor{fail: map[string]error{"A": errors.New("save failed")}}
+	s.After = p
 	if _, _, _, err := s.Apply(batchOf(1, "A")); err == nil {
 		t.Fatal("fixture: chat A did not fail")
 	}
-	for _, step := range []struct {
-		after   time.Duration
-		failing bool
-	}{{failureAbandoned - time.Second, true}, {time.Second, false}} {
-		now = now.Add(step.after)
-		if _, _, _, err := s.Apply(batchOf(1, "B")); err != nil {
-			t.Fatal(err)
-		}
-		if got := s.ObservationState(); got.Failing != step.failing {
-			t.Fatalf("after %v more: %+v", step.after, got)
-		}
+	now = now.Add(15 * time.Minute)
+	if _, _, _, err := s.Apply(batchOf(1, "B")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ObservationState(); !got.Failing || got.ConsecutiveFailures != 1 {
+		t.Fatalf("chat B cleared chat A's failure: %+v", got)
+	}
+	delete(p.fail, "A")
+	if _, _, _, err := s.Apply(batchOf(1, "A")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ObservationState(); got.Failing || got.ConsecutiveFailures != 0 {
+		t.Fatalf("chat A did not clear its failure: %+v", got)
 	}
 }
 
-// Each chat's failure is abandoned on its own: another chat's later failure
-// does not keep it.
-func TestCloseoutAnAbandonedFailureEndsOnItsOwn(t *testing.T) {
+func TestObservationFailuresClearIndependently(t *testing.T) {
 	oldWriter := log.Writer()
 	log.SetOutput(&bytes.Buffer{})
 	t.Cleanup(func() { log.SetOutput(oldWriter) })
@@ -186,19 +185,18 @@ func TestCloseoutAnAbandonedFailureEndsOnItsOwn(t *testing.T) {
 	apply(0, "A", true)
 	apply(9*time.Minute, "B", true)
 	delete(p.fail, "B")
-	apply(9*time.Minute+30*time.Second, "B", true) // chat A may still come again
-	apply(11*time.Minute, "B", false)
-	if len(s.failing) != 0 {
-		t.Fatalf("still failing: %v", s.failing)
+	apply(25*time.Minute, "B", true)
+	if _, ok := s.failing["A"]; !ok || len(s.failing) != 1 {
+		t.Fatalf("failing: %v, want only chat A", s.failing)
 	}
-
-	// a failure not abandoned yet stays when an older one ends
-	apply(20*time.Minute, "A", true)
 	apply(29*time.Minute, "C", true)
-	apply(31*time.Minute, "B", true)
+	delete(p.fail, "A")
+	apply(31*time.Minute, "A", true)
 	if _, ok := s.failing["C"]; !ok || len(s.failing) != 1 {
 		t.Fatalf("failing: %v, want chat C", s.failing)
 	}
+	delete(p.fail, "C")
+	apply(46*time.Minute, "C", false)
 }
 
 // orderSink notes the batches of chat A in the order they are written; the

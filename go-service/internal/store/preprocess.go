@@ -132,9 +132,14 @@ type PreprocessRecord struct {
 	Mode             string `json:"mode"`
 	Ran              string `json:"ran"`
 	Fallback         string `json:"fallback,omitempty"`
-	Error            string `json:"error,omitempty"`  // keys masked
-	Asked            int    `json:"asked"`            // lines asked about
-	Reused           int    `json:"reused,omitempty"` // lines answered from the decision cache
+	Error            string `json:"error,omitempty"`           // keys masked
+	Asked            int    `json:"asked"`                     // lines asked about
+	Reused           int    `json:"reused,omitempty"`          // lines answered from the decision cache
+	ReadCandidates   int    `json:"read_candidates,omitempty"` // selected wide-pool lines outside basic, including cache hits
+	ReadChars        int    `json:"read_chars,omitempty"`      // runes in those whole lines
+	CappedRest       int    `json:"capped_rest,omitempty"`     // wide-pool lines omitted from model reading
+	WideBatches      int    `json:"wide_batches,omitempty"`    // uncached rest batches passed to the decision client
+	StaleRejected    int    `json:"stale_rejected,omitempty"`  // records whose judgments expired while the models answered
 	DecisionCalls    int    `json:"decision_calls"`
 	DecisionRejected int    `json:"decision_rejected"` // too long, asked again in halves
 	InputTokens      int64  `json:"input_tokens"`

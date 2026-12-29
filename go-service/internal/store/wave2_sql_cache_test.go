@@ -690,6 +690,24 @@ func TestKnownCacheBounds(t *testing.T) {
 	}
 }
 
+func TestKnownCacheCountsEffectHow(t *testing.T) {
+	d := &DB{}
+	d.SetKnownCache(true)
+	known := sqlCacheKnown("carrier")
+	known.Memories[0].Effects = []memory.Effect{{About: "M1", Status: "fulfilled"}}
+	base := knownSize(known)
+	how := strings.Repeat("a", knownCacheEntryMax)
+	known.Memories[0].Effects[0].How = how
+	if got := knownSize(known) - base; got != allocationBytes(len(how)) {
+		t.Fatalf("effect how charged %d bytes, want %d", got, allocationBytes(len(how)))
+	}
+	key := sqlCacheKey(0)
+	d.known.put(key, d.knownEpoch(), known)
+	if _, ok := d.known.get(key); ok {
+		t.Fatal("cached an entry whose closure evidence puts it over the byte limit")
+	}
+}
+
 func TestKnownKeysAreTheWholeInput(t *testing.T) {
 	jobs := []int64{1, 2}
 	turn, date := map[int64]int{1: 1, 2: 2}, map[int64]string{1: "a", 2: "b"}

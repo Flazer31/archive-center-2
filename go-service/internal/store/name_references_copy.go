@@ -245,16 +245,10 @@ func remapChatMarksAndSettings(tx *sql.Tx, key string, r *resolver) error {
 			return err
 		}
 	}
-	for old, next := range r.ids {
-		if !strings.HasPrefix(old, "N") || old == next || next == "" {
-			continue
+	return lifecycleRegistry().each(func(e Extension) error {
+		if e.copyNameReferences == nil {
+			return nil
 		}
-		if _, err := tx.Exec(`INSERT IGNORE INTO body_settings (session_key,who,spec) SELECT session_key,?,spec FROM body_settings WHERE session_key=? AND who=?`, next, key, old); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM body_settings WHERE session_key=? AND who=?`, key, old); err != nil {
-			return err
-		}
-	}
-	return nil
+		return e.copyNameReferences(tx, key, r)
+	})
 }

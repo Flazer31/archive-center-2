@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"archivecenter2/goservice/internal/memory"
 	"archivecenter2/goservice/internal/observe"
 	"archivecenter2/goservice/internal/packageupdate"
+	"archivecenter2/goservice/internal/pipeline"
 	"archivecenter2/goservice/internal/store"
 	"archivecenter2/goservice/internal/updateapi"
 )
@@ -197,6 +199,63 @@ func TestV2WorldlinePartialCut(t *testing.T) {
 	}
 }
 
+func TestV2MemoriesGraphAttachedPastKeepsTurnID(t *testing.T) {
+	db := modelsDB(t)
+	pipe := pipeline.New(db)
+	load := func(chat string, seq, turns int) *lifecycle.Session {
+		var rows []string
+		for i := range turns {
+			rows = append(rows, memRow(i*2, "user", fmt.Sprint(chat, "u", i), "", "Question"), memRow(i*2+1, "char", fmt.Sprint(chat, "a", i), "", "Answer"))
+		}
+		if _, err := pipe.Process([]observe.Record{memEvent(seq, "load", chat, rows...)}); err != nil {
+			t.Fatal(err)
+		}
+		var s *lifecycle.Session
+		if err := pipe.WithSession("chat:"+chat, func(v *lifecycle.Session) { s = v }); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	save := func(src memory.Source, raw string) string {
+		job, err := db.JobFor(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, notes := memory.Parse(raw)
+		if _, err := db.SaveGeneration(job, store.Generation{Output: o, Response: raw, Notes: notes}); err != nil {
+			t.Fatal(err)
+		}
+		ids, err := db.ItemIDs(job.ID)
+		if err != nil || ids["memories/0"] == "" {
+			t.Fatalf("failed to load fixture item ID: %v (%v)", ids, err)
+		}
+		return ids["memories/0"]
+	}
+	parent, child := load("P", 1, 3), load("C", 2, 2)
+	past := memory.SourceOf(parent.Key, parent.ActiveTurns()[2])
+	priorID := save(past, `{"memories":[{"id":"m1","kind":"fact","body":"Old charter"}]}`)
+	attCall(t, attachHandler(pipe, db, nil), "POST", "/chats/attach", `{"chat_id":"C","chats":["P"]}`, 200)
+	own := memory.SourceOf(child.Key, child.ActiveTurns()[1])
+	ownID := save(own, fmt.Sprintf(`{"memories":[{"id":"m1","kind":"fact","body":"New charter","was":%q}]}`, priorID))
+	w := httptest.NewRecorder()
+	v2Graph(pipe, db)(w, httptest.NewRequest("GET", "/v2/memories/graph?chat_id=C", nil))
+	var got struct{ Records []graphRecord }
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || err != nil {
+		t.Fatalf("graph: HTTP %d, %s (%v)", w.Code, w.Body, err)
+	}
+	if !slices.ContainsFunc(got.Records, func(r graphRecord) bool { return r.ID == ownID && r.Turn == 2 }) {
+		t.Fatalf("graph lost the child's stored turn_id: %+v", got.Records)
+	}
+	child, ok, err := db.LoadSession(child.Key)
+	if err != nil || !ok {
+		t.Fatalf("read attached chat: found=%t (%v)", ok, err)
+	}
+	list, err := db.ChatMemories(child.Key, memory.ScopeOf(child))
+	if err != nil || !slices.ContainsFunc(list, func(m store.ListedMemory) bool { return m.ID == priorID && m.Replaced }) {
+		t.Fatalf("attached-past record was not superseded: %+v (%v)", list, err)
+	}
+}
+
 func TestV2GraphSharedAndPartialAwareness(t *testing.T) {
 	k := memory.Known{
 		Names: []memory.KnownName{{ID: "N1", Name: "A", Type: "person"}, {ID: "N2", Name: "B", Type: "person"}, {ID: "N3", Name: "C", Type: "person"}},
@@ -212,7 +271,7 @@ func TestV2GraphSharedAndPartialAwareness(t *testing.T) {
 		},
 	}
 	before, _ := json.Marshal(k)
-	view := graphView(k, nil)
+	view := graphView(k, nil, nil)
 	after, _ := json.Marshal(k)
 	if string(before) != string(after) {
 		t.Fatal("graph mutated Known")
@@ -255,7 +314,7 @@ func TestV2GraphPreviewMasking(t *testing.T) {
 		{ID: "M2", Turn: 8, Memory: memory.Memory{Kind: "fact", Body: longBody}},
 		{ID: "M3", Turn: 9, Memory: memory.Memory{Kind: "fact", Body: strings.Repeat("\ud55c", 96)}},
 	}}
-	records := graphView(k, nil)["records"].([]graphRecord)
+	records := graphView(k, nil, nil)["records"].([]graphRecord)
 	want := []string{"public memory", strings.Repeat("\ud55c", 95) + "…", strings.Repeat("\ud55c", 96)}
 	for i, record := range records {
 		if record.Protected || record.Turn != k.Memories[i].Turn || record.Preview != want[i] || !utf8.ValidString(record.Preview) || utf8.RuneCountInString(record.Preview) > 96 {
@@ -291,7 +350,7 @@ func TestV2GraphEntityTypes(t *testing.T) {
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			req := httptest.NewRequest("GET", "/v2/memories/graph"+tc.query, nil)
-			view := graphView(k, req.URL.Query())
+			view := graphView(k, req.URL.Query(), nil)
 			counts := view["entity_counts"].(map[string]int)
 			if len(counts) != 3 || counts["person"] != 2 || counts["place"] != 1 || counts["other"] != 3 {
 				t.Fatal(counts)
@@ -348,7 +407,7 @@ func TestR3GraphPartialAcrossTargets(t *testing.T) {
 				memory.KnownAwareness{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N1"}},
 				memory.KnownAwareness{Target: "M1", Kind: "unaware", Turn: 1, Knows: memory.Knows{Who: "N3"}}),
 		}
-		view := graphView(k, nil)
+		view := graphView(k, nil, nil)
 		if got := view["records"].([]graphRecord)[0].PersonAwareness["N2"]; got != "partial" {
 			t.Fatalf("reverse=%t awareness=%s", reverse, got)
 		}
@@ -382,7 +441,7 @@ func TestR2GraphPartialAndOpenObligations(t *testing.T) {
 			{Target: "M1", Kind: "knows", Turn: 1, Knows: memory.Knows{Who: "N2", Extent: "부분"}},
 		},
 	}
-	view := graphView(k, nil)
+	view := graphView(k, nil, nil)
 	record := view["records"].([]graphRecord)[0]
 	if record.PersonAwareness["N1"] != "full" || record.PersonAwareness["N2"] != "partial" || record.PersonAwareness["N3"] != "absent" {
 		t.Fatal(record.PersonAwareness)
@@ -816,6 +875,64 @@ func TestV2ForwardFlush(t *testing.T) {
 	spy = forward(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("plain")) })
 	if !slices.Equal(spy.codes, []int{http.StatusOK}) || spy.body.String() != "plain" || spy.flushedCount != 0 {
 		t.Fatalf("buffered: statuses=%v flushes=%d body=%q", spy.codes, spy.flushedCount, spy.body.String())
+	}
+}
+
+type waitingVectorsMeter struct {
+	*store.DB
+	calls int
+}
+
+func (m *waitingVectorsMeter) VectorsWaiting(model string) (int, error) {
+	m.calls++
+	return m.DB.VectorsWaiting(model)
+}
+
+func TestV2RuntimeComputesVectorsWaitingOnce(t *testing.T) {
+	h := hudFixture(t, "", 0)
+	st := h.st
+	st.observe = observe.NewServer(store.RawSink{DB: h.db})
+	chat := "runtime-fixture"
+	in := &injection{Chat: chat, At: time.Now().UTC(), TotalMS: 18, Stages: []store.DeliveryStage{{Name: "select", MS: 18}}}
+	st.last[chat] = in
+	meter := &waitingVectorsMeter{DB: h.db}
+	st.mods.db = meter
+	hv, err := h.view(chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"status": st.view(chat), "hud": hv, "delivery_timing": deliveryTiming(in),
+		"critic_cache_read_tokens": 0, "critic_cache_write_tokens": 0, "critic_prompt_tokens": 0,
+	}
+	meter.calls = 0
+	rec := httptest.NewRecorder()
+	v2Runtime(h, st).ServeHTTP(rec, httptest.NewRequest("GET", "/v2/runtime?chat_id="+chat, nil))
+	if rec.Code != 200 || meter.calls != 1 {
+		t.Fatalf("runtime status = %d, VectorsWaiting calls = %d, body = %s", rec.Code, meter.calls, rec.Body)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var mem map[string]json.RawMessage
+	if err := json.Unmarshal(got["memory"], &mem); err != nil {
+		t.Fatal(err)
+	}
+	if fields := slices.Sorted(maps.Keys(mem)); !slices.Equal(fields, []string{"combined_private_bytes", "combined_working_set_bytes", "processes"}) {
+		t.Fatalf("memory JSON fields = %v", fields)
+	}
+	delete(got, "memory") // live process measurements vary per request
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected map[string]json.RawMessage
+	if err := json.Unmarshal(wantJSON, &expected); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("runtime payload = %s, want %s plus memory", rec.Body, wantJSON)
 	}
 }
 

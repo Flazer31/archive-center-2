@@ -5,7 +5,6 @@
 package generate
 
 import (
-	"archivecenter2/goservice/internal/body"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
@@ -58,14 +58,17 @@ type Report struct {
 	CallFailed bool
 	// Answer is the answer in hand (received now or earlier); when storing
 	// it failed, the caller keeps it for the next run
-	Answer     *Answer
-	Prompt     string
-	Known      string
-	Selection  memory.Selection
-	KnownItems int // stored memories the selection read from
-	Result     provider.Result
-	Output     memory.Output
-	Notes      []string // parse and save diagnostics
+	Answer          *Answer
+	Prompt          string
+	Known           string
+	Selection       memory.Selection
+	PromptBudgets   []PromptBudgetBreakdown
+	KnownItems      int // stored memories the selection read from
+	Result          provider.Result
+	Output          memory.Output
+	Notes           []string // parse and save diagnostics
+	undoAttempts    *int     // pre-reset attempt count for an interrupted, unfinished answer
+	storeReadFailed bool     // folding the answer failed while reading the store
 }
 
 // Turn generates the memory of one turn. earlier are the sources of the
@@ -151,32 +154,51 @@ type PromptAssembler struct {
 	custom       bool
 	bodyOn       bool
 	ceiling      int
+	budget       PromptBudgetBreakdown
 }
 
 func newPromptAssembler(st Store, ceiling int) (PromptAssembler, error) {
-	a := PromptAssembler{instructions: memory.Instructions, ceiling: ceiling}
-	if ps, ok := st.(interface{ CriticPrompt() (string, error) }); ok {
-		text, err := ps.CriticPrompt()
-		if err != nil {
-			return a, err
-		}
-		if text != "" {
-			a.instructions, a.custom = text, true
-		}
+	return newPromptAssemblerContext(context.Background(), st, ceiling)
+}
+
+func newPromptAssemblerContext(ctx context.Context, st Store, ceiling int) (PromptAssembler, error) {
+	a := PromptAssembler{ceiling: ceiling, budget: PromptBudgetBreakdown{TotalLimitChars: ceiling}}
+	text, err := criticPrompt(ctx, st)
+	if err != nil {
+		return a, err
 	}
-	if bt, ok := st.(interface{ BodyTracking() (body.Toggles, error) }); ok {
-		on, err := bt.BodyTracking()
-		if err != nil {
-			return a, err
+	if text != "" {
+		a.instructions, a.custom = text, true
+		a.budget.UserCustomPromptRunes = utf8.RuneCountInString(text)
+		a.budget.UserPromptCustomized = true
+	}
+	structure := memory.CustomPromptStructureRules
+	if !a.custom {
+		// A controlled A/B runner can opt in by supplying this capability
+		// on its store. Generation and backfill preview share the choice.
+		if ps, ok := st.(interface{ CriticPromptProfile() string }); ok {
+			switch profile := ps.CriticPromptProfile(); profile {
+			case memory.PromptProfileCompactT1, memory.PromptProfileCompactT2:
+				a.budget.PromptProfile = profile
+			}
 		}
-		if on.Any() {
-			a.bodyOn = true
-			a.instructions += "\n" + memory.BodyRules
-		}
+		a.instructions, structure = memory.InstructionsForProfile(a.budget.PromptProfile)
+		a.budget.BaseInstructionRunes = utf8.RuneCountInString(a.instructions)
+	}
+	on, err := bodyTracking(ctx, st)
+	if err != nil {
+		return a, err
+	}
+	if on.Any() {
+		a.bodyOn = true
+		a.instructions += "\n" + memory.BodyRules
+		a.budget.BodyRulesRunes = utf8.RuneCountInString(memory.BodyRules)
 	}
 	if Structure {
-		a.instructions += "\n" + memory.StructureRules
+		a.instructions += "\n" + structure
+		a.budget.StructureRulesRunes = utf8.RuneCountInString(structure)
 	}
+	a.budget.StaticPrefixRunes = utf8.RuneCountInString(a.instructions)
 	return a, nil
 }
 
@@ -235,9 +257,12 @@ func (a PromptAssembler) selectKnown(src memory.Source, known memory.Known, text
 // start, are an attached past (C22); the prompt then numbers turns in story
 // order (the past 1..past, the chat's own turns after it), as injection
 // does.
-func turn(ctx context.Context, st Store, p Provider, model string, earlier []memory.Source, past int, src memory.Source, held *Answer, newer func() bool, knownMax int) (Report, error) {
-	r := Report{Turn: src.Turn}
-	job, err := st.JobFor(src)
+func turn(ctx context.Context, st Store, p Provider, model string, earlier []memory.Source, past int, src memory.Source, held *Answer, newer func() bool, knownMax int) (r Report, resultErr error) {
+	r.Turn = src.Turn
+	readKnown := func() (memory.Known, error) {
+		return knownForRead(ctx, st, earlier, past)
+	}
+	job, err := jobFor(ctx, st, src)
 	if err != nil {
 		return r, err
 	}
@@ -276,14 +301,14 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		// (the merged answer no longer carries them)
 		keepNote = append(keepNote, partNotes(held.Request)...)
 	} else {
-		var known memory.Known
-		if ks, ok := st.(interface {
-			KnownForStory([]memory.Source, int) (memory.Known, error)
-		}); ok && past > 0 {
-			known, err = ks.KnownForStory(earlier, past)
-		} else {
-			known, err = st.KnownFor(earlier)
-		}
+		attemptsBefore := job.Attempts
+		charged := false
+		defer func() {
+			if charged && resultErr != nil && r.Answer == nil && errors.Is(context.Cause(ctx), errReset) {
+				r.undoAttempts = &attemptsBefore
+			}
+		}()
+		known, err := readKnown()
 		if err != nil {
 			return r, err
 		}
@@ -298,7 +323,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			texts = append(texts, memory.TurnText(memory.SourceWithoutMarkup(memory.SourceWithoutReasoning(e))))
 		}
 		text := memory.TurnText(read)
-		assembler, err := newPromptAssembler(st, knownMax)
+		assembler, err := newPromptAssemblerContext(ctx, st, knownMax)
 		if err != nil {
 			return r, err
 		}
@@ -309,19 +334,25 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		// still shown, so the request can go over by what must stay) the
 		// request for one text read as THIS TURN: the stored memory it
 		// reads is selected for that text, within the ceiling
-		build := func(text string) (memory.Selection, string, string) {
+		build := func(text string, current, prior int) (memory.Selection, string, string) {
 			known1 := assembler.knownBudget(read, text, reminder)
 			sel, shown, left := assembler.selectKnown(read, known, text, texts, reminder)
 			if left > 0 {
 				keepNote = append(keepNote, fmt.Sprintf("request over its ceiling (%d chars, %d for stored memory): %d records not shown", knownMax, known1, left))
 			}
-			return sel, shown, assembler.assemble(read, shown, text, reminder)
+			prompt := assembler.assemble(read, shown, text, reminder)
+			r.PromptBudgets = append(r.PromptBudgets, assembler.budgetBreakdown(prompt, shown, reminder, known1, current, prior, sel))
+			return sel, shown, prompt
 		}
 		// A worker's Host attempt is counted when it finishes or actually
 		// fails. Maintenance can interrupt any part without spending a retry.
 		timed, background := p.(timedProvider)
 		deferredAttempt := background && provider.IsHostRelay(timed.Provider)
 		fail := func(prompt, shown string, err error) (Report, error) {
+			if errors.Is(context.Cause(ctx), errReset) {
+				r.CallFailed = false
+				return r, errReset
+			}
 			if errors.Is(err, provider.ErrHostRelayPreempted) {
 				r.CallFailed = false
 				return r, err
@@ -339,7 +370,8 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				return r, errStopped
 			}
 			if deferredAttempt {
-				if err := st.StartAttempt(job); err != nil {
+				charged = true
+				if err := startAttempt(ctx, st, job); err != nil {
 					return r, err
 				}
 				job.Attempts++
@@ -351,9 +383,9 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		}
 		parts := memory.ReplyParts(read)
 		if len(parts) == 1 {
-			r.Selection, r.Known, r.Prompt = build(text)
+			r.Selection, r.Known, r.Prompt = build(text, sourceBodyRunes(read, true), 0)
 		} else {
-			r.Selection, r.Known, r.Prompt = build(memory.PartText(read, parts, 0, memory.Output{}))
+			r.Selection, r.Known, r.Prompt = build(memory.PartText(read, parts, 0, memory.Output{}), sourceBodyRunes(read, false)+utf8.RuneCountInString(parts[0]), 0)
 		}
 		if newer != nil && newer() {
 			return r, errNewer
@@ -369,24 +401,20 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		reused := false
 		begin := startCheck(ctx)
 		if len(parts) == 1 {
-			if sr, ok := st.(interface {
-				SameRequestAnswer(string, int, string, int64) (string, string, bool, error)
-			}); ok {
-				if madeBy, resp, found, err := sr.SameRequestAnswer(src.Session, src.Turn, r.Prompt, job.ID); err == nil && found {
-					if out, notes := memory.Parse(memory.FinalOutput(resp)); !needsCall(out, notes, false) {
-						if err := begin(); err != nil {
-							return r, err
-						}
-						model = madeBy
-						r.Result = provider.Result{Content: resp}
-						r.Reused, reused = true, true
-						// no call: 0 tokens, and no cache count told (2.2), so
-						// it is not counted as a call that missed the cache
-						zero := 0
-						job.PromptTokenDelta, job.OutputTokenDelta = &zero, &zero
-						job.CacheReadTokenDelta, job.CacheWriteTokenDelta = nil, nil
-						keepNote = append(keepNote, "same request as an earlier job of this turn: its answer was stored, no call")
+			if madeBy, resp, found, err := sameRequestAnswer(ctx, st, src, r.Prompt, job.ID); err == nil && found {
+				if out, notes := memory.Parse(memory.FinalOutput(resp)); !needsCall(out, notes, false) {
+					if err := begin(); err != nil {
+						return r, err
 					}
+					model = madeBy
+					r.Result = provider.Result{Content: resp}
+					r.Reused, reused = true, true
+					// no call: 0 tokens, and no cache count told (2.2), so
+					// it is not counted as a call that missed the cache
+					zero := 0
+					job.PromptTokenDelta, job.OutputTokenDelta = &zero, &zero
+					job.CacheReadTokenDelta, job.CacheWriteTokenDelta = nil, nil
+					keepNote = append(keepNote, "same request as an earlier job of this turn: its answer was stored, no call")
 				}
 			}
 		}
@@ -396,13 +424,17 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 		call := func(prompt string) (provider.Result, error) {
 			actualStart = false
 			return provider.ChatWithStart(callCtx, p, prompt, func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				// the last point before the call: a turn whose cold start was
 				// cancelled while it waited for the slot is not begun
 				if err := begin(); err != nil {
 					return err
 				}
 				if !deferredAttempt {
-					if err := st.StartAttempt(job); err != nil {
+					charged = true
+					if err := startAttempt(ctx, st, job); err != nil {
 						return err
 					}
 					job.Attempts++
@@ -442,14 +474,9 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 			var kept []partAnswer
 			var keptPrompts []string
 			if strings.Contains(job.Notes, interruptedParts) {
-				checkpointModel, checkpointRequest := job.Model, job.Request
-				if reader, ok := st.(interface {
-					InterruptedGenerationRequest(store.Job) (string, string, error)
-				}); ok {
-					checkpointModel, checkpointRequest, err = reader.InterruptedGenerationRequest(job)
-					if err != nil {
-						return r, err
-					}
+				checkpointModel, checkpointRequest, err := interruptedRequest(ctx, st, job)
+				if err != nil {
+					return r, err
 				}
 				if checkpointModel == model {
 					if i := strings.LastIndex(checkpointRequest, partAnswers); i >= 0 {
@@ -459,6 +486,9 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 				}
 			}
 			checkpoint := func(cause error) (Report, error) {
+				if errors.Is(context.Cause(ctx), errReset) {
+					return r, errReset
+				}
 				// Preserve only completed chunks. Failed and interrupted calls are not
 				// committed as a complete answer.
 				count := len(outs)
@@ -485,7 +515,8 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 					if newer != nil && newer() {
 						return checkpoint(errNewer)
 					}
-					_, known, prompt = build(memory.PartText(read, parts, k, memory.MergeParts(outs)))
+					prior := memory.MergeParts(outs)
+					_, known, prompt = build(memory.PartText(read, parts, k, prior), utf8.RuneCountInString(parts[k]), utf8.RuneCount(marshalPromptJSON(prior)))
 				}
 				prompts = append(prompts, prompt)
 				shown = append(shown, known)
@@ -525,6 +556,7 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 						return fail(record(), strings.Join(shown, partSeparator), err)
 					}
 					if deferredAttempt {
+						charged = true
 						if err := st.StartAttempt(job); err != nil {
 							return r, err
 						}
@@ -609,9 +641,20 @@ func turn(ctx context.Context, st Store, p Provider, model string, earlier []mem
 	notes = append(notes, parseNotes...)
 	// the lists of their own are read into the stored items, and a new
 	// current state names the one it replaces (1.3)
-	foldKnown, err := st.KnownFor(earlier)
+	foldCtx := ctx
+	finishing := stopped(ctx)
+	if finishing {
+		foldCtx = context.WithoutCancel(ctx)
+	}
+	foldKnown, err := knownForRead(foldCtx, st, earlier, past)
+	if err != nil && !finishing && stopped(ctx) {
+		// A received answer still completes during Stop, even if it was
+		// waiting for the records that fold into it when Stop cancelled SQL.
+		foldKnown, err = knownForRead(context.WithoutCancel(ctx), st, earlier, past)
+	}
 	if err != nil {
 		r.Notes = notes
+		r.storeReadFailed = ctx.Err() == nil
 		return r, err
 	}
 	var foldNotes []string
@@ -739,9 +782,12 @@ type Worker struct {
 	Progress func(Progress)
 	now      func() time.Time
 
-	mu          sync.Mutex
-	maintenance int // active and waiting maintenance operations
-	hostCalls   map[string]context.CancelCauseFunc
+	mu             sync.Mutex
+	maintenance    int // active and waiting maintenance operations
+	resetting      int // active and waiting resets
+	maintainCancel map[context.Context]context.CancelCauseFunc
+	hostCalls      map[string]context.CancelCauseFunc
+	cancelDispatch context.CancelCauseFunc // interrupts retry SQL under startMu
 
 	pending  map[string]notice
 	order    []string        // chats with a notice, first
@@ -750,32 +796,41 @@ type Worker struct {
 	resumeAt time.Time       // a failed Resume is tried again then
 	wake     chan struct{}
 
-	running    map[string]context.CancelFunc // active generation only, w.mu held
-	indexing   map[string]context.CancelFunc // active index runs, w.mu held
-	maxIndex   int                           // chats indexed at once (0 = no bound), set by SetMaxIndexRunners
-	maxRunners int                           // chats generated at once (0 = no bound), set by SetMaxChatRunners
-	indexQueue map[string][][]int64          // per-chat FIFO, no idle goroutines
-	indexRetry map[string]time.Time          // indexing waits independently of generation
-	indexJobs  map[int64]chan struct{}       // shared parent jobs cannot index concurrently
-	rearm      bool                          // a rearm waits for the end of the turn under way
-	rearmAt    time.Time                     // a failed rearm is tried again then
-	turnRearms map[string]*turnRearm         // explicit HUD retries until their reset is stored, handled at the same rearm point
-	making     map[string]string             // chat -> source key of the turn its run is making now
-	reading    map[*jobsRead]struct{}        // chats whose jobs are being read, to see that a turn was begun meanwhile
-	backfills  map[string]*backfillAsks      // per chat: the order of the cold start's starts and cancels
+	running             map[string]context.CancelCauseFunc // active generation only, w.mu held
+	indexing            map[string]context.CancelCauseFunc // active index runs, w.mu held
+	autoChat, autoIndex bool
+	maxIndex            int                      // chats indexed at once (0 = no bound), set by SetMaxIndexRunners
+	maxRunners          int                      // chats generated at once (0 = no bound), set by SetMaxChatRunners
+	indexQueue          map[string][][]int64     // per-chat FIFO, no idle goroutines
+	indexRetry          map[string]time.Time     // indexing waits independently of generation
+	indexJobs           map[int64]chan struct{}  // shared parent jobs cannot index concurrently
+	rearm               bool                     // a rearm waits for the end of the turn under way
+	rearmAt             time.Time                // a failed rearm is tried again then
+	turnRearms          map[string]*turnRearm    // explicit HUD retries until their reset is stored, handled at the same rearm point
+	making              map[string]string        // chat -> source key of the turn its run is making now
+	reading             map[*jobsRead]struct{}   // chats whose jobs are being read, to see that a turn was begun meanwhile
+	backfills           map[string]*backfillAsks // per chat: the order of the cold start's starts and cancels
 
 	stopping bool                  // Stop was called: no run is admitted any more
 	loops    map[*runLoop]struct{} // Run calls going on, for Stop
 
-	done, failed int
-	lastError    string
-	backlog      map[string]bool              // chats whose indexing failed
-	held         map[string]map[int64]*Answer // answers whose stores all failed, by source and job
-	storeFails   map[string]int               // by source: failed stores of the answer in hand since it came
-	indexFailed  int
-	retryAt      map[string]time.Time       // chats with a failed turn waiting for its next call
-	last         map[string]notice          // the notice to run again for them
-	gaveUp       map[string]map[string]bool // per chat: source keys whose calls are used up
+	done, failed    int
+	lastError       string
+	backlog         map[string]bool              // chats whose indexing failed
+	held            map[string]map[int64]*Answer // answers whose stores all failed, by source and job
+	storeFails      map[string]int               // by source: failed stores of the answer in hand since it came
+	storeReadFails  map[string]int               // by chat: consecutive store read failures
+	indexFails      map[string]int               // by chat: consecutive index failures
+	indexFailed     int
+	retryAt         map[string]time.Time       // chats with a failed turn waiting for its next call
+	last            map[string]notice          // the notice to run again for them
+	gaveUp          map[string]map[string]bool // per chat: source keys whose calls are used up
+	attemptRestores map[string]attemptRestore  // unfinished calls from a reset that may roll back
+}
+
+type attemptRestore struct {
+	job    int64
+	before int
 }
 
 // notice is a chat as the observation path last saw it.
@@ -788,9 +843,11 @@ type notice struct {
 
 func NewWorker(st Store, p Provider, model string, timeout time.Duration) *Worker {
 	return &Worker{st: st, p: p, model: model, timeout: timeout, pending: map[string]notice{}, inOrder: map[string]bool{}, backlog: map[string]bool{}, held: map[string]map[int64]*Answer{}, storeFails: map[string]int{}, wake: make(chan struct{}, 1),
-		running: map[string]context.CancelFunc{}, hostCalls: map[string]context.CancelCauseFunc{}, indexing: map[string]context.CancelFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
+		running: map[string]context.CancelCauseFunc{}, hostCalls: map[string]context.CancelCauseFunc{}, indexing: map[string]context.CancelCauseFunc{}, indexQueue: map[string][][]int64{}, indexRetry: map[string]time.Time{}, indexJobs: map[int64]chan struct{}{},
 		making: map[string]string{}, reading: map[*jobsRead]struct{}{}, backfills: map[string]*backfillAsks{}, loops: map[*runLoop]struct{}{},
-		Retries: 3, now: time.Now, retryAt: map[string]time.Time{}, last: map[string]notice{}, gaveUp: map[string]map[string]bool{}}
+		Retries: 3, now: time.Now, retryAt: map[string]time.Time{}, last: map[string]notice{}, gaveUp: map[string]map[string]bool{},
+		storeReadFails: map[string]int{}, indexFails: map[string]int{},
+		attemptRestores: map[string]attemptRestore{}}
 }
 
 // Notify gives a chat's active turns in order (memory.Own) and, for a
@@ -802,7 +859,7 @@ func (w *Worker) Notify(session string, turns []memory.ScopedTurn) {
 		w.inOrder[session] = true
 	}
 	w.pending[session] = notice{turns: turns}
-	delete(w.indexRetry, session) // an explicit new run fills failed indexing
+	w.resetChatFailureBackoff(session)
 	w.mu.Unlock()
 	select {
 	case w.wake <- struct{}{}:
@@ -840,7 +897,10 @@ func (w *Worker) Rearm() {
 
 // rearmNow does an asked rearm; on a store failure it stays asked and is
 // tried again after a wait. It reports whether chats may run now.
-func (w *Worker) rearmNow() bool {
+func (w *Worker) rearmNow(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	w.mu.Lock()
 	asked, waiting := w.rearm, !w.rearmAt.IsZero()
 	w.mu.Unlock()
@@ -850,8 +910,11 @@ func (w *Worker) rearmNow() bool {
 	if !asked {
 		return true
 	}
-	n, err := w.st.RearmFailedJobs()
+	n, err := rearmFailedJobs(ctx, w.st)
 	if err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
 		w.record(false, err)
 		w.mu.Lock()
 		w.rearmAt = w.now().Add(RetryDelay(1)) // Run waits for it
@@ -863,11 +926,12 @@ func (w *Worker) rearmNow() bool {
 	w.gaveUp = map[string]map[string]bool{}
 	w.retryAt = map[string]time.Time{}
 	w.last = map[string]notice{}
+	clear(w.storeReadFails)
 	w.mu.Unlock()
 	if n > 0 {
 		w.event("rearmed", "", int(n), nil)
 	}
-	w.Resume()
+	w.resume(ctx)
 	return true
 }
 
@@ -916,7 +980,7 @@ func (w *Worker) retries() int {
 // memory's text was edited): only texts without a vector are sent.
 func (w *Worker) Reindex(session string) {
 	w.mu.Lock()
-	delete(w.indexRetry, session)
+	w.resetChatFailureBackoff(session)
 	if w.Index != nil {
 		w.backlog[session] = true
 	}
@@ -932,6 +996,18 @@ func (w *Worker) Reindex(session string) {
 	case w.wake <- struct{}{}:
 	default:
 	}
+}
+
+// resetChatFailureBackoff gives an explicit notice a fresh run. The model's
+// retry schedule is stored with its job and still applies.
+func (w *Worker) resetChatFailureBackoff(session string) { // w.mu held
+	if w.storeReadFails[session] > 0 {
+		delete(w.retryAt, session)
+		delete(w.last, session)
+	}
+	delete(w.storeReadFails, session)
+	delete(w.indexFails, session)
+	delete(w.indexRetry, session)
 }
 
 // ChatState is one chat's generation as the status screen shows it.
@@ -1003,6 +1079,10 @@ func (w *Worker) nextRetry() (time.Time, bool) {
 // retryDue runs again the chats whose wait is over (and Resume, if it
 // failed).
 func (w *Worker) retryDue() {
+	w.retryDueContext(context.Background())
+}
+
+func (w *Worker) retryDueContext(ctx context.Context) {
 	w.mu.Lock()
 	resume := !w.resumeAt.IsZero() && !w.now().Before(w.resumeAt)
 	if resume {
@@ -1023,7 +1103,7 @@ func (w *Worker) retryDue() {
 	}
 	w.mu.Unlock()
 	if resume {
-		w.Resume()
+		w.resume(ctx)
 	}
 	w.mu.Lock()
 	for s, at := range w.retryAt {
@@ -1055,6 +1135,24 @@ func (w *Worker) waitRetry(session string, n notice, at time.Time) {
 		w.retryAt[session] = at
 	}
 	w.last[session] = notice{reload: true} // the latest stored state runs then
+}
+
+func (w *Worker) waitStoreReadRetry(ctx context.Context, session string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	w.storeReadFails[session]++
+	// A model retry for a later turn cannot bypass a chat-wide SQL outage.
+	w.retryAt[session] = w.now().Add(RetryDelay(w.storeReadFails[session]))
+	w.last[session] = notice{reload: true}
+}
+
+func (w *Worker) storeReadSucceeded(session string) {
+	w.mu.Lock()
+	delete(w.storeReadFails, session)
+	w.mu.Unlock()
 }
 
 // brokenAnswer reports whether a failed job's last note says its answer
@@ -1120,15 +1218,14 @@ func holdOf(j store.Job, retries int, now time.Time) time.Time {
 // 429, the provider down; not an answer that came broken), also when the
 // job was given up; zero when they need not wait. It is read from the
 // stored job, so a newer notice or a restart keeps it (bug report 11-12).
-func (w *Worker) callable(session string, n notice, src memory.Source) (ok, noCall bool, hold time.Time) {
-	j, err := w.st.JobFor(src)
-	if err != nil || j.State == "done" || answered(j) {
-		return true, err == nil, time.Time{}
+func (w *Worker) callable(session string, n notice, key string, j store.Job) (ok, noCall bool, hold time.Time) {
+	if answered(j) {
+		return true, true, time.Time{}
 	}
 	retries := w.retries()
 	hold = holdOf(j, retries, w.now())
 	if spent(j, retries) {
-		w.giveUp(session, src.Key())
+		w.giveUp(session, key)
 		return false, false, hold
 	}
 	if j.Attempts > 0 && w.now().Before(j.NextAt) {
@@ -1136,7 +1233,7 @@ func (w *Worker) callable(session string, n notice, src memory.Source) (ok, noCa
 		return false, false, hold
 	}
 	w.mu.Lock()
-	delete(w.gaveUp[session], src.Key()) // e.g. the setting was raised
+	delete(w.gaveUp[session], key) // e.g. the setting was raised
 	w.mu.Unlock()
 	return true, false, time.Time{}
 }
@@ -1168,7 +1265,7 @@ func (w *Worker) next(generating bool) (string, notice, bool) {
 		return "", notice{}, false
 	}
 	// at the bound the chats stay queued; an ending run wakes the dispatcher
-	if w.maxRunners > 0 && len(w.running) >= w.maxRunners {
+	if w.maxRunners > 0 && len(w.running) >= w.maxRunners || w.autoChat && w.automaticRunnersFull() {
 		return "", notice{}, false
 	}
 	// noticed chats first, then the ones queued by Resume
@@ -1206,35 +1303,48 @@ func (w *Worker) next(generating bool) (string, notice, bool) {
 // branch reads its parent's turns up to the branch point first; those are
 // the parent's memory and are not made here.
 func (w *Worker) chat(ctx context.Context, session string, n notice) {
+	defer func() {
+		if errors.Is(context.Cause(ctx), errReset) {
+			w.keep(session, n)
+		}
+	}()
+	readFailed := func(err error) {
+		if ctx.Err() == nil {
+			w.record(false, err)
+			w.waitStoreReadRetry(ctx, session)
+		}
+	}
 	// this run decides the chat's waits again from the latest observation
 	w.mu.Lock()
 	delete(w.retryAt, session)
 	delete(w.last, session)
 	delete(w.gaveUp, session)
 	w.mu.Unlock()
+	if err := w.restoreAttempts(ctx, session); err != nil {
+		readFailed(err)
+		return
+	}
 	if n.reload {
-		s, ok, err := w.st.LoadSession(session)
+		s, ok, err := loadSession(ctx, w.st, session)
 		if err != nil {
-			w.record(false, err)
-			w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+			readFailed(err)
 			return
 		}
 		if !ok {
+			w.storeReadSucceeded(session)
 			return
 		}
 		n = notice{turns: memory.WithPast(s)}
 	}
-	done, err := w.st.DoneKeys(session)
+	done, err := doneKeys(ctx, w.st, session)
 	if err != nil {
-		w.record(false, err)
-		w.waitRetry(session, n, w.now().Add(RetryDelay(1))) // read again later
+		readFailed(err)
 		return
 	}
 	// history turns the user asked to make (Backfill), kept in the store
-	grants, err := w.st.Grants(session)
+	grants, err := grants(ctx, w.st, session)
 	if err != nil {
-		w.record(false, err)
-		w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+		readFailed(err)
 		return
 	}
 	// the read scope: a recorded copy of a parent turn is already the
@@ -1259,9 +1369,8 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			d, ok := parentDone[src.Session]
 			if !ok {
 				var err error
-				if d, err = w.st.DoneKeys(src.Session); err != nil {
-					w.record(false, err)
-					w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+				if d, err = doneKeys(ctx, w.st, src.Session); err != nil {
+					readFailed(err)
 					return
 				}
 				parentDone[src.Session] = d
@@ -1285,10 +1394,9 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			// a turn ready only by a grant reads its grant again first: a
 			// backfill cancelled while this run went on stops here. A turn
 			// asked for meanwhile is made on its own notice's run.
-			asked, gerr := w.asked(session, src.Turn)
+			asked, gerr := w.asked(ctx, session, src.Turn)
 			if gerr != nil {
-				w.record(false, gerr)
-				w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+				readFailed(gerr)
 				return
 			}
 			if !asked {
@@ -1297,28 +1405,29 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			}
 		}
 		var held *Answer
+		var job store.Job
 		if ready && src.Readable() && (!done[key] || grants[src.Turn]) {
-			j, e := w.st.JobFor(src)
+			j, e := jobFor(ctx, w.st, src)
 			if e != nil {
-				w.record(false, e)
-				w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+				readFailed(e)
 				return
 			}
+			job = j
 			done[key] = j.State == "done"
 			w.mu.Lock()
 			held = w.held[key][j.ID]
 			w.mu.Unlock()
 		}
 		if done[key] && grants[src.Turn] {
-			if uerr := w.st.Ungrant(session, src); uerr != nil {
-				w.record(false, uerr)
-				w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
+			if uerr := ungrant(ctx, w.st, session, src); uerr != nil {
+				readFailed(uerr)
+				return
 			}
 		}
 		call, noCall := held != nil, held != nil
 		if ready && src.Readable() && !done[key] && held == nil {
 			var hold time.Time
-			call, noCall, hold = w.callable(session, n, src)
+			call, noCall, hold = w.callable(session, n, key, job)
 			if hold.After(holdUntil) {
 				holdUntil = hold
 			}
@@ -1359,8 +1468,7 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 				w.keep(session, n)
 				return
 			}
-			if stopped(ctx) {
-				// the backend stops: no turn is begun any more
+			if ctx.Err() != nil {
 				w.keep(session, n)
 				return
 			}
@@ -1371,37 +1479,47 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			if !t.Confirmed {
 				// made only because it is asked for: asked once more right
 				// before its first call
-				callCtx = withStartCheck(callCtx, w.stillAsked(session, src.Turn))
+				callCtx = withStartCheck(callCtx, w.stillAsked(callCtx, session, src.Turn))
 			}
 			w.beginMaking(session, key)
-			w.progress("generating", session, src.Turn, src.Key(), nil, nil)
+			w.progress(ctx, "generating", session, src.Turn, src.Key(), nil, nil)
 			r, err := turn(callCtx, w.st, timedProvider{p, timeout}, model, earlier, past, src, held, newer, w.readMax())
+			cause := context.Cause(tctx)
 			cancel()
 			w.endMaking(session)
 			if errors.Is(err, errAskCancelled) {
 				// its cold start was cancelled before the call began; the
 				// chat's later turns (confirmed, or asked for by the user)
 				// go on
-				w.progress("generation_finished", session, src.Turn, src.Key(), nil, nil)
+				w.progress(ctx, "generation_finished", session, src.Turn, src.Key(), nil, nil)
 				delete(grants, src.Turn)
 				earlier = append(earlier, src)
 				continue
 			}
-			if errors.Is(err, provider.ErrHostRelayPreempted) || (err != nil && stopped(ctx)) {
+			if err != nil && (ctx.Err() != nil || errors.Is(cause, provider.ErrHostRelayPreempted) || errors.Is(err, provider.ErrHostRelayPreempted)) {
 				// interrupted from this side, not failed: the turn goes on
 				// from its stored job (after a stop, at the next start)
-				w.progress("generation_finished", session, src.Turn, src.Key(), nil, nil)
+				w.mu.Lock()
+				if r.Answer != nil {
+					w.held[key] = map[int64]*Answer{r.Job: r.Answer}
+				}
+				if r.undoAttempts != nil {
+					w.attemptRestores[session] = attemptRestore{r.Job, *r.undoAttempts}
+				}
+				w.mu.Unlock()
+				w.progress(ctx, "generation_finished", session, src.Turn, src.Key(), nil, nil)
 				w.keep(session, n)
 				return
 			}
-			w.progress("generation_finished", session, src.Turn, src.Key(), nil, err)
+			w.progress(ctx, "generation_finished", session, src.Turn, src.Key(), nil, err)
 			if errors.Is(err, errNewer) {
 				return
 			}
+			storeReadFailed := r.storeReadFailed || (err != nil && !r.CallFailed && r.Answer == nil && !errors.Is(err, ErrUnreadable))
 			w.mu.Lock()
 			if err != nil && r.Answer != nil {
 				w.held[key] = map[int64]*Answer{r.Job: r.Answer}
-			} else {
+			} else if !storeReadFailed {
 				delete(w.held, key) // stored, or recorded as unreadable
 				delete(w.storeFails, key)
 			}
@@ -1414,42 +1532,33 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 				w.event("made", session, src.Turn, nil)
 			}
 			if err != nil {
-				w.afterFailure(session, n, src, r, err)
-				if r.CallFailed {
-					// the call itself failed (bug report 11-12: after a 429
-					// every later turn was called at once and failed too):
-					// the later turns' calls wait until its stored wait
-					// ends, also when it was given up (no wait is left when
-					// no later turn needs a call)
-					j, jerr := w.st.JobFor(src)
-					if jerr != nil {
-						w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
-						return
-					}
-					at := j.NextAt
-					if j.Attempts >= 1+w.retries() || !at.After(w.now()) {
-						// given up, or its wait not stored (the failure's
-						// record failed): the next turn waits as after a
-						// first failed call
-						at = w.now().Add(RetryDelay(1))
-					}
-					if at.After(holdUntil) {
-						holdUntil = at
-					}
+				if storeReadFailed {
+					w.waitStoreReadRetry(ctx, session)
+					return
+				}
+				hold, readErr := w.afterFailure(ctx, session, n, src, r, err)
+				if readErr != nil {
+					readFailed(readErr)
+					return
+				}
+				w.storeReadSucceeded(session)
+				if hold.After(holdUntil) {
+					holdUntil = hold
 				}
 			} else {
 				w.mu.Lock()
 				delete(w.gaveUp[session], key)
 				w.mu.Unlock()
-			}
-			if err == nil && grants[src.Turn] {
-				if uerr := w.st.Ungrant(session, src); uerr != nil {
-					w.record(false, uerr) // made; dropped on the next run
-					w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
-				}
+				w.storeReadSucceeded(session)
 			}
 			if err == nil && !r.Done {
 				w.queueIndex(session, []int64{r.Job})
+			}
+			if err == nil && grants[src.Turn] {
+				if uerr := ungrant(ctx, w.st, session, src); uerr != nil {
+					readFailed(uerr) // made; dropped on the next run
+					return
+				}
 			}
 		}
 		earlier = append(earlier, src)
@@ -1457,6 +1566,7 @@ func (w *Worker) chat(ctx context.Context, session string, n notice) {
 			return
 		}
 	}
+	w.storeReadSucceeded(session)
 }
 
 // beginMaking and endMaking mark the turn a chat's run is making now, from
@@ -1500,7 +1610,7 @@ func scopeSources(turns []memory.ScopedTurn) []memory.Source {
 // the chat's later turns for good); then it is given up until a new notice
 // or a restart tries it once more. A failed call waits for the job's next_at
 // while calls remain; with calls used up it is reported as given up.
-func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Report, err error) {
+func (w *Worker) afterFailure(ctx context.Context, session string, n notice, src memory.Source, r Report, err error) (hold time.Time, readErr error) {
 	if r.Answer != nil {
 		key := src.Key()
 		w.mu.Lock()
@@ -1510,28 +1620,35 @@ func (w *Worker) afterFailure(session string, n notice, src memory.Source, r Rep
 		if store.DataError(err) || fails > len(RetryDelays) {
 			w.giveUp(session, key)
 			w.event("given_up", session, src.Turn, err)
-			return
+			return time.Time{}, nil
 		}
 		w.waitRetry(session, n, w.now().Add(RetryDelay(fails)))
-		return
+		return time.Time{}, nil
 	}
-	j, err := w.st.JobFor(src)
+	j, err := jobFor(ctx, w.st, src)
 	if err != nil {
-		w.waitRetry(session, n, w.now().Add(RetryDelay(1)))
-		return
+		return time.Time{}, err
+	}
+	if r.CallFailed {
+		// After a failed call, later turns wait too (including after 429).
+		hold = j.NextAt
+		if j.Attempts >= 1+w.retries() || !hold.After(w.now()) {
+			hold = w.now().Add(RetryDelay(1))
+		}
 	}
 	if spent(j, w.retries()) {
 		w.giveUp(session, src.Key())
 		// heard here only, where its last call failed; later runs find it
 		// given up again
 		w.event("given_up", session, src.Turn, nil)
-		return
+		return hold, nil
 	}
 	at := j.NextAt
 	if !at.After(w.now()) {
 		at = w.now().Add(RetryDelay(j.Attempts))
 	}
 	w.waitRetry(session, n, at)
+	return hold, nil
 }
 
 func (w *Worker) event(kind, session string, turn int, err error) {
@@ -1554,15 +1671,22 @@ func (w *Worker) record(made bool, err error) {
 // index runs Index on the jobs; a failure puts the chat on the backlog.
 func (w *Worker) index(ctx context.Context, session string, jobs []int64) bool {
 	if w.Index == nil || len(jobs) == 0 {
+		w.indexSucceeded(session)
 		return true
 	}
 	if !w.claimIndex(ctx, jobs) {
 		return false
 	}
 	defer w.releaseIndex(jobs)
-	w.progress("indexing", session, 0, "", jobs, nil)
+	w.progress(ctx, "indexing", session, 0, "", jobs, nil)
+	if ctx.Err() != nil {
+		return false
+	}
 	err := w.Index(ctx, jobs)
-	w.progress("index_finished", session, 0, "", jobs, err)
+	if ctx.Err() != nil {
+		return false
+	}
+	w.progress(ctx, "index_finished", session, 0, "", jobs, err)
 	if err != nil {
 		w.event("index_failed", session, 0, err)
 	} else {
@@ -1571,15 +1695,12 @@ func (w *Worker) index(ctx context.Context, session string, jobs []int64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
-		w.backlog[session] = true
 		w.indexFailed++
 		w.lastError = err.Error()
-		// indexed again after a wait, without a notice
-		if cur, ok := w.indexRetry[session]; !ok || w.now().Add(RetryDelay(1)).Before(cur) {
-			w.indexRetry[session] = w.now().Add(RetryDelay(1))
-		}
+		w.waitIndexRetry(session)
 		return false
 	}
+	delete(w.indexFails, session)
 	return true
 }
 
@@ -1589,10 +1710,17 @@ func (w *Worker) index(ctx context.Context, session string, jobs []int64) bool {
 // notice. Only active chats retain execution goroutines. A notice that comes
 // later replaces the queued key.
 func (w *Worker) Resume() error {
-	keys, err := w.st.SessionKeys()
+	return w.resume(context.Background())
+}
+
+func (w *Worker) resume(ctx context.Context) error {
+	keys, err := sessionKeys(ctx, w.st)
 	if err != nil {
 		w.mu.Lock()
-		w.resumeAt = w.now().Add(RetryDelay(1)) // tried again by Run
+		w.resumeAt = w.now().Add(RetryDelay(1))
+		if ctx.Err() != nil {
+			w.resumeAt = w.now() // retry when maintenance finishes
+		}
 		w.mu.Unlock()
 		select {
 		case w.wake <- struct{}{}:
@@ -1845,7 +1973,7 @@ func (w *Worker) asksOf(session string) *backfillAsks {
 // stillAsked is the check of a turn made only because it is asked for,
 // right before its first call: its grant is still there. Once begun, the
 // turn finishes.
-func (w *Worker) stillAsked(session string, turn int) func() error {
+func (w *Worker) stillAsked(ctx context.Context, session string, turn int) func() error {
 	begun := false
 	return func() error {
 		if begun {
@@ -1854,7 +1982,7 @@ func (w *Worker) stillAsked(session string, turn int) func() error {
 		a := w.asksOf(session)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		asked, err := w.asked(session, turn)
+		asked, err := w.asked(ctx, session, turn)
 		if err != nil {
 			return err
 		}
@@ -1869,13 +1997,18 @@ func (w *Worker) stillAsked(session string, turn int) func() error {
 // asked reports whether a turn's grant is there now: that one turn is read
 // (store.DB.HasGrant), not every grant of the chat for each turn made (M-75).
 // For a store without it (a test double) all the grants are read.
-func (w *Worker) asked(session string, turn int) (bool, error) {
+func (w *Worker) asked(ctx context.Context, session string, turn int) (bool, error) {
+	if st, ok := w.st.(interface {
+		HasGrantContext(context.Context, string, int) (bool, error)
+	}); ok && useSQLContexts(w.st) {
+		return st.HasGrantContext(ctx, session, turn)
+	}
 	if st, ok := w.st.(interface {
 		HasGrant(session string, turn int) (bool, error)
 	}); ok {
 		return st.HasGrant(session, turn)
 	}
-	grants, err := w.st.Grants(session)
+	grants, err := grants(ctx, w.st, session)
 	return grants[turn], err
 }
 
@@ -2135,6 +2268,25 @@ type BackfillPlan struct {
 // chat has no made turn to measure from (estimate only; never a limit).
 const knownGrowthChars = 1200
 
+func knownForRead(ctx context.Context, st Store, earlier []memory.Source, past int) (memory.Known, error) {
+	if ks, ok := st.(interface {
+		KnownForStoryContext(context.Context, []memory.Source, int) (memory.Known, error)
+	}); ok && past > 0 && useSQLContexts(st) {
+		return ks.KnownForStoryContext(ctx, earlier, past)
+	}
+	if ks, ok := st.(interface {
+		KnownForStory([]memory.Source, int) (memory.Known, error)
+	}); ok && past > 0 {
+		return ks.KnownForStory(earlier, past)
+	}
+	if ks, ok := st.(interface {
+		KnownForContext(context.Context, []memory.Source) (memory.Known, error)
+	}); ok && useSQLContexts(st) {
+		return ks.KnownForContext(ctx, earlier)
+	}
+	return st.KnownFor(earlier)
+}
+
 // BackfillPreview reads what Backfill(session, turns, max, recentFirst)
 // would ask now, without granting, remaking, notifying or calling: it runs
 // SELECTs only. turns is a snapshot of the chat (memory.WithPast taken under
@@ -2172,7 +2324,7 @@ func (w *Worker) BackfillPreview(session string, turns []memory.ScopedTurn, maxT
 	var current memory.Known
 	var earlier []string
 	if len(sel.doneSrc) > 0 {
-		k, err := w.st.KnownFor(sel.doneSrc)
+		k, err := knownForRead(context.Background(), w.st, sel.doneSrc, sel.past)
 		if err != nil {
 			return plan, err
 		}

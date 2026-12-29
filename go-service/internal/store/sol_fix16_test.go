@@ -1,6 +1,9 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -74,6 +77,153 @@ func TestFix16EffectReferencesKeepFact(t *testing.T) {
 			}
 			if value != want {
 				t.Fatal("fresh effect ref retargeted", value, want)
+			}
+		}
+	}
+}
+
+func TestStableRevisionEffectsNoDirectRefsMultiAndReordered(t *testing.T) {
+	old := memory.Memory{
+		Effects: []memory.Effect{
+			{About: "M1", Status: "fulfilled", EffectUID: 4},
+			{About: "M2", Status: "fulfilled", How: "old evidence", EffectUID: 7},
+			{About: "M3", Status: "fulfilled", How: "retained evidence", EffectUID: 9},
+		},
+		EffectSeq: 9,
+	}
+	detail, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(&revisionEffectsFixture{detail: string(detail)})
+	defer db.Close()
+
+	fresh := []memory.Effect{
+		{About: "M1", Status: "fulfilled", How: "added evidence"},
+		{About: "M2", Status: "fulfilled", How: "updated evidence"},
+		{About: "M3", Status: "fulfilled"},
+	}
+	wantHow := []string{"added evidence", "updated evidence", "retained evidence"}
+	for _, tc := range []struct {
+		name  string
+		order []int
+	}{
+		{"same_order", []int{0, 1, 2}},
+		{"swapped_order", []int{1, 0, 2}},
+		{"rotated_order", []int{2, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+
+			var input memory.Memory
+			for _, i := range tc.order {
+				input.Effects = append(input.Effects, fresh[i])
+			}
+			got, err := stableRevisionEffects(tx, 12, input, "", &resolver{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Effects) != len(tc.order) || got.EffectSeq != old.EffectSeq {
+				t.Fatalf("got %d effects with sequence %d, want %d with sequence %d",
+					len(got.Effects), got.EffectSeq, len(tc.order), old.EffectSeq)
+			}
+			for pos, i := range tc.order {
+				e := got.Effects[pos]
+				if e.About != fresh[i].About || e.EffectUID != old.Effects[i].EffectUID || e.How != wantHow[i] {
+					t.Errorf("effect %d = (%s, %d, %q), want (%s, %d, %q)",
+						pos, e.About, e.EffectUID, e.How, fresh[i].About, old.Effects[i].EffectUID, wantHow[i])
+				}
+			}
+		})
+	}
+}
+
+type revisionEffectsFixture struct {
+	driver.Connector
+	driver.Conn
+	detail string
+}
+
+func (f *revisionEffectsFixture) Connect(context.Context) (driver.Conn, error) { return f, nil }
+func (f *revisionEffectsFixture) Close() error                                 { return nil }
+func (f *revisionEffectsFixture) Begin() (driver.Tx, error)                    { return f, nil }
+func (f *revisionEffectsFixture) Rollback() error                              { return nil }
+func (f *revisionEffectsFixture) Commit() error                                { return nil }
+
+func (f *revisionEffectsFixture) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case query == "SELECT detail FROM memories WHERE id=?":
+		return &cleanupRows{column: "detail", values: []driver.Value{f.detail}}, nil
+	case strings.HasPrefix(query, "SELECT (EXISTS(SELECT 1 FROM search_refs WHERE ref LIKE ?)"):
+		return &cleanupRows{column: "has_refs", values: []driver.Value{int64(0)}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected revision query: %s", query)
+	}
+}
+
+func TestRemakeClosureHowPreservesEffectReferences(t *testing.T) {
+	db := testDB(t)
+	s := fix16Session(t, db, "chat:closure-remake")
+	turns := s.ActiveTurns()
+	_, prior := detailSave(t, db, memory.SourceOf(s.Key, turns[0]),
+		`{"memories":[{"id":"m1","kind":"fact","body":"Deliver the sealed receipt"}]}`)
+	about := prior.Memories[0].ID
+	src := memory.SourceOf(s.Key, turns[1])
+	const answer = `{"memories":[{"id":"m1","kind":"event","body":"The receipt arrived","q":"same evidence"%s},
+		{"ref":"m1.1","hide_from":["Ben"]}],
+		"body_events":[{"kind":"pregnancy_confirmed","who":"Ada","knows":[{"who":"Ada","ref":"m1.1"}]}]%s}`
+	inline := fmt.Sprintf(answer, fmt.Sprintf(`,"effects":[{"about":%q,"status":"fulfilled"}]`, about), "")
+	_, old := detailSave(t, db, src, inline)
+	id := old.Memories[0].ID
+	before := c16Memory(t, db, id)
+	if len(before.Effects) != 1 || before.Effects[0].How != "" || before.Effects[0].EffectUID == 0 {
+		t.Fatalf("legacy effect fixture: %+v", before.Effects)
+	}
+	ref := before.EffectRef(0)
+	later, _ := detailSave(t, db, memory.SourceOf(s.Key, turns[2]), fmt.Sprintf(`{
+		"memories":[{"ref":%q,"knows":[{"who":"Ada","via":"saw"}]}],
+		"body_events":[{"kind":"pregnancy_confirmed","who":"Ada","knows":[{"who":"Ada","ref":%q}]}]}`, ref, ref))
+	const how = "Ada signed for the receipt"
+	withHow := fmt.Sprintf(answer, "", fmt.Sprintf(`,"closed":[{"ref":%q,"status":"fulfilled","how":%q}]`, about, how))
+	for _, raw := range []string{withHow, inline} {
+		if err := db.RemakeGeneration(src); err != nil {
+			t.Fatal(err)
+		}
+		job, err := db.JobFor(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, notes := memory.Fold(parse(t, raw), memory.Known{})
+		if len(notes) != 0 {
+			t.Fatalf("fold notes: %v", notes)
+		}
+		if _, err := db.SaveGeneration(job, Generation{Output: out}); err != nil {
+			t.Fatal(err)
+		}
+		items, err := db.ItemsOf([]int64{job.ID})
+		if err != nil || len(items.Memories) != 1 || items.Memories[0].ID != id {
+			t.Fatalf("remade memories: %+v, %v", items.Memories, err)
+		}
+		got := c16Memory(t, db, id)
+		if len(got.Effects) != 1 || got.Effects[0].EffectUID != before.Effects[0].EffectUID ||
+			got.EffectSeq != before.EffectSeq || got.Effects[0].How != how {
+			t.Fatalf("remade effects: %+v (sequence %d), want %s with how %q", got.Effects, got.EffectSeq, ref, how)
+		}
+		for _, check := range []struct {
+			id   int64
+			kind string
+		}{{job.ID, "hide_from"}, {later.ID, "knows"}} {
+			var count int
+			if err := db.sql.QueryRow(`SELECT COUNT(*) FROM awareness WHERE job_id=? AND kind=? AND target=?`, check.id, check.kind, ref).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("awareness for %s (job %d): count %d, %v", ref, check.id, count, err)
+			}
+			var bodyRef string
+			if err := db.sql.QueryRow(`SELECT JSON_UNQUOTE(JSON_EXTRACT(detail,'$.knows[0].ref')) FROM body_events WHERE job_id=?`, check.id).Scan(&bodyRef); err != nil || bodyRef != ref {
+				t.Fatalf("body reference for job %d: %q, %v", check.id, bodyRef, err)
 			}
 		}
 	}

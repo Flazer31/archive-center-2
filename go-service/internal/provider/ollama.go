@@ -40,7 +40,14 @@ type Result struct {
 }
 
 // endpoint is the native address called.
-func (o Ollama) endpoint() string { return appendPath(o.URL, "/api/chat") }
+func (o Ollama) endpoint() string {
+	base := trimAddress(o.URL)
+	if base == "" {
+		p, _ := Find("ollama")
+		base = p.DefaultURL
+	}
+	return appendPath(base, "/api/chat")
+}
 
 func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	body := map[string]any{"model": o.Model, "stream": false, "messages": []map[string]string{{"role": "user", "content": prompt}}}
@@ -54,7 +61,7 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	if err := applyOptions(Config{Options: o.Options}, "ollama", headers, body); err != nil {
 		return Result{}, err
 	}
-	hint := addLocalHints(Config{Options: o.Options}, "ollama", body)
+	hint := addLocalHints(Config{Provider: "ollama", URL: o.endpoint(), Options: o.Options}, "ollama", body)
 	secrets := append(append(credentials(headers), urlSecrets(o.URL)...), o.Key)
 	secrets = append(secrets, extraHeaderSecrets(o.ExtraHeadersJSON)...)
 	client := o.HTTP
@@ -71,7 +78,7 @@ func (o Ollama) Chat(ctx context.Context, prompt string) (Result, error) {
 	if err != nil {
 		return Result{}, requestError(err, secrets...) // the address can hold a key
 	}
-	if hint != "" && refusesJSONHint(status, raw) {
+	if hint != "" && refusesJSONHint(status, raw, hint) {
 		delete(body, hint)
 		if status, raw, readErr, err = o.post(ctx, client, headers, body); err != nil {
 			return Result{}, requestError(err, secrets...)

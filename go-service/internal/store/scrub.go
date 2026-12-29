@@ -789,26 +789,13 @@ func scrubJobIndex(tx *sql.Tx, job int64, kept func(string) bool) error {
 			}
 		}
 	}
-	// Body events retain the same source evidence as memories, including
-	// the quotes on nested knowledge entries.
-	events, err := findRows(tx, `SELECT id, detail FROM body_events WHERE job_id=?`, job)
-	if err != nil {
+	if err := lifecycleRegistry().each(func(e Extension) error {
+		if e.scrubJob == nil {
+			return nil
+		}
+		return e.scrubJob(tx, job, kept)
+	}); err != nil {
 		return err
-	}
-	for _, event := range events {
-		var v any
-		if err := json.Unmarshal([]byte(event.body), &v); err != nil {
-			return err
-		}
-		if dropQuotes(v, kept) {
-			b, err := marshalRawJSON(v)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`UPDATE body_events SET detail=? WHERE id=?`, string(b), event.id); err != nil {
-				return err
-			}
-		}
 	}
 	targets, err := findTexts(tx, `SELECT DISTINCT target FROM mentions WHERE job_id=?`, job)
 	if err != nil {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -125,32 +126,36 @@ func (d *DB) CriticCacheUse(session string) (CriticCacheUse, error) {
 // retry is the user's own asking: whoever asked for the turn before, a cancel
 // of the cold start leaves it from here on.
 func (d *DB) RearmHUDTurn(src memory.Source) error {
-	_, err := againOnConflict(func() (struct{}, error) { return struct{}{}, d.rearmHUDTurn(src) })
+	return d.RearmHUDTurnContext(context.Background(), src)
+}
+
+func (d *DB) RearmHUDTurnContext(ctx context.Context, src memory.Source) error {
+	_, err := againOnConflict(func() (struct{}, error) { return struct{}{}, d.rearmHUDTurn(ctx, src) })
 	return err
 }
 
-func (d *DB) rearmHUDTurn(src memory.Source) error {
+func (d *DB) rearmHUDTurn(ctx context.Context, src memory.Source) error {
 	defer d.invalidateKnown() // after the commit
 	// a turn the chat has not gone on past is made only while it is asked
 	// for, and a cancel may have taken that back before this retry
 	var ask int
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM logical_turns t JOIN gen_jobs j ON j.session_key=t.session_key AND j.turn_id=t.turn_id
+	if err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM logical_turns t JOIN gen_jobs j ON j.session_key=t.session_key AND j.turn_id=t.turn_id
 		WHERE t.session_key=? AND t.turn_id=? AND NOT t.confirmed AND NOT t.inactive AND NOT t.greeting AND NOT t.off
 		AND j.source_key=? AND j.state<>'done'`, src.Session, src.Turn, src.Key()).Scan(&ask); err != nil {
 		return err
 	}
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE session_key=? AND turn_id=? AND source_key=? AND state IN ('requested','failed','unreadable') AND attempts>0`, src.Session, src.Turn, src.Key()); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE gen_jobs SET attempts=0, next_at=NULL WHERE session_key=? AND turn_id=? AND source_key=? AND state IN ('requested','failed','unreadable') AND attempts>0`, src.Session, src.Turn, src.Key()); err != nil {
 		return err
 	}
 	if ask > 0 {
-		err = putGrant(tx, src.Session, src, grantRetry)
+		err = putGrantContext(ctx, tx, src.Session, src, grantRetry)
 	} else {
-		_, err = tx.Exec(`UPDATE gen_grants SET origin=? WHERE session_key=? AND turn_id=?`, grantRetry, src.Session, src.Turn)
+		_, err = tx.ExecContext(ctx, `UPDATE gen_grants SET origin=? WHERE session_key=? AND turn_id=?`, grantRetry, src.Session, src.Turn)
 	}
 	if err != nil {
 		return err
@@ -171,9 +176,13 @@ type HUDJobSource struct {
 }
 
 func (d *DB) HUDJobSources(jobs []int64) ([]HUDJobSource, error) {
+	return d.HUDJobSourcesContext(context.Background(), jobs)
+}
+
+func (d *DB) HUDJobSourcesContext(ctx context.Context, jobs []int64) ([]HUDJobSource, error) {
 	out := []HUDJobSource{}
 	err := inJobChunks(jobs, func(in string, args []any) error {
-		return d.each(`SELECT turn_id,source_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+		return eachOnContext(ctx, d.sql, `SELECT turn_id,source_key FROM gen_jobs WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
 			var s HUDJobSource
 			if err := rows.Scan(&s.Turn, &s.Source); err != nil {
 				return err

@@ -84,6 +84,10 @@ type DeliveryRequest struct {
 	Only map[string]bool
 	// LazyWhole defers independent basis expansion until a consumer reads a line.
 	LazyWhole bool
+	// BlendRecent ranks the general lane by the input and the preceding turn
+	// together when the input is too short to say what it is about
+	// (blendedQuery, 2.3). Off: the input alone, as before.
+	BlendRecent bool
 	// Snapshot, when set, keeps the reads and the ranking of the first Deliver
 	// it is given to; the later ones of the same request (the wide list, the
 	// chosen set) render from it with their own Chars, Secret, Body, Only and
@@ -136,7 +140,7 @@ func deliveryScopeHash(scope []memory.ScopedTurn) [sha256.Size]byte {
 func (s *DeliverySnapshot) serves(d *DB, scope []memory.ScopedTurn, req DeliveryRequest) bool {
 	return s.Fresh() && s.db == d &&
 		len(s.scope) == len(scope) && (len(scope) == 0 || &s.scope[0] == &scope[0]) && s.scopeHash == deliveryScopeHash(scope) &&
-		s.req.Input == req.Input && s.req.Model == req.Model && slices.Equal(s.req.Payload, req.Payload) &&
+		s.req.Input == req.Input && s.req.Model == req.Model && s.req.BlendRecent == req.BlendRecent && slices.Equal(s.req.Payload, req.Payload) &&
 		slices.Equal(s.req.Query, req.Query) && slices.Equal(s.req.RecentQuery, req.RecentQuery)
 }
 
@@ -182,6 +186,13 @@ type Delivery struct {
 	// SecretChars. Not records, so not in IDs or Lines.
 	Names       []string `json:"-"`
 	SecretNames []string `json:"-"`
+	// Ledger are the change ledger's lines (deliver_ledger.go), in the room
+	// the general lane left, counted in Chars; SecretLedger those with a
+	// protected change, counted in SecretChars. Not records either.
+	Ledger       []string `json:"-"`
+	SecretLedger []string `json:"-"`
+	// the stored words in both, for the language check
+	ledgerSaid, secretLedgerSaid string
 	// Preprocess is what a preprocessing mode did for this delivery (set by
 	// the request handler; the HUD shows it)
 	Preprocess *PreprocessRecord `json:"-"`
@@ -246,6 +257,9 @@ type renderedRecord struct {
 	textMark    string      // the B mark defined or referenced by a shared body
 	textDefines bool
 	basisShared bool // the quote in basis was moved into its source line
+	// the replaced effects as this line's audience may read them
+	replaced   map[string]bool
+	invalidWas map[string]bool
 	// the date an unrestricted general line's stamp shows, counted for date
 	// grouping when it was taken ("" for a line never grouped)
 	dateHdr string
@@ -323,7 +337,7 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 		}
 	}
 	var clock sceneClock
-	k, place, err := d.readKnownScopeClock(scope, true, false, &clock)
+	k, place, err := d.readKnownScopeClock(scope, true, false, &clock, nil)
 	if err != nil {
 		return nil, out, err
 	}
@@ -338,22 +352,6 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 		stampToday = time.Time{}
 	}
 	standing := memory.StandingTargets(k)
-	book := NewAwarenessBook(k)
-	projection := memory.ProjectKnown(k, book.closed)
-	sel := projection.Select(text.String(), turnTexts[:cut])
-	sup := projection.Superseded
-	kept := memory.KeptEvents(k)
-	// a promise, goal or question a later status effect closed is shown
-	// with that status (its stored text says what it was when written, 1.4
-	// scene B), and with the protection of the effect that closed it
-	// a fact later records changed in part is delivered with the slots
-	// they changed, so its earlier values of those are not read as current:
-	// Select sets them on what it selects; the pinned and completing records
-	// come from k
-	partly := projection.PartlyChanged
-	for i := range k.Memories {
-		k.Memories[i].Changed = partly[k.Memories[i].ID]
-	}
 	// C18 flags (memory_hold.go): a muted memory is never delivered; a
 	// pinned one is taken first, without Select or ranking
 	scopeJobs := make([]int64, 0, len(place))
@@ -364,19 +362,76 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 	if err != nil {
 		return nil, out, err
 	}
+	names := map[string]string{}
+	for _, nm := range k.Names {
+		names[nm.ID] = nm.Name
+	}
+	// what a view's basis can point to: a record, or a value an event set
+	bodies := deliveryBasisBodies(k, standing, holds)
+	book, nameProtection, allOtherWas, allInvalidDirectWas := deliveryAwarenessBook(k, names, func(ref string) string { return bodies[ref] })
+	secret, byID := book.secret, book.byID
+	projection := memory.ProjectKnown(k, book.closed)
+	sup := projection.Superseded
+	kept := memory.KeptEvents(k)
+	placement := func(m *memory.KnownMemory, completes string, alongside bool) AwarenessPlacement {
+		p := AwarenessPlacement{Completes: completes, AlongsideParent: alongside, Pinned: holds[m.ID] == HoldPin}
+		if bs := m.Basis; bs != nil {
+			p.OmitBasis = bodies[bs.Ref] == ""
+		}
+		return p
+	}
+	// what each line may show as replaced: never on the word of a record kept
+	// from somebody the line is not kept from (deliver_ledger.go)
+	replaced := supersededForAudience(k, replacedValues{sup, kept, projection.PartlyChanged, allOtherWas, allInvalidDirectWas}, book, func(m *memory.KnownMemory) RecordProtection {
+		p, _ := recordProtectionWithNames(m, book, nameProtection, placement(m, "", false))
+		return p
+	})
+	echo := deliveryEchoAliases(replaced.public, secret)
+	whole := replaced.whole()
+	inheritPins(k, place, cut, whole, holds, book, nameProtection, replaced)
+	status := maps.Clone(book.closed)
+	for id := range status {
+		if !replaced.protected[id] {
+			delete(status, id)
+		}
+	}
+	maps.Copy(status, replaced.publicClosed)
+	statusChanged := !maps.Equal(status, book.closed)
+	if !maps.Equal(whole, sup) || statusChanged {
+		projection = projection.WithSuperseded(whole, status)
+	}
+	sel := projection.Select(text.String(), turnTexts[:cut])
+	if statusChanged || len(k.Relations) != len(replaced.public.Relations) || len(k.Memories) != len(replaced.public.Memories) || len(k.Links) != len(replaced.public.Links) {
+		public := replaced.selectPublic(text.String(), turnTexts[:cut])
+		chosen := make(map[string]memory.KnownMemory, len(sel.Memories)+len(public.Memories))
+		for _, m := range sel.Memories {
+			if replaced.protected[m.ID] {
+				chosen[m.ID] = m
+			}
+		}
+		for _, m := range public.Memories {
+			chosen[m.ID] = m
+		}
+		sel.Memories = sel.Memories[:0]
+		for _, m := range k.Memories {
+			if picked, ok := chosen[m.ID]; ok {
+				sel.Memories = append(sel.Memories, picked)
+			}
+		}
+	}
 	var cands, pinned []candidate
 	for i := range sel.Memories {
 		m := &sel.Memories[i]
 		// a value a later record replaced is not delivered (current values
 		// only; measured 2026-10-25: Select's earlier values and current
 		// values of events shown alone were 1 needed of 40 lines judged)
-		if p := place[m.Job]; !m.InvalidKind && p < cut && !sup[m.ID] && holds[m.ID] == "" {
+		if p := place[m.Job]; !m.InvalidKind && p < cut && !whole[m.ID] && holds[m.ID] == "" {
 			cands = append(cands, candidate{id: m.ID, pos: p, mem: m})
 		}
 	}
 	for i := range k.Memories {
 		m := &k.Memories[i]
-		if p := place[m.Job]; !m.InvalidKind && holds[m.ID] == HoldPin && p < cut && !sup[m.ID] {
+		if p := place[m.Job]; !m.InvalidKind && holds[m.ID] == HoldPin && p < cut && !whole[m.ID] {
 			pinned = append(pinned, candidate{id: m.ID, pos: p, mem: m})
 		}
 	}
@@ -409,7 +464,6 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 	facts := projection.CurrentFacts
 	for i := range facts {
 		m := &facts[i]
-		m.Changed = partly[m.ID]
 		at := strings.SplitN(m.At, ".", 2)[0]
 		if events[at] && !ranked[m.ID] && holds[m.ID] == "" && place[m.Job] < cut {
 			completion = append(completion, candidate{id: m.ID, pos: place[m.Job], mem: m})
@@ -507,74 +561,11 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 	}
 	order = enteringFirstWithTexts(order, k, turnTexts[cut:n], req.Input, parent)
 	order = append(pinned, order...)
-	secret, byID := book.secret, book.byID
-	names := map[string]string{}
-	for _, nm := range k.Names {
-		names[nm.ID] = nm.Name
-	}
-	echo := deliveryEchoAliases(k, secret)
-	// what a view's basis can point to: a record, or a value an event set
-	bodies := map[string]string{}
-	for _, m := range k.Memories {
-		// a muted record's text is not shown as another line's basis either;
-		// its protection still goes with the texts recorded at it
-		muted := holds[m.ID] == HoldMute || m.InvalidKind
-		if !muted {
-			bodies[m.ID] = m.Body
-		}
-		for i, e := range m.Effects {
-			ref := m.EffectRef(i)
-			if e, keep := memory.FilterStandingEffect(standing, e); !muted && keep {
-				v := strings.TrimSpace(strings.TrimSpace(e.Slot+": "+e.Before+" -> "+e.Value) + " " + e.Status)
-				bodies[ref] = m.Body + " [" + v + "]"
-			}
-		}
-	}
 	alone := map[string]string{}
-	placement := func(m *memory.KnownMemory, completes string, alongside bool) AwarenessPlacement {
-		p := AwarenessPlacement{Completes: completes, AlongsideParent: alongside, Pinned: holds[m.ID] == HoldPin}
-		if bs := m.Basis; bs != nil {
-			p.OmitBasis = bodies[bs.Ref] == ""
-		}
-		return p
-	}
-	// A stored name can have its own boundary even when the relation joining
-	// it to a public alias has none. Carry that boundary on any emitted text
-	// that actually spells out that name, including a quoted basis.
-	type protectedName struct {
-		id, name   string
-		boundaries []memory.KnownAwareness
-	}
-	var protectedNames []protectedName
-	for _, nm := range k.Names {
-		p := book.RecordProtection(nm.ID, AwarenessPlacement{})
-		if p.Protected() && nm.Name != "" {
-			protectedNames = append(protectedNames, protectedName{nm.ID, nm.Name, p.Unresolved})
-		}
-	}
-	nameProtection := func(m *memory.KnownMemory, awareness []memory.KnownAwareness) []memory.KnownAwareness {
-		if len(protectedNames) == 0 {
-			return nil
-		}
-		text := memory.DocText(*m, names)
-		refs := memory.NameRefs(m.Memory)
-		for _, a := range awareness {
-			refs = append(refs, a.Who, a.From)
-		}
-		if bs := m.Basis; bs != nil {
-			text += "\n" + bodies[bs.Ref]
-		}
-		var rows []memory.KnownAwareness
-		for _, name := range protectedNames {
-			if slices.Contains(refs, name.id) || mentions(text, name.name) {
-				rows = append(rows, name.boundaries...)
-			}
-		}
-		return rows
-	}
 	singleRank := order
 	secretAsShown := func(m *memory.KnownMemory, completes string) bool {
-		return book.RecordProtection(m.ID, placement(m, completes, false)).Retained || len(nameProtection(m, book.aware[m.ID])) > 0
+		p, _ := recordProtectionWithNames(m, book, nameProtection, placement(m, completes, false))
+		return p.Retained
 	}
 	selected := make(map[string]bool, len(cands))
 	for _, c := range cands {
@@ -594,13 +585,15 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 	for i := range facts {
 		current[facts[i].ID] = true
 	}
-	opt := generalOptions{lex: lex, parent: parent, texts: turnTexts[cut:n]}
+	publicAnchors := newSceneAnchors(replaced.public, place, scope, cut, n, req.Input, lex, turnTexts[cut:n])
+	opt := generalOptions{lex: lex, parent: parent, texts: turnTexts[cut:n], closedViews: projection.ClosedViews, publicAnchors: &publicAnchors, publicLinks: replaced.public.Links}
+	generalQuery := blendedQuery(req) // req.Query unless the request asks for more
 	if len(req.Query) > 0 {
 		// this chat's records only (k is its read scope); no stored vector
 		// table or another size reads as none
 		opt.nearPassing = func(ids []string, bar simBar) map[string]float64 {
 			ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return parent[id] != "" })
-			near, err := d.similaritiesPassing(req.Model, req.Query, ids, bar.passes)
+			near, err := d.similaritiesPassing(req.Model, generalQuery, ids, bar.passes)
 			if err != nil {
 				*vectorReadFailed = true
 				log.Printf("memory delivery: vector entry skipped: %v", err)
@@ -610,14 +603,14 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 		}
 	}
 	population := d.vectorPopulation(nil)
-	general, lanes, generalWhy, generalSim, generalSum, anchors, err := generalOrderNear(k, place, scope, cut, n, req.Input, sup, holds, selected, current,
+	general, lanes, generalWhy, generalSim, generalSum, anchors, err := generalOrderNear(k, place, scope, cut, n, req.Input, replaced.general(whole), holds, selected, current,
 		func(m *memory.KnownMemory) bool { return secretAsShown(m, "") },
 		func(ids []string) (map[string]float64, []float64, int, error) {
 			if len(req.Query) == 0 {
 				return map[string]float64{}, nil, 0, nil
 			}
 			population = d.vectorPopulation(ids)
-			return d.similaritiesWithSum(req.Model, req.Query, ids)
+			return d.similaritiesWithSum(req.Model, generalQuery, ids)
 		}, opt)
 	if err != nil {
 		return nil, out, err
@@ -656,6 +649,30 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 		}
 		completes[at] = append(completes[at], candidate{id: m.ID, pos: place[m.Job], mem: m})
 		inGeneral[m.ID] = m
+	}
+	// So does a current fact of the event's own turn that names no event it
+	// was recorded at, when a basis or a stored cause or condition ties the two
+	// (2.3): one step from the event, each fact with one event, charged once.
+	var ties map[string][]string
+	for i := range facts {
+		m := &facts[i]
+		if m.At != "" || inGeneral[m.ID] != nil || isPinned[m.ID] || holds[m.ID] != "" || place[m.Job] >= cut || secretAsShown(m, "") {
+			continue
+		}
+		if ties == nil {
+			ties = causalTies(replaced.public.Links)
+		}
+		var from []string
+		if m.Basis != nil {
+			from = append(from, strings.SplitN(m.Basis.Ref, ".", 2)[0])
+		}
+		for _, id := range append(from, ties[m.ID]...) {
+			if event := inGeneral[id]; event != nil && generalEvent[id] && event.Job == m.Job {
+				completes[id] = append(completes[id], candidate{id: m.ID, pos: place[m.Job], mem: m})
+				inGeneral[m.ID] = m
+				break
+			}
+		}
 	}
 	// Index the general facts recorded at each event in ordinary order.
 	atEvent := map[string]string{}
@@ -849,17 +866,40 @@ func (d *DB) prepareDelivery(scope []memory.ScopedTurn, req DeliveryRequest, vec
 	anchors.orderEventTransitions(order[:generalEnd], eventStarts, req.Input)
 
 	baseline, initialAlone := out, alone
-	generalNames, secretNames := aliasLines(k, anchors, book)
+	generalNames, secretNames := aliasLines(k, anchors, book, nameProtection)
 	weekday := sceneWeekday(scope[past:], today)
+	fullAnchors := anchors
+	if len(k.Relations) != len(replaced.public.Relations) || len(k.Memories) != len(replaced.public.Memories) {
+		fullAnchors = newSceneAnchors(k, place, scope, cut, n, req.Input, lex, turnTexts[cut:n])
+	}
+	ledger := changeLedger(ledgerSource{
+		k: k, place: place, cut: cut, n: n, shown: append([]string{req.Input}, turnTexts[cut:n]...),
+		sup: sup, publicSup: replaced.line(nil, false).sup, holds: holds, anchors: fullAnchors, publicAnchors: anchors,
+		book: book, names: names, nameProtection: nameProtection,
+		publicWhoKey: awarenessWhoKey(names, awarenessPublicIDs(replaced.public, book.aware, names)),
+		standing:     standing, replaced: replaced,
+	})
 	render := deliveryRendering{
+		ledger: ledger, attendance: newAttendance(k, book, anchors, names, holds, nameProtection),
 		k: k, clock: clock, today: today, stampToday: stampToday, weekday: weekday,
-		standing: standing, book: book, kept: kept, sup: sup, holds: holds,
+		standing: standing, book: book, kept: kept, sup: sup, replaced: replaced, holds: holds,
 		order: order, rank: rank, parent: parent, sim: sim, generalWhy: generalWhy,
 		isPinned: isPinned, pinnedChild: pinnedChild, contrasted: len(contrast) > 0, removed: removed,
 		names: names, bodies: bodies, echo: echo, nameProtection: nameProtection, placement: placement,
 		generalNames: generalNames, secretNames: secretNames, baseline: baseline, initialAlone: initialAlone,
 	}
 	return render.deliver, out, nil
+}
+
+func (replaced *audienceReplaced) selectPublic(text string, earlier []string) memory.Selection {
+	publicProjection := replaced.publicProjection
+	if !replaced.hasPublicProjection {
+		publicProjection = memory.ProjectKnown(replaced.public, replaced.publicClosed)
+	}
+	public := publicProjection.Select(text, earlier)
+	replaced.publicProjection = memory.KnownProjection{}
+	replaced.hasPublicProjection = false
+	return public
 }
 
 // DeliverySettings are the settings a memory request reads before it chooses.
@@ -948,6 +988,7 @@ type deliveryRendering struct {
 	standing                  map[string]bool
 	book                      *AwarenessBook
 	kept, sup                 map[string]bool
+	replaced                  *audienceReplaced // what a line of one audience shows of kept and sup
 	holds                     map[string]string
 	order                     []candidate
 	rank                      map[string]int
@@ -959,16 +1000,18 @@ type deliveryRendering struct {
 	removed                   func(string) bool
 	names, bodies             map[string]string
 	echo                      echoAliases
-	nameProtection            func(*memory.KnownMemory, []memory.KnownAwareness) []memory.KnownAwareness
+	nameProtection            nameProtector
 	placement                 func(*memory.KnownMemory, string, bool) AwarenessPlacement
 	generalNames, secretNames []string
+	ledger                    []ledgerEntry
+	attendance                attendance
 	baseline                  Delivery
 	initialAlone              map[string]string
 }
 
 func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 	k, clock, today, stampToday, weekday := r.k, r.clock, r.today, r.stampToday, r.weekday
-	standing, book, kept, sup, holds := r.standing, r.book, r.kept, r.sup, r.holds
+	standing, book, sup, holds := r.standing, r.book, r.sup, r.holds
 	order, rank, parent, sim, generalWhy := r.order, r.rank, r.parent, r.sim, r.generalWhy
 	isPinned, pinnedChild, removed := r.isPinned, r.pinnedChild, r.removed
 	names, bodies, echo := r.names, r.bodies, r.echo
@@ -977,10 +1020,25 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 	baseline, initialAlone := r.baseline, r.initialAlone
 	secret, byID, closed := book.secret, book.byID, book.closed
 	contrasted := r.contrasted
-	selectPass := func(english bool, dateReserve int) (Delivery, []renderedRecord, []boundaryLabel) {
+	pass := func(english bool, dateReserve int, held []heldLine) (Delivery, []renderedRecord, []boundaryLabel) {
 		out, alone := baseline, maps.Clone(initialAlone)
 		out.Trace = slices.Clone(out.Trace)
 		out.Chars += dateReserve
+		// the room held for ledger lines counts as used until they are written
+		// (sayChanges), or a record that says the same is taken
+		room, roomFor := [2]int{}, map[string][2]int{}
+		for _, h := range held {
+			lane := 0
+			if h.secret {
+				lane = 1
+			}
+			room[lane] += h.size
+			own := roomFor[h.record]
+			own[lane] += h.size
+			roomFor[h.record] = own
+		}
+		out.Chars += room[0]
+		out.SecretChars += room[1]
 		var lines []string
 		var rendered []renderedRecord
 		// A basis text shown once gets a mark (B1, B2, ...).
@@ -988,7 +1046,7 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		markSecret := map[string]bool{}
 		nextMark := 1
 		lastSize, lastSecret := 0, false
-		// a secret view whose basis is a record already shown on a general line
+		// a secret view whose basis is a non-event record already shown on a general line
 		// refers to that line's text (1.2): the definition goes on the source
 		// line, its few added chars counted in the general lane, instead of the
 		// whole text quoted again on the secret line
@@ -1010,6 +1068,10 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		crossDate := map[string]bool{}
 		for _, c := range order {
 			if bs := c.mem.Basis; bs != nil && bs.Ref != "" && bodies[bs.Ref] != "" {
+				p, _ := recordProtectionWithNames(c.mem, book, nameProtection, placement(c.mem, alone[c.id], parent[c.id] != ""))
+				if p.Retained {
+					continue
+				}
 				header := deliveryDateHeader(stampToday, *c.mem, english)
 				if first, ok := basisDates[bs.Ref]; ok && first != header {
 					crossDate[bs.Ref] = true
@@ -1022,12 +1084,7 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		}
 		take := func(c candidate) bool {
 			p := placement(c.mem, alone[c.id], parent[c.id] != "")
-			boundary := book.resolveRecordAwareness(c.id, p)
-			protection := book.RecordProtection(c.id, p)
-			if rows := nameProtection(c.mem, boundary.rows); len(rows) > 0 {
-				protection.Unresolved = append(protection.Unresolved, rows...)
-				protection.Retained = true
-			}
+			protection, boundary := recordProtectionWithNames(c.mem, book, nameProtection, p)
 			for _, a := range protection.Unresolved {
 				if !slices.Contains(boundary.rows, a) {
 					boundary.rows = append(boundary.rows, a)
@@ -1035,7 +1092,17 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			}
 			boundary.shownSecret = protection.Retained
 			boundary.secretLane = protection.Retained
-			closedBy, isClosed := closed[c.id]
+			closedBy, isClosed := r.replaced.publicClosed[c.id]
+			if protection.Retained {
+				closedBy, isClosed = closed[c.id]
+			}
+			if isClosed && protection.Retained {
+				base, _, _ := strings.Cut(closedBy.Ref, ".")
+				if closing := byID[base]; closing != nil {
+					source, _ := recordProtectionWithNames(closing, book, nameProtection, placement(closing, "", false))
+					isClosed = coversBoundaries(protection.Unresolved, source.Unresolved)
+				}
+			}
 			basis, newMark, sourceAdded := "", "", 0
 			if bs := c.mem.Basis; bs != nil && bodies[bs.Ref] != "" {
 				if mk, ok := marks[bs.Ref]; ok && (boundary.shownSecret || !markSecret[bs.Ref]) {
@@ -1043,7 +1110,7 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 				} else {
 					newMark = "B" + strconv.Itoa(nextMark)
 					basis = "based on " + newMark + " \"" + bodies[bs.Ref] + "\""
-					if i, ok := generalShown[bs.Ref]; boundary.secretBeforeWas && ok {
+					if i, ok := generalShown[bs.Ref]; boundary.secretBeforeWas && ok && rendered[i].memory.Kind != "event" {
 						r := rendered[i]
 						m := deliveryEcholessWith(*r.memory, names, r.echo)
 						m.Body = "[text " + newMark + "=\"" + r.memory.Body + "\"]"
@@ -1058,7 +1125,12 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			isSecret := boundary.secretLane
 			carriedAwareness := boundary.rows
 			own := distinctAwareness(carriedAwareness)
-			values := withoutRepeatedRoles(currentValues(*c.mem, kept, sup), names)
+			past := r.replaced.publicValues
+			if protection.Retained {
+				past = r.replaced.line(book.Hidden(protection), protection.Retained)
+			}
+			values := withoutRepeatedRoles(pastStates(currentValues(*c.mem, past.kept, past.sup), past.sup), names)
+			values.Changed = past.partly[c.id]
 			if isClosed {
 				values.Status = closedBy.Status
 			}
@@ -1142,7 +1214,7 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			}
 			dateTaken.add(dateHdr)
 			lines = append(lines, line)
-			rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness, today: stampToday, english: english, echo: echo, dateHdr: dateHdr})
+			rendered = append(rendered, renderedRecord{memory: &shown, basis: basis, aware: own, carried: carriedAwareness, today: stampToday, english: english, echo: echo, dateHdr: dateHdr, replaced: past.sup, invalidWas: past.invalidDirectWas[c.id]})
 			out.IDs = append(out.IDs, c.id)
 			if shownSecret {
 				if out.SecretIDs == nil {
@@ -1180,10 +1252,19 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 				out.Trace = append(out.Trace, row)
 				continue
 			}
+			own := roomFor[c.id]
+			out.Chars -= own[0]
+			out.SecretChars -= own[1]
 			delivered[c.id] = take(c)
 			row.Size, row.Secret, row.Result = lastSize, lastSecret, "over_ceiling"
 			if delivered[c.id] {
 				row.Result = "taken"
+				room[0] -= own[0]
+				room[1] -= own[1]
+				delete(roomFor, c.id)
+			} else {
+				out.Chars += own[0]
+				out.SecretChars += own[1]
 			}
 			out.Trace = append(out.Trace, row)
 		}
@@ -1199,7 +1280,7 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			// the dates are counted again over the lines that remain: a date
 			// left with one line is charged its whole line
 			dateTaken = dateGrouping{}
-			out.Chars, out.SecretChars = dateReserve, 0
+			out.Chars, out.SecretChars = dateReserve+room[0], room[1]
 			results := map[string]string{}
 			traceIndex := map[string]int{}
 			for i, row := range out.Trace {
@@ -1229,9 +1310,6 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 					out.Trace[i].Result = result
 				}
 			}
-		}
-		if len(out.IDs) == 0 {
-			out.Chars -= dateReserve
 		}
 		wholeBase := slices.Clone(lines)
 		wholeDoc := make(map[int][2]string)
@@ -1306,10 +1384,19 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		// boundary labels: it never moves, drops or shortens anything chosen
 		// above, and a lane without the room keeps the line as it is.
 		// the protection a line showing a record's text carries
-		protection := book.formerlyProtection
+		protection := func(id string) ([]memory.KnownAwareness, bool) {
+			rows, protected := book.formerlyProtectionUnion(id)
+			named := nameProtection.boundaries(byID[id], rows)
+			return append(rows, named...), protected || len(named) > 0
+		}
 		for i, r := range rendered {
-			suffix := formerlyText(*r.memory, distinctAwareness(formerlyAware[r.memory.ID]), byID, sup, holds, protection, book.invalidDirectWas[r.memory.ID])
+			lineAware := distinctAwareness(formerlyAware[r.memory.ID])
+			suffix := formerlyText(*r.memory, lineAware, byID, r.replaced, holds, protection, r.invalidWas)
 			if suffix == "" {
+				continue
+			}
+			text := memory.KnownMemory{Memory: memory.Memory{Kind: "fact", Body: suffix}}
+			if !coversBoundaries(lineAware, nameProtection.boundaries(&text, nil)) {
 				continue
 			}
 			if r.textMark != "" {
@@ -1338,6 +1425,9 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			lines[i] = with + strings.TrimPrefix(lines[i], doc)
 			wholeDoc[i] = [2]string{doc, with}
 		}
+		out.Chars -= room[0]
+		out.SecretChars -= room[1]
+		r.sayChanges(req, &out, english, lines, rendered, secretCounted, wholeDoc, held)
 		out.wholeLine = func(i int) string {
 			r := rendered[i]
 			line := wholeBase[i]
@@ -1364,6 +1454,31 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		out.Lines = lines
 		return out, rendered, labels
 	}
+	// A ledger line the scene asks for that found no room is given some, and
+	// the selection made again, unless that costs its lane a record the scene
+	// rests on: then with one line fewer there. With every such line said, or
+	// none, the first selection stands as it is.
+	selectPass := func(english bool, dateReserve int) (Delivery, []renderedRecord, []boundaryLabel) {
+		out, rendered, labels := pass(english, dateReserve, nil)
+		held := r.heldLines(req, &out, english)
+		for len(held[0])+len(held[1]) > 0 {
+			again, records, marks := pass(english, dateReserve, slices.Concat(held[0], held[1]))
+			fits := true
+			for lane, lines := range held {
+				if len(lines) == 0 || r.keepsCore(req, lane, &out, &again) && !unsaid(&again, lines) {
+					continue
+				}
+				fits = false
+				if held[lane] = lines[:len(lines)-1]; !unsaid(&out, held[lane]) {
+					held[lane] = nil
+				}
+			}
+			if fits {
+				return again, records, marks
+			}
+		}
+		return out, rendered, labels
+	}
 	selectAndRender := func(english bool) (Delivery, []renderedRecord, []boundaryLabel, string) {
 		dateLine := ""
 		dateReserve := 0
@@ -1374,15 +1489,10 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 			}
 		}
 		out, rendered, labels := selectPass(english, dateReserve)
-		if dateReserve > 0 && len(out.IDs) == 0 {
-			// Give a tight delivery a chance to fit a record without the header.
-			out, rendered, labels = selectPass(english, 0)
-			dateLine = ""
-		} else if dateReserve > 0 && len(out.IDs) == len(out.SecretIDs) && out.Chars == dateReserve &&
-			slices.ContainsFunc(out.Trace, func(row TraceRow) bool { return row.Result == "over_ceiling" && !row.Secret }) {
-			// Keep the date for a secret-only delivery unless its space admits a general record.
+		if dateReserve > 0 && len(out.IDs) == len(out.SecretIDs) {
+			// Release the date for public records or ledger entries that need its room.
 			retry, retryRecords, retryLabels := selectPass(english, 0)
-			if len(retry.IDs) > len(retry.SecretIDs) {
+			if len(retry.IDs) > len(retry.SecretIDs) || len(retry.Ledger) > len(out.Ledger) || len(out.Ledger) > 0 || len(out.IDs) == 0 {
 				return retry, retryRecords, retryLabels, ""
 			}
 		}
@@ -1399,11 +1509,14 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 		return out, rendered, labels, dateLine
 	}
 	out, rendered, labels, dateLine := selectAndRender(false)
-	if english, _ := englishDelivery(req.Input, rendered, names, bodies, out, labels); english {
+	publicLanguage := len(out.IDs) > len(out.SecretIDs) || len(generalNames)+len(out.Ledger) > 0 ||
+		slices.ContainsFunc(order, func(c candidate) bool { return !r.replaced.protected[c.id] }) ||
+		slices.ContainsFunc(r.ledger, func(e ledgerEntry) bool { return !e.secret })
+	if english, _ := deliveryLanguage(req.Input, rendered, names, bodies, out, labels, publicLanguage); english {
 		// Restart from the ranked candidates so every record is priced in
 		// English and a smaller candidate can fit after an expensive one.
 		localized, localizedRecords, localizedLabels, localizedDate := selectAndRender(true)
-		if _, hangul := englishDelivery(req.Input, localizedRecords, names, bodies, localized, localizedLabels); !hangul {
+		if _, hangul := deliveryLanguage(req.Input, localizedRecords, names, bodies, localized, localizedLabels, publicLanguage); !hangul {
 			out, rendered, labels, dateLine = localized, localizedRecords, localizedLabels, localizedDate
 		}
 	}
@@ -1421,7 +1534,10 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 	// the text sent: shared awareness written once (1.3); out.Lines keep
 	// one whole line per record
 	var laneLines [2][]string
-	ordering, keepDateOrder := contradictionTransportOrder(rendered, k.Links, out.SecretIDs, lines, labels)
+	links := slices.DeleteFunc(slices.Clone(k.Links), func(link memory.KnownLink) bool {
+		return r.replaced.protected[link.ID] && !(out.SecretIDs[link.From] && out.SecretIDs[link.To])
+	})
+	ordering, keepDateOrder := contradictionTransportOrder(rendered, links, out.SecretIDs, lines, labels)
 	lane := deliveryIndicesByLane(ordering, rendered, out.SecretIDs)
 	// unrestricted general lines of one date are written under that date
 	// once, as their selection counted them; out.Lines and out.Whole keep
@@ -1452,15 +1568,16 @@ func (r *deliveryRendering) deliver(req DeliveryRequest) (Delivery, error) {
 	if dateLine != "" {
 		generalHeader = append(generalHeader, dateLine)
 	}
-	generalHeader = append(generalHeader, out.Names...)
-	if all := append(append(append(slices.Clone(generalHeader), out.SecretNames...), sent...), bodyLines...); len(all) > 0 {
+	generalHeader = append(append(generalHeader, out.Names...), out.Ledger...)
+	secretHeader := slices.Concat(out.SecretNames, out.SecretLedger)
+	if all := slices.Concat(generalHeader, secretHeader, sent, bodyLines); len(all) > 0 {
 		out.Block = deliveryBlock(all)
 		out.BlockChars = len([]rune(out.Block))
 		// Split the already selected, rendered lines verbatim. Basis marks
 		// resolve across the PDF and retained text together; neither lane
 		// repeats definitions or spends additional memory budget.
-		lanes := [2][]string{nil, append(append([]string(nil), out.SecretNames...), laneLines[1]...)}
-		if len(laneLines[0]) > 0 || len(out.Names) > 0 {
+		lanes := [2][]string{nil, slices.Concat(secretHeader, laneLines[1])}
+		if len(laneLines[0]) > 0 || len(out.Names) > 0 || len(out.Ledger) > 0 {
 			lanes[0] = append(generalHeader, laneLines[0]...)
 		}
 		lanes[1] = append(lanes[1], bodyLines...)
@@ -1819,10 +1936,15 @@ func GuideMessage(text string) string {
 }
 
 func deliveryBlock(lines []string) string {
-	if len(lines) == 0 {
+	return deliveryReferenceBlock(lines, nil)
+}
+
+func deliveryReferenceBlock(lines []string, references []memory.ReferenceBlock) string {
+	body, _ := memory.FormatReferenceBlocks(strings.Join(lines, "\n"), references)
+	if len(lines) == 0 && body == "" {
 		return ""
 	}
-	body := strings.Join(lines, "\n") + "\n"
+	body += "\n"
 	return BlockTitle + textPrint(body).H + "]\n" + body
 }
 
@@ -2015,7 +2137,7 @@ func (d *DB) knownScope(scope []memory.ScopedTurn, story bool, clock ...*time.Ti
 
 func (d *DB) readKnownScope(scope []memory.ScopedTurn, story, mentions bool, clock ...*time.Time) (memory.Known, map[int64]int, error) {
 	var sc sceneClock
-	k, place, err := d.readKnownScopeClock(scope, story, mentions, &sc)
+	k, place, err := d.readKnownScopeClock(scope, story, mentions, &sc, nil)
 	if err == nil && len(clock) > 0 {
 		*clock[0] = sc.day
 	}
@@ -2024,7 +2146,7 @@ func (d *DB) readKnownScope(scope []memory.ScopedTurn, story, mentions bool, clo
 
 // readKnownScopeClock is readKnownScope with the scene's whole clock: its day
 // and whether the user moved past it without naming the new day.
-func (d *DB) readKnownScopeClock(scope []memory.ScopedTurn, story, mentions bool, clock *sceneClock) (memory.Known, map[int64]int, error) {
+func (d *DB) readKnownScopeClock(scope []memory.ScopedTurn, story, mentions bool, clock *sceneClock, turnIDs map[int64]int) (memory.Known, map[int64]int, error) {
 	sources := make([]memory.Source, 0, len(scope)*2)
 	indices := make([]int, len(scope))
 	for i, t := range scope {
@@ -2065,6 +2187,9 @@ func (d *DB) readKnownScopeClock(scope []memory.ScopedTurn, story, mentions bool
 			jobs = append(jobs, id)
 			place[id] = i
 			dates[id] = memory.DateText(src.Dates)
+			if turnIDs != nil {
+				turnIDs[id] = t.OwnSource().Turn
+			}
 		}
 	}
 	var at map[int64]int
@@ -3394,6 +3519,10 @@ func deliveryLineWith(today time.Time, m memory.KnownMemory, names map[string]st
 }
 
 func englishDelivery(input string, records []renderedRecord, names, bodies map[string]string, out Delivery, labels []boundaryLabel) (english, hangul bool) {
+	return deliveryLanguage(input, records, names, bodies, out, labels, false)
+}
+
+func deliveryLanguage(input string, records []renderedRecord, names, bodies map[string]string, out Delivery, labels []boundaryLabel, publicOnly bool) (english, hangul bool) {
 	hasLetter := false
 	check := func(text string) {
 		for _, r := range text {
@@ -3418,7 +3547,14 @@ func englishDelivery(input string, records []renderedRecord, names, bodies map[s
 		}
 	}
 	check(input)
-	for _, lane := range [][]string{out.Names, out.SecretNames} {
+	check(out.ledgerSaid)
+	public := publicOnly || len(out.Ledger)+len(out.Names) > 0 || len(records) > len(out.SecretIDs)
+	nameLines := [][]string{out.Names}
+	if !public {
+		check(out.secretLedgerSaid)
+		nameLines = append(nameLines, out.SecretNames)
+	}
+	for _, lane := range nameLines {
 		for _, line := range lane {
 			// Skip the turn and relation label, leaving the two names and audience.
 			_, relation, _ := strings.Cut(line, ") name/")
@@ -3426,7 +3562,10 @@ func englishDelivery(input string, records []renderedRecord, names, bodies map[s
 			check(values)
 		}
 	}
-	for _, label := range labels {
+	for i, label := range labels {
+		if public && out.SecretIDs[records[i].memory.ID] {
+			continue
+		}
 		// Only budgeted named boundaries carry subjects. If grouping elides
 		// one, its text is already on a delivered record in that group.
 		for _, subject := range label.subjects {
@@ -3436,6 +3575,9 @@ func englishDelivery(input string, records []renderedRecord, names, bodies map[s
 		}
 	}
 	for _, r := range records {
+		if public && out.SecretIDs[r.memory.ID] {
+			continue
+		}
 		m := deliveryMetadata(*r.memory, false)
 		m.Time = deliveryTime(m) // not written as it was stored (deliveryDocRecordWith)
 		if deliveryDefaultOutcome(m.Outcome) {
@@ -3529,6 +3671,7 @@ var deliveryModes = map[string]string{
 var deliverySlots = map[string]string{
 	"지금/위치": "now/location", "지금/몸": "now/body", "지금/차림·소지": "now/gear", "지금/상태": "now/state",
 	"지금": "now", "위치": "location",
+	"그때 위치": "then/location", "그때 상태": "then/state", "그때": "then", // pastStates
 	"내용": "content", "몸": "body", "차림·소지": "gear",
 }
 var deliveryVia = map[string]string{
