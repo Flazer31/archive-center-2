@@ -161,20 +161,45 @@
     return wrap;
   }
   // o.aware(awareness_edit): the caller draws who knows it in a part of its own
+  function spoilerDetail(path) {
+    const content = el("div", { class: "ac2-field", role: "status" });
+    const reveal = sbtn("스포일러 임시 펼치기", async () => {
+      const generation = settingsGeneration;
+      reveal.disabled = true;
+      try {
+        const r = await bridge(path + "&unmask_spoiler=1", { method: "GET" });
+        if (!content.isConnected || generation !== settingsGeneration) return;
+        const memory = r.ok && !r.json?.spoiler_masked ? r.json?.memory : null;
+        content.replaceChildren(...(typeof memory?.body === "string" ? [el("div", { class: "ac2-text" }, memory.body)]
+          : [setHelp(r.ok ? "기억 내용을 펼치지 못했어요." : errText(r)), reveal]));
+      } finally { reveal.disabled = false; }
+    });
+    content.append(el("div", { class: "ac2-v3-ro" }, iconSvg("lock"), "배역 기준으로 가려진 기억이에요."), el("div", { class: "ac2-acts" }, reveal));
+    return content;
+  }
   function evidenceBox(chatId, m, withBody, o) {
     const head = el("div", { class: "ac2-field" });
     const list = el("div", { class: "ac2-list" });
     const more = el("div", { class: "ac2-row" });
+    const path = "/v2/memories/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + m.turn_id + "&id=" + encodeURIComponent(m.id) + "&limit=20";
     let cursor = "", first = true;
     const load = async () => {
       more.replaceChildren();
-      const r = await bridge("/v2/memories/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + m.turn_id + "&id=" + encodeURIComponent(m.id) + "&limit=20" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""), { method: "GET" });
+      const r = await bridge(path + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""), { method: "GET" });
       if (!r.ok) {
         const why = r.code === "memory_not_found" ? "이 기억을 찾지 못했어요. 지워졌거나 이 채팅 범위 밖이에요." : r.code === "store_failed" ? "원문과 근거를 읽지 못했어요." : errText(r);
         more.append(el("span", { class: "ac2-help" }, why), sbtn("다시 시도", load));
         return;
       }
       const d = r.json, name = (x) => (d.labels && d.labels[x]) || x;
+      if (d.spoiler_masked === true) {
+        head.replaceChildren(spoilerDetail(path));
+        list.replaceChildren();
+        box.spoilerMasked = true;
+        if (o?.masked) o.masked();
+        return;
+      }
+      if (o?.unmasked) o.unmasked();
       if (first) {
         first = false;
         const src = d.source || {};
@@ -1314,8 +1339,14 @@
       let got = null, fail = null, listed = false;
       try {
         if (turn > 0) {
-          const d = await bridge("/v2/memories/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + encodeURIComponent(turn) + "&id=" + encodeURIComponent(r.id) + "&limit=1", { method: "GET" });
+          const path = "/v2/memories/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + encodeURIComponent(turn) + "&id=" + encodeURIComponent(r.id) + "&limit=1";
+          const d = await bridge(path, { method: "GET" });
           if (stale()) return drop();
+          if (d.ok && d.json?.spoiler_masked === true) {
+            detailCache.set(r.id, { spoilerPath: path });
+            for (const f of rowDraws.get(r.id) || []) f();
+            return;
+          }
           const m = d && d.ok && d.json && d.json.memory;
           if (m && typeof m.body === "string") got = { body: m.body, q: m.q || "", turn: Number(d.json.turn ?? m.turn ?? m.turn_id) || turn, inherited: !!(d.json.inherited ?? m.inherited) };
           else fail = d;
@@ -1338,6 +1369,7 @@
     const renderBody = (r, slot, redo) => {
       const c = detailCache.get(r.id);
       if (!c || c.loading) return slot.replaceChildren(el("div", { class: "ac2-help" }, r.preview || "기억 내용을 읽고 있어요..."));
+      if (c.spoilerPath) return slot.replaceChildren(spoilerDetail(c.spoilerPath));
       const edit = sbtn("기억 탭에서 편집", () => jump({ ...r, inherited: !!(r.inherited || c.inherited) }));
       if (c.err) return slot.replaceChildren(el("div", { class: "ac2-help", style: "color:var(--bad)" }, c.err),
         el("div", { class: "ac2-acts" }, sbtn("다시 시도", () => { detailCache.delete(r.id); redo(); }), edit));

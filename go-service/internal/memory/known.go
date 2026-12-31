@@ -16,6 +16,16 @@ var storedQuantity = regexp.MustCompile(`^([+-]?)\s*([$€£¥₩]?)\s*([0-9]{1,
 // NumericContinuity compares stored quantities for the delivery ledger. It
 // does not use delta to derive a value or convert between units.
 func NumericContinuity(previous, before, value, delta string) bool {
+	return numericContinuity(previous, before, value, delta, false)
+}
+
+// ExactNumericContinuity also requires the signed delta to account for the
+// entire change, using exact arithmetic in the stored unit.
+func ExactNumericContinuity(previous, before, value, delta string) bool {
+	return numericContinuity(previous, before, value, delta, true)
+}
+
+func numericContinuity(previous, before, value, delta string, exact bool) bool {
 	type quantity struct {
 		number       *big.Rat
 		sign, prefix string
@@ -45,7 +55,10 @@ func NumericContinuity(previous, before, value, delta string) bool {
 		return false
 	}
 	direction := end.number.Cmp(start.number)
-	return direction > 0 && change.sign == "+" || direction < 0 && change.sign == "-"
+	if !(direction > 0 && change.sign == "+" || direction < 0 && change.sign == "-") {
+		return false
+	}
+	return !exact || new(big.Rat).Add(start.number, change.number).Cmp(end.number) == 0
 }
 
 // nameInText reports whether a name is written in text. A literal substring
@@ -691,7 +704,7 @@ func (c subjectClasses) wasNamesOther(m Memory, t *KnownMemory) bool {
 
 // wasTarget resolves an effect reference to the subject and slot it changes.
 func wasTarget(byID map[string]*KnownMemory, ref string) *KnownMemory {
-	id, suffix, effect := strings.Cut(ref, ".")
+	id, suffix, effect := strings.Cut(CanonicalReference(ref), ".")
 	target := byID[id]
 	if target == nil || !effect {
 		return target
@@ -733,7 +746,7 @@ func InvalidWasEdges(k Known) (inherited, direct map[string]map[string]bool) {
 	for _, m := range k.Memories {
 		other, valid := map[string]bool{}, map[string]bool{}
 		mark := func(w string, cross bool) {
-			id, _, _ := strings.Cut(w, ".")
+			id, _, _ := strings.Cut(CanonicalReference(w), ".")
 			if cross {
 				other[id] = true
 			} else {
@@ -748,6 +761,7 @@ func InvalidWasEdges(k Known) (inherited, direct map[string]map[string]bool) {
 					direct[m.ID] = map[string]bool{}
 				}
 				direct[m.ID][w] = true
+				direct[m.ID][CanonicalReference(w)] = true
 			}
 		}
 		for _, e := range m.Effects {

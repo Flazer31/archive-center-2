@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +14,13 @@ import (
 
 const SchemaVersionV20 = 20
 
-// OpenOptions lets the compatibility runner inspect a database without allowing
-// the incompatible 2.0 migration to begin.
+// OpenOptions configures the database open and legacy migration handoff.
 type OpenOptions struct {
 	LegacyHandoffPending bool
 	BlockLegacyMigration bool
+	// WrapConnector instruments the runtime connection pool. The separate
+	// migration pool uses the unwrapped MariaDB driver.
+	WrapConnector func(driver.Connector) driver.Connector
 }
 
 var ErrLegacyMigrationPending = errors.New("database migration to 2.0 is pending")

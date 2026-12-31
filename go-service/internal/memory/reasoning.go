@@ -2,7 +2,6 @@ package memory
 
 import (
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -12,16 +11,19 @@ import (
 // keeps them). The names follow AC1 stripHiddenReasoningEnvelopes: the
 // tag name, not a plugin, decides.
 var (
-	reasoningTag        = regexp.MustCompile(`(?i)<\s*(/?)\s*([A-Za-z][A-Za-z0-9_:-]{1,40})(?:\s+[^>\n]{0,120})?\s*>`)
-	reasoningName       = regexp.MustCompile(`^(?:internal|hidden|private|model|assistant)?(?:thoughts?|thinking|think|reasoning|reason|analysis|scratchpad|scratch|reflection|reflect|deliberation|rationale|chainofthought|cot)$`)
+	reasoningTag        = regexp.MustCompile(`(?i)<\s*(/?)\s*([A-Za-z][A-Za-z0-9_:-]{1,40})(?:\s+(?:[^<>"'\n]|"[^"\n]*"|'[^'\n]*')*)?\s*/?\s*>`)
+	reasoningName       = regexp.MustCompile(`^(?:internal|hidden|private|model|assistant)?(?:thoughts?|thinking|think|reasoning|reason|analysis|scratchpad|scratch|reflection|reflect|deliberation|rationale|chainofthought|cot|antthinking|(?:thoughts?|thinking|reasoning)process)$`)
 	filterComplete      = regexp.MustCompile(`(?i)<__filter_complete__\s*/?>`)
 	manyBreaks          = regexp.MustCompile(`\n{3,}`)
 	reasoningSeparators = strings.NewReplacer(" ", "", "_", "", "-", "", "\t", "")
 )
 
+func reasoningKey(tag string) string {
+	return reasoningSeparators.Replace(strings.ToLower(strings.TrimSpace(tag)))
+}
+
 func isReasoningName(tag string) bool {
-	n := strings.ToLower(strings.TrimSpace(tag))
-	n = reasoningSeparators.Replace(n)
+	n := reasoningKey(tag)
 	return n == "filter" || n == "filtercomplete" || reasoningName.MatchString(n)
 }
 
@@ -51,37 +53,123 @@ func ReasoningSpans(text string) (spans [][2]int, unclosed bool) {
 	if !strings.Contains(text, "<") {
 		return nil, false
 	}
-	var stack []string
-	start := 0
+	type reasoningToken struct {
+		start, end                   int
+		name                         string
+		close, selfClose, slashClose bool
+	}
+	var tags []reasoningToken
+	lastClose := -1
 	for _, m := range reasoningTag.FindAllStringSubmatchIndex(text, -1) {
-		name := strings.ToLower(text[m[4]:m[5]])
+		if m[1]-m[5] > 128 {
+			continue
+		}
+		name := text[m[4]:m[5]]
 		if !isReasoningName(name) {
 			continue
 		}
-		if text[m[2]:m[3]] == "" {
-			if len(stack) == 0 {
-				start = m[0]
-			}
-			stack = append(stack, name)
-		} else if len(stack) > 0 && stack[len(stack)-1] == name {
-			stack = stack[:len(stack)-1]
-			if len(stack) == 0 {
-				spans = append(spans, [2]int{start, m[1]})
-			}
+		raw := text[m[0]:m[1]]
+		isClose := m[2] != m[3]
+		trailingSlash := strings.HasSuffix(strings.TrimSpace(raw[:len(raw)-1]), "/")
+		if isClose {
+			lastClose = len(tags)
+		}
+		tags = append(tags, reasoningToken{
+			start: m[0], end: m[1], name: reasoningKey(name),
+			close: isClose, selfClose: !isClose && trailingSlash, slashClose: isClose && trailingSlash,
+		})
+	}
+
+	// Until an opener is popped, the stack below it cannot affect its match.
+	matchClose := make([]int, len(tags))
+	var stack []int
+	for i, tag := range tags {
+		matchClose[i] = -1
+		if tag.selfClose {
+			continue
+		}
+		if !tag.close {
+			stack = append(stack, i)
+		} else if top := len(stack) - 1; top >= 0 && tags[stack[top]].name == tag.name {
+			matchClose[stack[top]] = i
+			stack = stack[:top]
 		}
 	}
-	if len(stack) > 0 {
-		spans = append(spans, [2]int{start, len(text)})
-		unclosed = true
+
+	for pos := 0; pos < len(tags); {
+		outer := tags[pos]
+		if outer.selfClose {
+			if outer.name != "filter" {
+				spans = append(spans, [2]int{outer.start, outer.end})
+			}
+			pos++
+			continue
+		}
+		if outer.close {
+			// A stray slash-ended closer hides only the tag itself.
+			if outer.slashClose {
+				spans = append(spans, [2]int{outer.start, outer.end})
+			}
+			pos++
+			continue
+		}
+		if closeAt := matchClose[pos]; closeAt != -1 {
+			spans = append(spans, [2]int{outer.start, tags[closeAt].end})
+			pos = closeAt + 1
+			continue
+		}
+
+		// Recover at the first outer closer. Extend through later closers only
+		// while they can close tags opened in this envelope.
+		openCounts := map[string]int{outer.name: 1}
+		closeAt := -1
+		for k := pos + 1; k <= lastClose; k++ {
+			tag := tags[k]
+			if tag.selfClose {
+				continue
+			}
+			if closeAt != -1 {
+				if !tag.close || openCounts[tag.name] == 0 {
+					break
+				}
+				openCounts[tag.name]--
+				closeAt = k
+				continue
+			}
+			if !tag.close {
+				openCounts[tag.name]++
+				continue
+			}
+			if openCounts[tag.name] > 0 {
+				openCounts[tag.name]--
+			}
+			if tag.name == outer.name {
+				closeAt = k
+			}
+		}
+		if closeAt == -1 {
+			spans = append(spans, [2]int{outer.start, len(text)})
+			unclosed = true
+			break
+		}
+		spans = append(spans, [2]int{outer.start, tags[closeAt].end})
+		pos = closeAt + 1
 	}
-	// The reasoning cleanup also removes the filter-completion markers.
-	// Merge those ranges with envelopes so every hidden byte maps once.
-	for _, m := range filterComplete.FindAllStringIndex(text, -1) {
-		spans = append(spans, [2]int{m[0], m[1]})
+	markers := filterComplete.FindAllStringIndex(text, -1)
+	if len(markers) == 0 {
+		return spans, unclosed
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
-	merged := spans[:0]
-	for _, span := range spans {
+	// Both sets of ranges are already ordered by start offset.
+	merged := make([][2]int, 0, len(spans)+len(markers))
+	for len(spans) > 0 || len(markers) > 0 {
+		var span [2]int
+		if len(markers) == 0 || (len(spans) > 0 && spans[0][0] <= markers[0][0]) {
+			span = spans[0]
+			spans = spans[1:]
+		} else {
+			span = [2]int{markers[0][0], markers[0][1]}
+			markers = markers[1:]
+		}
 		if i := len(merged) - 1; i >= 0 && span[0] < merged[i][1] {
 			merged[i][1] = max(merged[i][1], span[1])
 		} else {

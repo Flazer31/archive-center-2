@@ -170,6 +170,80 @@ func copyNameReferenceRecords(tx *sql.Tx, destination string, jobs map[int64]int
 	return nil
 }
 
+// A repeat copy can add or rebind a prop while reusing the destination's jobs
+// and merge operations. Reattach its history to those existing operations.
+func copyExistingPropNameReferences(tx *sql.Tx, owner, destination string, rowIDs map[string]int64, r *resolver) error {
+	mappedRef := func(ref string) (string, error) {
+		if mapped := r.ids[ref]; mapped != "" {
+			return mapped, nil
+		}
+		mapped, err := existingPropReference(tx, destination, ref)
+		if err == nil && mapped != "" {
+			r.ids[ref] = mapped
+		}
+		return mapped, err
+	}
+	for key, destID := range rowIDs {
+		sourceID, prop := strings.CutPrefix(key, "prop_archives/")
+		if !prop {
+			continue
+		}
+		journal, err := chatRows(tx, "name_ref_changes", `session_key=? AND row_table='prop_archives' AND row_id=?
+			AND NOT EXISTS (SELECT 1 FROM name_ref_changes newer WHERE newer.row_table='prop_archives'
+				AND newer.row_id=name_ref_changes.row_id AND newer.merge_id=name_ref_changes.merge_id
+				AND newer.id>name_ref_changes.id) ORDER BY id`, owner, sourceID)
+		if err != nil {
+			return err
+		}
+		for _, row := range journal {
+			var refs [3]string
+			for i, column := range []string{"origin_ref", "before_ref", "after_ref"} {
+				refs[i], err = mappedRef(rowString(row[column]))
+				if err != nil {
+					return err
+				}
+			}
+			if refs[0] == "" || refs[1] == "" || refs[2] == "" {
+				continue
+			}
+			var merge int64
+			if sourceMerge := rowInt(row["merge_id"]); sourceMerge != 0 {
+				ops, err := chatRows(tx, "name_merges", `id=?`, sourceMerge)
+				if err != nil {
+					return err
+				}
+				if len(ops) == 0 {
+					continue
+				}
+				keep, err := mappedRef(rowString(ops[0]["keep_ref"]))
+				if err != nil {
+					return err
+				}
+				from, err := mappedRef(rowString(ops[0]["merge_ref"]))
+				if err != nil {
+					return err
+				}
+				err = tx.QueryRow(`SELECT id FROM name_merges WHERE session_key=? AND keep_ref=? AND merge_ref=?
+					AND created_at=? AND undone_at IS NULL ORDER BY id LIMIT 1`, destination, keep, from, ops[0]["created_at"]).Scan(&merge)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(`INSERT INTO name_ref_changes (merge_id,session_key,job_id,row_table,row_id,path,origin_ref,before_ref,after_ref)
+				SELECT ?,p.session_key,p.job_id,'prop_archives',p.id,?,?,?,? FROM prop_archives p
+				WHERE p.session_key=? AND p.id=? AND NOT EXISTS (
+					SELECT 1 FROM name_ref_changes c WHERE c.row_table='prop_archives' AND c.row_id=p.id AND c.merge_id=?
+				)`, merge, row["path"], refs[0], refs[1], refs[2], destination, destID, merge); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func remapNameReferenceRecords(tx *sql.Tx, key string, r *resolver) error {
 	for _, spec := range []struct {
 		table string

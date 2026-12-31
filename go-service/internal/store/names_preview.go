@@ -36,19 +36,24 @@ func previewValue(n int64) PreviewCount { return PreviewCount{Count: &n, Status:
 // equal spelling in an unrelated chat does not. Only the two supplied IDs and
 // their stored kinds are exposed: no name surfaces, quotes, relationship
 // endpoints, chat IDs or memory bodies (including protected ones) leave here.
-func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, error) {
+func (d *DB) PreviewMergeNames(chat, keep, merge string, roles ...*SpoilerRole) (NameMergePreview, error) {
+	role := firstSpoilerRole(roles)
 	out := NameMergePreview{Keep: PreviewName{ID: keep}, Merge: PreviewName{ID: merge}, Counts: map[string]PreviewCount{}, Warnings: []string{}}
 	for _, n := range []*PreviewName{&out.Keep, &out.Merge} {
 		id, ok := detailID(n.ID, 'N')
 		if !ok {
 			return out, ErrNameNotFound
 		}
-		err := d.sql.QueryRow(`SELECT type FROM names WHERE id=? AND session_key=?`, id, chat).Scan(&n.Type)
+		var name string
+		err := d.sql.QueryRow(`SELECT type,name FROM names WHERE id=? AND session_key=?`, id, chat).Scan(&n.Type, &name)
 		if err == sql.ErrNoRows {
 			return out, ErrNameNotFound
 		}
 		if err != nil {
 			return out, err
+		}
+		if !role.Allows(n.ID) || !role.AllowsText(name) {
+			return out, ErrNameNotFound
 		}
 	}
 	count := func(key, query string, args ...any) {
@@ -66,7 +71,7 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 	refs := referencePreview{kinds: map[string]int64{}, scope: map[referenceJob]bool{}}
 	var refErr error
 	if keep != merge {
-		refs, refErr = d.previewReferenceMemories(map[string]string{merge: keep})
+		refs, refErr = d.previewReferenceMemories(map[string]string{merge: keep}, role)
 	}
 	for _, kind := range []string{"event", "fact", "view"} {
 		out.Counts["memories_"+kind] = previewValue(refs.kinds[kind])
@@ -76,6 +81,26 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 		for _, key := range []string{"memories", "memories_event", "memories_fact", "memories_view", "effects"} {
 			out.Counts[key] = PreviewCount{Status: "unavailable"}
 		}
+	}
+	if role != nil {
+		// Global rewrite totals can include rows from concealed memories or other chats.
+		global := PreviewCount{Status: "unavailable"}
+		if keep == merge {
+			global = previewValue(0)
+		}
+		for _, key := range []string{"links", "awareness", "relations", "user_aliases", "mentions", "memory_was", "search_refs", "search_words",
+			"sessions", "jobs", "other_sessions", "other_jobs", "same_name_others", "protected_names", "contextual_documents",
+			"documents_changed", "flat_documents", "embedding_jobs"} {
+			out.Counts[key] = global
+		}
+		if refErr == nil && refs.docsErr == nil {
+			out.Counts["documents_changed"], out.Counts["flat_documents"] = previewValue(refs.docs), previewValue(refs.docs)
+		}
+		// These counts concern only the two admitted names.
+		count("user_aliases_added", `SELECT 1`)
+		count("same_name_pair", `SELECT COUNT(*) FROM names a JOIN names b ON b.id=? WHERE a.id=? AND a.name=b.name`, strings.TrimPrefix(merge, "N"), strings.TrimPrefix(keep, "N"))
+		out.addPairWarnings()
+		return out, nil
 	}
 	count("links", `SELECT COUNT(*) FROM links WHERE from_ref=? OR to_ref=?`, merge, merge)
 	count("awareness", `SELECT COUNT(*) FROM awareness WHERE target=? OR who=? OR from_who=? OR ref=?`, merge, merge, merge, merge)
@@ -113,12 +138,7 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 	if v := out.Counts["same_name_others"]; v.Count != nil && *v.Count > 0 {
 		out.Warnings = append(out.Warnings, "same_name_other_targets")
 	}
-	if v := out.Counts["same_name_pair"]; v.Count != nil && *v.Count > 0 {
-		out.Warnings = append(out.Warnings, "same_name_distinct_ids")
-	}
-	if keep != merge && out.Keep.Type != "" && out.Merge.Type != "" && !referenceNameTypeEqual(out.Keep.Type, out.Merge.Type) {
-		out.Warnings = append(out.Warnings, "different_types")
-	}
+	out.addPairWarnings()
 	count("protected_names", `SELECT COUNT(DISTINCT n.id) FROM names n WHERE n.id IN (?,?) AND EXISTS (SELECT 1 FROM awareness a WHERE a.kind IN ('unaware','hide_from') AND (a.target=CONCAT('N',n.id) OR a.target IN (SELECT CONCAT('R',r.id) FROM name_relations r WHERE r.name_ref=CONCAT('N',n.id) OR r.same_as=CONCAT('N',n.id))))`, strings.TrimPrefix(keep, "N"), strings.TrimPrefix(merge, "N"))
 	if v := out.Counts["protected_names"]; v.Count != nil && *v.Count > 0 {
 		out.Warnings = append(out.Warnings, "protected_name_change")
@@ -150,6 +170,15 @@ func (d *DB) PreviewMergeNames(chat, keep, merge string) (NameMergePreview, erro
 		}
 	}
 	return out, nil
+}
+
+func (out *NameMergePreview) addPairWarnings() {
+	if v := out.Counts["same_name_pair"]; v.Count != nil && *v.Count > 0 {
+		out.Warnings = append(out.Warnings, "same_name_distinct_ids")
+	}
+	if out.Keep.ID != out.Merge.ID && out.Keep.Type != "" && out.Merge.Type != "" && !referenceNameTypeEqual(out.Keep.Type, out.Merge.Type) {
+		out.Warnings = append(out.Warnings, "different_types")
+	}
 }
 
 // referencePreview reads the same typed coordinates as merge replay. Only
@@ -191,7 +220,8 @@ func referenceCandidateFilter(pairs map[string]string) (string, []any) {
 	return "(" + strings.Join(where, " OR ") + ")", args
 }
 
-func (d *DB) previewReferenceMemories(pairs map[string]string) (referencePreview, error) {
+func (d *DB) previewReferenceMemories(pairs map[string]string, roles ...*SpoilerRole) (referencePreview, error) {
+	role := firstSpoilerRole(roles)
 	out := referencePreview{kinds: map[string]int64{}, scope: map[referenceJob]bool{}}
 	r := resolver{ids: pairs}
 	seen := map[int64]bool{}
@@ -220,6 +250,13 @@ func (d *DB) previewReferenceMemories(pairs map[string]string) (referencePreview
 			after = v.id
 			if !raw.Valid || json.Unmarshal([]byte(raw.String), &v.m) != nil {
 				continue
+			}
+			if role != nil {
+				id := fmt.Sprintf("M%d", v.id)
+				if !role.AllowsMemoryDetail(MemoryDetail{ID: id, Memory: v.m}) {
+					continue
+				}
+				v.m.Effects, _ = role.projectPriorEffects(id, v.m.Effects)
 			}
 			if memoryHoldsAlias(&v.m, &r) {
 				page = append(page, v)

@@ -25,9 +25,20 @@ func mapStoredReference(r *resolver, ref string) string {
 		}
 		return ""
 	}
-	if id := canonicalRecordID(ref); id != ref {
-		if _, mapped := r.ids[id]; mapped {
-			ref = id
+	// Generation references can use case-sensitive temporary IDs and effect slots.
+	stored := !r.causal && r.effects == nil
+	canon := canonicalRecordID(ref)
+	if stored {
+		canon = canonicalReference(ref)
+	}
+	if _, mapped := r.ids[canon]; mapped {
+		return r.ref(canon)
+	}
+	if base, slot, dotted := strings.Cut(canon, "."); stored && dotted && strings.HasPrefix(base, "M") {
+		if mapped := r.ids[base]; mapped != "" && canonicalIDPattern.MatchString(canon) {
+			if n, err := strconv.ParseInt(slot, 10, 64); err == nil && n > 0 {
+				return mapped + "." + slot
+			}
 		}
 	}
 	return r.ref(ref)

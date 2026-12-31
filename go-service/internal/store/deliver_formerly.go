@@ -1,6 +1,7 @@
 package store
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,25 @@ import (
 // formerlyRunes bounds the earlier value a delivered fact shows (12-02
 // early-apply prototype): the line says what changed without a second line.
 const formerlyRunes = 40
+
+var deliveryCondition = regexp.MustCompile(
+	`(?i)\b(if|unless|except|excluding|provided|assuming|after|before|until|without|once|while|when|upon|otherwise|but|however|though|although|not|never|only|no|pending|contingent|requiring|requires|must|needs?|approval|permission|consent|forbidden|prohibited)\b|` +
+		`\b(subject\s+to|other\s+than|as\s+long\s+as|save\s+for)\b|` +
+		`(?:^|[^\pL\pN])단(?:$|[^\pL\pN])|(?:후|전|때)(?:에|에는|부터|까지|만)?(?:$|[^\pL\pN])|(?:면|(?:^|[^지]|(?:^|[^았었했였])지)만)(?:은|이|을)?(?:$|[^\pL\pN])|` +
+		`까지|없이|경우|다만|제외|예외|허가|승인|동의|조건|필수|반드시|금지|불가|전제|아니면|허락|않|한해서|한정|하지\s*말`)
+
+func carriesCondition(fields ...string) bool {
+	return slices.ContainsFunc(fields, deliveryCondition.MatchString)
+}
+
+// clipRunes returns a complete value only when it fits the supplement limit.
+func clipRunes(text string) string {
+	normalized := strings.Join(strings.Fields(text), " ")
+	if utf8.RuneCountInString(normalized) <= formerlyRunes {
+		return normalized
+	}
+	return ""
+}
 
 // formerlyText is the short suffix a delivered fact gets when it replaced an
 // earlier fact by was: " (formerly T5: 라이벌)". Only the direct
@@ -42,7 +62,8 @@ func formerlyText(cur memory.KnownMemory, lineAware []memory.KnownAwareness, byI
 		}
 	}
 	p := byID[prior]
-	if p == nil || !sup[prior] || holds[prior] == HoldMute || p.Basis != nil {
+	if p == nil || !sup[prior] || holds[prior] == HoldMute || p.Basis != nil || p.Scope != "" || p.Terms != "" ||
+		len(p.To) > 0 || p.Owner != "" || p.Roles != nil || carriesCondition(p.Status, p.Mode, p.Slot) {
 		return ""
 	}
 	text := strings.Join(strings.Fields(p.Body), " ")
@@ -55,9 +76,8 @@ func formerlyText(cur memory.KnownMemory, lineAware []memory.KnownAwareness, byI
 			return ""
 		}
 	}
-	if utf8.RuneCountInString(text) > formerlyRunes {
-		r := []rune(text)
-		text = strings.TrimSpace(string(r[:formerlyRunes-1])) + "…"
+	if text = clipRunes(p.Body); text == "" {
+		return ""
 	}
 	stamp := strconv.Itoa(p.Turn)
 	if day, ok := turnCalendar(p.Date); ok {

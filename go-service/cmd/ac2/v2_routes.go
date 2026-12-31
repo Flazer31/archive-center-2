@@ -231,7 +231,13 @@ func registerDatabaseRoutes(server *observe.Server, relay *relayBroker, hud *hud
 		"/host-relay/poll":     hostRelayAuth(server, relay.pollHandler),
 		"/host-relay/complete": hostRelayAuth(server, relay.completeHandler),
 	}
-	registerV2(server, databaseOps(server, hud, maint), hud, maint.status, maint)
+	ops := databaseOps(server, hud, maint)
+	if maint.db != nil {
+		for _, path := range []string{"/memory/list", "/memory/detail"} {
+			server.Routes[path] = v2Route("GET", path, ops[path])
+		}
+	}
+	registerV2(server, ops, hud, maint.status, maint)
 }
 
 func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hud, st *status, maint *maintenance) {
@@ -299,6 +305,15 @@ func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hu
 				settingsError(w, 400, "chat_required")
 				return
 			}
+			role, err := spoilerMask(st.db, r, "chat:"+chat)
+			if err != nil {
+				storeFailed(w, 500, err)
+				return
+			}
+			if role != nil {
+				st.maskedTraceViews(w, r, chat, "heatmap", 50, role)
+				return
+			}
 			rows, err := st.db.DeliveryHeatmap("chat:" + chat)
 			if err != nil {
 				storeFailed(w, 500, err)
@@ -340,7 +355,11 @@ func registerV2(server *observe.Server, ops map[string]http.HandlerFunc, hud *hu
 		r.URL.RawQuery = q.Encode()
 		ops["/worldline/turn"](w, r)
 	})
-	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2Settings(ops, st))
+	if maint.db != nil {
+		registerV2Props(routes, maint.db)
+		registerV2Awareness(routes, maint.db)
+	}
+	routes["/v2/settings"] = v2Route("GET", "/v2/settings", v2SettingsWithProps(v2Settings(ops, st), maint.db))
 	routes["/v2/settings/capabilities"] = v2Route("GET", "/v2/settings/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		v2JSON(w, v2ModelCapabilities(q.Get("provider"), q.Get("model"), q.Get("reasoning"), q.Get("url")))

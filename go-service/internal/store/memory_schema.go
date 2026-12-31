@@ -13,6 +13,38 @@ import (
 // relations, M<id> memories, M<id>.<k> event effects, S<id> scenes and
 // L<id> links.
 var memorySchema = []string{
+	`CREATE TABLE IF NOT EXISTS chat_spoiler_roles (
+		id BIGINT AUTO_INCREMENT PRIMARY KEY,
+		session_key VARCHAR(191) NOT NULL,
+		name_ref VARCHAR(32) NOT NULL,
+		KEY by_session(session_key), KEY by_ref(name_ref)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	`CREATE TABLE IF NOT EXISTS prop_archives (
+		id BIGINT AUTO_INCREMENT PRIMARY KEY,
+		session_key VARCHAR(191) NOT NULL,
+		title TEXT NOT NULL,
+		kind VARCHAR(191) NOT NULL,
+		secret BOOL NOT NULL,
+		memory_id VARCHAR(64) NOT NULL,
+		owner_ref VARCHAR(191) NOT NULL,
+		created_at DATETIME(6) NOT NULL,
+		updated_at DATETIME(6) NOT NULL,
+		turn_id INT NOT NULL,
+		turn_ord INT NOT NULL,
+		job_id BIGINT NOT NULL,
+		source_session VARCHAR(191) NOT NULL,
+		source_turn INT NOT NULL,
+		source_key VARCHAR(64) NOT NULL,
+		inherited BOOL NOT NULL,
+		row_role VARCHAR(16) NOT NULL,
+		row_key VARCHAR(191) NOT NULL,
+		revision_id VARCHAR(210) NOT NULL,
+		span_unit VARCHAR(8) NOT NULL,
+		span_start INT NOT NULL,
+		span_end INT NOT NULL,
+		content_hash CHAR(64) NOT NULL,
+		KEY by_session_turn (session_key,turn_id,id), KEY by_owner (owner_ref,id)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	`CREATE TABLE IF NOT EXISTS name_merges (
 		id BIGINT AUTO_INCREMENT PRIMARY KEY,
 		session_key VARCHAR(191) NOT NULL,

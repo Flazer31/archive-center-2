@@ -6,8 +6,319 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
+
+	"archivecenter2/goservice/internal/body"
+	"archivecenter2/goservice/internal/memory"
 )
+
+func observeDeliveryAdmission(memories []memory.KnownMemory, scope []memory.ScopedTurn, order []candidate, place map[int64]int, cut int, replaced map[string]bool, holds map[string]string, protected map[string]bool) (DeliveryOutcomeBreakdown, [2]int) {
+	out := DeliveryOutcomeBreakdown{EnteredCandidates: len(order)}
+	entered := make(map[string]bool, len(order))
+	for _, c := range order {
+		entered[c.id] = true
+	}
+	type sourceKey struct {
+		job               int64
+		kind, event, text string
+		secret            bool
+	}
+	counts := map[sourceKey]int{}
+	for _, m := range memories {
+		if p, ok := place[m.Job]; ok && p >= cut && p < len(scope) && !scope[p].Confirmed {
+			continue
+		}
+		out.ScopedMemories++
+		switch {
+		case entered[m.ID]:
+		case m.InvalidKind:
+			out.ScopeExcluded++
+		case place[m.Job] >= cut:
+			out.InRecentWindow++
+		case holds[m.ID] == HoldMute:
+			out.Muted++
+		case replaced[m.ID]:
+			out.Replaced++
+		default:
+			out.ScopeExcluded++
+		}
+		if !m.InvalidKind && !replaced[m.ID] && holds[m.ID] != HoldMute && strings.TrimSpace(m.Body) != "" {
+			counts[sourceKey{m.Job, m.Kind, normalForm(m.At), normalForm(m.Body), protected[m.ID]}]++
+		}
+	}
+	var duplicates [2]int
+	for key, count := range counts {
+		if count > 1 {
+			duplicates[deliveryLane(key.secret)] += count
+		}
+	}
+	return out, duplicates
+}
+
+func deliveryLane(secret bool) int {
+	if secret {
+		return 1
+	}
+	return 0
+}
+
+// observedTransportOrder associates logical output lines with their source
+// slots. Replay grouping on annotations kept outside the emitted text.
+// Each tag replaces one rune, preserving the grouping size comparisons and
+// every tested date prefix and awareness suffix. The date-only empty tail
+// can take an extra tag because date grouping does not use the line size.
+func observedTransportOrder(sent, lines []string, labels []boundaryLabel, order []int, dated []datedLine, keep map[int]bool) []int {
+	// Only date or audience grouping adds logical lines or changes the order.
+	if len(sent) == len(order) {
+		return order
+	}
+	used := map[rune]bool{}
+	for _, line := range sent {
+		for _, ch := range line {
+			used[ch] = true
+		}
+	}
+	tagged := slices.Clone(lines)
+	tags := make(map[rune]int, len(order))
+	ch := rune(0xE000)
+	for _, i := range order {
+		for used[ch] || !utf8.ValidRune(ch) || ch == utf8.RuneError {
+			ch++
+			if ch > utf8.MaxRune {
+				ch = 1
+			}
+		}
+		used[ch] = true
+		tags[ch] = i
+		line, at := lines[i], 0
+		if labels[i].header == "" {
+			if _, ok := dateShortLine(line, dated[i]); ok {
+				at = len(deliveryDatePrefix(dated[i].turn, dated[i].header))
+			}
+		}
+		_, size := utf8.DecodeRuneInString(line[at:])
+		tagged[i] = line[:at] + string(ch) + line[at+size:]
+	}
+	replay := dateGroupedLines(tagged, labels, order, dated, keep)
+	slots := make([]int, len(replay))
+	for j, line := range replay {
+		slots[j] = -1
+		for _, ch := range line {
+			if i, ok := tags[ch]; ok {
+				slots[j] = i
+				break
+			}
+		}
+	}
+	return slots
+}
+
+func (d *Delivery) observeDeliveryLines(date string, bodyLines, sent, retained []string, labels []boundaryLabel, order, retainedOrder []int, dated []datedLine, keep map[int]bool, records []renderedRecord, byID map[string]*memory.KnownMemory) {
+	byRecord := make([]DeliveryLineEntry, len(records))
+	for i, r := range records {
+		ids := append([]string{r.memory.ID}, r.sourceIDs...)
+		if bs := r.memory.Basis; r.basis != "" && bs != nil {
+			id, _, _ := strings.Cut(bs.Ref, ".")
+			if byID[id] != nil {
+				ids = append(ids, id)
+			}
+		}
+		byRecord[i] = DeliveryLineEntry{Kind: "memory", MemoryIDs: ids, Secret: d.SecretIDs[r.memory.ID]}
+	}
+	observe := func(block, text string, logical []string, indices []int, retained bool) {
+		if text == "" {
+			return
+		}
+		index := 0
+		add := func(line string, entry DeliveryLineEntry) {
+			if line != "" {
+				entry.Block, entry.LineIndex, entry.Runes = block, index, utf8.RuneCountInString(line)
+				entry.Lane = "general"
+				if entry.Secret {
+					entry.Lane = "secret"
+				}
+				d.LineMap = append(d.LineMap, entry)
+			}
+			index++
+		}
+		write := func(text string, entry DeliveryLineEntry) {
+			for line := range strings.SplitSeq(text, "\n") {
+				add(line, entry)
+			}
+		}
+		add(text[:strings.IndexByte(text, '\n')], DeliveryLineEntry{Kind: "header", Secret: retained})
+		if !retained {
+			if date != "" {
+				write(date, DeliveryLineEntry{Kind: "header"})
+			}
+			for _, line := range d.Names {
+				write(line, DeliveryLineEntry{Kind: "meta"})
+			}
+			for i, line := range d.Ledger {
+				write(line, DeliveryLineEntry{Kind: "ledger", MemoryIDs: d.ledgerMemoryIDs[0][i]})
+			}
+		}
+		for _, line := range d.SecretNames {
+			write(line, DeliveryLineEntry{Kind: "meta", Secret: true})
+		}
+		for i, line := range d.SecretLedger {
+			write(line, DeliveryLineEntry{Kind: "ledger", MemoryIDs: d.ledgerMemoryIDs[1][i], Secret: true})
+		}
+		slots := observedTransportOrder(logical, d.Lines, labels, indices, dated, keep)
+		for j, line := range logical {
+			entry := DeliveryLineEntry{Kind: "header"}
+			if i := slots[j]; i >= 0 {
+				entry = byRecord[i]
+				if label := labels[i]; !strings.HasPrefix(line, "  ") && label.suffix != "" {
+					for _, s := range label.subjects {
+						if byID[s.record] != nil && s.full != s.people && strings.Contains(line, s.full[len(s.people):]) {
+							entry.MemoryIDs = append(entry.MemoryIDs, s.record)
+						}
+					}
+				}
+				entry.MemoryIDs = distinctLineIDs(entry.MemoryIDs)
+				entry.SourceTurn = deliveryLineTurn(entry.MemoryIDs, byID)
+			} else if j+1 < len(slots) && slots[j+1] >= 0 {
+				first := slots[j+1]
+				isBoundary := strings.HasPrefix(line, "- [for the lines below] ")
+				if isBoundary {
+					for _, subject := range labels[first].subjects {
+						if byID[subject.record] != nil && strings.Contains(line, subject.full) {
+							entry.MemoryIDs = append(entry.MemoryIDs, subject.record)
+						}
+					}
+				}
+				for k := j + 1; k < len(slots) && slots[k] >= 0; k++ {
+					i := slots[k]
+					if isBoundary {
+						if labels[i].boundaryKey != labels[first].boundaryKey || !strings.HasPrefix(logical[k], "  ") {
+							break
+						}
+					} else {
+						short, ok := dateShortLine(d.Lines[i], dated[i])
+						if !ok || dated[i].header != dated[first].header || logical[k] != short {
+							break
+						}
+					}
+					entry.MemoryIDs = append(entry.MemoryIDs, records[i].memory.ID)
+					entry.MemoryIDs = append(entry.MemoryIDs, records[i].mergedIDs...)
+					entry.Secret = entry.Secret || byRecord[i].Secret
+				}
+				entry.MemoryIDs = distinctLineIDs(entry.MemoryIDs)
+			}
+			write(line, entry)
+		}
+		for _, line := range bodyLines {
+			kind := "body"
+			if line == body.Header || line == body.TendencyHeader {
+				kind = "header"
+			}
+			write(line, DeliveryLineEntry{Kind: kind})
+		}
+	}
+	observe("block", d.Block, sent, order, false)
+	observe("retained_block", d.RetainedBlock, retained, retainedOrder, true)
+	d.ledgerMemoryIDs = [2][][]string{}
+}
+
+func distinctLineIDs(ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func deliveryLineTurn(ids []string, byID map[string]*memory.KnownMemory) int {
+	turn := 0
+	for i, id := range ids {
+		m := byID[id]
+		if m == nil || i > 0 && turn != m.Turn {
+			return 0
+		}
+		turn = m.Turn
+	}
+	return turn
+}
+
+func (d *Delivery) observeDeliveryOutcomes(out DeliveryOutcomeBreakdown, duplicates [2]int) {
+	for _, row := range d.Trace {
+		switch row.Result {
+		case "taken":
+			if d.SecretIDs[row.ID] {
+				out.DeliveredSecret++
+			} else {
+				out.DeliveredGeneral++
+			}
+		case "confirmed_duplicate":
+			if row.Secret {
+				out.DeliveredSecret++
+			} else {
+				out.DeliveredGeneral++
+			}
+		case "over_ceiling":
+			out.DroppedCeiling++
+		case "contrast_removed":
+			out.DroppedContrast++
+		case "parent_not_taken":
+			out.DroppedParent++
+		case "not_chosen":
+			out.DroppedNotChosen++
+		default:
+			out.DroppedOther++
+		}
+	}
+	d.OutcomeBreakdown = &out
+	type turnTotal struct{ lines, runes int }
+	var laneStats [2]*DeliveryLaneStats
+	for lane := range laneStats {
+		stats := DeliveryLaneStats{SameSourceDuplicateRecords: duplicates[lane]}
+		turns := map[int]turnTotal{}
+		ids := map[string]int{}
+		for _, entry := range d.LineMap {
+			if entry.Block != "block" || deliveryLane(entry.Secret) != lane {
+				continue
+			}
+			if entry.Kind != "memory" {
+				stats.MetaLines++
+				stats.MetaRunes += entry.Runes
+				continue
+			}
+			stats.MemoryLines++
+			for _, id := range entry.MemoryIDs {
+				ids[id]++
+				if ids[id] == 2 {
+					stats.RepeatedDeliveredIDs++
+				}
+			}
+			if turn := entry.SourceTurn; turn > 0 {
+				total := turns[turn]
+				total.lines++
+				total.runes += entry.Runes
+				turns[turn] = total
+			}
+		}
+		stats.DistinctTurns = len(turns)
+		for turn, total := range turns {
+			if total.lines > stats.TopTurnLines || total.lines == stats.TopTurnLines && turn < stats.TopTurn {
+				stats.TopTurn, stats.TopTurnLines, stats.TopTurnRunes = turn, total.lines, total.runes
+			}
+		}
+		if stats.MemoryLines > 0 {
+			stats.TopTurnSharePct = 100 * float64(stats.TopTurnLines) / float64(stats.MemoryLines)
+		}
+		if stats != (DeliveryLaneStats{}) {
+			laneStats[lane] = &stats
+		}
+	}
+	if laneStats[0] != nil || laneStats[1] != nil {
+		d.LineStats = &DeliveryLineStats{General: laneStats[0], Secret: laneStats[1]}
+	}
+}
 
 type DeliveryChangeTurn struct {
 	DeliveryID  int64            `json:"delivery_id"`
@@ -201,7 +512,12 @@ func (d *DB) DeliveryTraceCandidateWindow(session string) (DeliveryCandidateWind
 				candidate = &DeliveryCandidateStats{Reasons: map[string]int{}}
 				out.Candidates[id] = candidate
 			}
-			if selected[id] {
+			if result == "confirmed_duplicate" {
+				if !selected[id] {
+					counts[id]++
+					selected[id] = true
+				}
+			} else if selected[id] {
 				result = "taken"
 			} else if result == "taken" {
 				result = "not_chosen"
@@ -209,7 +525,7 @@ func (d *DB) DeliveryTraceCandidateWindow(session string) (DeliveryCandidateWind
 			candidate.SeenCount++
 			candidate.LastResult = "unknown"
 			switch result {
-			case "over_ceiling", "contrast_removed", "parent_not_taken", "not_chosen", "taken":
+			case "over_ceiling", "contrast_removed", "parent_not_taken", "not_chosen", "taken", "confirmed_duplicate", "empty_record":
 				candidate.Reasons[result]++
 				candidate.LastResult = result
 			}

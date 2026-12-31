@@ -598,18 +598,44 @@ type ChatComparison struct {
 }
 
 // CompareChats reads exactly the two requested chats at one committed state.
-// No pipeline/worker is involved. Counts stay in SQL; original/memory snippets
-// are limited separately by PK pages and 500 Unicode characters per body.
-func (d *DB) CompareChats(ctx context.Context, left, right string, pages [2]ComparePage) ([2]ChatComparison, error) {
+// No pipeline/worker is involved. Snippets are limited separately by PK pages
+// and 500 Unicode characters per body. A role filters rows before counting.
+func (d *DB) CompareChats(ctx context.Context, left, right string, pages [2]ComparePage, roles ...[2]*SpoilerRole) ([2]ChatComparison, error) {
+	var selected [2]*SpoilerRole
+	if len(roles) > 0 {
+		selected = roles[0]
+	}
+	return d.compareChats(ctx, left, right, pages, selected, false)
+}
+
+// CompareChatsForSavedRoles reads the saved roles and both chats in one snapshot.
+func (d *DB) CompareChatsForSavedRoles(ctx context.Context, left, right string, pages [2]ComparePage) ([2]ChatComparison, error) {
+	return d.compareChats(ctx, left, right, pages, [2]*SpoilerRole{}, true)
+}
+
+func (d *DB) compareChats(ctx context.Context, left, right string, pages [2]ComparePage, selected [2]*SpoilerRole, savedRoles bool) ([2]ChatComparison, error) {
 	var out [2]ChatComparison
 	r, err := d.beginChatRead(ctx, left)
 	if err != nil {
 		return out, err
 	}
 	defer r.tx.Rollback()
+	reader := &DB{sql: snapshotSQL{r.tx}}
+	if savedRoles {
+		savedRoles, err = reader.AwarenessViewsEnabled(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
 	for i, chat := range []string{left, right} {
 		r.chat = chat
-		out[i], err = r.compare(pages[i])
+		if savedRoles {
+			selected[i], err = r.compareSavedRole(ctx, reader)
+			if err != nil {
+				return out, err
+			}
+		}
+		out[i], err = r.compare(ctx, pages[i], selected[i])
 		if err != nil {
 			return out, err
 		}
@@ -617,7 +643,19 @@ func (d *DB) CompareChats(ctx context.Context, left, right string, pages [2]Comp
 	return out, nil
 }
 
-func (r *chatRead) compare(p ComparePage) (ChatComparison, error) {
+func (r *chatRead) compareSavedRole(ctx context.Context, reader *DB) (*SpoilerRole, error) {
+	refs, err := reader.SpoilerPlayerRefs(ctx, r.chat)
+	if err != nil || len(refs) == 0 {
+		return nil, err
+	}
+	snapshot, err := awarenessSnapshotOn(r.tx, r.chat)
+	if err != nil {
+		return nil, err
+	}
+	return NewSpoilerRole(snapshot.Evaluator, refs), nil
+}
+
+func (r *chatRead) compare(ctx context.Context, p ComparePage, role *SpoilerRole) (ChatComparison, error) {
 	v := ChatComparison{SessionKey: r.chat, ChatID: strings.TrimPrefix(r.chat, "chat:"), Memories: map[string]int{"event": 0, "fact": 0, "view": 0, "total": 0}, Originals: []map[string]any{}, MemoryPreview: []map[string]any{}}
 	var exists int
 	err := r.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM logical_turns WHERE session_key=?) OR EXISTS(SELECT 1 FROM chat_labels WHERE session_key=?)`, r.chat, r.chat).Scan(&exists)
@@ -652,7 +690,40 @@ func (r *chatRead) compare(p ComparePage) (ChatComparison, error) {
 	if err != nil {
 		return v, err
 	}
-	err = inJobChunks(jobs, func(in string, args []any) error {
+	if p.Limit <= 0 || p.Limit > 100 {
+		p.Limit = 10
+	}
+	var page []previewMemory
+	if role != nil {
+		err = r.compareRoleNames(ctx, jobs, &v, role)
+		if err == nil {
+			page, err = r.compareRoleMemories(ctx, p, &v, role)
+		}
+	} else {
+		err = r.compareCounts(jobs, &v)
+		if err == nil {
+			page, err = r.previewMemories(jobs, p.MemoryAfter, p.Limit+1)
+		}
+	}
+	if err != nil {
+		return v, err
+	}
+	if err := r.compareOriginals(ctx, p, &v, role); err != nil {
+		return v, err
+	}
+	for _, m := range page {
+		if len(v.MemoryPreview) == p.Limit {
+			last := v.MemoryPreview[len(v.MemoryPreview)-1]["pk"].(int64)
+			v.NextMemory = &last
+			break
+		}
+		v.MemoryPreview = append(v.MemoryPreview, map[string]any{"pk": m.id, "id": fmt.Sprintf("M%d", m.id), "job_id": m.job, "source_session": m.session, "turn_id": local[m.job], "kind": m.kind, "body": m.body, "secret": m.secret, "inherited": m.session != r.chat})
+	}
+	return v, nil
+}
+
+func (r *chatRead) compareCounts(jobs []int64, v *ChatComparison) error {
+	return inJobChunks(jobs, func(in string, args []any) error {
 		if e := eachOn(r.tx, `SELECT kind,COUNT(*) FROM memories WHERE job_id IN `+in+` GROUP BY kind`, args, func(rows *sql.Rows) error {
 			var k string
 			var n int
@@ -672,46 +743,125 @@ func (r *chatRead) compare(p ComparePage) (ChatComparison, error) {
 		v.Names += names
 		return nil
 	})
-	if err != nil {
-		return v, err
-	}
-	if p.Limit <= 0 || p.Limit > 100 {
-		p.Limit = 10
-	}
-	err = eachOn(r.tx, `SELECT t.turn_id,t.confirmed,t.off,
-	 COALESCE((SELECT LEFT(m.data,500) FROM turn_members m WHERE m.session_key=t.session_key AND m.turn_id=t.turn_id AND m.state='active' ORDER BY m.ord LIMIT 1),''),
-	 COALESCE((SELECT LEFT(v.data,500) FROM response_rows a JOIN revisions v ON v.session_key=a.session_key AND v.row_key=a.row_key AND v.seq=(SELECT MAX(x.seq) FROM revisions x WHERE x.session_key=a.session_key AND x.row_key=a.row_key) WHERE a.session_key=t.session_key AND a.turn_id=t.turn_id AND a.state='active' AND NOT a.off AND v.data<>'' AND (a.generation_id='' OR v.generation_id='' OR a.generation_id=v.generation_id) ORDER BY a.ord LIMIT 1),'')
-	 FROM logical_turns t WHERE t.session_key=? AND t.turn_id>? AND NOT t.inactive ORDER BY t.turn_id LIMIT ?`, []any{r.chat, p.TurnAfter, p.Limit + 1}, func(rows *sql.Rows) error {
-		var id int
-		var confirmed, off bool
-		var input, response string
-		if e := rows.Scan(&id, &confirmed, &off, &input, &response); e != nil {
-			return e
+}
+
+func (r *chatRead) compareRoleNames(ctx context.Context, jobs []int64, v *ChatComparison, role *SpoilerRole) error {
+	return inJobChunks(jobs, func(in string, args []any) error {
+		return eachOnContext(ctx, r.tx, `SELECT id,name FROM names WHERE job_id IN `+in, args, func(rows *sql.Rows) error {
+			var id int64
+			var name string
+			if err := rows.Scan(&id, &name); err != nil {
+				return err
+			}
+			if role.Allows(fmt.Sprintf("N%d", id)) && role.AllowsText(name) {
+				v.Names++
+			}
+			return nil
+		})
+	})
+}
+
+func (r *chatRead) compareRoleMemories(ctx context.Context, p ComparePage, v *ChatComparison, role *SpoilerRole) ([]previewMemory, error) {
+	var page []previewMemory
+	// Totals and the next cursor use the same visibility check on full records.
+	err := eachOnContext(ctx, r.tx, chatReadCTE()+`SELECT m.id,m.job_id,m.session_key,m.kind,m.detail,
+	 EXISTS(SELECT 1 FROM awareness a WHERE a.job_id IN (SELECT job_id FROM scope)
+	 AND a.kind IN ('unaware','hide_from') AND (a.target=CONCAT('M',m.id) OR a.target LIKE CONCAT('M',m.id,'.%')))
+	 FROM memories m WHERE m.job_id IN (SELECT job_id FROM scope) ORDER BY m.id`, []any{r.chat, r.chat}, func(rows *sql.Rows) error {
+		var m previewMemory
+		var raw []byte
+		if err := rows.Scan(&m.id, &m.job, &m.session, &m.kind, &raw, &m.secret); err != nil {
+			return err
 		}
-		if len(v.Originals) == p.Limit {
-			last := int(v.Originals[len(v.Originals)-1]["turn_id"].(int))
-			v.NextTurn = &last
+		id := fmt.Sprintf("M%d", m.id)
+		var stored memory.Memory
+		if json.Unmarshal(raw, &stored) != nil || !role.AllowsMemoryDetail(MemoryDetail{ID: id, Memory: stored, Secret: m.secret}) {
 			return nil
 		}
-		v.Originals = append(v.Originals, map[string]any{"turn_id": id, "confirmed": confirmed, "off": off, "input": input, "response": response})
+		v.Memories[m.kind]++
+		v.Memories["total"]++
+		if m.id > p.MemoryAfter && len(page) <= p.Limit {
+			m.body, m.secret = compareSnippet(stored.Body), role.ProjectedMemorySecret(id)
+			page = append(page, m)
+		}
 		return nil
 	})
-	if err != nil {
-		return v, err
+	return page, err
+}
+
+func compareSnippet(text string) string {
+	runes := []rune(text)
+	return string(runes[:min(500, len(runes))])
+}
+
+func (r *chatRead) compareOriginals(ctx context.Context, p ComparePage, v *ChatComparison, role *SpoilerRole) error {
+	type original struct {
+		id              int
+		job             int64
+		confirmed, off  bool
+		input, response string
 	}
-	page, err := r.previewMemories(jobs, p.MemoryAfter, p.Limit+1)
-	if err != nil {
-		return v, err
+	input, response := "LEFT(m.data,500)", "LEFT(v.data,500)"
+	prefix, job, join, scoped := "", "0", "", ""
+	var scopeArgs []any
+	batch := p.Limit + 1
+	if role != nil {
+		input, response = "m.data", "v.data"
+		prefix, job, join = chatReadCTE(), "s.job_id", " JOIN scope s ON s.turn_id=t.turn_id"
+		scoped = " AND NOT t.greeting AND NOT t.off AND s.job_id IS NOT NULL"
+		scopeArgs = []any{r.chat, r.chat}
+		batch = max(batch, sourceReadBatch)
 	}
-	for _, m := range page {
-		if len(v.MemoryPreview) == p.Limit {
-			last := v.MemoryPreview[len(v.MemoryPreview)-1]["pk"].(int64)
-			v.NextMemory = &last
-			break
+	query := prefix + `SELECT t.turn_id,t.confirmed,t.off,` + job + `,
+	 COALESCE((SELECT ` + input + ` FROM turn_members m WHERE m.session_key=t.session_key AND m.turn_id=t.turn_id AND m.state='active' ORDER BY m.ord LIMIT 1),''),
+	 COALESCE((SELECT ` + response + ` FROM response_rows a JOIN revisions v ON v.session_key=a.session_key AND v.row_key=a.row_key AND v.seq=(SELECT MAX(x.seq) FROM revisions x WHERE x.session_key=a.session_key AND x.row_key=a.row_key) WHERE a.session_key=t.session_key AND a.turn_id=t.turn_id AND a.state='active' AND NOT a.off AND v.data<>'' AND (a.generation_id='' OR v.generation_id='' OR a.generation_id=v.generation_id) ORDER BY a.ord LIMIT 1),'')
+	 FROM logical_turns t` + join + ` WHERE t.session_key=? AND t.turn_id>? AND NOT t.inactive` + scoped + ` ORDER BY t.turn_id LIMIT ?`
+	for after := p.TurnAfter; ; {
+		var page []original
+		err := eachOnContext(ctx, r.tx, query, append(scopeArgs, r.chat, after, batch), func(rows *sql.Rows) error {
+			var o original
+			if err := rows.Scan(&o.id, &o.confirmed, &o.off, &o.job, &o.input, &o.response); err != nil {
+				return err
+			}
+			page = append(page, o)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		v.MemoryPreview = append(v.MemoryPreview, map[string]any{"pk": m.id, "id": fmt.Sprintf("M%d", m.id), "job_id": m.job, "source_session": m.session, "turn_id": local[m.job], "kind": m.kind, "body": m.body, "secret": m.secret, "inherited": m.session != r.chat})
+		for _, o := range page {
+			after = o.id
+			if role != nil {
+				if !role.AllowsText(o.input) || !role.AllowsText(o.response) {
+					continue
+				}
+				hidden, err := propJobProtected(ctx, r.tx, o.job, false, role, role.evaluator)
+				if err != nil {
+					return err
+				}
+				if hidden {
+					continue
+				}
+				props, err := readProps(ctx, r.tx, r.chat, o.id)
+				if err != nil {
+					return err
+				}
+				if slices.ContainsFunc(props, func(p Prop) bool { return !role.allowsProp(p) }) {
+					continue
+				}
+				o.input, o.response = compareSnippet(o.input), compareSnippet(o.response)
+			}
+			if len(v.Originals) == p.Limit {
+				last := v.Originals[len(v.Originals)-1]["turn_id"].(int)
+				v.NextTurn = &last
+				return nil
+			}
+			v.Originals = append(v.Originals, map[string]any{"turn_id": o.id, "confirmed": o.confirmed, "off": o.off, "input": o.input, "response": o.response})
+		}
+		if len(page) < batch {
+			return nil
+		}
 	}
-	return v, nil
 }
 
 type previewMemory struct {

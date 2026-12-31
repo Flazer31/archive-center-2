@@ -2,6 +2,8 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +12,138 @@ import (
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
 )
+
+func BenchmarkDeliveryPriorValues(b *testing.B) {
+	for _, count := range []int{1000, 5000} {
+		for _, secrets := range []int{0, 1} {
+			b.Run(fmt.Sprintf("memories=%d/secrets=%d", count, secrets), func(b *testing.B) {
+				f := &contrastFixture{memories: make([]memory.Memory, count), jobs: make([]int64, count)}
+				scope := make([]memory.ScopedTurn, 20)
+				for i := range scope {
+					scope[i] = syntheticScope()[0]
+					scope[i].Source.Turn = i + 1
+				}
+				f.memories[0] = memory.Memory{Kind: "fact", About: "N1", Slot: "status", Body: "Private starting value"}
+				f.jobs[0] = 1
+				if secrets != 0 {
+					f.memories[0].HideFrom = memory.Who{"N1"}
+				}
+				for i := 1; i < count; i++ {
+					f.jobs[i] = int64(i*len(scope)/count + 1)
+					if i%5 == 0 {
+						f.memories[i] = memory.Memory{Kind: "event", Body: fmt.Sprintf("Update %d", i), Effects: []memory.Effect{{
+							About: "N1", Slot: "status", Before: fmt.Sprintf("Reading %d", i-1), Value: fmt.Sprintf("Reading %d", i),
+						}}}
+					} else {
+						f.memories[i] = memory.Memory{Kind: "fact", About: "N1", Slot: "status", Body: fmt.Sprintf("Reading %d", i)}
+					}
+				}
+				db := fixtureDB(b, f)
+				req := syntheticRequest()
+				req.Query = nil
+				for b.Loop() {
+					if out, err := db.Deliver(scope, req); err != nil || out.OutcomeBreakdown == nil || out.OutcomeBreakdown.ScopedMemories != count {
+						b.Fatalf("snapshot delivery: scoped memories = %+v, error = %v", out.OutcomeBreakdown, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDeliveryProseRoleEcho(t *testing.T) {
+	names := map[string]string{"N1": "Jon", "N2": "Craig", "N3": "Mina"}
+	for _, tc := range []struct {
+		name string
+		mem  memory.Memory
+		echo string
+	}{
+		{"owner", memory.Memory{Kind: "view", Owner: "N1", Body: "Jon feels that his current efforts have been stressful, but dancing keeps him going."}, "Jon: Jon"},
+		{"actor", memory.Memory{Kind: "event", Roles: &memory.Roles{Actor: memory.Who{"N1"}}, Body: "Jon got a temporary job to cover expenses while searching for investors."}, "actor Jon"},
+		{"speaker", memory.Memory{Kind: "event", Roles: &memory.Roles{Speaker: memory.Who{"N2"}, Listener: memory.Who{"N3"}}, Body: "Craig requests a review of his Flask setup."}, "speaker Craig"},
+		{"report with qualifier", memory.Memory{Kind: "event", Roles: &memory.Roles{Speaker: memory.Who{"N2"}}, Body: "Craig provided a code sample while asking for feedback."}, "speaker Craig"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deliveryEcholessWith(memory.KnownMemory{Memory: tc.mem}, names, nil)
+			text := memory.DocText(got, names)
+			if !strings.Contains(text, tc.mem.Body) || strings.Contains(text, tc.echo) || got.Owner != "" ||
+				got.Roles != nil && (len(got.Roles.Actor) != 0 || len(got.Roles.Speaker) != 0 || len(got.Roles.Listener) != len(tc.mem.Roles.Listener)) {
+				t.Fatalf("expected body and distinct roles without echo: %q (%+v)", text, got.Roles)
+			}
+		})
+	}
+	view := memory.KnownMemory{Memory: memory.Memory{Kind: "view", Owner: "N1", Body: "Jon feels worried.", Scope: "At work"}}
+	if got := deliveryEcholessWith(view, names, nil); got.Owner != view.Owner {
+		t.Fatal("structured view scope lost its explicit owner")
+	}
+}
+
+func TestDeliveryPriorValueFastPaths(t *testing.T) {
+	known := memory.Known{Memories: []memory.KnownMemory{
+		{ID: "M1", Turn: 1, Memory: memory.Memory{Kind: "fact", About: "N1", Slot: "status", Body: "Private reading"}},
+		{ID: "M2", Turn: 2, Memory: memory.Memory{Kind: "fact", About: "N1", Slot: "status", Body: "Public reading"}},
+		{ID: "M3", Turn: 4, Memory: memory.Memory{Kind: "fact", About: "N1", Slot: "status", Body: "Future reading"}},
+	}}
+	current := &memory.KnownMemory{ID: "M4", Turn: 3, Memory: memory.Memory{Kind: "event"}}
+	e := NewAwarenessEvaluator(known, nil)
+	effect := memory.Effect{About: "N1", Slot: "status", Before: "Private reading", Was: memory.Refs{"M3"}}
+	if e.beforeAllowed(current, effect, RecordProtection{}) {
+		t.Fatal("public fast path accepted a future was edge")
+	}
+	effect.Was = nil
+	if !e.beforeAllowed(current, effect, RecordProtection{}) {
+		t.Fatal("public fast path rejected an unrestricted prior value")
+	}
+	e = NewAwarenessEvaluator(known, map[string]string{"M1": HoldMute})
+	for _, before := range []string{"Private reading", "Public reading", "Future reading"} {
+		effect.Before = before
+		if got, want := e.beforeAllowed(current, effect, RecordProtection{}), before == "Public reading"; got != want {
+			t.Errorf("muted predecessor, Before %q: allowed = %t, want %t", before, got, want)
+		}
+	}
+}
+
+func TestDeliveryPriorMemoRespectsInheritedPin(t *testing.T) {
+	e := NewAwarenessEvaluator(memory.Known{
+		Memories: []memory.KnownMemory{
+			{ID: "M1", Memory: memory.Memory{Kind: "event", Body: "The meeting happened privately."}},
+			{ID: "M2", Memory: memory.Memory{Kind: "fact", At: "M1", Body: "The proposal was accepted."}},
+		},
+		Awareness: []memory.KnownAwareness{{Target: "M1", Kind: "hide_from", Knows: memory.Knows{Who: "N1"}}},
+	}, map[string]string{})
+	before, _ := e.RecordProtection("M2", AwarenessPlacement{})
+	e.holds["M2"] = HoldPin
+	after, _ := e.RecordProtection("M2", AwarenessPlacement{})
+	if !before.Retained || before.SecretLane || !after.Retained || !after.SecretLane {
+		t.Fatalf("pin must move the retained line to the secret budget: before %+v, after %+v", before, after)
+	}
+}
+
+func TestDeliveryDedupDefersReferencedRecords(t *testing.T) {
+	parent := &memory.KnownMemory{ID: "M1", Memory: memory.Memory{Kind: "event"}}
+	byID := map[string]*memory.KnownMemory{parent.ID: parent}
+	var records []renderedRecord
+	for _, id := range []string{"M2", "M3", "M4"} {
+		m := &memory.KnownMemory{ID: id, Job: 1, Memory: memory.Memory{Kind: "fact", At: parent.ID, About: "N1", Body: "Same detail"}}
+		byID[id] = m
+		records = append(records, renderedRecord{memory: m})
+	}
+	reads := 0
+	load := func() map[string]bool {
+		reads++
+		return map[string]bool{"M2": true}
+	}
+	single := Delivery{IDs: []string{"M2"}}
+	mergeConfirmedDelivery(&single, []string{"Same detail"}, records[:1], byID, load, nil)
+	if reads != 0 {
+		t.Fatal("reference scan ran with no duplicate")
+	}
+	out := Delivery{IDs: []string{"M2", "M3", "M4"}}
+	_, kept := mergeConfirmedDelivery(&out, []string{"Same detail", "Same detail", "Same detail"}, records, byID, load, nil)
+	if reads != 1 || !slices.Equal(out.IDs, []string{"M2", "M3"}) || !slices.Equal(kept[1].mergedIDs, []string{"M4"}) {
+		t.Fatalf("reference reads = %d, IDs = %v, kept = %+v", reads, out.IDs, kept)
+	}
+}
 
 func TestWave2B2ActualGeneralCeilingAndLazyWholeParity(t *testing.T) {
 	for _, body := range []string{"  사과  ", "  multilingual 사과 🌙 evidence  "} {

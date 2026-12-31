@@ -114,6 +114,7 @@ func (d *DB) InjectedMemories(chat string, ids []string, scope []memory.ScopedTu
 			continue
 		}
 		v := listedMemory(r.m, name)
+		v.EffectRefs = effectAbouts(r.m)
 		v.Standing = bool(r.m.Standing)
 		v.ID, v.Turn, v.Inherited, v.Secret = id, r.turn, r.inherited, secrets[id]
 		v.TurnID, v.SourceTurn = r.turnID, r.sourceTurn

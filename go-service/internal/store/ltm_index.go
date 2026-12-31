@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -40,20 +41,22 @@ func RebuildSceneIndex(ctx context.Context, tx *sql.Tx, sessionKey string) error
 }
 
 func ensureSceneIndex(ctx context.Context, tx *sql.Tx, session string, scope []memory.ScopedTurn, p indexedScope) error {
-	rev, err := ltmCanonicalRevision(ctx, tx, session, p)
-	if err != nil {
-		return err
-	}
-	var known string
-	err = tx.QueryRowContext(ctx, `SELECT canonical_rev FROM ltm_projection_meta WHERE session_key=? AND projection_kind=?`,
-		session, sceneProjection).Scan(&known)
-	if err == nil && known == rev {
-		return nil
-	}
-	if err != nil && err != sql.ErrNoRows {
+	valid, rev, err := sceneIndexRevision(ctx, tx, session, p)
+	if err != nil || valid {
 		return err
 	}
 	return rebuildSceneIndex(ctx, tx, session, scope, p, rev)
+}
+
+func sceneIndexRevision(ctx context.Context, tx *sql.Tx, session string, p indexedScope) (bool, string, error) {
+	var known string
+	err := tx.QueryRowContext(ctx, `SELECT canonical_rev FROM ltm_projection_meta WHERE session_key=? AND projection_kind=?`,
+		session, sceneProjection).Scan(&known)
+	if err != nil && err != sql.ErrNoRows {
+		return false, "", err
+	}
+	rev, err := ltmCanonicalRevision(ctx, tx, session, p)
+	return known != "" && known == rev, rev, err
 }
 
 // ltmCanonicalRevision checks live canonical rows, including edits made by
@@ -187,11 +190,9 @@ type projectedScene struct {
 	deps map[sceneDependency]bool
 }
 
-func rebuildSceneIndex(ctx context.Context, tx *sql.Tx, session string, scope []memory.ScopedTurn, p indexedScope, rev string) error {
-	q := ltmQuery{ctx, tx}
+func indexedSceneMarks(q querier, jobs []int64) (map[int64][]indexedSceneMark, error) {
 	marks := make(map[int64][]indexedSceneMark)
-	var seeds []int64
-	if err := inJobChunks(p.jobs, func(in string, args []any) error {
+	err := inJobChunks(jobs, func(in string, args []any) error {
 		return eachOn(q, `SELECT id,job_id,scene,change_kind,q FROM scene_marks WHERE job_id IN `+in+` ORDER BY id`, args, func(row *sql.Rows) error {
 			var m indexedSceneMark
 			if err := row.Scan(&m.id, &m.job, &m.ref, &m.change, &m.quote); err != nil {
@@ -200,11 +201,19 @@ func rebuildSceneIndex(ctx context.Context, tx *sql.Tx, session string, scope []
 			marks[m.job] = append(marks[m.job], m)
 			return nil
 		})
-	}); err != nil {
+	})
+	return marks, err
+}
+
+func rebuildSceneIndex(ctx context.Context, tx *sql.Tx, session string, scope []memory.ScopedTurn, p indexedScope, rev string) error {
+	q := ltmQuery{ctx, tx}
+	marks, err := indexedSceneMarks(q, p.jobs)
+	if err != nil {
 		return err
 	}
 	var segments []projectedScene
 	if len(marks) != 0 {
+		var seeds []int64
 		if err := inJobChunks(p.jobs, func(in string, args []any) error {
 			return eachOn(q, `SELECT id FROM memories WHERE job_id IN `+in+` AND scene REGEXP '^S[1-9][0-9]*$'`, args, func(row *sql.Rows) error {
 				var id int64
@@ -253,8 +262,188 @@ func rebuildSceneIndex(ctx context.Context, tx *sql.Tx, session string, scope []
 	if err := insertRows(tx, "ltm_sources", 6, sources); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO ltm_projection_meta VALUES (?,?,?,UTC_TIMESTAMP(6))`, session, sceneProjection, rev)
+	_, err = tx.ExecContext(ctx, `INSERT INTO ltm_projection_meta VALUES (?,?,?,UTC_TIMESTAMP(6))`, session, sceneProjection, rev)
 	return err
+}
+
+// DiagnoseSceneGap evaluates canonical scene coverage without rebuilding the index.
+func (d *DB) DiagnoseSceneGap(ctx context.Context, session string) (SceneGapDiag, error) {
+	return d.diagnoseSceneGap(ctx, session, nil, nil)
+}
+
+// DiagnoseSceneGapForScope uses the preprocessing request's existing scope.
+func (d *DB) DiagnoseSceneGapForScope(ctx context.Context, scope []memory.ScopedTurn) (SceneGapDiag, error) {
+	return d.diagnoseSceneGap(ctx, "", scope, nil)
+}
+
+// DiagnoseSceneGapForDelivery reuses the existing memory hydration for this request.
+func (d *DB) DiagnoseSceneGapForDelivery(ctx context.Context, scope []memory.ScopedTurn, snap *DeliverySnapshot) (SceneGapDiag, error) {
+	var known *memory.Known
+	if snap != nil && snap.db == d && snap.epoch == d.knownEpoch() && snap.scopeHash == deliveryScopeHash(scope) {
+		known = snap.sceneKnown
+	}
+	return d.diagnoseSceneGap(ctx, "", scope, known)
+}
+
+func (d *DB) diagnoseSceneGap(ctx context.Context, session string, scope []memory.ScopedTurn, known *memory.Known) (SceneGapDiag, error) {
+	tx, err := d.sql.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return SceneGapDiag{}, err
+	}
+	defer tx.Rollback()
+	q := ltmQuery{ctx, tx}
+	if session != "" {
+		s, found, err := loadSession(q, session, nil)
+		if err != nil {
+			return SceneGapDiag{}, err
+		}
+		if !found {
+			return SceneGapDiag{UnobservedReason: "session_unobserved"}, nil
+		}
+		scope = memory.ScopeOf(s)
+	}
+	p, err := readIndexedScope(q, scope)
+	if err != nil {
+		return SceneGapDiag{}, err
+	}
+	marks, err := indexedSceneMarks(q, p.jobs)
+	if err != nil {
+		return SceneGapDiag{}, err
+	}
+	var refs []sceneMemoryRef
+	var seeds []int64
+	err = inJobChunks(p.jobs, func(in string, args []any) error {
+		return eachOn(q, `SELECT id,job_id,scene FROM memories WHERE job_id IN `+in+` ORDER BY id`, args, func(row *sql.Rows) error {
+			var m sceneMemoryRef
+			if err := row.Scan(&m.id, &m.job, &m.scene); err != nil {
+				return err
+			}
+			refs = append(refs, m)
+			if canonicalSceneID(m.scene) {
+				seeds = append(seeds, m.id)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return SceneGapDiag{}, err
+	}
+	var k memory.Known
+	if known != nil {
+		k = *known
+	} else if len(seeds) != 0 && len(marks) != 0 {
+		g, err := evidenceIndexOn(q, p)
+		if err != nil {
+			return SceneGapDiag{}, err
+		}
+		k, err = p.hydrate(knownRows{q}, scope, g.closure(seeds), g.aliasRefs()...)
+		if err != nil {
+			return SceneGapDiag{}, err
+		}
+	}
+	return sceneGap(p, marks, refs, k), nil
+}
+
+type sceneMemoryRef struct {
+	id, job int64
+	scene   string
+}
+
+// MaxSceneGapSampleIDs caps diagnostic samples without affecting selection.
+const MaxSceneGapSampleIDs = 32
+
+func canonicalSceneID(ref string) bool {
+	id, ok := detailID(ref, 'S')
+	return ok && ref == "S"+strconv.FormatInt(id, 10)
+}
+
+func sceneGap(p indexedScope, marks map[int64][]indexedSceneMark, refs []sceneMemoryRef, k memory.Known) SceneGapDiag {
+	out := SceneGapDiag{}
+	type coordinate struct {
+		job   int64
+		scene string
+	}
+	quotes := map[coordinate]map[string]bool{}
+	for _, m := range k.Memories {
+		if canonicalSceneID(m.Scene) {
+			key := coordinate{m.Job, m.Scene}
+			if quotes[key] == nil {
+				quotes[key] = map[string]bool{}
+			}
+			quotes[key][strings.TrimSpace(m.Q)] = true
+		}
+	}
+	for job, rows := range marks {
+		out.MarksCount += len(rows)
+		for _, mark := range rows {
+			seen := quotes[coordinate{job, mark.ref}]
+			q := strings.TrimSpace(mark.quote)
+			switch {
+			case len(seen) == 0:
+				out.UnlinkedMarks++
+			case q == "" || !seen[q]:
+				out.QuoteMismatchCount++
+			}
+		}
+	}
+	lanes := map[int64]string{}
+	segments := projectScenes(p, marks, k, func(m *memory.KnownMemory, visibility string) {
+		lanes[ltmMemoryID(m.ID)] = visibility
+	})
+	out.SegmentsCount = len(segments)
+	byScene := map[string][]projectedScene{}
+	public := map[string]bool{}
+	for _, segment := range segments {
+		byScene[segment.TopicKey] = append(byScene[segment.TopicKey], segment)
+		public[segment.TopicKey] = public[segment.TopicKey] || segment.Visibility == "public"
+	}
+	for _, visible := range public {
+		if !visible {
+			out.SecretOnlyScenes++
+		}
+	}
+	slices.SortFunc(refs, func(a, b sceneMemoryRef) int { return cmp.Compare(a.id, b.id) })
+	for _, m := range refs {
+		if !canonicalSceneID(m.scene) {
+			out.MemoriesMissingScene++
+			if len(out.MissingSceneIDMemories) < MaxSceneGapSampleIDs {
+				out.MissingSceneIDMemories = append(out.MissingSceneIDMemories, "M"+strconv.FormatInt(m.id, 10))
+			}
+			continue
+		}
+		out.MemoriesWithScene++
+		if !slices.ContainsFunc(byScene[m.scene], func(s projectedScene) bool {
+			return s.Visibility == lanes[m.id] && s.StartTurn <= p.turn[m.job] && p.turn[m.job] <= s.EndTurn
+		}) {
+			out.UnmarkedSceneMemories++
+			if len(out.UnmarkedSceneMemoryIDs) < MaxSceneGapSampleIDs {
+				out.UnmarkedSceneMemoryIDs = append(out.UnmarkedSceneMemoryIDs, "M"+strconv.FormatInt(m.id, 10))
+			}
+		}
+	}
+	switch {
+	case out.MarksCount == 0:
+		out.UnobservedReason = "no_scene_marks"
+	case out.MemoriesWithScene == 0:
+		out.UnobservedReason = "missing_memory_scene_id"
+	case out.QuoteMismatchCount > 0:
+		out.UnobservedReason = "quote_mismatch"
+	case out.MemoriesMissingScene > 0:
+		out.UnobservedReason = "missing_memory_scene_id"
+	case out.UnlinkedMarks > 0:
+		out.UnobservedReason = "no_matching_scene_memory"
+	case len(public) > 0 && out.SecretOnlyScenes == len(public):
+		out.UnobservedReason = "secret_only"
+	case out.UnmarkedSceneMemories > 0:
+		out.UnobservedReason = "missing_scene_mark"
+	case out.SecretOnlyScenes > 0:
+		out.UnobservedReason = "some_secret_only"
+	case out.SegmentsCount == 0:
+		out.UnobservedReason = "no_segment"
+	default:
+		out.UnobservedReason = "ok"
+	}
+	return out
 }
 
 // indexSceneDependencies records direct audience and name-merge inputs. The
@@ -318,7 +507,7 @@ func indexSceneDependencies(db querier, p indexedScope, k memory.Known, segments
 	})
 }
 
-func projectScenes(p indexedScope, marks map[int64][]indexedSceneMark, k memory.Known) []projectedScene {
+func projectScenes(p indexedScope, marks map[int64][]indexedSceneMark, k memory.Known, observe ...func(*memory.KnownMemory, string)) []projectedScene {
 	names := map[string]string{}
 	for _, n := range k.Names {
 		names[n.ID] = n.Name
@@ -350,11 +539,14 @@ func projectScenes(p indexedScope, marks map[int64][]indexedSceneMark, k memory.
 	members := map[int64][2][]*memory.KnownMemory{}
 	for i := range k.Memories {
 		m := &k.Memories[i]
-		if id, valid := detailID(m.Scene, 'S'); valid && id > 0 && m.Scene == "S"+strconv.FormatInt(id, 10) {
+		if canonicalSceneID(m.Scene) {
 			p, _ := recordProtectionWithNames(m, book, nameProtection, AwarenessPlacement{})
 			lane := 0
 			if p.Retained {
 				lane = 1
+			}
+			if len(observe) > 0 {
+				observe[0](m, [2]string{"public", "secret"}[lane])
 			}
 			pair := members[m.Job]
 			pair[lane] = append(pair[lane], m)

@@ -43,7 +43,7 @@ type DetailRelated struct {
 	Kind      string           `json:"kind"`
 	Field     string           `json:"field,omitempty"`
 	ID        string           `json:"id"`
-	Status    string           `json:"status"` // available | missing | deleted | out_of_scope
+	Status    string           `json:"status"` // available | retired | missing | deleted | out_of_scope
 	Secret    bool             `json:"secret"`
 	Locator   *DetailLocator   `json:"locator,omitempty"`
 	Memory    *memory.Memory   `json:"memory,omitempty"`
@@ -91,6 +91,19 @@ func detailRefs(id string, m memory.Memory) []detailRef {
 		add("effects", fmt.Sprintf("%s.%d", id, m.EffectSlot(k)))
 		for i, ref := range e.Was {
 			add(fmt.Sprintf("effects.%d.was.%d", m.EffectSlot(k), i), ref)
+		}
+	}
+	// Keep the original reference positions stable for existing cursors.
+	for _, ref := range memory.AboutMembers(m.About) {
+		if _, isID := detailReferenceBase(ref); isID {
+			add("about", ref)
+		}
+	}
+	if m.Basis != nil {
+		for _, ref := range memory.SourceParts(m.Basis.From) {
+			if _, isID := detailReferenceBase(ref); isID {
+				add("basis.from", ref)
+			}
 		}
 	}
 	return refs
@@ -163,6 +176,12 @@ func (d *DB) MemoryDetail(chat string, turnID int, id, cursor string, limit int)
 		return out, err
 	}
 	refs := detailRefs(id, out.Memory)
+	if !out.Secret {
+		out.Secret, err = scope.evidenceProtected(refs, place, id)
+		if err != nil {
+			return out, err
+		}
+	}
 	// A cursor is the next position in refs, or the last PK visited in a
 	// link/awareness table. Look ahead by one *visible* row; skipped jobs do
 	// not cause duplicates, missing rows or an invented final page.
@@ -289,23 +308,14 @@ func parseDetailCursor(cursor string) (string, int64, error) {
 // id (a name, a temporary id) is returned as written (M-54: an awareness row
 // saved on "M01" was not found when "M1" was read, and the other way round).
 func canonicalRecordID(id string) string {
-	m := canonicalIDPattern.FindStringSubmatch(id)
-	if m == nil {
+	if !canonicalIDPattern.MatchString(id) {
 		return id
 	}
-	n, err := strconv.ParseInt(m[2], 10, 64)
-	if err != nil || n <= 0 {
-		return id
-	}
-	out := m[1] + strconv.FormatInt(n, 10)
-	if m[3] != "" {
-		k, err := strconv.ParseInt(m[3], 10, 64)
-		if err != nil {
-			return id
-		}
-		out += "." + strconv.FormatInt(k, 10)
-	}
-	return out
+	return canonicalReference(id)
+}
+
+func canonicalReference(ref string) string {
+	return memory.CanonicalReference(ref)
 }
 
 var canonicalIDPattern = regexp.MustCompile(`^([MNSRL])(\d+)(?:\.(\d+))?$`)
@@ -336,8 +346,7 @@ func (s *detailScope) node(ref string) (DetailRelated, error) {
 			return r, err
 		}
 		if loc == nil {
-			r.Status = "out_of_scope"
-			return r, nil
+			return s.unavailableReference(r, base, j)
 		}
 		var raw string
 		var m memory.Memory
@@ -363,6 +372,9 @@ func (s *detailScope) node(ref string) (DetailRelated, error) {
 		}
 		if r.Status == "available" {
 			r.Secret, err = s.protected(base)
+			if err == nil && !r.Secret {
+				r.Secret, err = s.evidenceProtected(detailRefs(base, m), loc.Turn, base)
+			}
 		}
 		return r, err
 	}
@@ -386,11 +398,11 @@ func (s *detailScope) node(ref string) (DetailRelated, error) {
 				return r, err
 			}
 			if loc == nil {
-				r.Status = "out_of_scope"
-			} else {
-				r.Status, r.Locator = "available", loc
+				return s.unavailableReference(r, ref, j)
 			}
-			return r, nil
+			r.Status, r.Locator = "available", loc
+			r.Secret, err = s.protected(ref)
+			return r, err
 		}
 	}
 	return r, nil
@@ -413,10 +425,18 @@ func (s *detailScope) protected(id string) (bool, error) {
 }
 
 func (s *detailScope) absent(r DetailRelated, base string) (DetailRelated, error) {
-	var exists int
-	err := s.db.sql.QueryRow(`SELECT 1 FROM gen_items WHERE item_id=? LIMIT 1`, base).Scan(&exists)
+	var job int64
+	err := s.db.sql.QueryRow(`SELECT job_id FROM gen_items WHERE item_id=? LIMIT 1`, base).Scan(&job)
 	if err == nil {
-		r.Status = "deleted"
+		loc, err := s.locate(job)
+		if err != nil {
+			return r, err
+		}
+		if loc != nil {
+			r.Status = "deleted"
+		} else {
+			return s.unavailableReference(r, base, job)
+		}
 	} else if err != sql.ErrNoRows {
 		return r, err
 	}

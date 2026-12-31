@@ -164,7 +164,12 @@ func scrubDeliveryTexts(tx *sql.Tx, session, text string, keep []string) error {
 		for _, q := range retiredQuotes {
 			block = strings.ReplaceAll(block, q, "")
 		}
-		if summary != s.summary {
+		if block != s.block {
+			// The old physical indices no longer certify the scrubbed block.
+			if _, err := tx.Exec(`UPDATE delivery_traces SET summary=JSON_REMOVE(?, '$.line_map', '$.line_stats') WHERE id=?`, summary, s.id); err != nil {
+				return err
+			}
+		} else if summary != s.summary {
 			if _, err := tx.Exec(`UPDATE delivery_traces SET summary=? WHERE id=?`, summary, s.id); err != nil {
 				return err
 			}
@@ -200,7 +205,15 @@ func scrubDeliveryJSON(raw string, replace func(string) string, keepQuote func(s
 		case map[string]any:
 			for k, item := range x {
 				switch k {
-				case "id", "ids", "secret_ids", "parent", "kind", "result", "candidate_outcomes", "locator":
+				// Structured provenance identifies the original records,
+				// even when scrubbed prose no longer names them.
+				case "id", "ids", "secret_ids", "memory_ids", "repeated_delivered_ids",
+					"basic_ids", "wide_ids", "asked_ids", "decision_asked_ids", "ai_asked_ids",
+					"reused_ids", "capped_ids", "stale_ids", "model_rejected_ids", "only_ids", "final_ids",
+					"missing_scene_id_memories", "unmarked_scene_memory_ids", "prioritized_ids",
+					"logical_id", "person_ref", "ref", "was", "at", "scene", "parent", "locator",
+					"block", "lane", "kind", "result", "candidate_outcomes",
+					"digest", "scope_digest", "prioritized_scenes":
 					continue
 				}
 				x[k] = visit(item)

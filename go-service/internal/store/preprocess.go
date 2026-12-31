@@ -129,22 +129,63 @@ func (d *DB) SetPreprocessSettings(box *secret.Box, s PreprocessSettings) error 
 // the basic delivery, with the reason), the calls and their cost, and how many
 // records it left out or added.
 type PreprocessRecord struct {
-	Mode             string `json:"mode"`
-	Ran              string `json:"ran"`
-	Fallback         string `json:"fallback,omitempty"`
-	Error            string `json:"error,omitempty"`           // keys masked
-	Asked            int    `json:"asked"`                     // lines asked about
-	Reused           int    `json:"reused,omitempty"`          // lines answered from the decision cache
-	ReadCandidates   int    `json:"read_candidates,omitempty"` // selected wide-pool lines outside basic, including cache hits
-	ReadChars        int    `json:"read_chars,omitempty"`      // runes in those whole lines
-	CappedRest       int    `json:"capped_rest,omitempty"`     // wide-pool lines omitted from model reading
-	WideBatches      int    `json:"wide_batches,omitempty"`    // uncached rest batches passed to the decision client
-	StaleRejected    int    `json:"stale_rejected,omitempty"`  // records whose judgments expired while the models answered
-	DecisionCalls    int    `json:"decision_calls"`
-	DecisionRejected int    `json:"decision_rejected"` // too long, asked again in halves
-	InputTokens      int64  `json:"input_tokens"`
-	AICalls          int    `json:"ai_calls"`
-	Removed          int    `json:"removed"`
-	Added            int    `json:"added"`
-	MS               int64  `json:"ms"`
+	Mode             string           `json:"mode"`
+	Ran              string           `json:"ran"`
+	Fallback         string           `json:"fallback,omitempty"`
+	Error            string           `json:"error,omitempty"`           // keys masked
+	Asked            int              `json:"asked"`                     // lines asked about
+	Reused           int              `json:"reused,omitempty"`          // lines answered from the decision cache
+	ReadCandidates   int              `json:"read_candidates,omitempty"` // selected wide-pool lines outside basic, including cache hits
+	ReadChars        int              `json:"read_chars,omitempty"`      // runes in those whole lines
+	CappedRest       int              `json:"capped_rest,omitempty"`     // wide-pool lines omitted from model reading
+	WideBatches      int              `json:"wide_batches,omitempty"`    // uncached rest batches passed to the decision client
+	StaleRejected    int              `json:"stale_rejected,omitempty"`  // records whose judgments expired while the models answered
+	DecisionCalls    int              `json:"decision_calls"`
+	DecisionRejected int              `json:"decision_rejected"` // too long, asked again in halves
+	InputTokens      int64            `json:"input_tokens"`
+	AICalls          int              `json:"ai_calls"`
+	Removed          int              `json:"removed"`
+	Added            int              `json:"added"`
+	MS               int64            `json:"ms"`
+	Trace            *PreprocessTrace `json:"trace,omitempty"`
+}
+
+// PreprocessTrace links the original reading, physical questions, cache
+// hits, attempted selection and final delivery. Concurrent JEV groups are
+// reported in basic, public rest, secret rest order.
+type PreprocessTrace struct {
+	Digest           string        `json:"digest,omitempty"`
+	ScopeDigest      string        `json:"scope_digest,omitempty"`
+	BasicIDs         []string      `json:"basic_ids,omitempty"`
+	WideIDs          []string      `json:"wide_ids,omitempty"`
+	AskedIDs         []string      `json:"asked_ids,omitempty"`
+	DecisionAskedIDs []string      `json:"decision_asked_ids,omitempty"`
+	AIAskedIDs       []string      `json:"ai_asked_ids,omitempty"`
+	ReusedIDs        []string      `json:"reused_ids,omitempty"`
+	CappedIDs        []string      `json:"capped_ids,omitempty"`
+	StaleIDs         []string      `json:"stale_ids,omitempty"`
+	ModelRejectedIDs []string      `json:"model_rejected_ids,omitempty"`
+	OnlyIDs          []string      `json:"only_ids,omitempty"`
+	FinalIDs         []string      `json:"final_ids,omitempty"`
+	FallbackReason   string        `json:"fallback_reason,omitempty"`
+	SceneGap         *SceneGapDiag `json:"scene_gap,omitempty"`
+}
+
+// SceneGapDiag describes canonical scene coverage and whether the wide
+// reader used public projected segments to prioritize its rest candidates.
+type SceneGapDiag struct {
+	MarksCount             int      `json:"marks_count,omitempty"`
+	SegmentsCount          int      `json:"segments_count,omitempty"`
+	MemoriesWithScene      int      `json:"memories_with_scene,omitempty"`
+	MemoriesMissingScene   int      `json:"memories_missing_scene,omitempty"`
+	MissingSceneIDMemories []string `json:"missing_scene_id_memories,omitempty"`
+	UnmarkedSceneMemories  int      `json:"unmarked_scene_memories,omitempty"`
+	UnmarkedSceneMemoryIDs []string `json:"unmarked_scene_memory_ids,omitempty"`
+	QuoteMismatchCount     int      `json:"quote_mismatch_count,omitempty"`
+	UnlinkedMarks          int      `json:"unlinked_marks,omitempty"`
+	SecretOnlyScenes       int      `json:"secret_only_scenes,omitempty"`
+	PrioritizedScenes      []int64  `json:"prioritized_scenes,omitempty"` // public segment IDs
+	PrioritizedIDs         []string `json:"prioritized_ids,omitempty"`    // rest IDs matching the reader's existing turn ranges
+	PrioritizationReason   string   `json:"prioritization_reason,omitempty"`
+	UnobservedReason       string   `json:"unobserved_reason,omitempty"`
 }

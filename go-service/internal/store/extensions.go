@@ -22,6 +22,7 @@ type Extension struct {
 	resetData             func(context.Context, *sql.Tx) error
 	jobTables             []chatTable
 	copyChatOwned         func(*sql.Tx, string, string, *resolver, bool) error
+	copyPropBindings      func(*sql.Tx, []propCopy, *resolver, map[string]int64) error
 	copyOwnedNameRefs     func(*sql.Tx, string, map[string]bool) error
 	copyNameReferences    func(*sql.Tx, string, *resolver) error
 	replayNameReferences  func(*sql.Tx, int64, func(string) int64, *resolver) error
@@ -49,28 +50,44 @@ func newTableLifecycleRegistry(extensions ...Extension) TableLifecycleRegistry {
 	return r
 }
 
-func lifecycleRegistry() TableLifecycleRegistry {
-	return newTableLifecycleRegistry(Extension{
-		Name:        "body",
-		OwnedTables: []string{"body_events", "body_settings"},
-		jobTables: []chatTable{{name: "body_events", refs: []string{"who"},
-			detailRefs: bodyEventRefs, remapDetail: remapBodyEvent}},
-		copyChatOwned:         copyBodyOwned,
-		copyOwnedNameRefs:     copyBodyOwnedNameRefs,
-		copyNameReferences:    remapBodySettings,
-		replayNameReferences:  replayBodyReferences,
-		previewNameReferences: previewBodyReferenceJobs,
-		scrubJob:              scrubBodyJob,
-		revisionMark:          writeBodyRevision,
-	}, Extension{
-		Name:        "ltm",
-		OwnedTables: ltmTables,
-		scrubJob:    scrubLTMJob,
-		copyChatOwned: func(tx *sql.Tx, _, to string, _ *resolver, _ bool) error {
-			return discardSceneIndex(context.Background(), tx, to)
-		},
-	})
-}
+var storeLifecycleRegistry = newTableLifecycleRegistry(Extension{
+	Name:        "body",
+	OwnedTables: []string{"body_events", "body_settings"},
+	jobTables: []chatTable{{name: "body_events", refs: []string{"who"},
+		detailRefs: bodyEventRefs, remapDetail: remapBodyEvent}},
+	copyChatOwned:         copyBodyOwned,
+	copyOwnedNameRefs:     copyBodyOwnedNameRefs,
+	copyNameReferences:    remapBodySettings,
+	replayNameReferences:  replayBodyReferences,
+	previewNameReferences: previewBodyReferenceJobs,
+	scrubJob:              scrubBodyJob,
+	revisionMark:          writeBodyRevision,
+}, Extension{
+	Name:        "ltm",
+	OwnedTables: ltmTables,
+	scrubJob:    scrubLTMJob,
+	copyChatOwned: func(tx *sql.Tx, _, to string, _ *resolver, _ bool) error {
+		return discardSceneIndex(context.Background(), tx, to)
+	},
+}, Extension{
+	Name:                  "props",
+	OwnedTables:           []string{"prop_archives"},
+	copyPropBindings:      copyPropBindings,
+	copyNameReferences:    remapPropReferences,
+	replayNameReferences:  replayPropReferences,
+	previewNameReferences: previewPropReferenceJobs,
+	// Scrub needs no hook: archive rows hold coordinates and user metadata only.
+}, Extension{
+	Name:                  "spoiler_roles",
+	OwnedTables:           []string{"chat_spoiler_roles"},
+	copyChatOwned:         copySpoilerRoles,
+	copyOwnedNameRefs:     copySpoilerRoleRefs,
+	copyNameReferences:    remapSpoilerRoles,
+	replayNameReferences:  replaySpoilerRoles,
+	previewNameReferences: previewSpoilerRoles,
+})
+
+func lifecycleRegistry() TableLifecycleRegistry { return storeLifecycleRegistry }
 
 func (r TableLifecycleRegistry) each(run func(Extension) error) error {
 	for _, e := range r.extensions {

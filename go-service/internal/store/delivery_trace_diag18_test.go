@@ -12,6 +12,42 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
+func TestWave0RC7CandidateWindowOutcomes(t *testing.T) {
+	traces := []DeliveryTrace{
+		{Summary: DeliverySummary{IDs: []string{"M1", "M2"}}, Trace: []TraceRow{
+			{ID: "M1", Result: "taken"},
+			{ID: "M2", Result: "confirmed_duplicate"},
+		}},
+		{Summary: DeliverySummary{IDs: []string{"M1"}}, Trace: []TraceRow{
+			{ID: "M1", Result: "taken"},
+			{ID: "M2", Result: "confirmed_duplicate"},
+			{ID: "M3", Result: "empty_record"},
+		}},
+	}
+	want := map[string]*DeliveryCandidateStats{
+		"M1": {SeenCount: 2, SelectedCount: 2, LastResult: "taken", Reasons: map[string]int{"taken": 2}},
+		"M2": {SeenCount: 2, SelectedCount: 2, LastResult: "confirmed_duplicate", Reasons: map[string]int{"confirmed_duplicate": 2}},
+		"M3": {SeenCount: 1, LastResult: "empty_record", Reasons: map[string]int{"empty_record": 1}, NeverSelectedInWindow: true},
+	}
+	got := SpoilerTraceCandidateWindow([]DeliveryTrace{traces[1], traces[0]})
+	if !reflect.DeepEqual(got.Candidates, want) {
+		t.Fatalf("role candidate window: %+v", got)
+	}
+	t.Run("MariaDB", func(t *testing.T) {
+		db := testDB(t)
+		const chat = "chat:rc7-candidate-window"
+		for _, trace := range traces {
+			if _, err := db.SaveDeliveryTrace(chat, time.Now(), trace.Summary, "", trace.Trace); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := db.DeliveryTraceCandidateWindow(chat)
+		if err != nil || !reflect.DeepEqual(got.Candidates, want) {
+			t.Fatalf("stored candidate window: %+v (%v)", got, err)
+		}
+	})
+}
+
 func TestDeliveryTraceChangesMariaDB(t *testing.T) {
 	db := testDB(t)
 	const chat = "chat:changes"

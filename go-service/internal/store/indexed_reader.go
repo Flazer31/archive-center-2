@@ -152,8 +152,14 @@ func (r LTMReader) LoadSceneSegments(ctx context.Context, scope []memory.ScopedT
 			return nil, err
 		}
 		var out []SceneSegment
-		err = eachOn(q, `SELECT visibility, segment_id, start_job, end_job, start_turn, end_turn, date_from, date_to, topic_key, title_memory_id, source_rev
-			FROM scene_index WHERE session_key=? AND visibility=? ORDER BY start_turn, segment_id`, []any{r.session, r.visibility}, func(row *sql.Rows) error {
+		query := `SELECT visibility, segment_id, start_job, end_job, start_turn, end_turn, date_from, date_to, topic_key, title_memory_id, source_rev
+			FROM scene_index WHERE session_key=?`
+		args := []any{r.session}
+		if r.visibility != "" {
+			query += " AND visibility=?"
+			args = append(args, r.visibility)
+		}
+		err = eachOn(q, query+" ORDER BY start_turn, segment_id, visibility", args, func(row *sql.Rows) error {
 			var s SceneSegment
 			if err := row.Scan(&s.Visibility, &s.SegmentID, &s.StartJob, &s.EndJob, &s.StartTurn, &s.EndTurn, &s.DateFrom, &s.DateTo, &s.TopicKey, &s.TitleMemoryID, &s.SourceRev); err != nil {
 				return err

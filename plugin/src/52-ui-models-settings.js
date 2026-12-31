@@ -200,6 +200,38 @@
   async function settingsView() {
     return bridge("/v2/settings", { method: "GET" });
   }
+  async function storySettingsBox(snapshot, current, changed) {
+    const snap = await snapshot;
+    if (!current()) return null;
+    const note = msgBox();
+    const options = [
+      ["props_enabled", "props", "극중 소품 원문함", "꺼도 저장된 소품은 지워지지 않아요."],
+      ["awareness_views_enabled", "awareness", "인지 조회 \u00b7 배역 스포일러 가림", "꺼도 저장된 배역 설정은 지워지지 않아요."],
+    ];
+    const switches = options.map(([key, route, label, help]) => {
+      const enabled = snap.ok && snap.json && snap.json[key];
+      const field = toggle("ac2-" + key, label, enabled === true, async (next) => {
+        if (writing) { note.show(BUSY_TEXT, false); return false; }
+        button.disabled = true;
+        note.clear();
+        try {
+          const r = await oneWrite(() => bridge("/v2/" + route + "/settings", { method: "POST", body: JSON.stringify({ enabled: next }) }), null, note.node);
+          if (!r.ok) { note.show(errText(r), false); return false; }
+          changed(key, r.json.enabled === true);
+          return r.json.enabled === next;
+        } catch (_) {
+          note.show("설정을 저장하지 못했어요.", false);
+          return false;
+        } finally { button.disabled = false; }
+      });
+      const button = field.children[1];
+      button.disabled = typeof enabled !== "boolean";
+      return el("div", { class: "ac2-field" }, field, setHelp(help));
+    });
+    if (!snap.ok) note.show(errText(snap), false);
+    else if (options.every(([key]) => typeof snap.json?.[key] !== "boolean")) note.show("이 백엔드는 소품 원문함과 인지 조회 설정을 지원하지 않아요.", false);
+    return sb1("이야기 보기", "", ...switches, note.node);
+  }
   function settingsPart(res, key) {
     return res.ok ? { ...res, json: res.json[key] } : res;
   }

@@ -174,7 +174,17 @@ func budgetDelivery(raw json.RawMessage) *injection {
 
 func v2Delivery(st *status) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		latest, failure := v2Read(r, "/injection", st.injectionHandler())
+		chat := r.URL.Query().Get("chat_id")
+		var role *store.SpoilerRole
+		if chat != "" {
+			var err error
+			role, err = spoilerMask(st.db, r, "chat:"+chat)
+			if err != nil {
+				storeFailed(w, 500, err)
+				return
+			}
+		}
+		latest, failure := v2Read(r, "/injection", st.injectionHandler(role))
 		if failure != nil {
 			v2ForwardError(w, failure)
 			return
@@ -202,7 +212,10 @@ func v2Delivery(st *status) http.HandlerFunc {
 			Narrative *store.NarrativeRecord `json:"narrative"`
 		}
 		_ = json.Unmarshal(latest, &latestID)
-		monitor := st.requests.cacheView(r.URL.Query().Get("chat_id"), latestID.ID)
+		var monitor map[string]any
+		if role == nil {
+			monitor = st.requests.cacheView(chat, latestID.ID)
+		}
 		configured := map[string]int{"general": chars, "secret": secret, "body": bodyChars, "tendency": tendencyChars}
 		budget, err := st.featureBudgetSummary(chars, secret, bodyChars, tendencyChars, guide, budgetDelivery(latest))
 		if err != nil {

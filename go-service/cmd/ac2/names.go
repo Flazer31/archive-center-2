@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"archivecenter2/goservice/internal/generate"
@@ -34,7 +35,13 @@ func namesPreviewHandler(db *store.DB) http.HandlerFunc {
 			settingsError(w, 400, "chat_required")
 			return
 		}
-		out, err := db.PreviewMergeNames("chat:"+req.ChatID, req.Keep, req.Merge)
+		key := "chat:" + req.ChatID
+		role, err := spoilerMask(db, r, key)
+		if err != nil {
+			settingsError(w, 500, "store_failed")
+			return
+		}
+		out, err := db.PreviewMergeNames(key, req.Keep, req.Merge, role)
 		if err != nil {
 			if errors.Is(err, store.ErrNameNotFound) {
 				settingsError(w, 404, "name_not_found")
@@ -88,15 +95,27 @@ func namesDedupHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.W
 			var scope []memory.ScopedTurn
 			err = pipe.WithSession(key, func(s *lifecycle.Session) { scope = memory.Own(s) })
 			if err == nil {
-				out, actionErr = db.PreviewDedupNames(key, scope, req.IncludeCounts == nil || *req.IncludeCounts)
+				var role *store.SpoilerRole
+				role, actionErr = spoilerMask(db, r, key)
+				if actionErr == nil {
+					out, actionErr = db.PreviewDedupNames(key, scope, req.IncludeCounts == nil || *req.IncludeCounts, role)
+				}
 			}
 		} else {
 			run := func() error {
 				return pipe.WithSession(key, func(s *lifecycle.Session) {
-					names, err := db.ChatNames(key, memory.Own(s))
+					var role *store.SpoilerRole
+					role, actionErr = spoilerMask(db, r, key)
+					if actionErr != nil {
+						return
+					}
+					names, err := db.ChatNames(key, memory.Own(s), role)
 					if err != nil {
 						actionErr = err
 						return
+					}
+					if role != nil {
+						names = slices.DeleteFunc(names, func(n store.ListedName) bool { return !role.Allows(n.ID) || !role.AllowsText(n.Name) })
 					}
 					out, actionErr = db.ApplyDedupNames(key, names, req.PlanToken)
 				})
@@ -160,6 +179,7 @@ func namesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 		key := "chat:" + req.ChatID
 		var names []store.ListedName
 		var changed []string
+		var role *store.SpoilerRole
 		var actionErr error
 		var err error
 		if r.URL.Path == "/names/unmerge" {
@@ -177,7 +197,13 @@ func namesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 		} else {
 			run := func() error {
 				return pipe.WithSession(key, func(s *lifecycle.Session) {
-					names, actionErr = db.ChatNames(key, memory.Own(s))
+					if get {
+						role, actionErr = spoilerMask(db, r, key)
+						if actionErr != nil {
+							return
+						}
+					}
+					names, actionErr = db.ChatNames(key, memory.Own(s), role)
 					if actionErr != nil || get {
 						return
 					}
@@ -246,6 +272,23 @@ func namesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker
 			if err != nil {
 				storeFailed(w, 500, err)
 				return
+			}
+			if role != nil {
+				names = slices.DeleteFunc(names, func(n store.ListedName) bool {
+					return !role.Allows(n.ID) || !role.AllowsText(n.Name)
+				})
+				for i, n := range names {
+					names[i].Aliases, names[i].AliasIDs = []string{}, []string{}
+					for j, ref := range n.AliasIDs {
+						if role.Allows(ref) && role.AllowsText(n.Aliases[j]) {
+							names[i].Aliases = append(names[i].Aliases, n.Aliases[j])
+							names[i].AliasIDs = append(names[i].AliasIDs, ref)
+						}
+					}
+				}
+				merges = slices.DeleteFunc(merges, func(m store.NameMerge) bool {
+					return !role.Allows(m.Keep) || !role.Allows(m.Merge)
+				})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"chat": req.ChatID, "names": names, "merges": merges})
 		} else {

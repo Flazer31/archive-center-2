@@ -3487,6 +3487,206 @@ function uiSim(answers, view = { id: "A", name: "리나 / 첫 채팅", open: "A"
     posts: (p) => calls.filter((c) => c.method === "POST" && c.path === p).map((c) => c.body) };
 }
 const OK = (json) => ({ ok: true, json });
+const STORY_TURN = { turn: 7, turn_id: 73, state: "done", user: "문을 열었다", reply: "편지가 놓여 있다", memories: 1 };
+function storySim(answers) {
+  return uiSim([...answers,
+    ["/v2/chats", OK({ chats: [] })], ["/v2/chats/attach", OK({ chats: [] })],
+    ["/v2/worldline", OK({ turns: 7, nodes: [STORY_TURN] })], ["/v2/worldline/turn", OK(STORY_TURN)],
+    ["/v2/runtime", OK({ chip: "done", generation: { critic: { provider: "openai" }, chat: {} }, embedding: {} })],
+    ["/v2/deliveries/latest", OK({ none: true })], ["/v2/chats/turns", OK({ total: 1, turns: [STORY_TURN] })],
+    ["/v2/memories", OK({ total: 0, memories: [] })], ["/v2/memories/graph", OK({ nodes: [], edges: [], records: [] })],
+    ["/v2/names", OK({ names: [{ id: "N1", name: "리나", type: "person", memories: 2 }, { id: "N2", name: "카일", type: "person" }] })],
+    ["/v2/body", OK({ people: [] })],
+  ]);
+}
+const storyCalls = (s) => s.calls.filter((c) => /^\/v2\/(props|awareness)(?:[/?]|$)/.test(c.path));
+const storySwitch = (root, field) => uiAll(root).find((e) => e.id === "ac2-" + field);
+
+test("Wave 3B: false or absent settings hide all opt-in views and use no feature endpoints", async () => {
+  for (const settings of [{ props_enabled: false, awareness_views_enabled: false }, {}, { props_enabled: "true", awareness_views_enabled: 1 }]) {
+    const s = storySim([["/v2/settings", OK({ ...settingsFixture(), ...settings })]]);
+    s.ctx.setTab("home");
+    await s.ctx.openSettings();
+    const root = s.ctx.document.body;
+    await uiNavButton(root, "타임라인").click();
+    await uiNavButton(root, "인물").click(); await tick(5);
+    await uiAll(root).find((e) => e.className === "ac2-v3-pitem" && uiText(e).includes("리나")).click();
+    assert.equal(s.calls.filter((c) => c.path === "/v2/settings").length, 1, "the three views share discovery");
+    assert.doesNotMatch(uiText(root), /인물별 앎 점검표|배역 기준 스포일러 가림/);
+    await uiNavButton(root, "타임라인").click();
+    assert.doesNotMatch(uiText(root), /소품 원문함/);
+    await uiToSection(root, "화면");
+    assert.equal(storySwitch(root, "props_enabled")["aria-checked"], "false");
+    assert.equal(storySwitch(root, "awareness_views_enabled")["aria-checked"], "false");
+    assert.deepStrictEqual(storyCalls(s), []);
+  }
+});
+
+test("Wave 3B: screen settings persist each opt-in, revert a failed save and stop feature reads when off", async () => {
+  const saved = { props_enabled: false, awareness_views_enabled: false };
+  let fail = true;
+  const set = (key) => ({ enabled }) => {
+    if (fail && key === "awareness_views_enabled") return { ok: false, status: 500 };
+    saved[key] = enabled;
+    return OK({ enabled });
+  };
+  const s = storySim([["/v2/settings", () => OK({ ...settingsFixture(), ...saved })],
+    ["/v2/props/settings", set("props_enabled")], ["/v2/awareness/settings", set("awareness_views_enabled")],
+    ["/v2/props", OK({ enabled: true, props: [] })], ["/v2/awareness/turn-diff", OK({ enabled: true, items: [] })]]);
+  s.ctx.setTab("home"); await s.ctx.openSettings();
+  const root = s.ctx.document.body;
+  await uiToSection(root, "화면");
+  assert.match(uiText(root), /꺼도 저장된 소품은 지워지지 않아요\./);
+  assert.match(uiText(root), /꺼도 저장된 배역 설정은 지워지지 않아요\./);
+  await storySwitch(root, "props_enabled").click();
+  await storySwitch(root, "awareness_views_enabled").click();
+  assert.equal(storySwitch(root, "awareness_views_enabled")["aria-checked"], "false");
+  fail = false;
+  await storySwitch(root, "awareness_views_enabled").click();
+  await uiNavButton(root, "홈").click(); await tick(5);
+  assert.match(uiText(root), /이번 턴 인지 변경 대조/);
+  await uiNavButton(root, "타임라인").click(); await tick(5);
+  assert.match(uiText(root), /극중 소품 원문함/);
+  await uiToSection(root, "화면");
+  await storySwitch(root, "props_enabled").click();
+  await storySwitch(root, "awareness_views_enabled").click();
+  assert.deepStrictEqual(s.posts("/v2/props/settings"), [{ enabled: true }, { enabled: false }]);
+  assert.deepStrictEqual(s.posts("/v2/awareness/settings"), [{ enabled: true }, { enabled: true }, { enabled: false }]);
+  const before = storyCalls(s).length;
+  await uiNavButton(root, "홈").click();
+  assert.doesNotMatch(uiText(root), /이번 턴 인지 변경 대조/);
+  await uiNavButton(root, "타임라인").click();
+  assert.doesNotMatch(uiText(root), /극중 소품 원문함/);
+  assert.equal(storyCalls(s).length, before);
+});
+
+test("Wave 3B: props use live statuses, UTF-16 row coordinates, metadata-only updates and explicit deletion", async () => {
+  const locator = { chat_id: "chat:A", turn_id: 73, turn: 7, job_id: 17, source_session: "chat:A", source_turn: 73, source_key: "source-key", inherited: false, row_role: "assistant", row_key: "r1" };
+  const statuses = [["available", "원문 일치"], ["revised", "원문 수정됨"], ["rerolled", "리롤됨"], ["deleted", "삭제됨"], ["out_of_scope", "범위 밖"], ["unverified", "확인 불가"]];
+  let deleted = false, slowOpen;
+  const prop = { id: 9, title: "봉인된 편지", kind: "편지", secret: false, locator };
+  const s = storySim([["/v2/settings", OK({ ...settingsFixture(), props_enabled: true })],
+    ["/v2/props", (body) => body ? OK({ ...prop, status: "available" }) : OK({ enabled: true, props: deleted ? [] : statuses.map(([status], i) => ({ ...prop, id: 9 + i, status })) })],
+    ["/v2/props/open", (_, path) => {
+      const status = statuses[Number(new URL("http://x" + path).searchParams.get("id")) - 9][0];
+      return slowOpen || OK({ prop, status, text: status === "available" ? "실시간 원문" : "표시 금지 원문" });
+    }],
+    ["/v2/props/turn-rows", OK({ rows: [{ ...locator, row_role: "user", row_key: "u1", text: "다른 행" }, { ...locator, text: "A\r\n😀접힌 편지" }] })],
+    ["/v2/props/update", OK({ updated: true })], ["/v2/props/delete", () => { deleted = true; return OK({ deleted: true }); }]]);
+  s.ctx.setTab("timeline"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  const archive = () => uiAll(root).find((e) => e.tag === "section" && uiText(e.children[0]) === "극중 소품 원문함");
+  assert.match(uiText(archive()), /봉인된 편지편지7턴원문 일치/);
+  const opens = () => uiAll(archive()).filter((e) => e.tag === "button" && uiText(e) === "원문 열기");
+  for (const [i, [, label]] of statuses.entries()) {
+    await opens()[i].click();
+    assert.match(uiText(archive()), new RegExp(label));
+    assert.equal(uiText(archive()).includes("실시간 원문"), i === 0);
+    assert.doesNotMatch(uiText(archive()), /표시 금지 원문/);
+    assert.equal(storyCalls(s).at(-1).path, "/v2/props/open?chat_id=A&id=" + (9 + i) + "&include_secret=0");
+  }
+  let release;
+  slowOpen = new Promise((resolve) => { release = resolve; });
+  const pending = opens()[0].click();
+  await uiButton(archive(), "비밀 보이기").click();
+  release(OK({ prop, status: "available", text: "이전 요청의 원문" })); await pending;
+  assert.doesNotMatch(uiText(archive()), /이전 요청의 원문/);
+  assert.equal(storyCalls(s).at(-1).path, "/v2/props?chat_id=A&include_secret=1");
+  await uiAll(root).find((e) => e.className.split(" ").includes("ac2-v3-trow") && e["data-turn"] === "7").children[0].click();
+  await uiButton(root, "소품 등록").click();
+  assert.equal(storyCalls(s).at(-1).path, "/v2/props/turn-rows?chat_id=A&turn_id=73&include_secret=1");
+  const field = (id) => uiAll(archive()).find((e) => e.id === "ac2-prop-" + id);
+  field("row").value = "1"; field("row").listeners.change();
+  const source = uiAll(archive()).find((e) => e.tag === "textarea");
+  source.selectionStart = 2; source.selectionEnd = 4; source.listeners.select();
+  assert.deepStrictEqual([field("start").value, field("end").value], ["3", "5"]);
+  field("title").value = "발견한 편지"; field("kind").value = "문서";
+  uiAll(archive()).find((e) => e.type === "checkbox").checked = true;
+  await uiButton(archive(), "원문함에 등록").click();
+  assert.deepStrictEqual(s.posts("/v2/props"), [{ chat_id: "A", locator: { ...locator, span_unit: "utf16", start: 3, end: 5 }, title: "발견한 편지", kind: "문서", secret: true }]);
+  await uiButton(archive(), "소품 정보 고치기").click();
+  field("title").value = "새 제목";
+  await uiButton(archive(), "소품 정보 저장").click();
+  assert.deepStrictEqual(s.posts("/v2/props/update"), [{ chat_id: "A", id: 9, title: "새 제목", kind: "편지", secret: false }]);
+  await uiButton(archive(), "소품 삭제").click();
+  assert.deepStrictEqual(s.posts("/v2/props/delete"), []);
+  await uiButton(archive(), "소품 지우기").click();
+  assert.deepStrictEqual(s.posts("/v2/props/delete"), [{ chat_id: "A", id: 9 }]);
+  assert.match(uiText(archive()), /등록한 소품이 없어요/);
+});
+
+test("Wave 3B: the Home diff shows Go's change without secret text and remakes the reported turn", async () => {
+  const s = storySim([["/v2/settings", OK({ ...settingsFixture(), awareness_views_enabled: true })],
+    ["/v2/awareness/turn-diff", OK({ enabled: true, turn: 6, turn_id: 52, items: [{ person_name: "리나", target_id: "M4.2", before_state: "concealed", after_state: "confirmed", via: "고백", extent: "정체", turn: 6, body: "숨겨진 본문" }] })],
+    ["/v2/memories/turn/remake", OK({ queued: true })]]);
+  s.ctx.setTab("home"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  assert.match(uiText(root), /리나, M4\.2숨겨짐 → 앎, 고백, 정체, 6턴/);
+  assert.doesNotMatch(uiText(root), /숨겨진 본문/);
+  assert.deepStrictEqual(storyCalls(s).map((c) => c.path), ["/v2/awareness/turn-diff?chat_id=A"]);
+  await uiButton(root, "6턴 다시 기억하기").click();
+  assert.deepStrictEqual(s.posts("/v2/memories/turn/remake"), []);
+  await uiButton(root, "다시 기억하기").click();
+  assert.deepStrictEqual(s.posts("/v2/memories/turn/remake"), [{ chat_id: "A", turn: 6, turn_id: 52 }]);
+});
+
+test("Wave 3B: character views follow Go's groups and the shared veil, and player roles save and clear per chat", async () => {
+  let refs = [];
+  const s = storySim([["/v2/settings", OK({ ...settingsFixture(), props_enabled: true, awareness_views_enabled: true })],
+    ["/v2/props", OK({ enabled: true, props: [] })],
+    ["/v2/awareness/spoiler-role", (body) => {
+      if (body) refs = body.player_refs;
+      return OK({ enabled: true, active: refs.length > 0, player_refs: refs, people: [{ id: "N1", name: "리나" }, { id: "N2", name: "카일" }] });
+    }],
+    ["/v2/awareness/character", OK({ enabled: true, known_secrets: [{ target_id: "M1", state: "partial", via: "엿들음", extent: "이름", turn: 4, preview: "알고 있는 비밀 미리보기" }],
+      unknown_secrets: [{ target_id: "M2", state: "concealed", reason: "직접 들은 기록 없음", preview: "아직 모르는 비밀 본문" }, { target_id: "M3", state: "absent" }] })]]);
+  s.ctx.setTab("people"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body;
+  const choose = async () => { await uiAll(root).find((e) => e.className === "ac2-v3-pitem" && uiText(e).includes("리나")).click(); await tick(5); };
+  await choose();
+  assert.match(uiText(root), /알고 있는 비밀M1일부 앎, 엿들음, 이름, 4턴/);
+  assert.match(uiText(root), /아직 모르는 비밀M2숨겨짐, 직접 들은 기록 없음M3앎 기록 없음, 이유 기록 없음/);
+  assert.doesNotMatch(uiText(root), /미리보기|아직 모르는 비밀 본문/);
+  assert.equal(storyCalls(s).at(-1).path, "/v2/awareness/character?chat_id=A&person_ref=N1&include_secret=0");
+  const roles = () => uiAll(root).find((e) => e.tag === "section" && uiText(e.children[0]) === "배역 기준 스포일러 가림");
+  assert.ok(storyCalls(s).some((c) => c.path === "/v2/awareness/spoiler-role?chat_id=A"));
+  for (const input of uiAll(roles()).filter((e) => e.type === "checkbox")) input.checked = true;
+  await uiButton(roles(), "배역 저장").click(); await tick(5);
+  assert.match(uiText(roles()), /배역 스포일러 가림 적용 중/);
+  await uiButton(roles(), "배역 선택 해제").click(); await tick(5);
+  assert.doesNotMatch(uiText(roles()), /배역 스포일러 가림 적용 중/);
+  assert.deepStrictEqual(s.posts("/v2/awareness/spoiler-role"), [{ chat_id: "A", player_refs: ["N1", "N2"] }, { chat_id: "A", player_refs: [] }]);
+  await uiNavButton(root, "타임라인").click(); await tick(5);
+  await uiButton(root, "비밀 보이기").click();
+  await uiNavButton(root, "인물").click(); await tick(5);
+  await choose();
+  assert.equal(storyCalls(s).at(-1).path, "/v2/awareness/character?chat_id=A&person_ref=N1&include_secret=1");
+  assert.match(uiText(root), /알고 있는 비밀 미리보기/);
+  assert.doesNotMatch(uiText(root), /아직 모르는 비밀 본문/);
+});
+
+test("Wave 3B: a masked memory rereads one detail and discards the temporary reveal when folded", async () => {
+  const m = { id: "M1", turn: 7, turn_id: 73, kind: "fact", body: "이전 목록에 있던 본문" };
+  const s = storySim([["/v2/memories", OK({ total: 1, memories: [m] })],
+    ["/v2/memories/detail", (_, path) => path.endsWith("&unmask_spoiler=1")
+      ? OK({ memory: { ...m, body: "임시로 펼친 단일 기억" }, source: { members: [{ data: "다른 원문 본문" }] }, related: [{ memory: { body: "다른 비밀 본문" } }] })
+      : OK({ id: m.id, spoiler_masked: true, memory: { body: "가려진 응답 본문" } })]]);
+  s.ctx.setTab("memories"); await s.ctx.openSettings(); await tick(5);
+  const root = s.ctx.document.body, row = uiMemRows(root)[0];
+  await uiMemOpen(row); await tick(5);
+  assert.match(uiText(row), /배역 기준으로 가려진 기억/);
+  assert.doesNotMatch(uiText(row), /가려진 응답 본문|이전 목록에 있던 본문/);
+  assert.equal(uiAll(row).filter((e) => e.tag === "button" && uiText(e) === "스포일러 임시 펼치기").length, 1);
+  assert.ok(!uiButton(row, "고치기"));
+  await uiButton(row, "스포일러 임시 펼치기").click();
+  assert.match(uiText(row), /임시로 펼친 단일 기억/);
+  assert.doesNotMatch(uiText(row), /다른 원문 본문|다른 비밀 본문/);
+  await uiMemOpen(row); await uiMemOpen(row); await tick(5);
+  assert.doesNotMatch(uiText(row), /임시로 펼친 단일 기억/);
+  assert.ok(uiButton(row, "스포일러 임시 펼치기"));
+  const path = "/v2/memories/detail?chat_id=A&turn_id=73&id=M1&limit=20";
+  assert.deepStrictEqual(s.calls.filter((c) => c.path.startsWith("/v2/memories/detail")).map((c) => c.path), [path, path + "&unmask_spoiler=1", path]);
+});
 // UI v3 채팅 관리: the open chat's card holds 지난 대화로 기억 만들기, which reads
 // its progress when it is drawn (nothing running here)
 const COLD_IDLE = ["/v2/chats/backfill", OK({ total: 0 })];

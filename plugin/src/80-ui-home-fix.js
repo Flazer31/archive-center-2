@@ -355,6 +355,36 @@
     const rows = (b.json && b.json.turns) || [];
     return { ok: true, total: Number(b.json && b.json.total) || total, turn: rows[rows.length - 1] || null };
   }
+  function askTurnRemake(slot, chatId, t, done) {
+    return askHere(slot, t.turn + "턴의 기억을 다시 만들까요? 평론가를 한 번 불러 비용이 들어요. 지금 기억은 새 결과로 바뀌어요.", "다시 기억하기", async () => {
+      const r = await bridge("/v2/memories/turn/remake", { method: "POST", body: JSON.stringify({ chat_id: chatId, turn: t.turn, ...(t.turn_id ? { turn_id: t.turn_id } : {}) }) });
+      if (r.ok) done();
+      return r;
+    }, true);
+  }
+  function turnAwarenessBox(chatId, current) {
+    const note = msgBox(), slot = el("div");
+    const rows = el("div", { class: "ac2-list" }, setHelp("읽는 중…"));
+    const box = sb1("이번 턴 인지 변경 대조", "", rows, slot, note.node);
+    const load = async () => {
+      const r = await bridge("/v2/awareness/turn-diff?chat_id=" + encodeURIComponent(chatId), { method: "GET" });
+      if (!current() || !box.isConnected) return;
+      if (!r.ok) { rows.replaceChildren(sbtn("다시 시도", load)); return note.show(errText(r), false); }
+      if (r.json.enabled !== true) { box.remove(); return; }
+      note.clear();
+      const { items, turn, turn_id } = r.json;
+      rows.replaceChildren(...(items?.length ? items.map((item) => el("div", { class: "ac2-item" },
+        el("b", {}, [item.person_name || item.person_ref, item.target_id].filter(Boolean).join(", ")),
+        setHelp([awarenessState(item.before_state) + " → " + awarenessState(item.after_state), awarenessEvidence(item)].filter(Boolean).join(", "))))
+        : [setHelp("이번 턴에 새로 알게 된 비밀이 없어요.")]));
+      if (turn > 0 && turn_id > 0) rows.append(el("div", { class: "ac2-acts" }, sbtn(turn + "턴 다시 기억하기", () => askTurnRemake(slot, chatId, { turn, turn_id }, () => {
+        note.show(turn + "턴을 다시 기억하고 있어요.", true);
+        refreshChip();
+      }))));
+    };
+    box.load = load;
+    return box;
+  }
   // 답이 이상했나요?: four ways an answer went wrong, each opening the
   // memories that fix it (fixTab). current: the one open now, on that screen
   let fixMode = "lost";
@@ -372,7 +402,7 @@
   // /v2/chats/turns). A part Go could not answer is left out or says so; the
   // rest is still drawn. It is read again when the chip's poll tells a change,
   // never while an editor or a confirmation is open here.
-  async function homeTab(pane, current) {
+  async function homeTab(pane, current, readStory) {
     const home = el("div", { class: "ac2-v3-home" });
     pane.append(home);
     setDirtyCheck(pane, () => calmDirty(home));
@@ -563,6 +593,14 @@
           first && !delivery && !mems.length ? null : el("div", { class: "ac2-v3-paper" },
             el("div", { class: "ac2-v3-col" }, el("div", { class: "ac2-v3-fixhead" }, el("h2", { class: "ac2-v3-h" }, "답이 이상했나요?"), el("span", { class: "ac2-help" }, "눌러서 바로 고쳐요.")), fixGrid("")),
             el("div", { class: "ac2-v3-cols" }, left, right))));
+        if (readStory) {
+          const snap = await readStory();
+          if (live() && snap.ok && snap.json?.awareness_views_enabled === true) {
+            const diff = turnAwarenessBox(chatId, live);
+            home.append(diff);
+            diff.load().catch(recordPluginError);
+          }
+        }
       } finally {
         endLoading();
       }
@@ -654,11 +692,10 @@
           const text = texts[which], at = text.toLowerCase().indexOf(needle), from = Math.max(0, at - 40), to = at + needle.length + 90;
           const slot = el("div"), said = msgBox();
           const [stateText, tone] = TURN_STATE[t.state] || [t.state, ""];
-          const remake = () => askHere(slot, t.turn + "턴의 기억을 다시 만들까요? 평론가를 한 번 불러 비용이 들어요. 지금 기억은 새 결과로 바뀌어요.", "다시 기억하기", async () => {
-            const res = await bridge("/v2/memories/turn/remake", { method: "POST", body: JSON.stringify({ chat_id: chatId, turn: t.turn, ...(t.turn_id ? { turn_id: t.turn_id } : {}) }) });
-            if (res.ok) { said.show(t.turn + "턴을 다시 기억하고 있어요. 끝나면 다음 답부터 쓸 수 있어요.", true); refreshChip(); }
-            return res;
-          }, true);
+          const remake = () => askTurnRemake(slot, chatId, t, () => {
+            said.show(t.turn + "턴을 다시 기억하고 있어요. 끝나면 다음 답부터 쓸 수 있어요.", true);
+            refreshChip();
+          });
           list.append(el("div", { class: "ac2-item" },
             el("div", { class: "ac2-top", style: "align-items:center" }, el("span", { class: "ac2-num ac2-label" }, t.turn + "턴"),
               el("div", { class: "ac2-main ac2-meta" }, (which ? "응답" : "사용자") + ", 기억 " + (t.memories ?? 0) + "개"), tag(stateText, tone)),

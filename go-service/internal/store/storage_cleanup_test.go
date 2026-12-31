@@ -223,7 +223,8 @@ func TestStorageCleanupIsSeparateFromReset(t *testing.T) {
 	if err := db.ResetData(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"DELETE FROM `body_events`", "DELETE FROM `body_settings`", "DELETE FROM `scene_index`", "DELETE FROM `ltm_sources`", "DELETE FROM `ltm_projection_meta`", "DELETE FROM `embedding_vectors_4`"}
+	want := []string{"DELETE FROM `body_events`", "DELETE FROM `body_settings`", "DELETE FROM `scene_index`", "DELETE FROM `ltm_sources`", "DELETE FROM `ltm_projection_meta`",
+		"DELETE FROM `prop_archives`", "DELETE FROM `chat_spoiler_roles`", "DELETE FROM `embedding_vectors_4`"}
 	n := len(fixture.resetStatements)
 	if !fixture.committed || n < len(want) || !slices.Equal(fixture.resetStatements[n-len(want):], want) {
 		t.Fatalf("reset transaction: %t, %v", fixture.committed, fixture.resetStatements)

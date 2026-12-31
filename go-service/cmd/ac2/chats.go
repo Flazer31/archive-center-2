@@ -85,7 +85,8 @@ func chatCompareHandler(db *store.DB) http.HandlerFunc {
 				}
 			}
 		}
-		v, err := db.CompareChats(r.Context(), "chat:"+left, "chat:"+right, pages)
+		left, right = "chat:"+left, "chat:"+right
+		v, err := db.CompareChatsForSavedRoles(r.Context(), left, right, pages)
 		if err != nil {
 			chatReadError(w, err)
 			return

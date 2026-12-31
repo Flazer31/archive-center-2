@@ -2,7 +2,10 @@ package store
 
 import (
 	"cmp"
+	"fmt"
+	"maps"
 	"math/bits"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,6 +32,467 @@ type AwarenessPlacement struct {
 	Pinned          bool
 	OmitBasis       bool // its source text is muted or unavailable
 	omitClosing     bool // delivery checks a goal's closing status separately
+}
+
+// AwarenessEvaluator applies the delivery rules to one scoped Known snapshot.
+// Pass the snapshot's memory holds so muted basis text and pinned placement
+// are evaluated the same way as in Deliver.
+type AwarenessEvaluator struct {
+	book                 *AwarenessBook
+	nameProtection       nameProtector
+	relations            map[string]memory.KnownRelation
+	links                map[string]memory.KnownLink
+	otherWas, invalidWas map[string]map[string]bool
+	bodies               map[string]string
+	holds                map[string]string
+	noAwareness          bool
+	hasProtectedPriors   bool
+	zeroMu               sync.Mutex
+	zero                 map[zeroAwarenessKey]zeroAwareness
+	fullPriors           func() priorValueIndex
+	blockedPriors        func() priorValueIndex
+	groundingPriors      func() map[priorGroundingKey][]priorValue
+}
+
+// NewAwarenessEvaluator builds the shared evaluator for a scoped snapshot.
+func NewAwarenessEvaluator(k memory.Known, holds map[string]string) *AwarenessEvaluator {
+	bodies := deliveryBasisBodies(k, memory.StandingTargets(k), holds)
+	return newAwarenessEvaluator(k, awarenessNames(k), bodies, maps.Clone(holds))
+}
+
+func newAwarenessEvaluator(k memory.Known, names, bodies, holds map[string]string) *AwarenessEvaluator {
+	book, protectedNames, otherWas, invalidWas := deliveryAwarenessBook(k, names, func(ref string) string { return bodies[ref] })
+	relations := make(map[string]memory.KnownRelation, len(k.Relations))
+	for _, rel := range k.Relations {
+		relations[rel.ID] = rel
+	}
+	links := make(map[string]memory.KnownLink, len(k.Links))
+	for _, link := range k.Links {
+		links[link.ID] = link
+	}
+	e := &AwarenessEvaluator{book: book, nameProtection: protectedNames, relations: relations, links: links, otherWas: otherWas, invalidWas: invalidWas, bodies: bodies, holds: holds}
+	// Body boundaries can supply awareness even when there are no stored rows.
+	e.noAwareness = len(book.aware) == 0 && len(book.secret) == 0 && protectedNames == nil && len(k.BodyBoundaries) == 0
+	e.hasProtectedPriors = !e.noAwareness || e.hasMutedOrInvalidPrior()
+	e.fullPriors = sync.OnceValue(func() priorValueIndex { return e.indexPriorValues(false) })
+	e.blockedPriors = sync.OnceValue(func() priorValueIndex { return e.indexPriorValues(true) })
+	e.groundingPriors = sync.OnceValue(e.indexGroundingValues)
+	return e
+}
+
+func (e *AwarenessEvaluator) hasMutedOrInvalidPrior() bool {
+	for _, m := range e.book.byID {
+		if m.InvalidKind || e.holds[m.ID] == HoldMute {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *AwarenessEvaluator) placement(m *memory.KnownMemory, p AwarenessPlacement) AwarenessPlacement {
+	p.Pinned = p.Pinned || e.holds[m.ID] == HoldPin
+	p.OmitBasis = p.OmitBasis || e.bodies != nil && m.Basis != nil && e.bodies[canonicalReference(m.Basis.Ref)] == ""
+	return p
+}
+
+// RecordProtection evaluates a memory in the supplied placement. Retained is
+// the transport and charging decision used by Deliver. The boolean reports
+// whether the ID belongs to the scoped snapshot.
+func (e *AwarenessEvaluator) RecordProtection(id string, p AwarenessPlacement) (RecordProtection, bool) {
+	m := e.book.byID[canonicalReference(id)]
+	if m == nil {
+		return RecordProtection{}, false
+	}
+	protection, _ := e.evaluate(m, p)
+	protection.Unresolved = slices.Clone(protection.Unresolved)
+	return protection, true
+}
+
+// PersonKey resolves public identities while keeping concealed aliases apart.
+func (e *AwarenessEvaluator) PersonKey(who string) string { return e.book.PersonKey(who) }
+
+// PersonAwareness projects people's knowledge using the same evaluated rows and
+// unresolved boundaries as delivery. People and references use PersonKey.
+func (e *AwarenessEvaluator) PersonAwareness(id string, people, references []string, p AwarenessPlacement) (map[string]string, bool) {
+	m := e.book.byID[canonicalReference(id)]
+	if m == nil {
+		return nil, false
+	}
+	protection, line := e.evaluate(m, p)
+	return e.book.PersonAwareness(m.ID, people, references, protection, line.rows), true
+}
+
+type zeroAwarenessKey struct {
+	id string
+	// A projected copy can have different text for protected-name matching.
+	named                          *memory.KnownMemory
+	pinned, omitBasis, omitClosing bool
+}
+
+type zeroAwareness struct {
+	protection RecordProtection
+	line       recordAwareness
+}
+
+func (e *AwarenessEvaluator) evaluate(m *memory.KnownMemory, p AwarenessPlacement) (RecordProtection, recordAwareness) {
+	if e.noAwareness {
+		return RecordProtection{}, recordAwareness{}
+	}
+	zero := p == (AwarenessPlacement{}) && e.bodies != nil
+	p = e.placement(m, p)
+	p.omitClosing = m.Kind == "view"
+	if !zero {
+		return e.evaluatePlaced(m, p)
+	}
+	// Delivery can transfer a pin after the standalone protection pass.
+	key := zeroAwarenessKey{id: m.ID, pinned: p.Pinned, omitBasis: p.OmitBasis, omitClosing: p.omitClosing}
+	if e.nameProtection != nil {
+		key.named = m
+	}
+	e.zeroMu.Lock()
+	defer e.zeroMu.Unlock()
+	result, found := e.zero[key]
+	if !found {
+		result.protection, result.line = e.evaluatePlaced(m, p)
+		result.protection.Unresolved = slices.Clip(result.protection.Unresolved)
+		result.line.rows = slices.Clip(result.line.rows)
+		if e.zero == nil {
+			e.zero = make(map[zeroAwarenessKey]zeroAwareness)
+		}
+		e.zero[key] = result
+	}
+	return result.protection, result.line
+}
+
+// Only delivery preparation edits basis text. Redacting Before leaves a
+// nonempty quotation, but can change which protected names it carries.
+func (e *AwarenessEvaluator) setEffectBasis(ref, body string) {
+	e.bodies[ref] = body
+	if e.nameProtection != nil {
+		clear(e.zero)
+		e.blockedPriors = sync.OnceValue(func() priorValueIndex { return e.indexPriorValues(true) })
+	}
+}
+
+func (e *AwarenessEvaluator) evaluatePlaced(m *memory.KnownMemory, p AwarenessPlacement) (RecordProtection, recordAwareness) {
+	protection, line := e.book.deliveryRecordProtection(m.ID, p)
+	e.protectNamedCoordinate(m.ID, m, nil, p, &protection, &line)
+	return protection, line
+}
+
+func (e *AwarenessEvaluator) protectNamedCoordinate(id string, m *memory.KnownMemory, effect *memory.Effect, p AwarenessPlacement, protection *RecordProtection, line *recordAwareness) {
+	rows := line.rows
+	if e.nameProtection != nil && p.OmitBasis {
+		rows = slices.Concat(rows, protection.Unresolved)
+	}
+	named := e.nameProtection.boundaries(m, rows)
+	if effect != nil {
+		// Delta is omitted from the record's document text, but detail
+		// can render it on the exact effect coordinate.
+		named = slices.Concat(named, e.nameProtection.boundaries(
+			&memory.KnownMemory{Memory: memory.Memory{About: effect.About, Body: effect.Delta}}, nil))
+	}
+	if len(named) != 0 {
+		protection.Retained = true
+		protection.Unresolved = distinctAwareness(append(protection.Unresolved, named...))
+		conflicts := e.book.conflictingKnowledge(id, p, protection.Unresolved, line.rows)
+		line.rows = slices.DeleteFunc(slices.Clone(line.rows), conflicts)
+		line.beforeWas = slices.DeleteFunc(slices.Clone(line.beforeWas), conflicts)
+	}
+}
+
+// A was edge can carry a restriction without authorizing the earlier text.
+func (e *AwarenessEvaluator) canQuoteWas(m *memory.KnownMemory, refs memory.Refs, audience RecordProtection) bool {
+	for _, ref := range refs {
+		ref = canonicalReference(ref)
+		id, _, _ := strings.Cut(ref, ".")
+		prior := e.book.byID[id]
+		if prior == nil || prior.Turn > m.Turn || !e.canQuotePrior(prior, audience) ||
+			e.book.otherWas[m.ID][id] || e.book.invalidDirectWas[m.ID][ref] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *AwarenessEvaluator) canQuotePrior(prior *memory.KnownMemory, audience RecordProtection) bool {
+	if prior.InvalidKind || e.holds[prior.ID] == HoldMute {
+		return false
+	}
+	p, _ := e.evaluate(prior, AwarenessPlacement{})
+	return !p.Retained || audience.Retained && sameBoundary(p.Unresolved, audience.Unresolved)
+}
+
+func (e *AwarenessEvaluator) canQuotePriorRef(prior *memory.KnownMemory, ref string, audience RecordProtection) bool {
+	if ref == prior.ID {
+		return e.canQuotePrior(prior, audience)
+	}
+	if prior.InvalidKind || e.holds[prior.ID] == HoldMute {
+		return false
+	}
+	p, ok := e.Project(ref, nil, nil, AwarenessPlacement{})
+	return ok && (!p.Protection.Retained || audience.Retained && sameBoundary(p.Protection.Unresolved, audience.Unresolved))
+}
+
+type priorValue struct {
+	record *memory.KnownMemory
+	ref    string
+	about  string
+	raw    string
+	text   string
+}
+
+type priorValueKey struct{ subject, slot string }
+
+type priorGroundingKey struct {
+	priorValueKey
+	text string
+}
+
+type priorValueIndex struct {
+	values, memberValues map[priorValueKey][]priorValue
+	literals, slotValues map[string][]priorValue
+	allLiterals          []priorValue
+}
+
+func priorSlot(slot string) string {
+	return memory.NormalizeMemorySlot(strings.ToLower(strings.TrimSpace(slot)))
+}
+
+func (e *AwarenessEvaluator) eachPriorValue(add func(*memory.KnownMemory, string, string, string, string)) {
+	for _, prior := range e.book.byID {
+		if prior.Kind == "fact" || prior.Slot != "" {
+			add(prior, prior.ID, prior.About, prior.Slot, prior.Body)
+		}
+		for i, effect := range prior.Effects {
+			add(prior, prior.EffectRef(i), effect.About, effect.Slot, effect.Value)
+		}
+	}
+}
+
+func (e *AwarenessEvaluator) indexPriorValues(blockedOnly bool) priorValueIndex {
+	index := priorValueIndex{
+		values: make(map[priorValueKey][]priorValue), memberValues: make(map[priorValueKey][]priorValue),
+		literals: make(map[string][]priorValue), slotValues: make(map[string][]priorValue),
+	}
+	e.eachPriorValue(func(m *memory.KnownMemory, ref, subject, slot, value string) {
+		if blockedOnly && e.canQuotePrior(m, RecordProtection{}) &&
+			(ref == m.ID || e.canQuotePriorRef(m, ref, RecordProtection{})) {
+			return
+		}
+		canonical, members := e.priorSubjectKeys(subject)
+		key := priorValueKey{canonical, priorSlot(slot)}
+		prior := priorValue{record: m, ref: ref, about: subject, raw: value, text: normalForm(value)}
+		if refKey := e.priorSubjectKey(ref); refKey != "" && refKey != canonical && !slices.Contains(members, refKey) {
+			members = append(members, refKey)
+		}
+		index.values[key] = append(index.values[key], prior)
+		index.slotValues[key.slot] = append(index.slotValues[key.slot], prior)
+		for _, member := range members {
+			memberKey := priorValueKey{member, key.slot}
+			index.memberValues[memberKey] = append(index.memberValues[memberKey], prior)
+		}
+		if utf8.RuneCountInString(prior.text) >= 4 {
+			index.allLiterals = append(index.allLiterals, prior)
+			index.literals[canonical] = append(index.literals[canonical], prior)
+			for _, member := range members {
+				if member != canonical {
+					index.literals[member] = append(index.literals[member], prior)
+				}
+			}
+		}
+	})
+	return index
+}
+
+// Grounding only needs the exact coordinate and Before text. Index that text
+// too so one blocked value in a popular slot cannot trigger repeated scans.
+func (e *AwarenessEvaluator) indexGroundingValues() map[priorGroundingKey][]priorValue {
+	values := make(map[priorGroundingKey][]priorValue)
+	e.eachPriorValue(func(m *memory.KnownMemory, ref, subject, slot, value string) {
+		text := normalForm(value)
+		if text == "" {
+			return
+		}
+		canonical, _ := e.priorSubjectKeys(subject)
+		key := priorGroundingKey{priorValueKey{canonical, priorSlot(slot)}, text}
+		values[key] = append(values[key], priorValue{record: m, ref: ref, raw: value, text: text})
+	})
+	return values
+}
+
+func (e *AwarenessEvaluator) priorSubjectKey(subject string) string {
+	return e.PersonKey(canonicalReference(subject))
+}
+
+func (e *AwarenessEvaluator) priorSubjectKeys(about string) (canonical string, members []string) {
+	if !memory.CompositeAbout(about) {
+		key := e.priorSubjectKey(about)
+		if key != "" {
+			members = []string{key}
+		}
+		return key, members
+	}
+	for _, part := range memory.AboutMembers(about) {
+		if key := e.priorSubjectKey(part); key != "" {
+			members = append(members, key)
+		}
+	}
+	slices.Sort(members)
+	members = slices.Compact(members)
+	return strings.Join(members, "\x1f"), members
+}
+
+func containsPriorLiteral(text, literal string) bool {
+	unspaced := func(r rune) bool { return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana) }
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	first, size := utf8.DecodeRuneInString(literal)
+	last, _ := utf8.DecodeLastRuneInString(literal)
+	for offset := 0; size > 0 && offset < len(text); {
+		i := strings.Index(text[offset:], literal)
+		if i < 0 {
+			return false
+		}
+		start := offset + i
+		end := start + len(literal)
+		left, _ := utf8.DecodeLastRuneInString(text[:start])
+		right, _ := utf8.DecodeRuneInString(text[end:])
+		before := start == 0 || !word(left) || unspaced(left) || unspaced(first)
+		after := end == len(text) || !word(right) || unspaced(right) || unspaced(last) ||
+			unicode.Is(unicode.Hangul, last) || unicode.Is(unicode.Hangul, right)
+		if unicode.IsDigit(first) && (left == ',' || left == '.') {
+			digit, _ := utf8.DecodeLastRuneInString(text[:start-1])
+			before = !unicode.IsDigit(digit)
+		}
+		if unicode.IsDigit(last) && (right == ',' || right == '.') {
+			digit, _ := utf8.DecodeRuneInString(text[end+1:])
+			after = !unicode.IsDigit(digit)
+		}
+		if before && after {
+			return true
+		}
+		offset = start + size // The next occurrence may overlap this one.
+	}
+	return false
+}
+
+func (e *AwarenessEvaluator) beforeAllowed(m *memory.KnownMemory, effect memory.Effect, audience RecordProtection, roles ...*SpoilerRole) bool {
+	refs := effect.Was
+	if len(refs) == 0 {
+		refs = m.Was
+	}
+	role := firstSpoilerRole(roles)
+	if !e.canQuoteWas(m, refs, audience) || role != nil && slices.ContainsFunc(refs, role.hiddenReference) {
+		return false
+	}
+	if effect.Before == "" && effect.Delta == "" || role == nil && !e.hasProtectedPriors {
+		return true
+	}
+	// Legacy effects can repeat prior values without a was edge.
+	lookup := e.blockedPriors
+	if role != nil {
+		lookup = e.fullPriors
+	}
+	priors := lookup()
+	currentRef := m.ID
+	if effect.EffectUID > 0 {
+		currentRef = fmt.Sprintf("%s.%d", m.ID, effect.EffectUID)
+	} else {
+		for i, candidate := range m.Effects {
+			if reflect.DeepEqual(candidate, effect) {
+				currentRef = m.EffectRef(i)
+				break
+			}
+		}
+	}
+	skip := func(prior priorValue) bool {
+		return prior.record.Turn > m.Turn || prior.ref == currentRef ||
+			prior.record.ID == m.ID && prior.ref == m.ID
+	}
+	// The parent line collects its siblings' boundaries. Only the current
+	// effect's own placement can authorize quoting a sibling.
+	currentAudience := sync.OnceValue(func() RecordProtection {
+		if currentRef == m.ID {
+			return RecordProtection{}
+		}
+		p, _ := e.Project(currentRef, nil, nil, AwarenessPlacement{})
+		return p.Protection
+	})
+	blocked := func(prior priorValue) bool {
+		if skip(prior) {
+			return false
+		}
+		visibleTo := audience
+		if prior.record.ID == m.ID {
+			visibleTo = currentAudience()
+		} else if prior.ref != prior.record.ID && !e.canQuotePrior(prior.record, audience) {
+			return true
+		}
+		return !e.canQuotePriorRef(prior.record, prior.ref, visibleTo) ||
+			role != nil && (!role.AllowsTargetMeta(prior.ref) || role.hiddenSubject(prior.about))
+	}
+	canonical, members := e.priorSubjectKeys(effect.About)
+	before, delta := normalForm(effect.Before), normalForm(effect.Delta)
+	matches := func(prior priorValue) bool {
+		return (containsPriorLiteral(before, prior.text) || containsPriorLiteral(delta, prior.text)) && blocked(prior)
+	}
+	if canonical == "" && slices.ContainsFunc(priors.allLiterals, matches) ||
+		slices.ContainsFunc(priors.literals[canonical], matches) ||
+		(canonical != "" && slices.ContainsFunc(priors.literals[""], matches)) {
+		return false
+	}
+	for _, member := range members {
+		if member != canonical && slices.ContainsFunc(priors.literals[member], matches) {
+			return false
+		}
+	}
+	// An exact coordinate can carry short values and paraphrases. A visible
+	// predecessor can ground Before after literal leakage is ruled out. A
+	// delta must also agree with that predecessor as a stored quantity.
+	key := priorValueKey{canonical, priorSlot(effect.Slot)}
+	matchesGround := func(prior priorValue) bool {
+		return before != "" && prior.text == before &&
+			(delta == "" || memory.ExactNumericContinuity(prior.raw, effect.Before, effect.Value, effect.Delta))
+	}
+	var hasBlocked, grounded bool
+	for _, prior := range priors.values[key] {
+		if skip(prior) {
+			continue
+		}
+		if blocked(prior) {
+			hasBlocked = true
+			if prior.text != "" && (before == prior.text || delta == prior.text ||
+				containsPriorLiteral(before, prior.text) || containsPriorLiteral(delta, prior.text)) {
+				return false
+			}
+		} else if role != nil && matchesGround(prior) {
+			grounded = true
+		}
+	}
+	// Overlapping subjects can disclose a short literal without sharing the
+	// exact coordinate. Only literal matches block these historical fields.
+	blockedLiteral := func(prior priorValue) bool {
+		return prior.text != "" && (before == prior.text || delta == prior.text ||
+			containsPriorLiteral(before, prior.text) || containsPriorLiteral(delta, prior.text)) && blocked(prior)
+	}
+	for _, member := range members {
+		if slices.ContainsFunc(priors.memberValues[priorValueKey{member, key.slot}], blockedLiteral) {
+			return false
+		}
+	}
+	if canonical == "" && slices.ContainsFunc(priors.slotValues[key.slot], blockedLiteral) ||
+		canonical != "" && slices.ContainsFunc(priors.values[priorValueKey{"", key.slot}], blockedLiteral) {
+		return false
+	}
+	if !hasBlocked || role != nil {
+		return !hasBlocked || grounded
+	}
+	if before == "" {
+		return false
+	}
+	return slices.ContainsFunc(e.groundingPriors()[priorGroundingKey{key, before}], func(prior priorValue) bool {
+		return !skip(prior) && matchesGround(prior) && !blocked(prior)
+	})
 }
 
 // AwarenessBook indexes one active, alias-hydrated Known snapshot. The caller
@@ -109,8 +573,10 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 	}
 	var retired []memory.KnownAwareness
 	for _, a := range k.Awareness {
+		a.Target, a.Ref = canonicalReference(a.Target), canonicalReference(a.Ref)
 		if a.Kind == retiredSourceKind {
 			if id, ok := strings.CutPrefix(a.Target, retiredBasisPrefix); ok {
+				id = canonicalReference(id)
 				b.retiredLinks[id] = append(b.retiredLinks[id], retiredSourceLink{a.Ref, a.Part, a.Turn})
 			}
 			continue
@@ -140,7 +606,7 @@ func NewAwarenessBook(k memory.Known) *AwarenessBook {
 		}
 		b.carried[m.ID] = refs
 		if m.At != "" {
-			at, _, _ := strings.Cut(m.At, ".")
+			at, _, _ := strings.Cut(canonicalReference(m.At), ".")
 			b.atChildren[at] = append(b.atChildren[at], m.ID)
 			if slices.ContainsFunc(refs, func(ref string) bool { return b.secret[ref] }) {
 				b.secretBelow[at] = append(b.secretBelow[at], m.ID)
@@ -189,6 +655,7 @@ func (b *AwarenessBook) indexRetiredBases(k memory.Known, retired []memory.Known
 	for _, mark := range retired {
 		ref, ok := strings.CutPrefix(mark.Target, retiredBasisPrefix)
 		if a, found := active[boundaryKey{mark.Turn, mark.Part, b.whoKey(mark.Who)}]; ok && found {
+			ref = canonicalReference(ref)
 			a.Target = ref
 			if !slices.Contains(b.retiredBases[ref], a) {
 				b.retiredBases[ref] = append(b.retiredBases[ref], a)
@@ -211,6 +678,9 @@ type jobSecret struct {
 }
 
 func (b *AwarenessBook) indexJobSecrets(k memory.Known) {
+	if len(b.secret) == 0 && len(k.BodyBoundaries) == 0 {
+		return
+	}
 	b.jobSecrets = make(map[int64][]jobSecret)
 	namesOf := func(subjects []string) []string {
 		var out []string
@@ -387,13 +857,20 @@ func awarenessWhoKey(names, publicIDs map[string]string) func(string) string {
 	}
 	return func(who string) string {
 		who = strings.TrimSpace(who)
+		canonical := canonicalReference(who)
 		if _, ok := names[who]; ok {
 			return key(who)
+		}
+		if _, ok := names[canonical]; ok {
+			return key(canonical)
 		}
 		if canonical, ok := literals[who]; ok && !ambiguous[who] {
 			return canonical
 		}
-		return who
+		if _, isName := detailID(canonical, 'N'); isName {
+			return key(canonical)
+		}
+		return canonical
 	}
 }
 
@@ -410,10 +887,12 @@ func awarenessAboutParts(about string, names map[string]string) []string {
 	if len(parts) == 0 {
 		return nil
 	}
-	for _, part := range parts {
-		if strings.TrimSpace(names[part]) == "" {
+	for i, part := range parts {
+		canonical := canonicalReference(part)
+		if strings.TrimSpace(names[canonical]) == "" {
 			return nil
 		}
+		parts[i] = canonical
 	}
 	return parts
 }
@@ -462,6 +941,7 @@ func resolvesBoundary(turns map[knowledgeCoordinate]int, target, who string, hid
 }
 
 func (b *AwarenessBook) refs(id string) []string {
+	id = canonicalReference(id)
 	if refs := b.carried[id]; len(refs) > 0 {
 		return refs
 	}
@@ -947,12 +1427,13 @@ func (e *awarenessEval) protectAt(id string, rows []memory.KnownAwareness, secre
 	b := e.b
 	seen := map[string]bool{id: true}
 	for m := b.byID[id]; m != nil && m.At != ""; m = b.byID[id] {
-		id, _, _ = strings.Cut(m.At, ".")
+		at := canonicalReference(m.At)
+		id, _, _ = strings.Cut(at, ".")
 		if e.has(id) || seen[id] {
 			break
 		}
 		seen[id] = true
-		rows, secret = b.protect(b.carried[m.At], rows, secret)
+		rows, secret = b.protect(b.carried[at], rows, secret)
 	}
 	return rows, secret
 }
@@ -993,8 +1474,9 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 	b := e.b
 	var atSiblings, quoteSiblings []string
 	eventAt := false
-	if m.At != "" {
-		event, _, _ := strings.Cut(m.At, ".")
+	at := canonicalReference(m.At)
+	if at != "" {
+		event, _, _ := strings.Cut(at, ".")
 		if parent := b.byID[event]; parent != nil && parent.Kind == "event" {
 			atSiblings = b.atChildren[event]
 			eventAt = true
@@ -1036,12 +1518,13 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 		}
 		seen[id] = true
 		source := b.byID[id]
+		sourceAt := canonicalReference(source.At)
 		if source.Kind == "view" {
 			// A private view under the same event carries its direct boundary
 			// to the holder's obligation only when the obligation is about the
 			// view's content. The view is read directly and never entered: its
 			// own graph links stay on its own line.
-			if !eventAt || source.At != m.At {
+			if !eventAt || sourceAt != at {
 				continue
 			}
 			if !wordsRead {
@@ -1066,7 +1549,7 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 		}
 		sourceKey, sourceHasQuote := obligationQuoteKey(source)
 		sameQuote := hasQuote && sourceHasQuote && sourceKey == key
-		if source.Kind != "fact" || (!sameQuote && source.At != m.At) {
+		if source.Kind != "fact" || (!sameQuote && sourceAt != at) {
 			continue
 		}
 		sameSubject := sameQuote && slices.ContainsFunc(b.aboutKeys(source.About), func(who string) bool {
@@ -1093,7 +1576,7 @@ func (e *awarenessEval) obligationSiblings(m *memory.KnownMemory) []memory.Known
 			// Each sibling is inspected once. Explicit graph links still apply
 			// their own inheritance rules, including any obligations they reach.
 			rows := e.contextSource(source, false)
-			rows = append(rows, e.contextAt(source.At, source.Turn, source.At != m.At)...)
+			rows = append(rows, e.contextAt(sourceAt, source.Turn, sourceAt != at)...)
 			turns := fullKnowledgeTurns(rows, b.whoKey)
 			for _, a := range rows {
 				if isAwarenessBoundary(a) && !resolvesBoundary(turns, a.Target, b.whoKey(a.Who), a) {
@@ -1117,7 +1600,7 @@ func (b *AwarenessBook) obligationViewLinked(m, view *memory.KnownMemory, words 
 		return false
 	}
 	if m.Basis != nil {
-		if ref, _, _ := strings.Cut(strings.TrimSpace(m.Basis.Ref), "."); ref == view.ID {
+		if ref, _, _ := strings.Cut(canonicalReference(m.Basis.Ref), "."); ref == view.ID {
 			return true
 		}
 	}
@@ -1358,7 +1841,7 @@ func (b *AwarenessBook) wasObject(current, m *memory.KnownMemory, rows []memory.
 // walks; wasSource applies the replacing record's object check to each.
 func (e *awarenessEval) wasWalk(ref string, before int) *awarenessMemo {
 	b := e.b
-	id, _, _ := strings.Cut(ref, ".")
+	id, _, _ := strings.Cut(canonicalReference(ref), ".")
 	if e.has(id) {
 		return nil
 	}
@@ -1430,7 +1913,7 @@ func memoryWasIDs(m *memory.KnownMemory) []string {
 	var was []string
 	add := func(refs []string) {
 		for _, ref := range refs {
-			if id, _, _ := strings.Cut(ref, "."); !slices.Contains(was, id) {
+			if id, _, _ := strings.Cut(canonicalReference(ref), "."); !slices.Contains(was, id) {
 				was = append(was, id)
 			}
 		}
@@ -1458,6 +1941,7 @@ func isStateSlot(slot string) bool {
 }
 
 func (b *AwarenessBook) formerlyProtection(id string) ([]memory.KnownAwareness, bool) {
+	id = canonicalReference(id)
 	rows, secret := b.protect(b.carried[id], nil, false)
 	m := b.byID[id]
 	if m == nil {
@@ -1467,7 +1951,7 @@ func (b *AwarenessBook) formerlyProtection(id string) ([]memory.KnownAwareness, 
 	defer b.mu.Unlock()
 	rows, secret = b.protectObject(m, rows, secret)
 	if closing, ok := b.closed[id]; ok {
-		rows, secret = b.protect(b.carried[closing.Ref], rows, secret)
+		rows, secret = b.protect(b.carried[canonicalReference(closing.Ref)], rows, secret)
 	}
 	e := b.newEval(awarenessPath{id: true})
 	rows, secret = e.protectAt(id, rows, secret)
@@ -1542,6 +2026,7 @@ func (b *AwarenessBook) basisSource(ref string, before int, path awarenessPath) 
 // effect carries its own audience. A turn cutoff applies only once retired.
 func (e *awarenessEval) basisSource(ref string, before int) ([]memory.KnownAwareness, bool) {
 	b := e.b
+	ref = canonicalReference(ref)
 	id, _, _ := strings.Cut(ref, ".")
 	source := b.byID[id]
 	key := id
@@ -1627,12 +2112,13 @@ func (e *awarenessEval) basisProtection(m *memory.KnownMemory, quote bool) basis
 			source, _ := e.basisSource(ref, m.Turn)
 			rows = b.appendUnresolved(rows, source)
 		}
-		source, secret := e.basisSource(bs.Ref, m.Turn)
-		id, _, _ := strings.Cut(bs.Ref, ".")
+		basisRef := canonicalReference(bs.Ref)
+		source, secret := e.basisSource(basisRef, m.Turn)
+		id, _, _ := strings.Cut(basisRef, ".")
 		if ref := b.byID[id]; quote && ref != nil && ref.Body != "" {
 			result := basisAwareness{rows: append(rows, source...), secret: len(rows) > 0 || secret}
 			if secret {
-				result.protectedQuote = b.carried[bs.Ref]
+				result.protectedQuote = b.carried[basisRef]
 				if len(result.protectedQuote) == 0 {
 					result.protectedQuote = b.refs(id)
 				}
@@ -1668,6 +2154,7 @@ func (e *awarenessEval) contextInheritance(m *memory.KnownMemory, rows []memory.
 // applies only to a retired record.
 func (e *awarenessEval) contextAt(ref string, before int, includeDirect bool) []memory.KnownAwareness {
 	b := e.b
+	ref = canonicalReference(ref)
 	id, _, _ := strings.Cut(ref, ".")
 	if id == "" || e.has(id) {
 		return nil
@@ -1723,6 +2210,7 @@ type recordAwareness struct {
 }
 
 func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) recordAwareness {
+	id = canonicalReference(id)
 	rows, secret := b.protect(b.refs(id), nil, false)
 	base, _, _ := strings.Cut(id, ".")
 	m := b.byID[base]
@@ -1740,8 +2228,9 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 	var inherited bool
 	switch {
 	case p.Completes != "":
-		rows, secret = b.protect(b.carried[p.Completes], rows, secret)
-		rows, secret = e.protectAt(p.Completes, rows, secret)
+		ref := canonicalReference(p.Completes)
+		rows, secret = b.protect(b.carried[ref], rows, secret)
+		rows, secret = e.protectAt(ref, rows, secret)
 	case p.Pinned:
 		rows, secret = e.protectAt(base, rows, secret)
 	default:
@@ -1756,7 +2245,7 @@ func (b *AwarenessBook) resolveRecordAwareness(id string, p AwarenessPlacement) 
 		inherited = inherited || below
 	}
 	if closing, ok := b.closed[base]; ok && !p.omitClosing {
-		rows, secret = b.protect(b.carried[closing.Ref], rows, secret)
+		rows, secret = b.protect(b.carried[canonicalReference(closing.Ref)], rows, secret)
 	}
 	// The placement controls only the direct quotation. Every other edge
 	// carries unresolved boundaries and leaves source history behind.
@@ -1885,9 +2374,12 @@ func (b *AwarenessBook) PersonAwareness(id string, people, references []string, 
 	for _, a := range p.Unresolved {
 		who := b.whoKey(a.Who)
 		if _, ok := status[who]; ok {
-			if a.Kind == "hide_from" {
+			knowledge := b.explicitKnowledge(p, rows, id, who)
+			if knowledge.Partial {
+				status[who] = "partial"
+			} else if knowledge.Concealed {
 				status[who] = "concealed"
-			} else if status[who] != "concealed" {
+			} else {
 				status[who] = "absent"
 			}
 		}
@@ -1942,6 +2434,11 @@ func (b *AwarenessBook) protectObject(m *memory.KnownMemory, rows []memory.Known
 // of each row it adds (objectOriginProtector); the rows and the secret flag
 // are the same whether origins is asked for or not.
 func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory.KnownAwareness, whoKey func(string) string, publicIDs map[string]string) objectOriginProtector {
+	if len(aware) == 0 && len(k.BodyBoundaries) == 0 {
+		return func(_ *memory.KnownMemory, _ int64, rows []memory.KnownAwareness, secret bool, _ *[]string) ([]memory.KnownAwareness, bool) {
+			return rows, secret
+		}
+	}
 	entities := map[string]memory.KnownName{}
 	people := map[string]bool{}
 	knownNames := map[string]string{}
@@ -2238,7 +2735,7 @@ func secretObjectProtectionWithOrigins(k memory.Known, aware map[string][]memory
 						return mentions(m.Body, name)
 					})
 					linksToBoundary := func(ref string) bool {
-						base, _, _ := strings.Cut(ref, ".")
+						base, _, _ := strings.Cut(canonicalReference(ref), ".")
 						return b.id != "" && base == b.id
 					}
 					linked := linksToBoundary(m.At) || (m.Basis != nil &&
@@ -2406,7 +2903,7 @@ type AwarenessProvenance struct {
 // A knows row resolves only a boundary on its own target, as in delivery,
 // so a record's own knows never clears what it inherits.
 func (b *AwarenessBook) RecordProvenance(id string) []AwarenessProvenance {
-	base, _, _ := strings.Cut(id, ".")
+	base, _, _ := strings.Cut(canonicalReference(id), ".")
 	m := b.byID[base]
 	if m == nil {
 		return nil
@@ -2461,7 +2958,7 @@ func (b *AwarenessBook) RecordProvenance(id string) []AwarenessProvenance {
 		add("secret_below", below)
 	}
 	if closing, ok := b.closed[base]; ok {
-		closed, _ := b.protect(b.carried[closing.Ref], nil, false)
+		closed, _ := b.protect(b.carried[canonicalReference(closing.Ref)], nil, false)
 		add("closed", closed)
 	}
 	add("basis", e.basisProtection(m, true).rows)

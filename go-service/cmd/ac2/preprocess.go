@@ -288,27 +288,65 @@ func readWidePrepRest(ctx context.Context, db *store.DB, scope []memory.ScopedTu
 		}
 	}
 	var reading prepRestReading
+	var gap *store.SceneGapDiag
+	capOrder := order
 	if len(order) <= prepWideMaxRestCandidates {
 		reading = readPrepRest(wide, order)
 	}
-	if len(reading.lines) < len(order) && db != nil && len(scope) != 0 && prepWideMaxRestCandidates > 0 && prepWideMaxRestChars > 0 {
+	needsPriority := len(reading.lines) < len(order)
+	if rec.Trace != nil {
+		if rec.Trace.SceneGap == nil {
+			rec.Trace.SceneGap = &store.SceneGapDiag{}
+		}
+		gap = rec.Trace.SceneGap
+		if needsPriority {
+			gap.PrioritizationReason = "scene_priority_unobserved"
+			gap.UnobservedReason = "scene_priority_unobserved"
+		} else {
+			gap.PrioritizationReason = "within_read_budget"
+			gap.UnobservedReason = "within_read_budget"
+		}
+	}
+	prioritize := needsPriority && prepWideMaxRestCandidates > 0 && prepWideMaxRestChars > 0
+	if prioritize && db != nil && len(scope) != 0 {
 		chat := scope[len(scope)-1].OwnSource().Session
 		if chat != "" {
 			segments, err := db.LTMReader(chat, "public").LoadSceneSegments(ctx, scope)
 			if err == nil && len(segments) > 0 {
-				reading = readPrepRest(wide, prioritizePrepScenes(wide, order, segments[max(0, len(segments)-2):]))
+				recent := segments[max(0, len(segments)-2):]
+				capOrder = prioritizePrepScenes(wide, order, recent, gap)
+				reading = readPrepRest(wide, capOrder)
+				if gap != nil {
+					gap.PrioritizationReason = "prioritized"
+					for _, s := range recent {
+						gap.PrioritizedScenes = append(gap.PrioritizedScenes, s.SegmentID)
+					}
+				}
+			} else if gap != nil {
+				gap.PrioritizationReason = "no_public_segments"
+				if err != nil {
+					gap.PrioritizationReason = "scene_index_read_failed"
+				}
 			}
 		}
 	}
-	if len(order) > prepWideMaxRestCandidates && reading.lines == nil {
+	if needsPriority && reading.lines == nil {
 		reading = readPrepRest(wide, order)
 	}
 	rec.ReadCandidates, rec.ReadChars, rec.CappedRest = len(reading.lines), reading.chars, len(order)-len(reading.lines)
+	if rec.Trace != nil {
+		for _, i := range capOrder {
+			id := wide.IDs[i]
+			if _, read := reading.lines[id]; !read {
+				rec.Trace.CappedIDs = append(rec.Trace.CappedIDs, id)
+			}
+		}
+	}
 	return reading
 }
 
 // Scene and trace turns both refer to the request's story scope.
-func prioritizePrepScenes(wide store.Delivery, order []int, recent []store.SceneSegment) []int {
+func prioritizePrepScenes(wide store.Delivery, order []int, recent []store.SceneSegment, observe ...*store.SceneGapDiag) []int {
 	inScene := make(map[string]bool)
 	for _, row := range wide.Trace {
 		for _, s := range recent {
@@ -323,6 +361,9 @@ func prioritizePrepScenes(wide store.Delivery, order []int, recent []store.Scene
 		for _, i := range order {
 			if inScene[wide.IDs[i]] == preferred {
 				prioritized = append(prioritized, i)
+				if preferred && len(observe) > 0 && observe[0] != nil && len(observe[0].PrioritizedIDs) < store.MaxSceneGapSampleIDs {
+					observe[0].PrioritizedIDs = append(observe[0].PrioritizedIDs, wide.IDs[i])
+				}
 			}
 		}
 	}
@@ -330,6 +371,7 @@ func prioritizePrepScenes(wide store.Delivery, order []int, recent []store.Scene
 }
 
 func rejectStalePrep(basic, wide store.Delivery, basicLines map[string]string, digests map[string]decisionDigest, p0 map[string]float64, ai map[string]bool, rec *store.PreprocessRecord) {
+	stale := map[string]bool{}
 	valid := make(map[string]bool, len(digests))
 	check := func(d store.Delivery, i int, id string) {
 		if want, ok := digests[id]; ok {
@@ -354,10 +396,21 @@ func rejectStalePrep(basic, wide store.Delivery, basicLines map[string]string, d
 		_, wasBasic := basicLines[id]
 		if judged || (ai != nil && wasBasic) {
 			rec.StaleRejected++
+			stale[id] = true
 		}
 		delete(digests, id)
 		delete(p0, id)
 		delete(ai, id)
+	}
+	if rec.Trace != nil {
+		for _, ids := range [][]string{rec.Trace.BasicIDs, rec.Trace.WideIDs} {
+			for _, id := range ids {
+				if stale[id] {
+					rec.Trace.StaleIDs = append(rec.Trace.StaleIDs, id)
+					delete(stale, id)
+				}
+			}
+		}
 	}
 }
 
@@ -418,10 +471,16 @@ func askUnrelatedWithLanes(ctx context.Context, slots prepSlots, dec provider.De
 				out[id] = v
 				rec.Reused++
 				mu.Unlock()
+				if rec.Trace != nil {
+					rec.Trace.ReusedIDs = append(rec.Trace.ReusedIDs, id)
+				}
 				continue
 			}
 			keys[id] = key
 			part = append(part, q)
+			if rec.Trace != nil {
+				rec.Trace.DecisionAskedIDs = append(rec.Trace.DecisionAskedIDs, id)
+			}
 		}
 		if len(part) == 0 {
 			<-slots
@@ -461,6 +520,9 @@ func askAI(ctx context.Context, ai provider.Chatter, state string, ids []string,
 		fmt.Fprintf(&b, "L%d %s\n", i+1, l)
 	}
 	rec.AICalls++
+	if rec.Trace != nil {
+		rec.Trace.AIAskedIDs = slices.Clone(ids)
+	}
 	r, err := ai.Chat(ctx, prepAIHead+"\n\n[대화]\n"+state+"\n\n[기억 줄]\n"+b.String())
 	if err != nil {
 		return nil, err
@@ -593,13 +655,74 @@ func removeLowerPriorityAdditions(d store.Delivery, added []string, only, wideSe
 	return changed
 }
 
+func unobservedPreprocess(basic store.Delivery, scope []memory.ScopedTurn, dr store.DeliveryRequest, input, mode, reason string) *store.PreprocessRecord {
+	state := prepState(input, scope, basic.Window)
+	scopeDigest := dr.Snapshot.ScopeDigest()
+	tag := prepTraceFallback(reason)
+	return &store.PreprocessRecord{Mode: mode, Ran: "go", Fallback: reason, Trace: &store.PreprocessTrace{
+		Digest: fmt.Sprintf("%x", decisionHash(scopeDigest, state, basic.Block)), ScopeDigest: scopeDigest,
+		BasicIDs: slices.Clone(basic.IDs), FinalIDs: slices.Clone(basic.IDs), FallbackReason: tag,
+		SceneGap: &store.SceneGapDiag{UnobservedReason: tag, PrioritizationReason: "wide_read_not_run"},
+	}}
+}
+
+func prepTraceFallback(reason string) string {
+	switch reason {
+	case "", "ttl_guard_bypass", "store_failed", "decision_off", "ai_off", "fresh_delivery_failed",
+		"nothing_to_choose", "wide_list_failed", "decision_failed", "ai_failed", "ai_and_decision_failed",
+		"unknown_mode", "final_delivery_failed", "memory_changed":
+		return reason
+	default:
+		return "preprocess_connection_error"
+	}
+}
+
 // preprocess runs the request's mode over the basic delivery and returns the
 // delivery to send with what was done. JEV alone returns the basic delivery
 // unchanged on a decision error; AI + JEV retains its available-model behavior.
-func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.ScopedTurn, dr store.DeliveryRequest, basic store.Delivery, input string) (store.Delivery, *store.PreprocessRecord) {
+func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.ScopedTurn, dr store.DeliveryRequest, basic store.Delivery, input string) (final store.Delivery, _ *store.PreprocessRecord) {
 	started := time.Now()
-	rec := &store.PreprocessRecord{Mode: p.mode, Ran: "go"}
-	defer func() { rec.MS = time.Since(started).Milliseconds() }()
+	trace := &store.PreprocessTrace{BasicIDs: slices.Clone(basic.IDs), SceneGap: &store.SceneGapDiag{PrioritizationReason: "wide_read_not_run"}}
+	trace.ScopeDigest = dr.Snapshot.ScopeDigest()
+	rec := &store.PreprocessRecord{Mode: p.mode, Ran: "go", Trace: trace}
+	initialKnownEpoch := db.KnownEpoch()
+	observationCtx := ctx
+	defer func() {
+		rec.MS = time.Since(started).Milliseconds()
+		trace.FinalIDs = slices.Clone(final.IDs)
+		trace.FallbackReason = prepTraceFallback(rec.Fallback)
+		trace.AskedIDs = slices.Clone(trace.AIAskedIDs)
+		asked := make(map[string]bool, len(trace.AIAskedIDs))
+		for _, id := range trace.AIAskedIDs {
+			asked[id] = true
+		}
+		for _, id := range trace.DecisionAskedIDs {
+			if !asked[id] {
+				trace.AskedIDs = append(trace.AskedIDs, id)
+			}
+		}
+		gap := trace.SceneGap
+		switch {
+		case gap.PrioritizationReason == "within_read_budget":
+			// The wide reader did not use scenes.
+		case len(scope) == 0:
+			gap.UnobservedReason = "no_scope"
+		case db.KnownEpoch() != initialKnownEpoch:
+			gap.UnobservedReason = "snapshot_changed"
+		default:
+			diag, err := db.DiagnoseSceneGapForDelivery(observationCtx, scope, dr.Snapshot)
+			switch {
+			case err != nil:
+				gap.UnobservedReason = "scene_diagnosis_failed"
+			case db.KnownEpoch() != initialKnownEpoch:
+				gap.UnobservedReason = "snapshot_changed"
+			default:
+				diag.PrioritizedScenes, diag.PrioritizationReason = gap.PrioritizedScenes, gap.PrioritizationReason
+				diag.PrioritizedIDs = gap.PrioritizedIDs
+				*gap = diag
+			}
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, prepTimeout)
 	defer cancel()
 	// The wide list and the final renders share one read of the memory with
@@ -629,11 +752,12 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		}
 		return fresh
 	}
+	state := prepState(input, scope, basic.Window)
+	trace.Digest = fmt.Sprintf("%x", decisionHash(trace.ScopeDigest, state, basic.Block))
 	if len(basic.IDs) == 0 && p.mode != store.PreprocessJev {
 		rec.Fallback = "nothing_to_choose"
 		return refreshBasic(), rec
 	}
-	state := prepState(input, scope, basic.Window)
 	// the decision model reads the input and the last decisionTurns turns
 	// of the window (1.1 C1); the AI reads the window
 	decState := prepState(input, scope, min(basic.Window, decisionTurns))
@@ -665,6 +789,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		if err != nil {
 			return fail("wide_list_failed", err)
 		}
+		trace.WideIDs = slices.Clone(wide.IDs)
 		// The basic delivery's lines are asked in a request of their own and
 		// the rest of the wide list apart: asked within the wide list, 8 of
 		// 193 basic lines fell on the other side of 0.5, while the same
@@ -688,6 +813,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		for i := range groups {
 			group := &groups[i]
 			if len(group.ids) != 0 {
+				group.record.Trace = &store.PreprocessTrace{}
 				wg.Go(func() {
 					group.answers, group.err = askUnrelatedWithLanes(ctx, slots, p.decider, decState, group.ids, func(id string) string { return group.lines[id] }, group.secret, &group.record)
 				})
@@ -699,6 +825,10 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 		for i, group := range groups {
 			maps.Copy(p0, group.answers)
 			r := group.record
+			if r.Trace != nil {
+				trace.DecisionAskedIDs = append(trace.DecisionAskedIDs, r.Trace.DecisionAskedIDs...)
+				trace.ReusedIDs = append(trace.ReusedIDs, r.Trace.ReusedIDs...)
+			}
 			rec.Reused += r.Reused
 			rec.Asked += r.Asked
 			rec.DecisionCalls += r.DecisionCalls
@@ -755,8 +885,9 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var r store.PreprocessRecord
+				r := store.PreprocessRecord{Trace: &store.PreprocessTrace{}}
 				p0, decErr = askUnrelatedWithLanes(ctx, slots, p.decider, decState, basic.IDs, func(id string) string { return basicLines[id] }, basic.SecretIDs, &r)
+				trace.DecisionAskedIDs, trace.ReusedIDs = r.Trace.DecisionAskedIDs, r.Trace.ReusedIDs
 				rec.Reused = r.Reused
 				rec.Asked, rec.DecisionCalls, rec.DecisionRejected, rec.InputTokens = r.Asked, r.DecisionCalls, r.DecisionRejected, r.InputTokens
 			}()
@@ -805,6 +936,13 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 	}
 	if p.mode == store.PreprocessJev {
 		only, added = pickWide(basic, wide, p0, dr.Chars, dr.Secret)
+		seen := make(map[string]bool, len(trace.WideIDs))
+		for _, id := range slices.Concat(trace.BasicIDs, trace.WideIDs) {
+			if !seen[id] && !only[id] && p0[id] >= 0.5 {
+				trace.ModelRejectedIDs = append(trace.ModelRejectedIDs, id)
+			}
+			seen[id] = true
+		}
 	} else {
 		only = make(map[string]bool, len(basic.IDs))
 		for _, id := range basic.IDs {
@@ -820,9 +958,22 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			}
 			if !out {
 				only[id] = true
+			} else {
+				trace.ModelRejectedIDs = append(trace.ModelRejectedIDs, id)
 			}
 		}
 	}
+	recordOnly := func() {
+		trace.OnlyIDs = trace.OnlyIDs[:0]
+		for _, ids := range [][]string{basic.IDs, added} {
+			for _, id := range ids {
+				if only[id] {
+					trace.OnlyIDs = append(trace.OnlyIDs, id)
+				}
+			}
+		}
+	}
+	recordOnly()
 	d := basic
 	changed := len(added) > 0
 	for _, id := range basic.IDs {
@@ -843,6 +994,7 @@ func preprocess(ctx context.Context, p *prepDeps, db *store.DB, scope []memory.S
 			if round == 3 || !removeLowerPriorityAdditions(d, added, only, wide.SecretIDs) {
 				break
 			}
+			recordOnly()
 		}
 	}
 	if !epochsCurrent() {

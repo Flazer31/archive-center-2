@@ -79,7 +79,7 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 	if !found {
 		s = lifecycle.NewSession(from)
 	}
-	var pairs []chatCopy
+	var pairs, propPairs []chatCopy
 	// the source's final turn (confirm_trailing): matched, and its pair when
 	// it is copied (nil when the destination turn has memory already)
 	var trailingPair *chatCopy
@@ -101,6 +101,9 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 			}
 			last := i == len(own)-1
 			trailingMatched = trailingMatched || last
+			if !dry {
+				propPairs = append(propPairs, chatCopy{t.OwnSource(), target[i].OwnSource()})
+			}
 			// A copied parent turn reads the parent's current memory; an
 			// unmade parent can instead have the branch's own generation.
 			src, err := d.chatReadSource(t)
@@ -210,7 +213,9 @@ func (d *DB) chatOperation(op, from, to string, dry, trailing bool) (ChatOpResul
 		}
 	}
 	if op != "delete" {
-		turns, memories, r, err := copyChatJobs(tx, pairs, dry, false, copyChatContext{protection: protection, manualOwner: from, allowed: allowed})
+		turns, memories, r, err := copyChatJobs(tx, pairs, dry, false, copyChatContext{
+			protection: protection, manualOwner: from, allowed: allowed, destination: to, propPairs: propPairs,
+		})
 		if err != nil {
 			return out, err
 		}
@@ -537,13 +542,54 @@ var coreChatItemTables = []chatTable{
 	{name: "gen_items", prefix: "", refs: []string{"item_id"}},
 }
 
+// copyScopedPeople includes the destination's inherited and attached past
+// names, using the same current jobs as the destination's read views.
+func copyScopedPeople(tx *sql.Tx, chat string) (map[string]bool, error) {
+	session, found, err := loadSessionOn(tx, chat)
+	if err != nil || !found {
+		return map[string]bool{}, err
+	}
+	reader := &DB{sql: snapshotSQL{tx}}
+	jobs, err := reader.scopeJobs(memory.ScopeOf(session))
+	if err != nil {
+		return nil, err
+	}
+	_, people, err := reader.scopePersonIDs(jobs, nil)
+	return people, err
+}
+
 type copyChatContext struct {
 	protection  *AwarenessBook
 	manualOwner string
 	allowed     map[string]bool
+	destination string
+	propPairs   []chatCopy
 }
 
 func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context ...copyChatContext) (int, int, *resolver, error) {
+	var options copyChatContext
+	if len(context) != 0 {
+		options = context[0]
+	}
+	var props []propCopy
+	if !dry {
+		var err error
+		props, err = planPropCopies(tx, pairs, materialize, options)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+	}
+	writeBindings := func(r *resolver, rowIDs map[string]int64) error {
+		if len(props) == 0 {
+			return nil
+		}
+		return lifecycleRegistry().each(func(e Extension) error {
+			if e.copyPropBindings == nil {
+				return nil
+			}
+			return e.copyPropBindings(tx, props, r, rowIDs)
+		})
+	}
 	jobs := map[int64]int64{}
 	ids := map[string]string{}
 	var sourceJobs []int64
@@ -631,8 +677,40 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			ancestor = previous
 		}
 	}
-	if dry || len(sourceJobs) == 0 {
+	if dry {
 		return turns, mems, nil, nil
+	}
+	if len(sourceJobs) == 0 {
+		if options.manualOwner != "" {
+			needed := map[string]bool{}
+			if err := collectCopyOwnedNameRefs(tx, options.manualOwner, needed); err != nil {
+				return 0, 0, nil, err
+			}
+			for ref := range needed {
+				ref := canonicalReference(ref)
+				if _, isName := detailID(ref, 'N'); !isName {
+					continue
+				}
+				mapped, err := existingPropReference(tx, options.destination, ref)
+				if err != nil {
+					return 0, 0, nil, err
+				}
+				if mapped != "" {
+					ids[ref] = mapped
+				}
+			}
+		}
+		r := &resolver{ids: ids}
+		rowIDs := map[string]int64{}
+		if err := writeBindings(r, rowIDs); err != nil {
+			return 0, 0, nil, err
+		}
+		if len(rowIDs) > 0 {
+			if err := copyExistingPropNameReferences(tx, options.manualOwner, options.destination, rowIDs, r); err != nil {
+				return 0, 0, nil, err
+			}
+		}
+		return turns, mems, r, nil
 	}
 	for old, id := range jobs {
 		var parent sql.NullInt64
@@ -700,14 +778,23 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 	// Names referenced from an unpaired source turn still need their own
 	// distinct destination IDs. Do not copy that turn's unrelated memories.
 	needed := map[string]bool{}
-	if len(context) > 0 && context[0].manualOwner != "" {
-		owner := context[0].manualOwner
-		if err := lifecycleRegistry().each(func(e Extension) error {
-			if e.copyOwnedNameRefs == nil {
-				return nil
+	for _, copy := range props {
+		ref := canonicalReference(copy.prop.OwnerRef)
+		if _, name := detailID(ref, 'N'); name {
+			if !copy.materialize && !copy.update && ids[ref] == "" {
+				mapped, err := existingPropReference(tx, copy.destination, ref)
+				if err != nil {
+					return 0, 0, nil, err
+				}
+				if mapped != "" {
+					ids[ref] = mapped
+				}
 			}
-			return e.copyOwnedNameRefs(tx, owner, needed)
-		}); err != nil {
+			needed[ref] = true
+		}
+	}
+	if options.manualOwner != "" {
+		if err := collectCopyOwnedNameRefs(tx, options.manualOwner, needed); err != nil {
 			return 0, 0, nil, err
 		}
 	}
@@ -1036,6 +1123,9 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 			}
 		}
 	}
+	if err := writeBindings(&r, rowIDs); err != nil {
+		return 0, 0, nil, err
+	}
 	if err := copyNameReferenceRecords(tx, destination, jobs, sourceJobs, rowIDs, &r, journal, operations); err != nil {
 		return 0, 0, nil, err
 	}
@@ -1046,6 +1136,15 @@ func copyChatJobs(tx *sql.Tx, pairs []chatCopy, dry, materialize bool, context .
 		}
 	}
 	return turns, mems, &r, nil
+}
+
+func collectCopyOwnedNameRefs(tx *sql.Tx, owner string, needed map[string]bool) error {
+	return lifecycleRegistry().each(func(e Extension) error {
+		if e.copyOwnedNameRefs == nil {
+			return nil
+		}
+		return e.copyOwnedNameRefs(tx, owner, needed)
+	})
 }
 
 func updateChatRow(tx *sql.Tx, table string, row chatRow, key string) error {

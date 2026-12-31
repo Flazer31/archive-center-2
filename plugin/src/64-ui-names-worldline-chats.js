@@ -242,7 +242,125 @@
   // from it. The order of the list and the map's zoom are kept while the
   // settings stay loaded.
   let wlSortV3 = "desc", wlZoomV3 = 1;
-  async function worldlineTab(body, chatId) {
+  const PROP_STATUS = Object.freeze({ available: "원문 일치", revised: "원문 수정됨", rerolled: "리롤됨", deleted: "삭제됨", out_of_scope: "범위 밖", unverified: "확인 불가" });
+  const propStatus = (status) => Object.hasOwn(PROP_STATUS, status) ? PROP_STATUS[status] : PROP_STATUS.unverified;
+
+  function propArchive(chatId, current) {
+    const base = "?chat_id=" + encodeURIComponent(chatId);
+    const list = el("div", { class: "ac2-list" }), work = el("div", { class: "ac2-field" });
+    const note = msgBox();
+    const read = (path, extra = "") => bridge(path + base + extra + "&include_secret=" + includeStorySecrets(), { method: "GET" });
+    const post = (path, data) => bridge(path, { method: "POST", body: JSON.stringify({ chat_id: chatId, ...data }) });
+    const veil = sbtn("", () => {
+      graphMask = !graphMask;
+      return load();
+    });
+    const box = sb1("극중 소품 원문함", "타임라인에서 턴을 열고 ‘소품 등록’을 눌러 주세요.",
+      el("div", { class: "ac2-acts" }, veil, sbtn("소품 목록 새로고침", () => load())), note.node, work, list);
+    let listRead = 0, actionRead = 0;
+    const startAction = (...children) => { work.replaceChildren(...nodes(...children)); return ++actionRead; };
+    const live = () => current() && box.isConnected;
+    const active = (readID, include) => live() && readID === actionRead && include === includeStorySecrets();
+    const open = async (id) => {
+      const mine = startAction(setHelp("원문 읽는 중…")), include = includeStorySecrets();
+      const r = await read("/v2/props/open", "&id=" + encodeURIComponent(id));
+      if (!active(mine, include)) return;
+      if (!r.ok) { work.replaceChildren(setHelp(errText(r))); return; }
+      const { prop, status, text } = r.json;
+      work.replaceChildren(el("div", { class: "ac2-item" }, el("b", {}, prop?.title || "소품 원문"),
+        tag(propStatus(status), status === "available" ? "ok" : "warn"),
+        status === "available" && typeof text === "string" ? el("div", { class: "ac2-pre" }, text) : null));
+    };
+    const remove = (p) => {
+      const slot = el("div");
+      startAction(slot);
+      return askHere(slot, "‘" + p.title + "’ 소품을 원문함에서 지울까요?", "소품 지우기", async () => {
+        const r = await post("/v2/props/delete", { id: p.id });
+        if (r.ok && live()) await load();
+        return r;
+      });
+    };
+    const load = async () => {
+      const mine = ++listRead;
+      startAction();
+      note.clear();
+      veil.textContent = graphMask ? "비밀 보이기" : "비밀 가리기";
+      list.replaceChildren(setHelp("소품 읽는 중…"));
+      const r = await read("/v2/props");
+      if (mine !== listRead || !live()) return;
+      if (!r.ok) { list.replaceChildren(); return note.show(errText(r), false); }
+      if (r.json.enabled === false) { box.remove(); return; }
+      const props = r.json.props || [];
+      list.replaceChildren(...(props.length ? props.map((p) => el("div", { class: "ac2-item" },
+        el("div", { class: "ac2-top" }, el("b", { class: "ac2-main" }, p.title), tag(p.kind || "기타"),
+          p.locator?.turn > 0 ? tag(p.locator.turn + "턴") : null, tag(propStatus(p.status), p.status === "available" ? "ok" : "warn")),
+        el("div", { class: "ac2-acts" }, sbtn("원문 열기", () => open(p.id)), sbtn("소품 정보 고치기", () => edit(p)), sbtn("소품 삭제", () => remove(p)))))
+        : [setHelp("등록한 소품이 없어요.")]));
+    };
+    const edit = (p, source) => {
+      const title = el("input", { id: "ac2-prop-title", value: p?.title || "" });
+      const kind = el("input", { id: "ac2-prop-kind", value: p?.kind || "" });
+      const secret = el("input", { type: "checkbox", class: "ac2-check" });
+      secret.checked = p?.secret === true;
+      const message = msgBox();
+      const mine = actionRead + 1;
+      const save = sbtn(p ? "소품 정보 저장" : "원문함에 등록", async () => {
+        if (writing) return message.show(BUSY_TEXT, false);
+        const metadata = { title: title.value.trim(), kind: kind.value.trim(), secret: secret.checked };
+        if (!metadata.title) return message.show("소품 제목을 넣어 주세요.", false);
+        const locator = source?.locator();
+        if (!p && !locator) return message.show("원문 행에서 시작과 끝 범위를 골라 주세요.", false);
+        message.clear();
+        save.disabled = true;
+        const r = await oneWrite(() => p ? post("/v2/props/update", { id: p.id, ...metadata }) : post("/v2/props", { ...metadata, locator }), null, message.node);
+        save.disabled = false;
+        if (mine !== actionRead || !live()) return;
+        if (!r.ok) return message.show(r.json?.status ? propStatus(r.json.status) : errText(r), false);
+        return load();
+      }, "ac2-primary");
+      startAction(source?.node || null, setField("ac2-prop-title", "제목", title), setField("ac2-prop-kind", "종류", kind),
+        el("label", { class: "ac2-row" }, secret, "비밀 소품"), el("div", { class: "ac2-acts" }, save, sbtn("취소", () => startAction())), message.node);
+    };
+    const register = async (turnID) => {
+      if (!live()) return;
+      const mine = startAction(setHelp("턴의 원문 행을 읽는 중…")), include = includeStorySecrets();
+      try { box.scrollIntoView({ block: "nearest" }); } catch (_) { /* the pane may not support scrolling */ }
+      const r = await read("/v2/props/turn-rows", "&turn_id=" + encodeURIComponent(turnID));
+      if (!active(mine, include)) return;
+      if (!r.ok) { work.replaceChildren(setHelp(errText(r))); return; }
+      const rows = r.json.rows || [];
+      if (!rows.length) { work.replaceChildren(setHelp("이 턴에 고를 수 있는 원문 행이 없어요.")); return; }
+      const rowPicker = el("select", { id: "ac2-prop-row" }, ...rows.map((row, i) => el("option", { value: i },
+        (row.row_role === "user" ? "입력" : row.row_role === "assistant" ? "응답" : row.row_role) + " " + (i + 1))));
+      const source = el("textarea", { class: "ac2-area ac2-wide", rows: "5", readonly: "readonly", "aria-label": "소품 원문 범위 선택" });
+      const bound = (id) => el("input", { id: "ac2-prop-" + id, type: "number", min: "0", step: "1" });
+      const start = bound("start"), end = bound("end");
+      const row = () => rows[Number(rowPicker.value)];
+      const showRow = () => { source.value = row().text; start.value = end.value = ""; };
+      rowPicker.addEventListener("change", showRow);
+      showRow();
+      // A textarea normalizes CRLF. Convert its selection offsets back to the live row's UTF-16 offsets.
+      const takeSelection = () => {
+        if (!(source.selectionEnd > source.selectionStart)) return;
+        const units = row().text.match(/\r\n|[\s\S]/g);
+        start.value = units.slice(0, source.selectionStart).join("").length;
+        end.value = units.slice(0, source.selectionEnd).join("").length;
+      };
+      source.addEventListener("select", takeSelection);
+      const locator = () => {
+        const { text, ...coordinates } = row();
+        const a = Number(start.value), b = Number(end.value);
+        if (!start.value || !end.value || !Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || a >= b || b > text.length) return null;
+        return { ...coordinates, span_unit: "utf16", start: a, end: b };
+      };
+      edit(null, { locator, node: el("div", { class: "ac2-field" }, setField("ac2-prop-row", "원문 행", rowPicker), source,
+        setHelp("원문을 드래그하거나 UTF-16 위치를 직접 입력하세요. 시작은 포함하고 끝은 제외해요."),
+        setField("ac2-prop-start", "시작 위치", start), setField("ac2-prop-end", "끝 위치", end)) });
+    };
+    return { box, load, register };
+  }
+
+  async function worldlineTab(body, chatId, readStory) {
     const msg = msgBox();
     const openChat = (await chatInView()).open;
     chatId = chatId || (await chatInView()).id;
@@ -255,7 +373,9 @@
     let selected = 0, selectionRead = 0;
     const nodeOf = new Map(), rowOf = new Map(); // turn -> its mark on the map, its row in the list
     let xOf = new Map(); // turn -> where it sits along the rail
-    const other = (chat) => async () => { body.replaceChildren(); await worldlineTab(body, chat); };
+    const other = (chat) => async () => { body.replaceChildren(); await worldlineTab(body, chat, readStory); };
+    const story = readStory?.();
+    let archive = null;
     const count = el("small", {});
     const where = el("div", { class: "ac2-v3-sub" });
     const svg = svgEl("svg", { class: "ac2-v3-lsvg", role: "group", "aria-label": "이야기 지도" });
@@ -359,6 +479,7 @@
         el("div", { class: "ac2-v3-col" },
           tags.length ? el("div", { class: "ac2-tags" }, ...tags) : null,
           said("입력", v.user || ""), said("답", v.reply || "(아직 없음)"),
+          archive?.box.isConnected && turnId > 0 && !v.off ? sbtn("소품 등록", () => archive.register(turnId)) : null,
           versions.length ? el("details", { class: "ac2-fold" }, el("summary", {}, "다른 답 보기 (" + versions.length + "개)"),
             el("div", { class: "ac2-help" }, "기억은 지금 답으로 만들어요."),
             ...versions.map((x, i) => said((VERSION_TEXT[x.kind] || x.kind) + " " + (i + 1), x.text))) : null),
@@ -535,6 +656,9 @@
       if (shown) { drawList(shown); if (selected) reopen(); }
     }) } }, el("option", { value: "desc" }, "최근 턴부터"), el("option", { value: "asc" }, "첫 턴부터"));
     sort.value = wlSortV3;
+    const snap = story && await story;
+    if (body.screenCurrent && !body.screenCurrent()) return;
+    if (snap?.ok && snap.json?.props_enabled === true) archive = propArchive(chatId, body.screenCurrent || (() => body.isConnected));
     body.append(
       el("div", { class: "ac2-v3-pagehead" },
         el("div", {}, el("h1", {}, "타임라인", count), where),
@@ -542,9 +666,10 @@
           tool("−", "지도 축소", () => zoomBy(0.8)), tool("+", "지도 확대", () => zoomBy(1.25)),
           tool("처음", "첫 턴으로", toFirst), tool("지금", "최근 턴으로", toNow), sort,
           elsewhere && openChat ? el("button", { type: "button", class: "ac2-btn", on: { click: () => screenLeave(other(openChat)) } }, "열린 채팅으로") : null)),
-      map, msg.node, list);
+      archive?.box, map, msg.node, list);
     // a memory's editor open under a turn: asked before the turn closes or the screen is left
     setDirtyCheck(list, () => memDirty(list));
+    if (archive) archive.load().catch(recordPluginError);
     await load(0);
   }
 

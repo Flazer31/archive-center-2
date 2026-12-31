@@ -19,6 +19,45 @@ import (
 	"archivecenter2/goservice/internal/observe"
 )
 
+func TestRC5NegativeReadTimeoutUsesFormattedDSN(t *testing.T) {
+	cfg, err := connConfig("root@tcp(127.0.0.1:1)/example?readTimeout=-1s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatted := cfg.FormatDSN()
+	parsed, err := mysql.ParseDSN(formatted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReadTimeout != -time.Second || strings.Contains(formatted, "readTimeout=") || parsed.ReadTimeout != 0 {
+		t.Fatalf("read timeout before formatting: %v, after formatting: %v", cfg.ReadTimeout, parsed.ReadTimeout)
+	}
+
+	t.Run("runtime pools", func(t *testing.T) {
+		testDB(t)
+		dsn := dbDSNForTest(t) + "&readTimeout=-1s"
+		for _, observed := range []bool{false, true} {
+			opts := OpenOptions{}
+			wrapped := false
+			if observed {
+				opts.WrapConnector = func(conn driver.Connector) driver.Connector {
+					wrapped = true
+					return conn
+				}
+			}
+			db, err := openDB(dsn, opts)
+			if err != nil {
+				t.Fatalf("observed=%t: open runtime pool: %v", observed, err)
+			}
+			t.Cleanup(func() { db.Close() })
+			var got int
+			if err := db.sql.QueryRow("SELECT 1").Scan(&got); err != nil || got != 1 || wrapped != observed {
+				t.Fatalf("observed=%t: query after pool reuse: %d, wrapped=%t, err=%v", observed, got, wrapped, err)
+			}
+		}
+	})
+}
+
 func TestMaxStatementTimeRuntimeVsDDL(t *testing.T) {
 	for _, tc := range []struct {
 		params, want string

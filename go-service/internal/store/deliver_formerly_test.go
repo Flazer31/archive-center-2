@@ -121,14 +121,13 @@ func TestDeliverFormerlyAlreadyContained(t *testing.T) {
 func TestDeliverFormerlyTruncated(t *testing.T) {
 	long := strings.Repeat("가", 30) + " " + strings.Repeat("나", 30)
 	d, _, _ := formerlyChat(t, long, "", "서진의 연인", "", 2000, 4000)
-	i := strings.Index(d.Block, "(formerly T5: ")
-	if i < 0 {
-		t.Fatalf("suffix missing: %q", d.Block)
+	if strings.Contains(d.Block, "formerly") || strings.Contains(d.Block, "…") || !strings.Contains(d.Block, "서진의 연인") {
+		t.Fatalf("want current text with the long predecessor omitted: %q", d.Block)
 	}
-	rest := d.Block[i+len("(formerly T5: "):]
-	shown := rest[:strings.Index(rest, ")")]
-	if utf8.RuneCountInString(shown) > formerlyRunes || !strings.HasSuffix(shown, "…") || strings.Contains(shown, "\n") {
-		t.Fatalf("not cut to %d runes: %q", formerlyRunes, shown)
+	exact := strings.Repeat("가", 19) + " " + strings.Repeat("나", 20)
+	d, _, _ = formerlyChat(t, exact, "", "서진의 연인", "", 2000, 4000)
+	if !strings.Contains(d.Block, "(formerly T5: "+exact+")") {
+		t.Fatalf("want the full 40-rune predecessor: %q", d.Block)
 	}
 }
 

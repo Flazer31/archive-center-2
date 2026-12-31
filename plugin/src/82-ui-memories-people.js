@@ -112,7 +112,7 @@
     const note = msgBox();
     let open = !!o.open, shown = !(secret && graphMask), gone = false;
     // read from Go once the row is open and shown, kept while the row lives
-    let evidence = null, awareHome = null;
+    let evidence = null, awareHome = null, spoilerMasked = false;
     const say = (text, ok) => { slot.replaceChildren(note.node); note.show(text, ok); };
     const detailPath = () => "/v2/memories/detail?chat_id=" + encodeURIComponent(chatId) + "&turn_id=" + m.turn_id + "&id=" + encodeURIComponent(m.id) + "&limit=1";
     const write = async (path, req) => {
@@ -240,16 +240,21 @@
     const draw = () => {
       if (gone) return;
       // while the text is veiled, who or what it is about stays off the page too
-      const who = shown ? [m.owner ? m.owner + "의 생각" : "", m.about, m.slot].filter(Boolean).join(", ") : "";
+      const who = shown && !spoilerMasked ? [m.owner ? m.owner + "의 생각" : "", m.about, m.slot].filter(Boolean).join(", ") : "";
       const label = [o.turn && m.turn ? m.turn + "턴" : "", KIND_V3[m.kind] || KIND_TEXT[m.kind] || m.kind || "", who].filter(Boolean).join(", ");
       const tags = nodes(secret ? tag("비밀", "vio") : null, m.hold === "pin" ? tag("고정", "acc") : null, m.hold === "mute" ? tag("빼 둠", "warn") : null,
         readOnly ? tag("이어받음") : null, m.replaced ? tag("바뀐 값") : null);
       const tone = secret ? "berry" : KIND_DOT[m.kind] || "";
-      const head = el("button", { type: "button", class: "ac2-v3-rowhead", "aria-expanded": String(open), on: { click: () => { open = !open; draw(); } } },
+      const head = el("button", { type: "button", class: "ac2-v3-rowhead", "aria-expanded": String(open), on: { click: () => {
+        open = !open;
+        if (!open && evidence?.spoilerMasked) { evidence = null; awareHome = null; }
+        draw();
+      } } },
         el("i", { class: "ac2-v3-rowdot", ...(tone ? { "data-tone": tone } : {}), "aria-hidden": "true" }),
         el("span", { class: "ac2-v3-rowmain" },
           el("span", { class: "ac2-v3-memlabel" }, label),
-          shown ? el("span", { class: "ac2-v3-rowtext" }, m.body || "") : el("span", { class: "ac2-v3-masked" }, iconSvg("lock"), "비밀 기억 (가려 둠)"),
+          shown && !spoilerMasked ? el("span", { class: "ac2-v3-rowtext" }, m.body || "")
+            : el("span", { class: "ac2-v3-masked" }, iconSvg("lock"), spoilerMasked ? "배역 스포일러 (가려 둠)" : "비밀 기억 (가려 둠)"),
           tags.length ? el("span", { class: "ac2-v3-rowmeta" }, ...tags) : null));
       // 여러 개 고르기: a box on the row (never on a memory read from the parent chat)
       let pick = null;
@@ -264,7 +269,7 @@
         openTop = el("div", { class: "ac2-v3-memopen" }, el("div", { class: "ac2-v3-ro" }, iconSvg("lock"), "비밀 기억이라 내용과 근거를 가려 두었어요."),
           el("div", { class: "ac2-acts" }, sbtn("보기", reveal)));
       } else if (open) {
-        openTop = el("div", { class: "ac2-v3-memopen" }, readOnly
+        openTop = spoilerMasked ? null : el("div", { class: "ac2-v3-memopen" }, readOnly
           ? el("div", { class: "ac2-v3-ro" }, iconSvg("lock"), "부모 채팅에서 이어받은 기억이라 여기서는 읽기만 해요.")
           : el("div", { class: "ac2-acts", role: "group", "aria-label": "이 기억으로 할 일" }, sbtn("고치기", edit),
             sbtn(m.hold === "pin" ? "고정 풀기" : "늘 넣기", () => holdIt(m.hold === "pin" ? "" : "pin")),
@@ -275,12 +280,23 @@
           home.hidden = true;
           awareHome = home;
           // a memory read from the parent chat keeps its awareness read only, whatever Go's row says
-          evidence = evidenceBox(chatId, m, false, { aware: (aw) => {
+          evidence = evidenceBox(chatId, m, false, { masked: () => {
+            if (!item.isConnected) return;
+            spoilerMasked = true;
+            slot.replaceChildren();
+            home.replaceChildren();
+            home.hidden = true;
+            draw();
+          }, unmasked: () => {
+            if (!spoilerMasked || !item.isConnected) return;
+            spoilerMasked = false;
+            draw();
+          }, aware: (aw) => {
             home.replaceChildren(el("h4", { class: "ac2-v3-sech" }, "누가 알고 있나"), awarenessSection(chatId, m, readOnly ? { ...aw, editable: false } : aw));
             home.hidden = false;
           } });
         }
-        const rows = memoryDetails(m);
+        const rows = spoilerMasked ? [] : memoryDetails(m);
         openRest = el("div", { class: "ac2-v3-memopen" },
           evidence ? el("div", { class: "ac2-v3-memsec" }, el("h4", { class: "ac2-v3-sech" }, "이 말에서 나왔어요"), evidence) : null,
           awareHome,
@@ -705,7 +721,64 @@
   const peopleSel = new Map(); // chat -> the name shown
   // a name another screen asked for: a narrow screen shows its profile first
   let peopleOpenAsk = false;
-  function peopleListV3(chatId, toSub) {
+  const awarenessState = (state) => ({ confirmed: "앎", partial: "일부 앎", concealed: "숨겨짐", absent: "앎 기록 없음" })[state] || state || "기록 없음";
+  const awarenessEvidence = (item) => [item.via, item.extent, item.turn > 0 ? item.turn + "턴" : ""].filter(Boolean).join(", ");
+  const includeStorySecrets = () => graphMask ? "0" : "1";
+
+  function characterAwarenessBox(chatId, personRef) {
+    const rows = el("div", { class: "ac2-list" }, setHelp("읽는 중…"));
+    const box = sb1("인물별 앎 점검표", "", rows);
+    const section = (title, items, known, unlocked) => el("section", { class: "ac2-field" }, el("h4", { class: "ac2-v3-sech" }, title),
+      ...(items?.length ? items.map((item) => el("div", { class: "ac2-item" }, el("b", {}, item.target_id),
+        setHelp([awarenessState(item.state), awarenessEvidence(item), !known ? item.reason || "이유 기록 없음" : ""].filter(Boolean).join(", ")),
+        known && unlocked && item.preview ? el("div", { class: "ac2-text" }, item.preview) : null)) : [setHelp("해당 항목이 없어요.")]));
+    const load = async () => {
+      const include = includeStorySecrets();
+      const r = await bridge("/v2/awareness/character?chat_id=" + encodeURIComponent(chatId) + "&person_ref=" + encodeURIComponent(personRef) + "&include_secret=" + include, { method: "GET" });
+      if (!box.isConnected || include !== includeStorySecrets()) return;
+      if (!r.ok) { rows.replaceChildren(setHelp(errText(r)), sbtn("다시 시도", load)); return; }
+      if (r.json.enabled !== true) { box.remove(); return; }
+      rows.replaceChildren(section("알고 있는 비밀", r.json.known_secrets, true, include === "1"), section("아직 모르는 비밀", r.json.unknown_secrets, false, false));
+    };
+    box.load = load;
+    return box;
+  }
+
+  function spoilerRoleBox(chatId, current, redraw) {
+    const body = el("div", { class: "ac2-field" }, setHelp("읽는 중…")), note = msgBox();
+    const box = sb1("배역 기준 스포일러 가림", "이 채팅에서 맡은 배역을 골라 주세요.", body, note.node);
+    const valid = () => current() && box.isConnected;
+    const load = async () => {
+      const r = await bridge("/v2/awareness/spoiler-role?chat_id=" + encodeURIComponent(chatId), { method: "GET" });
+      if (!valid()) return;
+      if (!r.ok) { body.replaceChildren(setHelp(errText(r)), sbtn("다시 시도", load)); return; }
+      if (r.json.enabled !== true) { box.remove(); return; }
+      const { active, people = [], player_refs: playerRefs = [] } = r.json;
+      const choices = new Map(people.map((p) => [p.id, p.name || p.id]));
+      for (const ref of playerRefs) if (!choices.has(ref)) choices.set(ref, ref);
+      const checks = [...choices].map(([ref, name]) => {
+        const check = el("input", { type: "checkbox", class: "ac2-check" });
+        check.checked = playerRefs.includes(ref);
+        return { ref, check, label: el("label", { class: "ac2-row" }, check, name) };
+      });
+      const save = (refs) => screenLeave(async () => {
+        if (!valid()) return;
+        if (writing) return note.show(BUSY_TEXT, false);
+        note.clear();
+        const result = await oneWrite(() => bridge("/v2/awareness/spoiler-role", { method: "POST", body: JSON.stringify({ chat_id: chatId, player_refs: refs }) }), null, note.node);
+        if (!result.ok) return note.show(errText(result), false);
+        if (valid()) return redraw();
+      });
+      body.replaceChildren(...nodes(active === true ? el("div", { class: "ac2-msg ac2-ok", role: "status" }, "배역 스포일러 가림 적용 중") : null,
+        ...checks.map((c) => c.label), checks.length ? null : setHelp("고를 수 있는 배역이 없어요."),
+        checks.length ? el("div", { class: "ac2-acts" }, sbtn("배역 저장", () => save(checks.filter((c) => c.check.checked).map((c) => c.ref)), "ac2-primary"),
+          active === true ? sbtn("배역 선택 해제", () => save([])) : null) : null));
+    };
+    load().catch(recordPluginError);
+    return box;
+  }
+
+  function peopleListV3(chatId, toSub, story) {
     const enc = encodeURIComponent(chatId);
     const box = el("div", { class: "ac2-v3-ppanes", "data-view": peopleOpenAsk ? "profile" : "list" });
     peopleOpenAsk = false;
@@ -810,7 +883,11 @@
       const rowsOf = (rows) => calmRows(rows.map((m) => memRowV3(chatId, m, { turn: true })), 6);
       const sec = (title, n2, ...kids) => el("section", { class: "ac2-v3-findsec" }, el("h3", { class: "ac2-v3-sech" }, title, n2 === null ? null : el("small", {}, n2 + "개")), ...nodes(...kids));
       // what is kept from this person (Go's graph records): told as a secret, opened in 기억, where it stays veiled while the veil is on
-      const kept = kind === "person" && g ? (g.records || []).filter((r) => r && ((r.hidden_people || r.hidden_from || []).includes(n.id) || (r.person_awareness && r.person_awareness[n.id] === "concealed"))) : [];
+      const snap = story && await story;
+      if (mine !== profReads || !prof.isConnected) return;
+      const awareness = kind === "person" && /^N\d+$/.test(n.id) && snap?.ok && snap.json?.awareness_views_enabled === true
+        ? characterAwarenessBox(chatId, n.id) : null;
+      const kept = !awareness && kind === "person" && g ? (g.records || []).filter((r) => r && ((r.hidden_people || r.hidden_from || []).includes(n.id) || (r.person_awareness && r.person_awareness[n.id] === "concealed"))) : [];
       const keptRow = (r) => el("div", { class: "ac2-v3-row" }, el("div", { class: "ac2-v3-rowline" },
         el("button", { type: "button", class: "ac2-v3-rowhead", on: { click: () => openMemoryJump({ id: r.id, inherited: !!r.inherited, protected: true }, chatId) } },
           el("i", { class: "ac2-v3-rowdot", "data-tone": "berry", "aria-hidden": "true" }),
@@ -838,6 +915,7 @@
         duty.length ? sec("할 일", duty.length, rowsOf(duty)) : null,
         known.length ? sec("알아 둔 사실", known.length, rowsOf(known)) : null,
         views.length ? sec("속마음", views.length, rowsOf(views)) : null,
+        awareness,
         kept.length ? sec("모르는 비밀", kept.length, el("div", { class: "ac2-help" }, n.name + "에게 숨긴 기억이에요."), calmRows(kept.map(keptRow), 6)) : null,
         links.length ? sec("함께한 사람", links.length, el("div", { class: "ac2-v3-ents" }, ...links.map(linkBtn))) : null,
         sceneRows.length ? sec("나온 장면", sceneTotal, rowsOf(sceneRows),
@@ -845,6 +923,7 @@
         changes.length ? el("details", { class: "ac2-fold ac2-v3-findsec" }, el("summary", {}, "바뀐 값 " + changes.length + "개"), el("div", { class: "ac2-list" }, ...changes.map(changeRow))) : null,
         isTracked ? sec("몸 상태", null, el("div", { class: "ac2-row" }, sbtn("몸 상태 보기", () => { selectedBodyPerson.set(chatId, n.id); return toSub("body"); }))) : null,
         nothing ? el("div", { class: "ac2-v3-empty" }, "이 이름으로 모인 기억이 아직 없어요.") : null));
+      if (awareness) awareness.load().catch(recordPluginError);
     };
     const load = async () => {
       const mine = ++reads;

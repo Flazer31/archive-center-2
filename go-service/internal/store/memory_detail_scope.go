@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 
 	"archivecenter2/goservice/internal/lifecycle"
 	"archivecenter2/goservice/internal/memory"
@@ -90,6 +91,136 @@ type detailScope struct {
 	db   *DB
 	chat string
 	jobs map[int64]*DetailLocator
+}
+
+func detailReferenceBase(ref string) (string, bool) {
+	base, _, _ := strings.Cut(ref, ".")
+	base = canonicalRecordID(base)
+	return base, canonicalIDPattern.MatchString(base)
+}
+
+// retiredDetailSource uses the live remake lineage to verify that a former
+// job belongs to a turn the chat can still read. It never loads retired text.
+func (s *detailScope) retiredDetailSource(job int64) (*DetailLocator, error) {
+	var session string
+	var turn int
+	err := s.db.sql.QueryRow(`SELECT session_key,turn_id FROM gen_jobs WHERE job_id=? AND source_key=CONCAT('remade:',job_id)`, job).Scan(&session, &turn)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for {
+		var next int64
+		err = s.db.sql.QueryRow(`SELECT job_id FROM gen_jobs WHERE session_key=? AND turn_id=? AND parent_job=? AND job_id>? ORDER BY job_id LIMIT 1`, session, turn, job, job).Scan(&next)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		loc, err := s.locate(next)
+		if err != nil || loc != nil {
+			return loc, err
+		}
+		job = next
+	}
+}
+
+func (s *detailScope) unavailableReference(r DetailRelated, id string, job int64) (DetailRelated, error) {
+	r.Status = "out_of_scope"
+	loc, err := s.retiredDetailSource(job)
+	if err != nil || loc == nil {
+		return r, err
+	}
+	r.Status = "retired"
+	if _, ok := detailID(id, 'M'); ok {
+		r.Secret, err = s.followEvidence(id, loc.Turn, map[string]int{})
+	} else {
+		r.Secret, err = s.protected(id)
+	}
+	return r, err
+}
+
+// The detail flag reports whether any of the scoped provenance is protected.
+// Walk reference and retirement metadata only; retired coordinates never
+// grant access to a record body or to the source text that informed it.
+func (s *detailScope) evidenceProtected(refs []detailRef, before int, root string) (bool, error) {
+	seen := map[string]int{root: before}
+	for _, ref := range refs {
+		switch ref.field {
+		case "about", "basis.from", "basis.ref":
+			if secret, err := s.followEvidence(ref.id, before, seen); err != nil || secret {
+				return secret, err
+			}
+		}
+	}
+	return false, nil
+}
+
+func (s *detailScope) followEvidence(ref string, before int, seen map[string]int) (bool, error) {
+	id, ok := detailReferenceBase(ref)
+	if !ok || seen[id] >= before {
+		return false, nil
+	}
+	seen[id] = before
+	if _, isMemory := detailID(id, 'M'); !isMemory {
+		node, err := s.node(id)
+		return node.Secret, err
+	}
+	var job int64
+	err := s.db.sql.QueryRow(`SELECT job_id FROM memories WHERE id=?`, id[1:]).Scan(&job)
+	if err == sql.ErrNoRows {
+		err = s.db.sql.QueryRow(`SELECT job_id FROM gen_items WHERE item_id=? ORDER BY job_id DESC LIMIT 1`, id).Scan(&job)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	loc, err := s.locate(job)
+	if err != nil {
+		return false, err
+	}
+	var refs []string
+	readRef := func(rows *sql.Rows) error {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			return err
+		}
+		refs = append(refs, ref)
+		return nil
+	}
+	if loc == nil {
+		loc, err = s.retiredDetailSource(job)
+		if err != nil || loc == nil || loc.Turn > before {
+			return false, err
+		}
+		err = s.db.each(`SELECT IF(kind=?, '', ref) FROM awareness WHERE job_id=? AND target=? AND kind IN (?,?)`,
+			[]any{retiredBasisKind, loc.Job, retiredBasisPrefix + id, retiredBasisKind, retiredSourceKind}, readRef)
+	} else {
+		if loc.Turn > before {
+			return false, nil
+		}
+		if protected, err := s.protected(id); err != nil || protected {
+			return protected, err
+		}
+		err = s.db.each(`SELECT ref FROM search_refs WHERE job_id=? AND item=? AND field IN ('at','about','basis','basis_from')`, []any{job, id}, readRef)
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, source := range refs {
+		if source == "" {
+			return true, nil // text-free retired boundary marker
+		}
+		if protected, err := s.followEvidence(source, loc.Turn, seen); err != nil || protected {
+			return protected, err
+		}
+	}
+	return false, nil
 }
 
 // locate checks a job against the chat's existing read scope, reading bodies

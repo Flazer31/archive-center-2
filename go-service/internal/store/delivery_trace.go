@@ -146,8 +146,11 @@ type DeliverySummary struct {
 	Stages []DeliveryStage `json:"stages,omitempty"`
 	// Memories is the management view of the delivered records as they
 	// were when sent (later edits do not change it).
-	Memories  []InjectedMemory   `json:"memories"`
-	BodyLines []InjectedBodyLine `json:"body_lines,omitempty"`
+	Memories         []InjectedMemory          `json:"memories"`
+	BodyLines        []InjectedBodyLine        `json:"body_lines,omitempty"`
+	LineMap          []DeliveryLineEntry       `json:"line_map,omitempty"`
+	OutcomeBreakdown *DeliveryOutcomeBreakdown `json:"outcome_breakdown,omitempty"`
+	LineStats        *DeliveryLineStats        `json:"line_stats,omitempty"`
 	// Preprocess is what a preprocessing mode did (nil when off)
 	Preprocess *PreprocessRecord `json:"preprocess,omitempty"`
 	// Narrative is what narrative support did (nil when off)
@@ -155,6 +158,57 @@ type DeliverySummary struct {
 	// Prefix compares the request with the chat's previous one (1.1 A2);
 	// nil for the first request since the backend started
 	Prefix *RequestPrefix `json:"prefix,omitempty"`
+}
+
+// DeliveryLineEntry locates a non-empty physical line by its zero-based
+// index in Block or RetainedBlock. It carries provenance without line text.
+type DeliveryLineEntry struct {
+	Block      string   `json:"block,omitempty"`
+	Lane       string   `json:"lane,omitempty"`
+	Kind       string   `json:"kind,omitempty"`
+	LineIndex  int      `json:"line_index,omitempty"`
+	MemoryIDs  []string `json:"memory_ids,omitempty"`
+	SourceTurn int      `json:"source_turn,omitempty"`
+	Runes      int      `json:"runes,omitempty"`
+	Secret     bool     `json:"secret,omitempty"`
+}
+
+// DeliveryOutcomeBreakdown partitions the scoped records at candidate
+// admission, then counts the final outcomes in candidate order.
+type DeliveryOutcomeBreakdown struct {
+	ScopedMemories    int `json:"scoped_memories,omitempty"`
+	InRecentWindow    int `json:"in_recent_window,omitempty"`
+	Muted             int `json:"muted,omitempty"`
+	Replaced          int `json:"replaced,omitempty"`
+	ScopeExcluded     int `json:"scope_excluded,omitempty"`
+	EnteredCandidates int `json:"entered_candidates,omitempty"`
+	DeliveredGeneral  int `json:"delivered_general,omitempty"`
+	DeliveredSecret   int `json:"delivered_secret,omitempty"`
+	DroppedCeiling    int `json:"dropped_ceiling,omitempty"`
+	DroppedContrast   int `json:"dropped_contrast,omitempty"`
+	DroppedParent     int `json:"dropped_parent,omitempty"`
+	DroppedNotChosen  int `json:"dropped_not_chosen,omitempty"`
+	DroppedOther      int `json:"dropped_other,omitempty"`
+}
+
+// DeliveryLineStats counts each line in Block once, independent of the
+// retained copy of some of those lines.
+type DeliveryLineStats struct {
+	General *DeliveryLaneStats `json:"general,omitempty"`
+	Secret  *DeliveryLaneStats `json:"secret,omitempty"`
+}
+
+type DeliveryLaneStats struct {
+	MemoryLines                int     `json:"memory_lines,omitempty"`
+	DistinctTurns              int     `json:"distinct_turns,omitempty"`
+	TopTurn                    int     `json:"top_turn,omitempty"`
+	TopTurnLines               int     `json:"top_turn_lines,omitempty"`
+	TopTurnRunes               int     `json:"top_turn_runes,omitempty"`
+	TopTurnSharePct            float64 `json:"top_turn_share_pct,omitempty"`
+	MetaLines                  int     `json:"meta_lines,omitempty"`
+	MetaRunes                  int     `json:"meta_runes,omitempty"`
+	SameSourceDuplicateRecords int     `json:"same_source_duplicate_records,omitempty"`
+	RepeatedDeliveredIDs       int     `json:"repeated_delivered_ids,omitempty"`
 }
 
 // DeliveryTrace is one stored delivery.

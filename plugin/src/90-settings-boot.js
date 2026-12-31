@@ -217,10 +217,12 @@
     setDirtyCheck(pane, () => { const base = sendingBudget || savedBudget; return memIn.value !== base[0] || secIn.value !== base[1]; });
   }
   // 설정 > 화면: the theme (this device) and the chat screen's small mark (the backend)
-  function settingsScreenV3(pane, o) {
+  async function settingsScreenV3(pane, o) {
     const themeSeg = v3Seg("밝기", [["light", "밝게"], ["dark", "어둡게"]], uiTheme, async (t) => { themeSeg.set(t); await setTheme(t); o.drawTheme(); });
     themeSegSync = (t) => themeSeg.set(t);
     pane.append(sb1("밝기", "이 기기에만 저장해요. 채팅 화면의 작은 표시도 같은 밝기를 따라요.", themeSeg), hudSettingsBox({ preview: true }));
+    const story = await storySettingsBox(o.snapshot, o.current, o.changed);
+    if (story && o.current()) pane.append(story);
   }
   // 설정 > 관리 > 지금 하는 일: what the backend is doing now, as /v2/runtime
   // and /v2/system tell it (read when drawn, on 새로고침 and after a write).
@@ -292,6 +294,8 @@
   async function openSettings() {
     const opening = ++settingsOpening;
     settingsGeneration++;
+    let storySnapshot = null;
+    const readStory = () => storySnapshot || (storySnapshot = settingsView());
     if (!document.getElementById("ac2-style")) {
       const st = document.createElement("style");
       st.id = "ac2-style";
@@ -541,7 +545,7 @@
     const subNav = (subs, value, onPick, label) => el("nav", { class: "ac2-sub", "aria-label": label },
       ...subs.map(([k, text]) => el("button", { type: "button", class: "ac2-subtab", "aria-pressed": String(k === value), on: { click: () => onPick(k) } }, text)));
     const SCREENS = {
-      home: (pane, current) => homeTab(pane, current),
+      home: (pane, current) => homeTab(pane, current, readStory),
       record: (pane) => turnTab(pane),
       fix: (pane, current) => fixTab(pane, current),
       // 채팅 관리: the open chat's card holds 지난 대화로 기억 만들기 and HypaMemory
@@ -557,6 +561,7 @@
         const v = await chatInView();
         if (!current()) return;
         if (!v.id) { pane.append(msg.node); return msg.show(ERR_TEXT.chat_required, false); }
+        const story = readStory();
         const holder = part(current);
         const seg = el("div", { class: "ac2-v3-seg", role: "group", "aria-label": "인물 갈래" });
         const go = (k) => {
@@ -567,12 +572,17 @@
             on: { click: () => (key === peopleSub ? undefined : leave(() => go(key))) } }, text)));
           // leaving 관계도 takes its SVG out of the page with the part
           holder.replaceChildren(k === "names" ? memoryNamesBox(v.id) : k === "body" ? memoryBodyBox(v.id)
-            : k === "graph" ? graphView(v.id, (r) => openMemoryJump(r, v.id)) : peopleListV3(v.id, (next) => leave(() => go(next))));
+            : k === "graph" ? graphView(v.id, (r) => openMemoryJump(r, v.id)) : peopleListV3(v.id, (next) => leave(() => go(next)), story));
         };
         pane.append(el("div", { class: "ac2-v3-pagehead" }, el("div", {}, el("h1", {}, "인물"))), seg, holder);
         go(PEOPLE_SUBS.some(([key]) => key === peopleSub) ? peopleSub : "list");
+        const snap = await story;
+        if (current() && snap?.ok && snap.json?.awareness_views_enabled === true) {
+          const roles = spoilerRoleBox(v.id, current, draw);
+          pane.replaceChildren(pane.children[0], roles, seg, holder);
+        }
       },
-      timeline: (pane) => worldlineTab(pane),
+      timeline: (pane) => worldlineTab(pane, null, readStory),
       // 설정: its eight parts in a menu beside the part shown (from 900px); on a
       // narrow screen a button names the part and opens the same menu in a
       // sheet. Both are drawn and the style sheet shows one, so a turned or
@@ -676,7 +686,8 @@
           el("div", { class: "ac2-v3-setmain" }, pickBtn, head, holder, extra)));
         // the lines under the names, from one read of the saved settings
         const genAtRead = linkGen;
-        settingsView().then((snap) => {
+        const snapshot = storySnapshot = settingsView();
+        snapshot.then((snap) => {
           if (!current()) return;
           // a state told while this was read is the newer one, whichever way it went
           if (linkGen === genAtRead) setNote("link", linkNote(lastChipState === "offline" ? false : snap.ok));
@@ -703,7 +714,9 @@
           return undefined;
         }
         if (key === "amount") return budgetTab(holder);
-        if (key === "view") return settingsScreenV3(holder, { drawTheme });
+        if (key === "view") return settingsScreenV3(holder, { drawTheme, snapshot, current, changed: (field, enabled) => {
+          storySnapshot = Promise.resolve(storySnapshot).then((latest) => ({ ok: true, json: { ...(latest?.ok ? latest.json : null), [field]: enabled } }));
+        } });
         if (key === "link") {
           const conn0 = part(current);
           // the diagram first while the backend answers; while it does not, the
@@ -715,7 +728,7 @@
           place(lastChipState === "offline");
           holder.append(above, conn0, below);
           stopLoading(); // the screen is there: nothing more to say under it
-          return connTab(conn0, () => { if (current()) diagram.recheck(); });
+          return connTab(conn0, () => { if (current()) { storySnapshot = null; diagram.recheck(); } });
         }
         if (key === "care") {
           const upd = part(current);
@@ -776,7 +789,7 @@
     if (opening !== settingsOpening) return; // opened again while the theme was read
     screenGo = pick;
     drawTheme();
-    const reload = el("button", { type: "button", class: "ac2-v3-icon", title: "새로고침", "aria-label": "새로고침", on: { click: () => leave(() => { readChats().catch(recordPluginError); return draw(); }) } }, iconSvg("refresh"));
+    const reload = el("button", { type: "button", class: "ac2-v3-icon", title: "새로고침", "aria-label": "새로고침", on: { click: () => leave(() => { storySnapshot = null; readChats().catch(recordPluginError); return draw(); }) } }, iconSvg("refresh"));
     // 닫기 never asks: what the screen was doing ends with it
     const close = el("button", { type: "button", class: "ac2-v3-icon", title: "닫기", "aria-label": "닫기", on: { click: () => {
       dashboardRuntime = null; settingsOpening++; settingsGeneration++; stopLoading(); cacheMonWatch(null); stopConnCheck(); leaveSlot.replaceChildren(); popClose(); toastClear(); settingsVisible(false);

@@ -193,6 +193,7 @@ func (h *hud) injected(chat string, in *injection) {
 	summary := *in
 	summary.Block, summary.Memories, summary.ReadError = "", nil, ""
 	summary.BodyLines = nil
+	summary.Preprocess = preprocessSummary(in.Preprocess)
 	// The call is outside the status lock; pipeline -> HUD is the only
 	// lock order, also used by observation and view.
 	_ = h.pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) {

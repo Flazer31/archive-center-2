@@ -31,7 +31,7 @@ type ListedName struct {
 
 // ChatNames reads the same current scope as injection. Alias names remain
 // real names and relations, so Select resolves the old and new surfaces.
-func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, error) {
+func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn, roles ...*SpoilerRole) ([]ListedName, error) {
 	k, _, err := d.knownScope(memory.On(scope), false)
 	if err != nil {
 		return nil, err
@@ -52,11 +52,34 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 	for _, n := range k.Names {
 		names[n.ID] = n
 	}
+	role := firstSpoilerRole(roles)
 	alias := map[string]string{}
+	var concealedAliases []int64
 	for _, r := range k.Relations {
 		if (r.How == "alias" || r.How == "user_alias") && r.Name != r.SameAs && names[r.SameAs].ID != "" {
+			if role != nil && r.ID != "" && !role.Allows(r.ID) {
+				if id, ok := detailID(r.ID, 'R'); ok {
+					concealedAliases = append(concealedAliases, id)
+				}
+				continue
+			}
 			alias[r.Name] = r.SameAs
 		}
+	}
+	// User merges can carry the old name's protection on the alias relation.
+	// The known snapshot normalizes user_alias to alias, so read the stored kind.
+	concealedMerged := map[string]bool{}
+	if err := inJobChunks(concealedAliases, func(in string, args []any) error {
+		return d.each(`SELECT name_ref FROM name_relations WHERE how='user_alias' AND id IN `+in, args, func(rows *sql.Rows) error {
+			var ref string
+			if err := rows.Scan(&ref); err != nil {
+				return err
+			}
+			concealedMerged[ref] = true
+			return nil
+		})
+	}); err != nil {
+		return nil, err
 	}
 	read := map[string]string{} // each id's canonical name, walked once
 	canonical := func(id string) string {
@@ -72,8 +95,12 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 		uses[id][item] = true
 	}
 	for _, m := range k.Memories {
+		if role != nil && !role.AllowsMemoryDetail(MemoryDetail{ID: m.ID, Memory: m.Memory}) {
+			continue
+		}
 		memoryIDs[m.ID] = true
 		seen := map[string]bool{}
+		m.Effects = role.VisibleEffects(m)
 		for _, ref := range memory.MemoryRefs(m.Memory) {
 			seen[canonical(ref.Value)] = true
 		}
@@ -91,7 +118,7 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 	}
 	for _, a := range k.Awareness {
 		target, _, _ := strings.Cut(a.Target, ".")
-		if memoryIDs[target] {
+		if memoryIDs[target] && role.AllowsAwarenessTarget(a.Target) {
 			addUse(a.Who, target)
 			addUse(a.From, target)
 		}
@@ -99,13 +126,13 @@ func (d *DB) ChatNames(chat string, scope []memory.ScopedTurn) ([]ListedName, er
 	// the names read as another one, by that one, in the order of the names
 	aliasesOf := map[string][]memory.KnownName{}
 	for _, a := range k.Names {
-		if c := canonical(a.ID); c != a.ID {
+		if c := canonical(a.ID); c != a.ID && !concealedMerged[a.ID] {
 			aliasesOf[c] = append(aliasesOf[c], a)
 		}
 	}
 	out := []ListedName{}
 	for _, n := range k.Names {
-		if canonical(n.ID) != n.ID {
+		if canonical(n.ID) != n.ID || concealedMerged[n.ID] {
 			continue
 		}
 		v := ListedName{ID: n.ID, PersonUID: n.PersonUID, Name: n.Name, Type: n.Type, Memories: len(uses[n.ID]), Aliases: []string{}, AliasIDs: []string{}, Inherited: !owned[n.ID]}

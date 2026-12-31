@@ -112,7 +112,22 @@ func openDB(dsn string, opts OpenOptions) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("mysql", cfg.FormatDSN())
+	var db *sql.DB
+	if opts.WrapConnector == nil {
+		db, err = sql.Open("mysql", cfg.FormatDSN())
+	} else {
+		// The test observer uses the same DSN normalization as the runtime pool.
+		formatted := cfg.FormatDSN()
+		parsed, err := mysql.ParseDSN(formatted)
+		if err != nil {
+			return nil, err
+		}
+		connector, err := mysql.NewConnector(parsed)
+		if err != nil {
+			return nil, err
+		}
+		db = sql.OpenDB(opts.WrapConnector(connector))
+	}
 	if err != nil {
 		return nil, err
 	}

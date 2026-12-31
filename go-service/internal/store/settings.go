@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"maps"
@@ -29,6 +30,20 @@ var settingsSchema = []string{
 }
 
 func init() { schemaV20 = append(schemaV20, settingsSchema...) }
+
+const propsEnabledSetting = "props_enabled"
+const awarenessViewsSetting = "awareness_views_enabled"
+
+// AwarenessViewsEnabled is off until explicitly enabled.
+func (d *DB) AwarenessViewsEnabled(ctx context.Context) (bool, error) {
+	return propSetting(d.sql.QueryRowContext(ctx, `SELECT value FROM settings WHERE name=?`, awarenessViewsSetting))
+}
+
+// SetAwarenessViewsEnabled saves the view setting independently of chat roles.
+func (d *DB) SetAwarenessViewsEnabled(ctx context.Context, enabled bool) error {
+	_, err := d.sql.ExecContext(ctx, `INSERT INTO settings(name,value) VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)`, awarenessViewsSetting, strconv.FormatBool(enabled))
+	return err
+}
 
 // CacheTTLSettings uses seconds. A zero guard disables bypass.
 type CacheTTLSettings struct {

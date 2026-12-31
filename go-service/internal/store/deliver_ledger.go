@@ -29,15 +29,6 @@ import (
 // Whatever joins the text of two records needs both unprotected, or under
 // exactly the same protection.
 
-// clipRunes is text on one line, bounded as formerlyText bounds an earlier value.
-func clipRunes(text string) string {
-	text = strings.Join(strings.Fields(text), " ")
-	if utf8.RuneCountInString(text) > formerlyRunes {
-		text = strings.TrimSpace(string([]rune(text)[:formerlyRunes-1])) + "…"
-	}
-	return text
-}
-
 // sameAudience reports two texts that may stand on one line: neither is
 // protected, or both carry exactly the same protection.
 func sameAudience(a, b []memory.KnownAwareness) bool {
@@ -128,6 +119,7 @@ func protectedNameLookup(k memory.Known, book *AwarenessBook, names map[string]s
 		text := []string{memory.DocText(*m, names), m.Setting, m.Time, m.Scope, m.Terms, m.Outcome,
 			m.Expressed, m.Differs, m.Q, m.Slot, m.Mode, m.Aspect, m.Status}
 		text = append(text, m.Changed...)
+		text = append(text, m.Unlike...)
 		refs := memory.NameRefs(m.Memory)
 		if m.Basis != nil {
 			text = append(text, m.Basis.Via, m.Basis.From, m.Basis.Confidence)
@@ -218,20 +210,8 @@ func (find nameProtector) boundaries(m *memory.KnownMemory, rows []memory.KnownA
 }
 
 func recordProtectionWithNames(m *memory.KnownMemory, book *AwarenessBook, names nameProtector, placement AwarenessPlacement) (RecordProtection, recordAwareness) {
-	placement.omitClosing = m.Kind == "view"
-	p, line := book.deliveryRecordProtection(m.ID, placement)
-	rows := line.rows
-	if names != nil && placement.OmitBasis {
-		rows = slices.Concat(rows, p.Unresolved)
-	}
-	if named := names.boundaries(m, rows); len(named) != 0 {
-		p.Retained = true
-		p.Unresolved = distinctAwareness(append(p.Unresolved, named...))
-		conflicts := book.conflictingKnowledge(m.ID, placement, p.Unresolved, line.rows)
-		line.rows = slices.DeleteFunc(slices.Clone(line.rows), conflicts)
-		line.beforeWas = slices.DeleteFunc(slices.Clone(line.beforeWas), conflicts)
-	}
-	return p, line
+	evaluator := AwarenessEvaluator{book: book, nameProtection: names}
+	return evaluator.evaluate(m, placement)
 }
 
 // conflictingKnowledge also checks the full book's aliases and protection
@@ -758,6 +738,41 @@ type ledgerChange struct {
 	protection           RecordProtection
 	before, value, delta string
 	was                  memory.Refs
+	how, status          string
+}
+
+func (c ledgerChange) canSummarize() bool {
+	return c.m.Scope == "" && c.m.Terms == "" &&
+		(c.fact || !carriesCondition(c.m.Body, c.how, c.status)) &&
+		!slices.ContainsFunc([]string{c.before, c.value, c.delta}, func(text string) bool {
+			return text != "" && clipRunes(text) == ""
+		})
+}
+
+func (c ledgerChange) follows(prior ledgerChange) bool {
+	return !slices.ContainsFunc(c.was, func(ref string) bool {
+		ref = canonicalRecordID(ref)
+		return ref != prior.ref && ref != prior.m.ID
+	})
+}
+
+// A non-numeric bridge may repeat independently shown changes when an
+// additional, unresolved reference names no readable predecessor. An explicit
+// competing predecessor rules out the bridge.
+func (c ledgerChange) followsOrdinary(prior ledgerChange, book *AwarenessBook) bool {
+	if c.follows(prior) {
+		return true
+	}
+	matched := false
+	for _, ref := range c.was {
+		ref = canonicalRecordID(ref)
+		if ref == prior.ref || ref == prior.m.ID {
+			matched = true
+		} else if base, _, _ := strings.Cut(ref, "."); book.byID[base] != nil || len(book.retiredLinks[base])+len(book.retiredBases[base]) > 0 {
+			return false
+		}
+	}
+	return matched
 }
 
 // shown is what the change says of the value: the value and how much it
@@ -777,6 +792,7 @@ func (c ledgerChange) shown() string {
 type ledgerEntry struct {
 	// the records of the latest change and of the value before it
 	latest, base string
+	priorID      string // the earlier record whose value appears on a non-bridge line
 	// bridge: the latest change is in the turns the request holds, and the
 	// value it started from is not
 	bridge bool
@@ -809,9 +825,9 @@ func (e ledgerEntry) wanted(delivered map[string]bool, results map[string]string
 	if e.bridge {
 		return (only == nil || only[e.base] || holds[e.base] == HoldPin) &&
 			(!delivered[e.base] || kept[e.base] || e.missingResult) &&
-			!slices.ContainsFunc(e.bridgeRecords, func(id string) bool { return results[id] == "contrast_removed" })
+			!slices.ContainsFunc(e.bridgeRecords, func(id string) bool { return holds[id] == HoldMute || results[id] == "contrast_removed" })
 	}
-	if !e.mentioned || delivered[e.latest] || only != nil && !only[e.latest] {
+	if !e.mentioned || delivered[e.latest] || only != nil && !only[e.latest] || holds[e.latest] == HoldMute || holds[e.priorID] == HoldMute {
 		return false
 	}
 	if result, considered := results[e.latest]; considered {
@@ -831,6 +847,7 @@ type ledgerSource struct {
 	book                   *AwarenessBook
 	names                  map[string]string
 	nameProtection         nameProtector
+	awareness              *AwarenessEvaluator
 	publicWhoKey           func(string) string
 	standing               map[string]bool
 	replaced               *audienceReplaced
@@ -911,6 +928,9 @@ func (s ledgerSource) numericBridge(chain []ledgerChange, from int) (past []stri
 // fact) there is no entry in that audience. The public chain sees only public
 // records, while the full chain carries the union of its protected records.
 func changeLedger(s ledgerSource) []ledgerEntry {
+	if s.awareness == nil {
+		s.awareness = &AwarenessEvaluator{book: s.book, nameProtection: s.nameProtection, holds: s.holds}
+	}
 	type key struct {
 		who, slot string
 		literal   bool
@@ -920,6 +940,10 @@ func changeLedger(s ledgerSource) []ledgerEntry {
 	protections := map[string]RecordProtection{}
 	literals := map[string]bool{}
 	add := func(about, slot string, c ledgerChange) {
+		original := memory.Effect{About: about, Slot: slot, Before: c.before, Value: c.value, Delta: c.delta, Was: c.was}
+		if _, suffix, ok := strings.Cut(c.ref, "."); ok {
+			original.EffectUID, _ = strconv.Atoi(suffix)
+		}
 		about, slot = strings.TrimSpace(about), memory.NormalizeMemorySlot(strings.TrimSpace(slot))
 		if slot == "" {
 			return
@@ -949,8 +973,11 @@ func changeLedger(s ledgerSource) []ledgerEntry {
 		if p, ok := protections[c.m.ID]; ok {
 			c.protection = p
 		} else {
-			c.protection, _ = recordProtectionWithNames(c.m, s.book, s.nameProtection, AwarenessPlacement{})
+			c.protection, _ = s.awareness.evaluate(c.m, AwarenessPlacement{})
 			protections[c.m.ID] = c.protection
+		}
+		if (c.before != "" || c.delta != "") && !s.awareness.beforeAllowed(c.m, original, c.protection) {
+			c.before, c.delta = "", ""
 		}
 		at := key{s.book.whoKey(about), slot, literal}
 		pair := bySlot[at]
@@ -983,7 +1010,7 @@ func changeLedger(s ledgerSource) []ledgerEntry {
 				if len(was) == 0 {
 					was = m.Was
 				}
-				add(e.About, e.Slot, ledgerChange{m: m, ref: m.EffectRef(i), pos: p, before: e.Before, value: e.Value, delta: e.Delta, was: was})
+				add(e.About, e.Slot, ledgerChange{m: m, ref: m.EffectRef(i), pos: p, before: e.Before, value: e.Value, delta: e.Delta, was: was, how: e.How, status: e.Status})
 			}
 		}
 	}
@@ -1083,6 +1110,9 @@ func changeLedger(s ledgerSource) []ledgerEntry {
 func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledgerChange, numericOnly bool) (ledgerEntry, bool) {
 	latest := chain[len(chain)-1]
 	var e ledgerEntry
+	if !latest.canSummarize() {
+		return e, false
+	}
 	leaf := slot[strings.LastIndex(slot, "/")+1:]
 	e.mentioned = slices.ContainsFunc(anchors.said, func(text string) bool { return mentions(text, leaf) })
 	name := s.names[who]
@@ -1099,7 +1129,7 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		from--
 	}
 	var base *ledgerChange
-	if from >= 0 && s.holds[chain[from].m.ID] != HoldMute {
+	if from >= 0 && s.holds[chain[from].m.ID] != HoldMute && chain[from].canSummarize() {
 		base = &chain[from]
 	}
 
@@ -1140,7 +1170,7 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		e.bridgeRecords = []string{base.m.ID}
 		for i := from + 1; i < len(chain); i++ {
 			c := chain[i]
-			if s.holds[c.m.ID] == HoldMute || !joins(*base, c) {
+			if s.holds[c.m.ID] == HoldMute || !joins(*base, c) || !c.canSummarize() || !c.followsOrdinary(chain[i-1], s.book) || c.shown() == "" {
 				return e, false
 			}
 			changes = append(changes, c.shown())
@@ -1148,6 +1178,9 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		}
 		e.base = base.m.ID
 		value, turn := clipRunes(base.value), "T"+strconv.Itoa(base.m.Turn)
+		if value == "" {
+			return e, false
+		}
 		all := strings.Join(changes, ", ")
 		ko, en = head(base.m.Turn)
 		ko += value + " [" + turn + " 이후 변화: " + all + ", 최근 대화]"
@@ -1155,10 +1188,15 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		e.said = strings.Join([]string{name, value, all}, " ")
 	} else {
 		value, before := clipRunes(latest.value), clipRunes(latest.before)
-		protectedChange := base != nil && !joins(latest, *base)
-		if protectedChange {
-			base, before = nil, "" // what it was is another audience's
+		if latest.value != "" && value == "" {
+			return e, false
 		}
+		protectedChange := base != nil && !joins(latest, *base)
+		if protectedChange || base == nil && from >= 0 || base != nil && !latest.follows(*base) ||
+			len(latest.was) > 0 && (base == nil || s.awareness != nil && !s.awareness.canQuoteWas(latest.m, latest.was, latest.protection)) {
+			base, before = nil, ""
+		}
+		delta := clipRunes(latest.delta)
 		earlier, stamp := before, "formerly: "
 		if base != nil {
 			earlier, stamp = clipRunes(base.value), "formerly T"+strconv.Itoa(base.m.Turn)+": "
@@ -1166,7 +1204,7 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		if normalForm(earlier) == normalForm(value) {
 			earlier = ""
 		}
-		if latest.delta == "" && earlier == "" && !(protectedChange && e.secret && value != "") {
+		if delta == "" && earlier == "" && !(protectedChange && e.secret && value != "") {
 			return e, false // nothing changed
 		}
 		var koNotes, enNotes []string
@@ -1175,8 +1213,10 @@ func (s ledgerSource) entry(anchors sceneAnchors, who, slot string, chain []ledg
 		}
 		if earlier != "" {
 			koNotes, enNotes = append(koNotes, stamp+earlier), append(enNotes, stamp+earlier)
+			if base != nil {
+				e.priorID = base.m.ID
+			}
 		}
-		delta := clipRunes(latest.delta)
 		shown := value
 		if value == "" {
 			shown = delta
@@ -1299,11 +1339,15 @@ var closedLabels = map[string][2]string{
 func (r *deliveryRendering) closedTarget(line renderedRecord, e memory.Effect) (status, said string) {
 	label, closes := closedLabels[strings.ToLower(strings.TrimSpace(e.Status))]
 	target := r.book.byID[e.About]
-	if !closes || target == nil || target.InvalidKind || r.holds[target.ID] == HoldMute || strings.TrimSpace(target.Body) == "" {
+	if !closes || target == nil || target.InvalidKind || r.holds[target.ID] == HoldMute {
 		return "", ""
 	}
 	rows, protected := r.book.formerlyProtectionUnion(target.ID)
-	targetProt, _ := recordProtectionWithNames(target, r.book, r.nameProtection, AwarenessPlacement{})
+	awareness := r.awareness
+	if awareness == nil {
+		awareness = &AwarenessEvaluator{book: r.book, nameProtection: r.nameProtection, holds: r.holds}
+	}
+	targetProt, _ := awareness.evaluate(target, AwarenessPlacement{})
 	rows = append(rows, targetProt.Unresolved...)
 	protected = protected || targetProt.Protected() || targetProt.Retained
 	aware := lineAudience(rows)
@@ -1311,6 +1355,24 @@ func (r *deliveryRendering) closedTarget(line renderedRecord, e memory.Effect) (
 		return "", ""
 	}
 	said = clipRunes(target.Body)
+	if said == "" || carriesCondition(e.How) && clipRunes(e.How) == "" {
+		return "", ""
+	}
+	for _, qualifier := range []string{target.Scope, target.Terms} {
+		if qualifier != "" {
+			if utf8.RuneCountInString(qualifier) > formerlyRunes {
+				return "", ""
+			}
+			said += " (" + strings.Join(strings.Fields(qualifier), " ") + ")"
+		}
+	}
+	if len(target.To) > 0 {
+		var recipients []string
+		for _, who := range target.To {
+			recipients = append(recipients, memory.ReferenceName(r.names, who))
+		}
+		said += " (to " + strings.Join(recipients, ", ") + ")"
+	}
 	if how := clipRunes(e.How); how != "" {
 		said += " (" + how + ")"
 	}
@@ -1327,7 +1389,7 @@ func (r *deliveryRendering) closedTarget(line renderedRecord, e memory.Effect) (
 // effectNotes are what an event line writes after each of its effects: what
 // it closed, how much it changed, or that the value is past. changed is false
 // when that is the stored status everywhere.
-func (r *deliveryRendering) effectNotes(line renderedRecord, numericPast []string) (out []string, words string, changed bool) {
+func (r *deliveryRendering) effectNotes(line renderedRecord, numericPast []string, observe ...func(string)) (out []string, words string, changed bool) {
 	if line.memory.Kind != "event" {
 		return nil, "", false
 	}
@@ -1349,7 +1411,8 @@ func (r *deliveryRendering) effectNotes(line renderedRecord, numericPast []strin
 				notes = append(notes, e.Status)
 			}
 		} else {
-			if delta := clipRunes(e.Delta); delta != "" && !strings.Contains(line.memory.Body, delta) {
+			if delta := clipRunes(e.Delta); delta != "" && !strings.Contains(line.memory.Body, delta) &&
+				!(carriesCondition(e.Value, e.Before, e.How, e.Status) && !carriesCondition(e.Delta)) {
 				text := memory.KnownMemory{Memory: memory.Memory{Kind: "event", About: e.About, Body: e.Delta + "\n" + delta}}
 				if named := r.nameProtection.boundaries(&text, line.carried); coversBoundaries(lineAudience(line.carried), named) {
 					notes, said = append(notes, "("+delta+")"), append(said, delta)
@@ -1357,6 +1420,9 @@ func (r *deliveryRendering) effectNotes(line renderedRecord, numericPast []strin
 			}
 			if status, words := r.closedTarget(line, e); status != "" {
 				notes, said = append(notes, status), append(said, words)
+				if len(observe) > 0 {
+					observe[0](e.About)
+				}
 			} else if e.Status != "" {
 				notes = append(notes, e.Status)
 			}
@@ -1389,7 +1455,7 @@ func causalTies(publicLinks []memory.KnownLink) map[string][]string {
 
 // causeTurns gives, for each delivered line, the turns of the delivered
 // records it came from: both chosen for themselves, on lines of one audience.
-func (r *deliveryRendering) causeTurns(rendered []renderedRecord, secret map[string]bool) map[int][]int {
+func (r *deliveryRendering) causeTurns(rendered []renderedRecord, secret map[string]bool, observe ...func(int, string)) map[int][]int {
 	at := map[string]int{}
 	for i, line := range rendered {
 		at[line.memory.ID] = i
@@ -1412,6 +1478,9 @@ func (r *deliveryRendering) causeTurns(rendered []renderedRecord, secret map[str
 			continue
 		}
 		out[j] = append(out[j], turn)
+		if len(observe) > 0 {
+			observe[0](j, from)
+		}
 	}
 	for _, turns := range out {
 		slices.Sort(turns)
@@ -1664,6 +1733,9 @@ func (d *Delivery) said() (delivered map[string]bool, results map[string]string)
 	}
 	for _, row := range d.Trace {
 		results[row.ID] = row.Result
+		if row.Result == "confirmed_duplicate" {
+			delivered[row.ID] = true
+		}
 	}
 	return delivered, results
 }
@@ -1806,6 +1878,18 @@ func (r *deliveryRendering) sayChanges(req DeliveryRequest, out *Delivery, engli
 				out.Ledger = append(out.Ledger, written[i])
 				out.ledgerSaid += " " + e.said
 			}
+			ids := e.bridgeRecords
+			if !e.bridge {
+				ids = []string{e.latest}
+				if e.priorID != "" {
+					ids = append(ids, e.priorID)
+				}
+			}
+			lane := 0
+			if e.secret {
+				lane = 1
+			}
+			out.ledgerMemoryIDs[lane] = append(out.ledgerMemoryIDs[lane], ids)
 			if len(e.pastEffects) > 0 {
 				if pastByRecord == nil {
 					pastByRecord = map[string][]ledgerEntry{}
@@ -1818,7 +1902,7 @@ func (r *deliveryRendering) sayChanges(req DeliveryRequest, out *Delivery, engli
 	}
 	// rewrite puts the text change gives in place of line i's record text when
 	// its lane has the room
-	rewrite := func(i int, said string, change func(now, prefix string, m memory.KnownMemory) string) {
+	rewrite := func(i int, said string, sources []string, change func(now, prefix string, m memory.KnownMemory) string) {
 		line := rendered[i]
 		if line.textMark != "" {
 			return // its body is shared by a mark: left as it is
@@ -1851,17 +1935,27 @@ func (r *deliveryRendering) sayChanges(req DeliveryRequest, out *Delivery, engli
 		lines[i] = with + strings.TrimPrefix(lines[i], now)
 		docs[i] = [2]string{was[0], with}
 		rendered[i].formerly += " " + said
+		rendered[i].sourceIDs = append(rendered[i].sourceIDs, sources...)
 	}
 	for i := range rendered {
 		line := rendered[i]
 		var past []string
+		var sources []string
 		for _, entry := range pastByRecord[line.memory.ID] {
 			if entry.secret == out.SecretIDs[line.memory.ID] && sameAudience(entry.aware, lineAudience(line.carried)) {
 				past = append(past, entry.pastEffects...)
+				for j, effect := range line.memory.Effects {
+					ref := line.memory.EffectRef(j)
+					if slices.Contains(entry.pastEffects, ref) && !line.replaced[ref] && effect.Value != "" &&
+						!strings.HasPrefix(effect.Slot, "그때") && !strings.HasPrefix(effect.Slot, "then") {
+						sources = append(sources, entry.bridgeRecords...)
+						break
+					}
+				}
 			}
 		}
-		if notes, said, changed := r.effectNotes(line, past); changed {
-			rewrite(i, said, func(now, prefix string, m memory.KnownMemory) string {
+		if notes, said, changed := r.effectNotes(line, past, func(id string) { sources = append(sources, id) }); changed {
+			rewrite(i, said, sources, func(now, prefix string, m memory.KnownMemory) string {
 				if len(notes) != len(m.Effects) {
 					return now
 				}
@@ -1873,20 +1967,23 @@ func (r *deliveryRendering) sayChanges(req DeliveryRequest, out *Delivery, engli
 			})
 		}
 	}
-	causes := r.causeTurns(rendered, out.SecretIDs)
+	causeIDs := map[int][]string{}
+	causes := r.causeTurns(rendered, out.SecretIDs, func(i int, id string) {
+		causeIDs[i] = append(causeIDs[i], id)
+	})
 	for i := range rendered {
 		if turns := causes[i]; len(turns) > 0 {
 			var from []string
 			for _, turn := range turns {
 				from = append(from, "T"+strconv.Itoa(turn))
 			}
-			rewrite(i, "", func(now, _ string, _ memory.KnownMemory) string { return now + " ← " + strings.Join(from, ", ") })
+			rewrite(i, "", causeIDs[i], func(now, _ string, _ memory.KnownMemory) string { return now + " ← " + strings.Join(from, ", ") })
 		}
 		if out.SecretIDs[rendered[i].memory.ID] {
 			continue
 		}
 		if suffix, said := r.attendanceSuffix(rendered[i]); suffix != "" {
-			rewrite(i, said, func(now, _ string, _ memory.KnownMemory) string { return now + suffix })
+			rewrite(i, said, nil, func(now, _ string, _ memory.KnownMemory) string { return now + suffix })
 		}
 	}
 }

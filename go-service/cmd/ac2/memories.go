@@ -113,7 +113,7 @@ func memoryAwareness(pipe *pipeline.Pipeline, db *store.DB, chat, id string) (st
 func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Worker, st *status) http.HandlerFunc {
 	// list reads the chat's memories; turn > 0 reads that turn's only (the
 	// other turns are skipped as a turn turned off is, keeping the numbers)
-	list := func(chat string, turn int) ([]store.ListedMemory, error) {
+	list := func(chat string, turn int, roles ...*store.SpoilerRole) ([]store.ListedMemory, error) {
 		var scope, story []memory.ScopedTurn
 		if err := pipe.WithSession("chat:"+chat, func(s *lifecycle.Session) { scope, story = memory.Own(s), memory.WithPast(s) }); err != nil {
 			return nil, err
@@ -124,7 +124,7 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			}
 		}
 		// dates as injection reads them: over the whole story, not the turns shown
-		return db.ChatMemoriesIn("chat:"+chat, scope, story)
+		return db.ChatMemoriesIn("chat:"+chat, scope, story, roles...)
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -143,7 +143,21 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			if limit <= 0 || limit > memoriesPageMax {
 				limit = memoriesPageMax
 			}
-			detail, err := db.MemoryDetail("chat:"+q.Get("chat_id"), turn, q.Get("id"), q.Get("cursor"), limit)
+			var role *store.SpoilerRole
+			if q.Get("unmask_spoiler") != "1" {
+				role, err = spoilerMask(db, r, "chat:"+q.Get("chat_id"))
+				if err != nil {
+					storeFailed(w, 500, err)
+					return
+				}
+			}
+			var detail store.MemoryDetail
+			var masked bool
+			if role != nil {
+				detail, masked, err = db.ReadSpoilerMemoryDetail("chat:"+q.Get("chat_id"), turn, q.Get("id"), q.Get("cursor"), limit, role)
+			} else {
+				detail, err = db.MemoryDetail("chat:"+q.Get("chat_id"), turn, q.Get("id"), q.Get("cursor"), limit)
+			}
 			switch {
 			case errors.Is(err, store.ErrMemoryNotFound):
 				settingsError(w, http.StatusNotFound, "memory_not_found")
@@ -152,6 +166,14 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			case err != nil:
 				storeFailed(w, http.StatusInternalServerError, err)
 			default:
+				if role != nil {
+					if masked {
+						v2JSON(w, map[string]any{"id": detail.ID, "spoiler_masked": true})
+						return
+					}
+					v2JSON(w, detail)
+					return
+				}
 				// 1.10: per-person direct and inherited awareness, read only
 				// (no pipeline: the detail as before)
 				var aw *store.AwarenessEdit
@@ -178,8 +200,13 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				settingsError(w, http.StatusBadRequest, "chat_required")
 				return
 			}
+			role, err := spoilerMask(db, r, "chat:"+chat)
+			if err != nil {
+				storeFailed(w, 500, err)
+				return
+			}
 			turn, _ := strconv.Atoi(q.Get("turn"))
-			all, err := list(chat, max(turn, 0))
+			all, err := list(chat, max(turn, 0), role)
 			if err != nil {
 				storeFailed(w, http.StatusInternalServerError, err)
 				return
@@ -198,6 +225,10 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 			// events that change a value, facts and views replaced
 			var history []store.ListedMemory
 			for _, m := range all { // in the order made; sorted below
+				m, visible, _ := role.ProjectMemoryView(m)
+				if !visible {
+					continue
+				}
 				// what the screen shows of it: its body, names and slot, and
 				// the names and values its effects change
 				shown := m.Body + "\n" + m.About + "\n" + m.Owner + "\n" + m.Slot + "\n" + m.Date
@@ -303,6 +334,9 @@ func memoriesHandler(pipe *pipeline.Pipeline, db *store.DB, worker *generate.Wor
 				}
 				types := map[string]string{}
 				for _, m := range all {
+					if !role.AllowsMemoryView(m) {
+						continue
+					}
 					for ref, t := range m.NameTypes {
 						if types[ref] == "" {
 							types[ref] = t

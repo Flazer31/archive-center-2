@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -457,15 +458,19 @@ func buildDedupPlan(q querier, names []ListedName) dedupPlan {
 // It runs outside the pipeline session. Without includeCounts only the plan
 // (groups, case candidates, token) is read; the affected-row counts are
 // "deferred".
-func (d *DB) PreviewDedupNames(chat string, scope []memory.ScopedTurn, includeCounts bool) (DedupPreview, error) {
-	names, err := d.ChatNames(chat, scope)
+func (d *DB) PreviewDedupNames(chat string, scope []memory.ScopedTurn, includeCounts bool, roles ...*SpoilerRole) (DedupPreview, error) {
+	role := firstSpoilerRole(roles)
+	names, err := d.ChatNames(chat, scope, role)
 	if err != nil {
 		return DedupPreview{}, err
 	}
-	return d.previewDedupNames(chat, names, includeCounts)
+	if role != nil {
+		names = slices.DeleteFunc(names, func(n ListedName) bool { return !role.Allows(n.ID) || !role.AllowsText(n.Name) })
+	}
+	return d.previewDedupNames(chat, names, includeCounts, role)
 }
 
-func (d *DB) previewDedupNames(chat string, names []ListedName, includeCounts bool) (DedupPreview, error) {
+func (d *DB) previewDedupNames(chat string, names []ListedName, includeCounts bool, roles ...*SpoilerRole) (DedupPreview, error) {
 	p := buildDedupPlan(d.sql, names)
 	out := DedupPreview{ExactGroups: p.eligible, SkippedGroups: p.skipped, CaseCandidates: p.cases, PlanToken: p.token}
 	out.Summary.GroupCount = len(p.eligible)
@@ -491,13 +496,19 @@ func (d *DB) previewDedupNames(chat string, names []ListedName, includeCounts bo
 		out.Summary.Memories, out.Summary.OtherSessions, out.Summary.FlatDocuments, out.Summary.ContextualDocuments = previewValue(0), previewValue(0), previewValue(0), previewValue(0)
 		return out, nil
 	}
-	refs, refErr := d.previewReferenceMemories(pairs)
+	role := firstSpoilerRole(roles)
+	refs, refErr := d.previewReferenceMemories(pairs, role)
 	if refErr == nil {
 		out.Summary.Memories = previewValue(refs.matched)
 	}
 	if refErr == nil && refs.docsErr == nil {
-		matched, docs, jobs := refs.matched, refs.docs, refs.jobs
-		out.Summary.Memories, out.Summary.FlatDocuments = previewValue(matched), previewValue(docs)
+		out.Summary.FlatDocuments = previewValue(refs.docs)
+	}
+	if role != nil {
+		return out, nil // Global contextual and cross-session effects have no role projection.
+	}
+	if refErr == nil && refs.docsErr == nil {
+		jobs := refs.jobs
 		var total int64
 		ok := true
 		for start := 0; start < len(jobs); start += 250 {

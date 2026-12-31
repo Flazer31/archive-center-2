@@ -1295,35 +1295,48 @@ func TestProtectedSceneIndexRevisionInvalidatesV2(t *testing.T) {
 }
 
 func TestChangeLedgerClippedProtectedDeltaStaysRetained(t *testing.T) {
-	delta := strings.Repeat("x", 30) + " Raven Vale"
-	const clipped = "Raven Va…"
-	if !strings.HasSuffix(clipRunes(delta), clipped) {
-		t.Fatal("fixture must clip the protected name in the middle")
-	}
-	db := castFixtureDB(t, castConnector{
-		contrastConnector: contrastConnector{&contrastFixture{memories: []memory.Memory{{
-			Kind: "event", Scene: "S1", Body: strings.Repeat("The lengthy negotiations continued. ", 40),
-			Effects: []memory.Effect{{About: "N1", Slot: "balance", Value: "90", Delta: delta}},
-		}}}},
-		cast:          []string{"Raven Vale"},
-		nameAwareness: []memory.KnownAwareness{hiddenFrom("N2", "visitor", 1)},
-	})
-	req := DeliveryRequest{Input: "대상 balance", Chars: 400}
-	for _, secret := range []int{0, 400} {
-		req.Secret = secret
-		d := bundleDelivery(t, db, ledgerScope(1), req)
-		if !slices.ContainsFunc(d.Trace, func(row TraceRow) bool {
-			return row.ID == "M1" && row.Result == "over_ceiling" && !row.Secret
-		}) {
-			t.Fatalf("fixture must leave the public event over its ceiling: %+v", d.Trace)
-		}
-		if len(d.Ledger) != 0 || strings.Contains(d.PDFBlock, "Raven Va") {
-			t.Errorf("secret=%d exposed a clipped name: public ledger %q, PDF %q", secret, d.Ledger, d.PDFBlock)
-		}
-		if secret == 0 && len(d.SecretLedger) != 0 || secret > 0 &&
-			(len(d.SecretLedger) != 1 || !strings.Contains(d.SecretLedger[0], clipped) || !strings.Contains(d.RetainedBlock, d.SecretLedger[0])) {
-			t.Errorf("secret=%d: retained ledger %q, block %q", secret, d.SecretLedger, d.RetainedBlock)
-		}
+	for _, tc := range []struct {
+		name, delta, want string
+	}{
+		{"above limit", strings.Repeat("x", 30) + " Raven Vale", ""},
+		{"within limit", "-10 to Raven Vale", "-10 to Raven Vale"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := clipRunes(tc.delta); got != tc.want {
+				t.Fatalf("clipRunes(%q) = %q, want %q", tc.delta, got, tc.want)
+			}
+			db := castFixtureDB(t, castConnector{
+				contrastConnector: contrastConnector{&contrastFixture{memories: []memory.Memory{{
+					Kind: "event", Scene: "S1", Body: strings.Repeat("The lengthy negotiations continued. ", 40),
+					Effects: []memory.Effect{{About: "N1", Slot: "balance", Value: "90", Delta: tc.delta}},
+				}}}},
+				cast:          []string{"Raven Vale"},
+				nameAwareness: []memory.KnownAwareness{hiddenFrom("N2", "visitor", 1)},
+			})
+			for _, secret := range []int{0, 400} {
+				req := DeliveryRequest{Input: "대상 balance", Chars: 400, Secret: secret}
+				d := bundleDelivery(t, db, ledgerScope(1), req)
+				if !slices.ContainsFunc(d.Trace, func(row TraceRow) bool {
+					return row.ID == "M1" && row.Result == "over_ceiling" && !row.Secret
+				}) {
+					t.Fatalf("fixture must leave the public event over its ceiling: %+v", d.Trace)
+				}
+				if strings.Contains(d.PDFBlock+strings.Join(d.Ledger, "\n"), "Raven") {
+					t.Errorf("secret=%d exposed the name in the public ledger %q or PDF %q", secret, d.Ledger, d.PDFBlock)
+				}
+				if tc.name == "above limit" && (len(d.Ledger) != 0 || len(d.SecretLedger) != 0) {
+					t.Errorf("secret=%d: overlong protected delta generated ledger rows: %q / %q", secret, d.Ledger, d.SecretLedger)
+				}
+				if secret == 0 || tc.want == "" {
+					if strings.Contains(d.RetainedBlock+strings.Join(d.SecretLedger, "\n"), "Raven") {
+						t.Errorf("secret=%d exposed the name in the retained ledger %q or block %q", secret, d.SecretLedger, d.RetainedBlock)
+					}
+				} else if len(d.SecretLedger) != 1 || !strings.Contains(d.SecretLedger[0], tc.want) ||
+					!strings.Contains(d.RetainedBlock, d.SecretLedger[0]) {
+					t.Errorf("secret=%d: want the complete delta in retained ledger %q and block %q", secret, d.SecretLedger, d.RetainedBlock)
+				}
+			}
+		})
 	}
 }
 
@@ -1972,7 +1985,12 @@ func TestDeliverClosedTargetChecksFullNameProtection(t *testing.T) {
 			req := DeliveryRequest{Input: "Were the papers filed?", Chars: 3000, Secret: 3000}
 			scope := ledgerScope(2)
 			before := bundleDelivery(t, castFixtureDB(t, fixture), scope, req)
-			if !strings.Contains(lineWith(before.PDFBlock, closing), clipRunes(tc.target)) {
+			line, target := lineWith(before.PDFBlock, closing), clipRunes(tc.target)
+			if tc.name == "unclipped body" {
+				if target != "" || !strings.Contains(line, "[fulfilled]") || strings.Contains(line, "Raven") {
+					t.Fatalf("overlong target must produce a bare closing status: %q", line)
+				}
+			} else if target == "" || !strings.Contains(line, target) {
 				t.Fatalf("control must quote the target on the closing event: %q", before.PDFBlock)
 			}
 			fixture.nameAwareness = []memory.KnownAwareness{hiddenFrom("N2", "visitor", 1)}

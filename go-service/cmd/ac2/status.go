@@ -260,6 +260,11 @@ func (s *status) viewWithModels(chat string, mv map[string]any) map[string]any {
 		list = append(list, s.events[i])
 	}
 	s.mu.Unlock()
+	if last != nil && last.Preprocess != nil {
+		summary := *last
+		summary.Preprocess = preprocessSummary(last.Preprocess)
+		last = &summary
+	}
 
 	vstate := "unknown" // no vector call since the start
 	switch {
@@ -365,6 +370,16 @@ func (s *status) handler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(s.view(r.URL.Query().Get("chat_id")))
 	}
+}
+
+// preprocessSummary keeps the status and HUD free of detailed trace coordinates.
+func preprocessSummary(in *store.PreprocessRecord) *store.PreprocessRecord {
+	if in == nil || in.Trace == nil {
+		return in
+	}
+	summary := *in
+	summary.Trace = nil
+	return &summary
 }
 
 // narrativeViews are the status/HUD summary of a narrative record (no texts,

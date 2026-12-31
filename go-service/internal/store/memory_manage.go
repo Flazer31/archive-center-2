@@ -100,23 +100,24 @@ type ListedMemory struct {
 
 // ListedAwareness is who knows or does not know a memory.
 type ListedAwareness struct {
-	Kind string `json:"kind"` // knows | unaware | hide_from | allow_to
-	Who  string `json:"who"`
+	Kind   string `json:"kind"` // knows | unaware | hide_from | allow_to
+	Who    string `json:"who"`
+	Target string `json:"-"`
 }
 
 // ChatMemories lists the memories of a chat's read scope, in story order;
 // turns are the chat's turns (memory.Own), numbered from 1 as the
 // worldline numbers them; a turn turned off is skipped (its memory is not
 // read). chatKey is the chat's session key.
-func (d *DB) ChatMemories(chatKey string, turns []memory.ScopedTurn) ([]ListedMemory, error) {
-	return d.ChatMemoriesIn(chatKey, turns, turns)
+func (d *DB) ChatMemories(chatKey string, turns []memory.ScopedTurn, roles ...*SpoilerRole) ([]ListedMemory, error) {
+	return d.ChatMemoriesIn(chatKey, turns, turns, roles...)
 }
 
 // ChatMemoriesIn lists the memories of turns with dates and when they
 // happened read over story, the whole read scope delivery reads (an
 // attached past first, turns turned off left out): a list of some turns
 // gives each memory the date injection gives it.
-func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([]ListedMemory, error) {
+func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn, roles ...*SpoilerRole) ([]ListedMemory, error) {
 	turnOf := map[int64]int{}
 	localOf := map[int64]int{}
 	sourceOf := map[int64]int{}
@@ -177,6 +178,18 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	dated := make([]memory.KnownMemory, 0, len(every.Memories))
 	for _, m := range every.Memories {
 		dated = append(dated, memory.KnownMemory{ID: m.ID, Turn: storyTurn[m.Job], Job: m.Job, Date: dates[m.Job], Memory: m.Memory})
+	}
+	role := firstSpoilerRole(roles)
+	if role != nil {
+		// Only visible records and effects contribute time or change history.
+		visible := dated[:0]
+		for _, m := range dated {
+			if role.AllowsMemoryDetail(MemoryDetail{ID: m.ID, Memory: m.Memory}) {
+				m.Effects, _ = role.projectPriorEffects(m.ID, m.Effects)
+				visible = append(visible, m)
+			}
+		}
+		dated = visible
 	}
 	when := memory.WhenOf(dated)
 	replaced := memory.Superseded(memory.Known{Memories: dated})
@@ -252,10 +265,14 @@ func (d *DB) ChatMemoriesIn(chatKey string, turns, story []memory.ScopedTurn) ([
 	secret := map[string]bool{}
 	for _, a := range it.Awareness {
 		target := a.Target
+		row := ListedAwareness{Kind: a.Kind, Who: name(a.Who)}
 		if i := strings.Index(target, "."); i > 0 {
+			if role != nil {
+				row.Target = a.Target // The spoiler projection checks the exact effect.
+			}
 			target = target[:i] // an effect's awareness is its memory's
 		}
-		aware[target] = append(aware[target], ListedAwareness{Kind: a.Kind, Who: name(a.Who)})
+		aware[target] = append(aware[target], row)
 		if a.Kind == "hide_from" || a.Kind == "unaware" {
 			secret[target] = true
 		}

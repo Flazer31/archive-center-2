@@ -577,14 +577,16 @@ func injectHandlerWithTrace(server *observe.Server, pipe *pipeline.Pipeline, db 
 		// any failure keeps this basic delivery
 		var prep *store.PreprocessRecord
 		if nearExpiry {
-			prep = &store.PreprocessRecord{Ran: "go", Fallback: "ttl_guard_bypass"}
+			if settings.PreprocessMode != store.PreprocessOff {
+				prep = unobservedPreprocess(d, scope, dr, input, settings.PreprocessMode, "ttl_guard_bypass")
+			}
 		} else if st != nil {
 			p, problem := st.mods.prepFor()
 			switch {
 			case p != nil:
 				d, prep = preprocess(within, p, db, scope, dr, d, input)
 			case problem != "":
-				prep = &store.PreprocessRecord{Ran: "go", Fallback: problem}
+				prep = unobservedPreprocess(d, scope, dr, input, "", problem)
 			}
 		}
 		dr.Snapshot = nil // the memory read is not held while a guide is written
@@ -638,6 +640,7 @@ func injectHandlerWithTrace(server *observe.Server, pipe *pipeline.Pipeline, db 
 			sum.BodyFactChars, sum.TendencyChars = &bodyFacts, &tendencies
 		}
 		sum.BodyLines = bodyInjected
+		sum.LineMap, sum.OutcomeBreakdown, sum.LineStats = d.LineMap, d.OutcomeBreakdown, d.LineStats
 		for _, id := range d.IDs {
 			if d.SecretIDs[id] {
 				sum.SecretIDs = append(sum.SecretIDs, id)
